@@ -50,23 +50,30 @@ if grep -Fq 'dev.ox.mobile.action.APPROVAL' "$manifest"; then
     die "the normal no-config manifest must not carry the pilot approval action"
 fi
 
-# The pilot's debug overlay, and nothing else, adds the relay's exact
-# click_action to the existing exported GPUI activity as an implicit-intent
-# filter. The base manifest keeps the launcher filter, and no new exported
-# component is introduced. Warm-intent behavior is not asserted here.
+# The existing external launcher name is an alias in the pilot. Both entry
+# points reach one activity, which accepts a new alert without rebooting GPUI.
 pilot_manifest="$pilot/app/src/fcm/AndroidManifest.xml"
-grep -Fq '<activity android:name="dev.gpui.mobile.GpuiInputActivity">' "$pilot_manifest" ||
-    die "the pilot overlay must extend the existing GPUI activity without changing its export"
-grep -Fq '<action android:name="dev.ox.mobile.action.APPROVAL" />' "$pilot_manifest" ||
-    die "the pilot overlay has no exact approval launch action"
-grep -Fq '<category android:name="android.intent.category.DEFAULT" />' "$pilot_manifest" ||
-    die "the approval launch action cannot resolve as an implicit intent without DEFAULT"
-[[ "$(grep -c '<activity android:name="dev.gpui.mobile.GpuiInputActivity">' "$pilot_manifest")" == 1 ]] ||
-    die "the pilot overlay must extend the existing GPUI activity exactly once"
-if grep -Fq 'android.intent.action.MAIN' "$pilot_manifest" ||
-    grep -Fq 'android.intent.category.LAUNCHER' "$pilot_manifest"; then
-    die "the pilot overlay must leave the launcher filter to the base manifest"
-fi
+python3 - "$pilot_manifest" <<'PYMANIFEST'
+import sys
+import xml.etree.ElementTree as ET
+
+android = '{http://schemas.android.com/apk/res/android}'
+app = ET.parse(sys.argv[1]).getroot().find('application')
+activity = next(node for node in app.findall('activity')
+                if node.get(android + 'name') == 'dev.ox.mobile.OXAlertActivity')
+alias = next(node for node in app.findall('activity-alias')
+             if node.get(android + 'name') == 'dev.gpui.mobile.GpuiInputActivity')
+assert activity.get(android + 'exported') == 'false'
+assert activity.get(android + 'launchMode') == 'singleTop'
+assert alias.get(android + 'exported') == 'true'
+assert alias.get(android + 'targetActivity') == activity.get(android + 'name')
+assert any(node.get(android + 'name') == 'android.app.lib_name'
+           and node.get(android + 'value') == 'ox_mobile' for node in alias.findall('meta-data'))
+filters = {(entry.find('action').get(android + 'name'), entry.find('category').get(android + 'name'))
+           for entry in alias.findall('intent-filter')}
+assert filters == {('android.intent.action.MAIN', 'android.intent.category.LAUNCHER'),
+                   ('dev.ox.mobile.action.APPROVAL', 'android.intent.category.DEFAULT')}
+PYMANIFEST
 
 # The normal no-config build and the emulator check stay in place.
 grep -Fq 'build-android.sh x86_64-linux-android' .github/workflows/mobile.yml || die "the Android CI build step is missing"
@@ -185,13 +192,13 @@ fi
 fcm_java="$pilot/java/dev/ox/mobile"
 for source in OXCloudMessaging.java OXCloudMessagingService.java \
     OXNotificationPermission.java OXNotificationPermissionActivity.java \
-    OXApprovalIntents.java OXApprovalNotice.java; do
+    OXApprovalIntents.java OXApprovalNotice.java OXAlertActivity.java; do
     [[ -f "$fcm_java/$source" ]] || die "the pilot bridge is missing $source"
 done
 for source in "$fcm_java"/*.java; do
     case "$(basename "$source")" in
         OXCloudMessaging.java|OXCloudMessagingService.java|OXNotificationPermission.java|\
-        OXNotificationPermissionActivity.java|OXApprovalIntents.java|OXApprovalNotice.java) ;;
+        OXNotificationPermissionActivity.java|OXApprovalIntents.java|OXApprovalNotice.java|OXAlertActivity.java) ;;
         *) die "unexpected pilot Java source: $(basename "$source")" ;;
     esac
 done

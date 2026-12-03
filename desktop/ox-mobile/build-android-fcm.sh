@@ -604,15 +604,13 @@ grep -F -A 1 "dev.ox.mobile.OXCloudMessagingService" <<<"$manifest_tree" |
 grep -Fq "dev.ox.mobile.OXNotificationPermissionActivity" <<<"$manifest_tree" || die "the pilot has no notification permission activity"
 grep -Fq "dev.ox.mobile.OXImagePickerActivity" <<<"$manifest_tree" || die "the pilot APK lost the image picker activity"
 grep -Fq "dev.ox.mobile.OXQrScannerActivity" <<<"$manifest_tree" || die "the pilot APK lost the QR scanner activity"
-# The overlay adds the relay's exact click_action to the existing exported GPUI
-# activity, beside the launcher filter the base manifest still owns. The
-# indentation of `aapt2 dump xmltree` shows which filter belongs to which
-# component.
+# Verify both intent filters on the original launcher component name in the
+# merged manifest. aapt2 indentation keeps the checks on the same alias.
 approval_activity="$(
     awk '
         function depth(line) { match(line, /[^ ]/); return RSTART ? RSTART - 1 : 0 }
         function finish() {
-            if (block ~ /dev\.gpui\.mobile\.GpuiInputActivity/) {
+            if (block ~ /dev\.gpui\.mobile\.GpuiInputActivity/ && block ~ /dev\.ox\.mobile\.OXAlertActivity/) {
                 if (block ~ /dev\.ox\.mobile\.action\.APPROVAL/) approval = 1
                 if (block ~ /android\.intent\.category\.DEFAULT/) default_category = 1
                 if (block ~ /android\.intent\.action\.MAIN/) launcher_action = 1
@@ -620,7 +618,7 @@ approval_activity="$(
             }
             in_block = 0
         }
-        /^[ ]*E: activity \(/ {
+        /^[ ]*E: activity-alias \(/ {
             if (in_block) finish()
             in_block = 1
             block = $0 "\n"
@@ -638,7 +636,7 @@ approval_activity="$(
     ' <<<"$manifest_tree"
 )"
 [[ "$approval_activity" == ok ]] ||
-    die "the merged manifest does not attach the approval action and DEFAULT category to the existing GPUI activity alongside its launcher filter"
+    die "the merged manifest does not attach the approval action and DEFAULT category to the existing GPUI launcher alias"
 grep -Fq "uses-permission: name='android.permission.POST_NOTIFICATIONS'" <<<"$badging" || die "the pilot APK lost the notification permission"
 resources="$("$tools/aapt2" dump resources "$apk")"
 grep -Fq "string/google_app_id" <<<"$resources" || die "the pilot APK has no generated Firebase app id"
