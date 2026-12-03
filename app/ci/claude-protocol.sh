@@ -4,7 +4,7 @@ set -euo pipefail
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 floor=$(python3 -c 'import tomllib; print(tomllib.load(open("app/gate.toml", "rb"))["claude"]["minimum_version"])')
-latest=$(npm view @anthropic-ai/claude-code@latest version)
+latest=$(app/ci/npm.sh view @anthropic-ai/claude-code@latest version)
 ox=$(realpath "${1:?pass the path to the built OX helper}")
 OX_CLAUDE_WORKBENCH_TEST_BIN=$(app/ci/test-bin.sh ox-desktop --release -p ox-desktop)
 export OX_CLAUDE_WORKBENCH_TEST_BIN
@@ -13,7 +13,7 @@ install_claude() {
     local prefix=$1 version=$2
     shift 2
     # An optional dependency failure leaves an executable wrapper without its native binary.
-    npm install --prefer-offline --prefix "$prefix" --no-audit --no-fund "$@" \
+    app/ci/npm.sh install --prefer-offline --prefix "$prefix" --no-audit --no-fund "$@" \
         "@anthropic-ai/claude-code@$version" "@anthropic-ai/claude-code-$platform@$version"
 }
 versions=("$floor")
@@ -32,7 +32,7 @@ done
 
 title_test=$(app/ci/test-bin.sh ox_desk_core --release -p ox-desk-core --lib)
 codex_floor=$(python3 -c 'import tomllib; print(tomllib.load(open("app/gate.toml", "rb"))["codex"]["minimum_version"])')
-codex_latest=$(npm view @openai/codex@latest version)
+codex_latest=$(app/ci/npm.sh view @openai/codex@latest version)
 for track in floor latest; do
     if [[ "$track" == floor ]]; then
         cc=$floor

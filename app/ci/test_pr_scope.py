@@ -107,6 +107,12 @@ class PullRequestLanes(unittest.TestCase):
                 self.assertTrue(flags["packages"] and flags["mac_package"])
                 self.assertCountEqual(flags["focused"], ["macos-26", "ubuntu-24.04"])
 
+    def test_stock_client_download_changes_run_every_package_runner(self):
+        for path in ("app/ci/npm.sh", ".github/actions/stock-client-downloads/action.yml"):
+            with self.subTest(path=path):
+                flags = lanes([path], False)
+                self.assertTrue(flags["packages"] and flags["mac_package"])
+
     def test_apt_changes_run_in_the_linux_package_lane(self):
         for path in ("app/ci/apt-update.sh", "app/ci/apt_archives.py", "app/ci/test_apt_archives.py"):
             flags = lanes([path], False)

@@ -15,7 +15,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 # `desktop` is the folder `app` used to be: any path under it is stale.
 TOP = ("app", "desktop", "src", "tests", "docs", "examples", "mobile-push-worker", "mobile-push-relay", ".github")
 PATH = re.compile(
-    r"(?<![\w$./~-])((?:" + "|".join(re.escape(top) for top in TOP) + r")/[A-Za-z0-9_./-]+"
+    r"(?<![\w$./~-])(?:\./)?((?:" + "|".join(re.escape(top) for top in TOP) + r")/[A-Za-z0-9_./-]+"
     r"|install\.sh|Cargo\.toml|Cargo\.lock)"
 )
 # Created by the build, not checked in.
@@ -48,9 +48,11 @@ class WorkflowPathTests(unittest.TestCase):
         ci = set(referenced_paths((WORKFLOWS / "ci.yml").read_text(encoding="utf-8")))
         mobile = set(referenced_paths((WORKFLOWS / "mobile.yml").read_text(encoding="utf-8")))
         desktop = set(referenced_paths((WORKFLOWS / "desktop.yml").read_text(encoding="utf-8")))
-        self.assertTrue({"app/ci/macos-keychain.sh", "app/ci/macos-sign-cli.sh", "app/ci/release-assets.sh"} <= ci)
+        self.assertTrue({"app/ci/macos-keychain.sh", "app/ci/macos-sign-cli.sh", "app/ci/release-assets.sh",
+                         "app/ci/stock_client_downloads.py"} <= ci)
         self.assertTrue({"app/ox-mobile/sign-testflight.sh", "app/ox-mobile/set-testflight-notes.py"} <= mobile)
         self.assertTrue(any(path.startswith("app/ci/macos-") for path in desktop))
+        self.assertIn(".github/actions/stock-client-downloads", desktop)
 
     def test_finds_a_stale_path(self):
         self.assertEqual(

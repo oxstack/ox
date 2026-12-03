@@ -1177,6 +1177,7 @@ impl Mobile {
             .child(self.host_bar(entity, window, cx))
             .child(start)
             .children(choose)
+            .children(self.needs_you_action(entity, window))
             .child(self.file_health(entity, window, cx));
         if self.directory.defined.is_none() {
             return view.child(arcade::card(palette).child(note("Loading projects…", palette)));

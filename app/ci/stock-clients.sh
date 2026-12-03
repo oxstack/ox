@@ -14,7 +14,7 @@ case "$track" in
     latest) codex=latest; claude=latest ;;
     *) echo "unknown track $track" >&2; exit 2 ;;
 esac
-npm install --prefix "$prefix" --no-audit --no-fund --loglevel=error \
+"$(dirname "$0")/npm.sh" install --prefix "$prefix" --no-audit --no-fund --loglevel=error \
     "@openai/codex@$codex" "@anthropic-ai/claude-code@$claude"
 home=$(mktemp -d)
 "$prefix/node_modules/.bin/codex" --version
