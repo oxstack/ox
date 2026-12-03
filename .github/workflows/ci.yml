@@ -245,6 +245,13 @@ jobs:
           cargo build --locked --offline
           OX_TEST_BINARY=target/debug/ox python3 tests/fixtures/setup_selector.py
 
+      # The three installs below fetch through desktop/ci/fetch-verified.sh,
+      # which uses a copy main kept when its SHA-256 still matches.
+      - id: downloads
+        uses: ./.github/actions/kept-downloads
+        with:
+          name: stock-${{ matrix.client_track }}
+
       - name: Install stock Codex from the official release
         timeout-minutes: 10
         run: |
@@ -279,17 +286,12 @@ jobs:
           binary="${destination}/codex-${target}"
           archive="${RUNNER_TEMP}/${asset}"
           mkdir -p "${destination}"
-          echo "Downloading Codex ${version}"
-          if [ "${use_release_origin}" = true ] &&
-            curl --proto '=https' --fail --silent --show-error --location \
-              --connect-timeout 10 --max-time 120 --retry 2 \
-              --output "${archive}" "${release_origin}/releases/${version}/${asset}"; then
-            echo "Downloaded from OpenAI's release origin"
-          else
-            echo "Downloading from GitHub Releases"
-            curl --proto '=https' --fail --silent --show-error --location \
-              --connect-timeout 10 --max-time 120 --retry 2 --output "${archive}" "${url}"
+          echo "Fetching Codex ${version}"
+          sources=("${url}")
+          if [ "${use_release_origin}" = true ]; then
+            sources=("${release_origin}/releases/${version}/${asset}" "${url}")
           fi
+          desktop/ci/fetch-verified.sh "${expected_sha256}" "${archive}" "${sources[@]}"
           echo "${expected_sha256}  ${archive}" | sha256sum --check --strict
           tar --extract --gzip --file "${archive}" --directory "${destination}"
           chmod 0755 "${binary}"
@@ -378,7 +380,7 @@ jobs:
           archive="${RUNNER_TEMP}/claude-${version}.zst"
           binary="${RUNNER_TEMP}/claude-${version}"
           if [ -n "${compressed_sha256}" ]; then
-            curl --fail --silent --show-error --location --retry 3 --output "${archive}" \
+            desktop/ci/fetch-verified.sh "${compressed_sha256}" "${archive}" \
               "${base}/${version}/${platform}/claude.zst"
             echo "${compressed_sha256}  ${archive}" | sha256sum --check --strict
             # The official installer extracts the manifest's byte length.
@@ -386,8 +388,7 @@ jobs:
             zstd --quiet --decompress --stdout "${archive}" |
               head -c "${size}" > "${binary}" || true
           else
-            curl --fail --silent --show-error --location --retry 3 --output "${binary}" \
-              "${base}/${version}/${platform}/claude"
+            desktop/ci/fetch-verified.sh "${sha256}" "${binary}" "${base}/${version}/${platform}/claude"
           fi
           echo "${sha256}  ${binary}" | sha256sum --check --strict
           chmod 0755 "${binary}"
@@ -424,7 +425,8 @@ jobs:
           ' <<< "${metadata}")"
           destination="$(mktemp -d "${RUNNER_TEMP}/opencode.XXXXXX")"
           archive="${destination}/${asset}"
-          gh release download "${tag}" --repo "${repo}" --pattern "${asset}" --dir "${destination}"
+          desktop/ci/fetch-verified.sh "${sha256}" "${archive}" \
+            "https://github.com/${repo}/releases/download/${tag}/${asset}"
           test "$(stat -c %s "${archive}")" = "${size}"
           echo "${sha256}  ${archive}" | sha256sum --check --strict
           tar --extract --gzip --file "${archive}" --directory "${destination}" opencode
@@ -432,6 +434,16 @@ jobs:
           actual_version="$("${binary}" --version)"
           echo "OX_TEST_OPENCODE_BIN=${binary}" >> "${GITHUB_ENV}"
           echo "- OpenCode (${OX_CI_CLIENT_TRACK}, ${tag}) — ${actual_version}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - id: kept
+        name: Drop downloads this run did not use
+        run: desktop/ci/fetch-verified.sh --finish
+      - name: Keep this set of downloads for later runs
+        if: github.ref == 'refs/heads/main' && steps.kept.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.downloads.outputs.path }}
+          key: ${{ steps.downloads.outputs.key }}
 
       - name: Build the hosted OpenCode fixture's session host
         timeout-minutes: 10

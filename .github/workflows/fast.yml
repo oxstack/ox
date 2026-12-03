@@ -95,17 +95,28 @@ jobs:
           path: ${{ runner.temp }}/ox-package-debs/*.deb
           key: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-${{ hashFiles('desktop/ci/linux-deps.sh', 'desktop/ci/apt_archives.py', '.github/workflows/desktop.yml') }}-${{ steps.apt-image.outputs.version }}
           restore-keys: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-
+      - id: downloads
+        uses: ./.github/actions/kept-downloads
+        with:
+          name: workbench
       - name: Install toolchain and runtime
+        id: toolchain
         env:
           OX_CACHE_PACKAGE_DEBS: "1"
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy --no-self-update
           rustup default 1.100.0
           desktop/ci/linux-deps.sh sway dbus-daemon
-          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/nextest.tar.gz" \
+          desktop/ci/fetch-verified.sh ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07 "$RUNNER_TEMP/nextest.tar.gz" \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-aarch64-unknown-linux-gnu.tar.gz
-          echo "ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07  $RUNNER_TEMP/nextest.tar.gz" | sha256sum --check
+          desktop/ci/fetch-verified.sh --finish
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
+      - name: Keep this set of downloads for later runs
+        if: env.SAVE_CACHE == 'true' && steps.toolchain.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.downloads.outputs.path }}
+          key: ${{ steps.downloads.outputs.key }}
       - run: cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
       - run: python3 -m unittest discover -s desktop/ci -p test_pr_scope.py
       - run: python3 -m unittest discover -s desktop/ci -p test_queue_timing.py
@@ -114,6 +125,7 @@ jobs:
       - run: python3 -m unittest discover -s desktop/ci -p test_stock_client_downloads.py
       - run: bash -n desktop/ci/release-assets.sh && test -x desktop/ci/release-assets.sh && python3 -m unittest discover -s desktop/ci -p test_release_assets.py
       - run: python3 -m unittest discover -s desktop/ci -p test_candidate_build.py
+      - run: sh -n desktop/ci/fetch-verified.sh && test -x desktop/ci/fetch-verified.sh && python3 -m unittest discover -s desktop/ci -p test_fetch_verified.py
       - run: python3 desktop/ci/contract.py --final
       - run: cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings
       - run: cargo nextest run --manifest-path desktop/Cargo.toml --locked --workspace
