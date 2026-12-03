@@ -150,11 +150,9 @@ impl Providers {
             .as_ref()
             .map(|input| !input.read(cx).value().trim().is_empty())
             .unwrap_or(true);
-        let base_url_valid = editor
-            .base_url
-            .as_ref()
-            .map(|input| !input.read(cx).value().trim().is_empty())
-            .unwrap_or(true);
+        let base_url_valid = base_url
+            .as_deref()
+            .is_none_or(provider_edit::valid_base_url);
         let can_save =
             !self.busy && name_valid && base_url_valid && (name_changed || base_url_changed);
 
@@ -169,11 +167,21 @@ impl Providers {
             let current = provider_edit::visible_base_url(provider).unwrap_or_default();
             view = view
                 .child(hint(format!("Current destination: {current}"), cx))
-                .child(field("API endpoint (required)", input, self.busy, cx))
-                .child(hint(
-                    "The host validates this URL. Protocol, models, options and credentials stay as they are.",
+                .child(field("API endpoint (required)", input, self.busy, cx));
+            if !base_url_valid {
+                view = view.child(hint(
+                    "Use HTTPS or loopback HTTP. Omit credentials, a query string and a fragment.",
                     cx,
                 ));
+            } else if base_url_changed {
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "NEW DESTINATION",
+                    "Future requests and any configured API key will go to this endpoint.",
+                    cx,
+                ));
+            }
         } else {
             view = view.child(hint("The API endpoint stays private on the host.", cx));
         }
@@ -182,13 +190,23 @@ impl Providers {
             cx,
         ))
         .child(
-            arcade::primary_keycap(button("save-provider", "Save provider"), palette)
-                .w_full()
-                .disabled(!can_save)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Success);
-                    this.save_provider(window, cx);
-                })),
+            arcade::primary_keycap(
+                button(
+                    "save-provider",
+                    if base_url_changed {
+                        "Save endpoint"
+                    } else {
+                        "Save provider"
+                    },
+                ),
+                palette,
+            )
+            .w_full()
+            .disabled(!can_save)
+            .on_click(cx.listener(|this, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                this.save_provider(window, cx);
+            })),
         )
         .child(
             button("cancel-provider", "Cancel")

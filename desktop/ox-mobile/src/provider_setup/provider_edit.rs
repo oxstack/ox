@@ -25,20 +25,26 @@ pub(crate) fn visible_name(provider: &ProviderView) -> Option<&str> {
 /// projection rule still holds: a parseable URL with no embedded credential,
 /// query or fragment. Anything else is treated as private and stays hidden.
 pub(crate) fn visible_base_url(provider: &ProviderView) -> Option<&str> {
-    let base_url = provider
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())?;
-    let url = Url::parse(base_url).ok()?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return None;
-    }
-    Some(base_url)
+    let base_url = provider.base_url.as_deref()?.trim();
+    valid_base_url(base_url).then_some(base_url)
+}
+
+/// The host revalidates the URL and its relationship to other provider fields.
+pub(crate) fn valid_base_url(base_url: &str) -> bool {
+    let Ok(url) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => return false,
+    };
+    (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 pub(crate) fn editable(provider: &ProviderView) -> bool {
@@ -92,7 +98,7 @@ impl Target {
             return None;
         }
         if visible_base_url(provider).is_some()
-            && base_url.is_some_and(|value| value.trim().is_empty())
+            && base_url.is_some_and(|value| !valid_base_url(value))
         {
             return None;
         }
@@ -373,5 +379,40 @@ mod tests {
                 r#"{"action":"edit","revision":"rendered-revision","edit":{"section":"providers","changes":[{"row":{"original":"visible","id":"visible","fields":{"base_url":{"type":"text","value":"https://new.example.test/v1"}}},"models":[]}]}}"#
             )
         );
+    }
+
+    #[test]
+    fn replacement_endpoint_is_validated_before_any_change_is_sent() {
+        let (providers, target) = providers_and_target();
+        for endpoint in [
+            "not a URL",
+            "ftp://models.example.test/v1",
+            "http://models.example.test/v1",
+            "https://fixture:private@models.example.test/v1",
+            "https://models.example.test/v1?key=private",
+            "https://models.example.test/v1#private",
+        ] {
+            assert!(
+                target
+                    .request(
+                        &providers,
+                        "rendered-revision",
+                        Some("New name"),
+                        Some(endpoint)
+                    )
+                    .is_none()
+            );
+        }
+        for endpoint in [
+            "http://localhost:8080/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(
+                target
+                    .request(&providers, "rendered-revision", None, Some(endpoint))
+                    .is_some()
+            );
+        }
     }
 }
