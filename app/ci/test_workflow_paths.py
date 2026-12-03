@@ -36,9 +36,10 @@ def referenced_paths(text):
 
 class WorkflowPathTests(unittest.TestCase):
     def test_every_named_repository_path_exists(self):
+        definitions = [*WORKFLOWS.glob("*.yml"), *ROOT.glob(".github/actions/**/action.yml")]
         missing = sorted(
-            f"{workflow.name}: {path}"
-            for workflow in sorted(WORKFLOWS.glob("*.yml"))
+            f"{workflow.relative_to(ROOT)}: {path}"
+            for workflow in definitions
             for path in set(referenced_paths(workflow.read_text(encoding="utf-8")))
             if not (ROOT / path).exists()
         )

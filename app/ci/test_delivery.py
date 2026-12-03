@@ -95,6 +95,13 @@ class DeliveryPositions(unittest.TestCase):
         with self.assertRaises(ValueError):
             delivery.advance("testflight", detached)
 
+    def test_historical_workspace_edits_keep_their_delivery_channels(self):
+        android = self.commit("desktop/ox-mobile/src/android_fcm.rs")
+        ios = self.commit("desktop/ox-mobile/App.m")
+        self.assertIsNone(delivery.oldest_relevant("testflight", self.docs, android))
+        self.assertEqual(delivery.oldest_relevant("testflight", self.docs, ios), ios)
+        self.assertIsNone(delivery.oldest_relevant("dev", self.docs, ios))
+
     def test_submitted_build_avoids_reupload_while_docs_do_not_close_the_alert(self):
         delivery.advance("dev", self.shared)
         delivery.advance("testflight", self.initial)

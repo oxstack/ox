@@ -38,8 +38,13 @@ host="${OX_TEST_HOST_BIN:-$root/app/target/$profile/ox-host}"
 if [[ -z "${OX_TEST_HOST_BIN:-}" ]]; then
     cargo build --locked --manifest-path app/Cargo.toml --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host
 fi
-# linked_workers.py is reached only from the Chromium fixture's key-copy controls.
-if [[ "$mode" != native && -n "${CODEOX_TEST_CODEX_BIN:-}" ]]; then
+# The native Linux key-copy fixture and Chromium's linked-worker fixture
+# use the real host test binary with disposable peer transport enabled.
+linux_native=false
+if [[ "$mode" != browser && "$(uname -s)" == Linux ]]; then
+    linux_native=true
+fi
+if $linux_native || [[ "$mode" != native && -n "${CODEOX_TEST_CODEX_BIN:-}" ]]; then
     OX_TEST_PARENT_HARNESS=$(app/ci/test-bin.sh ox-host --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host --bin ox-host)
     export OX_TEST_PARENT_HARNESS
 fi
@@ -48,6 +53,9 @@ if [[ "$mode" != native ]]; then
 fi
 if [[ "$mode" != browser ]]; then
     set -- "$host" "$OX_TEST_SETTINGS_OX" "$harness"
+    if $linux_native; then
+        set -- "$@" --key-copy-host "$OX_TEST_PARENT_HARNESS"
+    fi
     if [[ -n "${CODEOX_TEST_CODEX_BIN:-}" && -n "${OX_TEST_CLAUDE_BIN:-}" ]]; then
         set -- "$@" --stock "$CODEOX_TEST_CODEX_BIN" "$OX_TEST_CLAUDE_BIN"
     fi
