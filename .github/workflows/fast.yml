@@ -109,6 +109,7 @@ jobs:
       - run: cargo fmt --manifest-path app/Cargo.toml --all -- --check
       - run: python3 -m unittest discover -s app/ci -p test_pr_scope.py
       - run: python3 -m unittest discover -s app/ci -p test_auto_queue.py
+      - run: python3 -m unittest discover -s app/ci -p test_workflow_paths.py
       - run: bash -n app/ci/release-assets.sh && test -x app/ci/release-assets.sh && python3 -m unittest discover -s app/ci -p test_release_assets.py
       - run: python3 app/ci/contract.py --final
       - run: cargo clippy --manifest-path app/Cargo.toml --locked --workspace --all-targets -- -D warnings
