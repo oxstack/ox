@@ -375,6 +375,59 @@ artifact by the producer's artifact ID in the same run and publishes
 `mobile-android-arm64-signed` after checking the release certificate and
 alignment. Keep the signing key for future updates.
 
+### Build an Android App Bundle for a Google Play internal test
+
+The Gradle pilot project can also produce an unsigned ARM64 App Bundle (`.aab`)
+for Google Play internal testing. It reuses `build-android.sh` for the release
+Rust library and the same staging and Gradle project as the APKs, and runs
+Gradle's `bundleRelease` task. No signing key is read or configured; the upload
+key and Play App Signing stay with the release process.
+
+Build the standard bundle, which keeps Firebase out of the plugin, dependency,
+manifest overlay and Java source set:
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+  desktop/ox-mobile/build-android-fcm.sh --bundle
+```
+
+That writes
+`desktop/ox-mobile/target/aarch64-linux-android/OXMobile-unsigned.aab`.
+
+To build the Firebase bundle, pass the same validated app configuration as the
+Firebase APK. The file must stay outside the checkout:
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+OX_FIREBASE_GOOGLE_SERVICES_JSON=/absolute/path/outside/checkout/google-services.json \
+  desktop/ox-mobile/build-android-fcm.sh --bundle
+```
+
+That writes
+`desktop/ox-mobile/target/aarch64-linux-android/OXMobile-fcm-unsigned.aab`.
+`--bundle` implies `--unsigned`, defaults to `aarch64-linux-android` and refuses
+another target. Both bundles keep package `dev.ox.mobile`, minSdk 28, targetSdk
+36 and the version code and name from the environment.
+
+Before moving the bundle, the script checks that it has `BundleConfig.pb`, the
+base manifest and dex, the emoji assets, only `arm64-v8a` native libraries
+including the Rust library, and no `META-INF` signing entries. Package, minSdk,
+targetSdk and the version come from the existing Gradle sources and the version
+variables. The standard bundle excludes the Firebase plugin, dependency,
+manifest overlay and Java source set; the FCM bundle includes them.
+
+For an independent manifest and structure check, point `OX_BUNDLETOOL_JAR` at
+a bundletool jar you already have. The script then runs `bundletool dump
+manifest` to enforce the package, version and SDK range plus the Firebase or
+non-Firebase manifest, and `bundletool validate`. Without that variable, run
+`bundletool validate --bundle=<path>` yourself before uploading. Play also
+validates the bundle on upload. The existing APK debug, release and
+`--validate-config` paths are unchanged.
+
+An `.aab` is not installed directly. Upload it to the Play Console, or use
+Google's bundletool locally to generate device APKs for a test. The standard
+release APK commands above remain the direct-install path.
+
 ## Opt-in Android Firebase pilot
 
 The normal Android build above stays config-free. A separately configured
