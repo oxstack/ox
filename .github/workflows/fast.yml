@@ -109,6 +109,7 @@ jobs:
       - run: cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
       - run: python3 -m unittest discover -s desktop/ci -p test_pr_scope.py
       - run: python3 -m unittest discover -s desktop/ci -p test_auto_queue.py
+      - run: sh -n desktop/ci/npm.sh && test -x desktop/ci/npm.sh && python3 -m unittest discover -s desktop/ci -p test_npm.py
       - run: bash -n desktop/ci/release-assets.sh && test -x desktop/ci/release-assets.sh && python3 -m unittest discover -s desktop/ci -p test_release_assets.py
       - run: python3 desktop/ci/contract.py --final
       - run: cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings
@@ -158,6 +159,8 @@ jobs:
         run: |
           nohup sh -c 'cargo test --no-run --locked --manifest-path desktop/Cargo.toml -p ox-desk-core \
             --test contract_protocol > "$RUNNER_TEMP/build.log" 2>&1; echo $? > "$RUNNER_TEMP/build.status"' &
+      # desktop.yml's package job saves these on main. See desktop/ci/npm.sh.
+      - uses: ./.github/actions/stock-client-downloads
       - name: Install stock Codex and Claude Code (${{ matrix.track }})
         run: desktop/ci/stock-clients.sh "${{ matrix.track }}" "$RUNNER_TEMP/stock"
       - name: Allow Codex's bubblewrap sandbox
@@ -231,6 +234,8 @@ jobs:
         run: |
           nohup sh -c '{ cargo build --locked --bin ox && cargo build --locked --manifest-path desktop/Cargo.toml -p ox-host; } \
             > "$RUNNER_TEMP/build.log" 2>&1; echo $? > "$RUNNER_TEMP/build.status"' > /dev/null 2>&1 &
+      # desktop.yml's package job saves these on main. See desktop/ci/npm.sh.
+      - uses: ./.github/actions/stock-client-downloads
       - name: Install stock clients (floor)
         run: desktop/ci/stock-clients.sh baseline "$RUNNER_TEMP/stock"
       - name: Wait for the build

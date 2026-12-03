@@ -198,6 +198,10 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           probe
+      # Every stock-client install in this job and in fast.yml reads these.
+      # See desktop/ci/npm.sh.
+      - id: stock-clients
+        uses: ./.github/actions/stock-client-downloads
       - name: Verify the workbench against floor and current stock Codex
         if: matrix.runner == 'ubuntu-24.04'
         env:
@@ -215,8 +219,16 @@ jobs:
           verification=$(mktemp -d)
           tar -xzf desktop/dist/*.tar.gz -C "$verification"
           claude_floor=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/gate.toml", "rb"))["claude"]["minimum_version"])')
-          npm install --prefix "$verification" --no-audit --no-fund "@openai/codex@latest" "@anthropic-ai/claude-code@$claude_floor"
+          desktop/ci/npm.sh install --prefix "$verification" --no-audit --no-fund "@openai/codex@latest" "@anthropic-ai/claude-code@$claude_floor"
           echo "dir=$verification" >> "$GITHUB_OUTPUT"
+      # This job installs every client version the fast lane installs, so its
+      # downloads serve both. Saved once a day, after a run that used the registry.
+      - name: Save today's stock-client downloads for later candidates
+        if: github.ref == 'refs/heads/main' && steps.stock-clients.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.stock-clients.outputs.path }}
+          key: ${{ steps.stock-clients.outputs.key }}
       - name: Exercise the packaged local terminal and Tailscale permission recovery
         if: matrix.runner == 'ubuntu-24.04' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
