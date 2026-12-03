@@ -11,7 +11,9 @@
 //! only functions that start either operation, so importing the app has no
 //! push side effects.
 //!
-//! A tap carries an opaque reference and a pairing hint for routed alerts.
+//! A tap carries an opaque reference and a pairing hint for routed alerts. A
+//! lock-screen AllowOnce or Deny response carries the same reference and hint
+//! plus a typed intent; this module only captures and queues it.
 
 use crate::approval_routing::TapHint;
 use std::collections::VecDeque;
@@ -59,24 +61,75 @@ pub(crate) enum AlertKind {
     Session,
 }
 
+/// Which notification response produced a tap.
+///
+/// `Default` is the ordinary tap that opens the app. `AllowOnce` and `Deny`
+/// are the fixed lock-screen action ids from `PushBridge.m`; they are carried
+/// as typed values and never derived from a localized button title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertIntent {
+    Default,
+    AllowOnce,
+    Deny,
+}
+
+/// Bridge codes for [`AlertIntent`]. Keep these in step with
+/// `OXPushAlertIntent` in `PushBridge.h`.
+pub const ALERT_INTENT_DEFAULT: i32 = 0;
+pub const ALERT_INTENT_ALLOW_ONCE: i32 = 1;
+pub const ALERT_INTENT_DENY: i32 = 2;
+
+impl AlertIntent {
+    pub(crate) fn from_code(code: i32) -> Option<Self> {
+        match code {
+            ALERT_INTENT_DEFAULT => Some(Self::Default),
+            ALERT_INTENT_ALLOW_ONCE => Some(Self::AllowOnce),
+            ALERT_INTENT_DENY => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
 /// One user tap on a notification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlertTap {
     pub(crate) kind: AlertKind,
+    pub(crate) intent: AlertIntent,
     pub reference: AlertRef,
     pub(crate) pairing_hint: TapHint,
 }
 
 impl AlertTap {
-    fn parse(kind: AlertKind, reference: &str, pairing_hint: TapHint) -> Option<Self> {
-        if kind == AlertKind::Session
-            && (!matches!(pairing_hint, TapHint::Routed(_))
-                || !ox_host_web::approval_ref::is_ref(reference))
-        {
-            return None;
+    fn parse(
+        kind: AlertKind,
+        intent: AlertIntent,
+        reference: &str,
+        pairing_hint: TapHint,
+    ) -> Option<Self> {
+        match intent {
+            AlertIntent::Default => {
+                if kind == AlertKind::Session
+                    && (!matches!(pairing_hint, TapHint::Routed(_))
+                        || !ox_host_web::approval_ref::is_ref(reference))
+                {
+                    return None;
+                }
+            }
+            // A lock-screen decision is only meaningful for an exact approval
+            // alert: never a question or a session, and never without the
+            // canonical reference and pairing hint that route the answer.
+            AlertIntent::AllowOnce | AlertIntent::Deny => {
+                if kind != AlertKind::Approval
+                    || !ox_host_web::approval_ref::is_ref(reference)
+                    || !matches!(pairing_hint, TapHint::Routed(_))
+                {
+                    return None;
+                }
+            }
         }
         Some(Self {
             kind,
+            intent,
             reference: AlertRef::parse(reference)?,
             pairing_hint,
         })
@@ -418,8 +471,8 @@ impl State {
 #[cfg(target_os = "ios")]
 mod ios {
     use super::{
-        AlertKind, AlertTap, AuthorizationOptions, AuthorizationOutcome, AuthorizationSource,
-        AuthorizationStatus, DeviceToken, PushError, PushEvent, State,
+        AlertIntent, AlertKind, AlertTap, AuthorizationOptions, AuthorizationOutcome,
+        AuthorizationSource, AuthorizationStatus, DeviceToken, PushError, PushEvent, State,
     };
     use crate::approval_routing::TapHint;
     use std::slice;
@@ -553,6 +606,7 @@ mod ios {
 
     #[unsafe(no_mangle)]
     pub extern "C" fn ox_ios_push_bridge_tap(
+        intent: i32,
         session: i32,
         bytes: *const u8,
         length: usize,
@@ -560,6 +614,9 @@ mod ios {
         hint_bytes: *const u8,
         hint_length: usize,
     ) {
+        let Some(intent) = AlertIntent::from_code(intent) else {
+            return;
+        };
         if bytes.is_null() || length == 0 || length > 4096 {
             return;
         }
@@ -583,7 +640,7 @@ mod ios {
         } else {
             AlertKind::Session
         };
-        if let Some(tap) = AlertTap::parse(kind, value, pairing_hint) {
+        if let Some(tap) = AlertTap::parse(kind, intent, value, pairing_hint) {
             state().record_tap(tap);
             wake();
         }
