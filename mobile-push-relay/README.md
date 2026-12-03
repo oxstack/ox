@@ -91,6 +91,12 @@ and carries the opaque `approval_ref` in its data. The Firebase client
 handles the notification directly so the tap can carry the typed intent. The
 paired host remains responsible for looking up and authorizing the request.
 
+The FCM adapter also accepts `approvalActions: true` for an opted-in,
+compatible client. It requires a canonical approval reference and pairing
+hint and sends the fixed data-only format `ox_approval_actions_v1`. The
+Android app supplies the notification copy and authenticates button taps.
+The host-facing relay API continues to use the tray payload.
+
 ### Optional pairing hint
 
 For a validated delivery lease with a canonical, unpadded base64url
