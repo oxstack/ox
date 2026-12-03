@@ -555,6 +555,269 @@ fn native_continuity_stream() {
     credential.discard_key().unwrap();
 }
 
+#[test]
+#[ignore = "launched by the isolated native continuity stop fixture"]
+fn native_continuity_stop() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let supplied: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("scope.json")).unwrap()).unwrap();
+    assert_eq!(
+        supplied.as_object().map(|scope| scope.len()),
+        Some(3),
+        "the fixture supplies exactly the canonical thread, project and route"
+    );
+    let thread = supplied["thread"]
+        .as_str()
+        .filter(|thread| !thread.is_empty())
+        .expect("the fixture supplies the exact canonical thread")
+        .to_owned();
+    let project = PathBuf::from(
+        supplied["project"]
+            .as_str()
+            .expect("the fixture supplies the project"),
+    );
+    assert!(
+        supplied["route"].is_object(),
+        "the fixture supplies the route"
+    );
+    let scope = json!({"project": project, "route": supplied["route"].clone()});
+    let invite =
+        Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap()).unwrap();
+    let rt = runtime().unwrap();
+    let credential = rt
+        .block_on(register(invite, "Native continuity stop"))
+        .unwrap();
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let host_id = fs::read_to_string(root.join("host-id")).unwrap();
+    let host_id = host_id.trim();
+    let socket = rt.block_on(client.session()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(75)))
+        .unwrap();
+    let mut stream = std::io::BufReader::new(socket);
+    writeln!(
+        stream.get_mut(),
+        "{}",
+        serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
+    )
+    .unwrap();
+    let Server::Hello {
+        host: Some(host), ..
+    } = read(&mut stream)
+    else {
+        panic!("expected compatible host");
+    };
+    assert_eq!(host.id.as_deref(), Some(host_id));
+    let send = |stream: &mut std::io::BufReader<UnixStream>, frame: Value| {
+        writeln!(stream.get_mut(), "{frame}").unwrap()
+    };
+    let next = |stream: &mut std::io::BufReader<UnixStream>| {
+        let frame = serde_json::to_value(read(stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        frame
+    };
+    let witness = |event: &str| {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("witness"))
+            .unwrap();
+        writeln!(file, "{event}").unwrap();
+    };
+    let confirm = |name: &str| {
+        // Python drives the real desktop at both stages, so the gate keeps the
+        // confirmed YOLO and pending Stop witness order deterministic.
+        let gate = root.join(name);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !gate.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the desktop never confirmed {name}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    send(
+        &mut stream,
+        json!({"type":"subscribe","scope":scope,"terminal":false,"after":null}),
+    );
+    let finished = |frame: &Value| {
+        frame["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|change| {
+                change["kind"] == "notification"
+                    && change["event"] == "finished"
+                    && change["thread"].as_str() == Some(thread.as_str())
+            })
+    };
+    let asks = |frame: &Value| -> Option<Vec<Value>> {
+        if let Some(state) = scope_state(frame, &scope) {
+            return Some(state["asks"].as_array().cloned().unwrap_or_default());
+        }
+        frame["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|change| change["kind"] == "asks")
+            .map(|change| change["asks"].as_array().cloned().unwrap_or_default())
+    };
+    // The stream fixture created this thread; opening it here proves the host
+    // kept it and the signed client can drive its mode and turns.
+    loop {
+        let frame = next(&mut stream);
+        if scope_state(&frame, &scope).is_some_and(|state| {
+            state["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|session| session["id"].as_str() == Some(thread.as_str()))
+        }) {
+            break;
+        }
+    }
+    send(
+        &mut stream,
+        json!({"type":"act","id":"confirm-yolo","scope":scope,"approval":null,
+               "action":{"set_access":[thread,"bypass_permissions"]}}),
+    );
+    loop {
+        let frame = next(&mut stream);
+        if session_access(&frame, &scope, &thread).as_deref() == Some("bypass_permissions") {
+            break;
+        }
+    }
+    witness("yolo");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"yolo-turn","scope":scope,"approval":null,
+               "action":{"send_text":[thread,"APPROVAL verify confirmed full access"]}}),
+    );
+    loop {
+        let frame = next(&mut stream);
+        assert!(
+            asks(&frame)
+                .into_iter()
+                .flatten()
+                .all(|ask| ask["thread"].as_str() != Some(thread.as_str())),
+            "the confirmed YOLO turn asked for approval"
+        );
+        if finished(&frame) {
+            break;
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(project.join("approved.txt"))
+            .unwrap()
+            .trim(),
+        "accepted",
+        "the confirmed YOLO mode ran the stock tool without an approval"
+    );
+    witness("yolo-approved");
+    confirm("default");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"restore-default","scope":scope,"approval":null,
+               "action":{"set_access":[thread,"default"]}}),
+    );
+    loop {
+        let frame = next(&mut stream);
+        if session_access(&frame, &scope, &thread).as_deref() == Some("default") {
+            break;
+        }
+    }
+    witness("default");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"stop-turn","scope":scope,"approval":null,
+               "action":{"send_text":[thread,"APPROVAL manual stop"]}}),
+    );
+    loop {
+        let frame = next(&mut stream);
+        if let Some(ask) = asks(&frame)
+            .into_iter()
+            .flatten()
+            .find(|ask| ask["thread"].as_str() == Some(thread.as_str()))
+        {
+            assert_eq!(ask["title"], "Allow Claude tool call");
+            break;
+        }
+    }
+    witness("ask-stop");
+    confirm("stop");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"stop-now","scope":scope,"approval":null,
+               "action":{"stop":thread}}),
+    );
+    let mut finished_turn = false;
+    let mut stopped = false;
+    let mut cleared = false;
+    loop {
+        let frame = next(&mut stream);
+        finished_turn |= finished(&frame);
+        stopped |= session_outcome(&frame, &scope, &thread).as_deref() == Some("stopped");
+        cleared |= asks(&frame).is_some_and(|asks| {
+            asks.iter()
+                .all(|ask| ask["thread"].as_str() != Some(thread.as_str()))
+        });
+        if finished_turn && stopped && cleared {
+            break;
+        }
+    }
+    assert!(
+        !project.join("approved.txt").exists(),
+        "the stopped tool ran"
+    );
+    witness("stopped");
+    rt.block_on(client.revoke_self()).unwrap();
+    assert!(rt.block_on(client.session()).is_err());
+    credential.discard_key().unwrap();
+}
+
+fn scope_state<'a>(frame: &'a Value, scope: &Value) -> Option<&'a Value> {
+    frame["scopes"]
+        .as_array()?
+        .iter()
+        .find(|state| state["scope"] == *scope)
+}
+
+fn session_rows<'a>(frame: &'a Value, scope: &Value) -> Vec<&'a Value> {
+    let mut rows: Vec<&Value> = scope_state(frame, scope)
+        .and_then(|state| state["sessions"].as_array())
+        .into_iter()
+        .flatten()
+        .collect();
+    for change in frame["changes"].as_array().into_iter().flatten() {
+        match change["kind"].as_str() {
+            Some("session") => rows.push(&change["session"]),
+            Some("sessions") => {
+                rows.extend(change["sessions"].as_array().into_iter().flatten());
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+fn session_access(frame: &Value, scope: &Value, thread: &str) -> Option<String> {
+    session_rows(frame, scope)
+        .into_iter()
+        .find(|session| session["id"].as_str() == Some(thread))
+        .and_then(|session| session["detail"]["access"].as_str())
+        .map(str::to_owned)
+}
+
+fn session_outcome(frame: &Value, scope: &Value, thread: &str) -> Option<String> {
+    session_rows(frame, scope)
+        .into_iter()
+        .find(|session| session["id"].as_str() == Some(thread))
+        .and_then(|session| session["detail"]["last_result"]["outcome"].as_str())
+        .map(str::to_owned)
+}
+
 fn collect_stream_text(
     change: &Value,
     thread: &str,

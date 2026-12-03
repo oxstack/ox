@@ -1,4 +1,4 @@
-"""Close the actual desktop during a stock tool approval, approve and stream from a signed native client, and reopen."""
+"""Close the actual desktop during a stock tool approval, then approve, stream, confirm YOLO, restore Default and Stop from a signed native client before reopening."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
@@ -17,7 +17,7 @@ from mixed_runtime_window import Window
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ox-host-web/tests"))
 from browser import paired_browser
-from native_client import approve_continuity, stream_continuity
+from native_client import approve_continuity, stop_continuity, stream_continuity
 from tailnet_fixture import admin, wait
 
 ROUTE = {"runtime": "claude", "billing": {"api": "fixture/demo"}}
@@ -175,33 +175,42 @@ def live_session(window, provider, env, root, harness):
         window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"], "signed native and desktop received the final chunk")
         window.word("Sunbeam")
 
+    marker.unlink()
+    with ExitStack() as stopped:
+        process, witness, default_gate, stop_gate = stop_continuity(
+            Path(env["OX_HOST_STATE_DIR"]), root / "native-stop", env, harness,
+            thread, beta, ROUTE, stopped
+        )
+        def seen_stop(event):
+            return native_event(process, witness, event)
+        def chip(label):
+            return window.wait(
+                lambda s: any(c["id"] == "access-preset" and c["label"] == label
+                              for c in s["layout"]),
+                f"desktop permission chip {label!r}")
+        wait(lambda: seen_stop("yolo"), 30)
+        chip("YOLO · bypass permissions")
+        wait(lambda: seen_stop("yolo-approved"), 30)
+        assert marker.read_text().strip()=="accepted"
+        window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"], "confirmed YOLO allowed native tool")
+        default_gate.touch()
+        wait(lambda: seen_stop("default"), 30)
+        # Claude's Default is named "Ask before edits" on the desktop chip.
+        chip("Ask before edits")
+        marker.unlink()
+        wait(lambda: seen_stop("ask-stop"), 30)
+        window.wait(lambda s:s["selected_thread"]==thread and s["selected_requests"], "baseline permission restored")
+        stop_gate.touch()
+        wait(lambda: seen_stop("stopped"), 30)
+        window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"], "signed native Stop reached stock")
+        assert not marker.exists(), "Stopped tool ran"
+
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
         resources.callback(provider.release_stream.set)
         js, _, _ = paired_browser(Path(tmp), Path(env["OX_HOST_STATE_DIR"]), resources)
         select = f"const item=[...document.querySelectorAll('.session')].find(b=>b.dataset.threadId==={json.dumps(thread)}); if(item){{item.click();return true}} return false;"
         wait(lambda: js(select), 30)
         wait(lambda: js("return document.querySelector('#timeline').innerText.includes('Marigold APPROVAL shared') && document.querySelector('#timeline').innerText.includes('Copperstream Sunbeam')"),30)
-        js("document.querySelector('#access-mode').click()")
-        wait(lambda: js("""const p=document.querySelector('#permission');const option=[...p.options].find(o=>o.textContent.includes('YOLO'));
-            if(!option)return false;p.value=option.value;p.dispatchEvent(new Event('change'));document.querySelector('#apply-permission').click();return true;"""))
-        wait(lambda: js("return document.querySelector('#access-mode').dataset.bypass==='true'"),30)
-        window.word("YOLO", bottom=True)
-        marker.unlink()
-        phone_send(js,"APPROVAL verify confirmed full access")
-        wait(marker.exists,30)
-        assert marker.read_text().strip()=="accepted"
-        window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"], "confirmed YOLO allowed native tool")
-        window.word("YOLO", click=True, bottom=True)
-        window.word("Default", click=True, bottom=True)
-        wait(lambda: js("return document.querySelector('#access-mode').textContent.trim()==='Default'"),30)
-        marker.unlink()
-        phone_send(js,"APPROVAL manual stop")
-        window.wait(lambda s:s["selected_thread"]==thread and s["selected_requests"], "baseline permission restored")
-        wait(lambda: js("return !!document.querySelector('#asks .ask')"), 30)
-        js("document.querySelector('#stop').click()")
-        wait(lambda: js("return !document.querySelector('#asks .ask') && document.querySelector('#stop').disabled"),30)
-        window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"], "phone Stop reached stock")
-        assert not marker.exists(), "Stopped tool ran"
         host_state=Path(env["OX_HOST_STATE_DIR"])
         device=next(d for d in admin(host_state,{"type":"status"})["devices"] if d["label"]=="Fixture phone")
         admin(host_state, {"type":"terminal_grant","id":device["id"],"enabled":True})
@@ -219,7 +228,7 @@ def live_session(window, provider, env, root, harness):
         wait(lambda:any("Back from native terminal" in json.dumps(entry["messages"]) for entry in provider.requests),30)
         print("PASS signed native terminal handoff and return to the same stock Claude billing route.",flush=True)
 
-    print("PASS signed native cross-project session and split stream, desktop approval, confirmed YOLO/restore, and phone Stop.",flush=True)
+    print("PASS signed native cross-project session and split stream, desktop approval, signed native YOLO confirm/restore and Stop.",flush=True)
 
 
 def run(gui, claude, root, harness, capture=None):
@@ -269,7 +278,7 @@ def run(gui, claude, root, harness, capture=None):
                 local_tool_terminal(restored,provider,root,project)
                 live_session(restored,provider,env,root,harness)
             assert not provider.errors, provider.errors
-            print("PASS stock Claude, desktop exit, signed native approval, original-project write, signed native cross-project stream, and desktop reopen.")
+            print("PASS stock Claude, desktop exit, signed native approval, original-project write, signed native stream, YOLO confirm/restore and Stop, and desktop reopen.")
 
 
 if __name__ == "__main__":

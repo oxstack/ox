@@ -147,6 +147,45 @@ def stream_continuity(host_state, root, env, harness, project, route, stack):
     return process, root / "thread", root / "witness"
 
 
+def stop_continuity(host_state, root, env, harness, thread, project, route, stack):
+    """Confirm YOLO, restore Default and stop a pending turn from a signed client."""
+    if not thread:
+        raise AssertionError("Expected an exact thread")
+    state_dir, root, origin, port = paired_host(host_state, root, stack)
+    (root / "scope.json").write_text(
+        json.dumps({"thread": thread, "project": str(project), "route": route})
+    )
+    process = subprocess.Popen(
+        [harness, "--exact", "client::fixture::native_continuity_stop", "--ignored"],
+        env=dict(
+            env,
+            OX_TEST_NATIVE_DIR=str(root),
+            OX_TEST_LOOPBACK=f"127.0.0.1:{port}",
+            OX_TEST_ORIGIN=origin,
+        ),
+    )
+
+    def reap(exc_type, _exc_value, _traceback):
+        if exc_type is not None and process.poll() is None:
+            process.terminate()
+        try:
+            code = process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            if exc_type is None:
+                raise
+            return
+        if exc_type is None:
+            assert code == 0, f"native stop fixture exited {code}"
+            assert not admin(state_dir, {"type": "status"})["devices"], (
+                "native stop fixture did not revoke its device"
+            )
+
+    stack.push(reap)
+    return process, root / "witness", root / "default", root / "stop"
+
+
 def run(host, cli, harness, stock=None):
     with tempfile.TemporaryDirectory(prefix="ox-native-") as tmp, ExitStack() as stack:
         root = Path(tmp)
