@@ -183,6 +183,7 @@ impl Store {
                 detail: a.detail.clone(),
                 choices: a.decisions().iter().map(|v| v.label.clone()).collect(),
                 questions: a.questions.clone(),
+                lock_screen: a.lock_screen(),
             })
             .collect()
     }
@@ -372,6 +373,7 @@ impl Store {
                         || a.choices != b.choices
                         || a.questions != b.questions
                         || a.detail != b.detail
+                        || a.lock_screen != b.lock_screen
                 })
             {
                 for ask in &asks {
@@ -470,16 +472,32 @@ impl Store {
             if previous.detail["last_finished"] != detail["last_finished"]
                 && !detail["last_finished"].is_null()
             {
-                let event = if t.error().is_some() {
-                    NotificationKind::Failed
-                } else {
-                    NotificationKind::Finished
-                };
-                out.push(self.note(
-                    id,
-                    event,
-                    event == NotificationKind::Finished && t.finished_goal(),
-                ));
+                // The turn's own recorded result decides the alert. `error` is a
+                // sticky banner that an unrelated request or an earlier turn can
+                // still hold when this turn completed or was stopped.
+                let failed = t
+                    .last_result
+                    .as_ref()
+                    .filter(|result| Some(result.turn.as_str()) == t.last_finished())
+                    .is_some_and(|result| result.outcome == SessionOutcome::Failed);
+                // A child thread's failure is delivered to the parent agent as a
+                // tool result; the parent's own turn is what the operator hears
+                // about, so the child raises no failure alert of its own.
+                let reports_to_parent = self
+                    .catalog_row(id)
+                    .is_some_and(|row| row.parent_thread_id.is_some());
+                if !(failed && reports_to_parent) {
+                    let event = if failed {
+                        NotificationKind::Failed
+                    } else {
+                        NotificationKind::Finished
+                    };
+                    out.push(self.note(
+                        id,
+                        event,
+                        event == NotificationKind::Finished && t.finished_goal(),
+                    ));
+                }
             }
             if detail != previous.detail {
                 previous.detail = detail.clone();
@@ -720,6 +738,114 @@ mod session_change_tests {
     }
 
     #[test]
+    fn a_completed_turn_is_finished_even_when_a_stale_error_is_still_set() {
+        use crate::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let t = store.transcripts.entry("thread".into()).or_default();
+        t.verified = true;
+        t.ready = true;
+        let mut state = store.host_snapshot(&scope);
+        let mut notices = |events: Vec<Value>| -> (Vec<NotificationKind>, bool) {
+            for event in events {
+                let frame = Frame::decode(&serde_json::to_vec(&event).unwrap(), |_| None).unwrap();
+                store.apply(codex::LinkEvent::Frame(frame));
+            }
+            let events = store
+                .host_project(&scope, &store.changed, &mut state)
+                .into_iter()
+                .filter_map(|change| match change {
+                    Change::Notification { event, .. } => Some(event),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let errored = store
+                .transcript("thread")
+                .is_some_and(|t| t.error.is_some());
+            (events, errored)
+        };
+        let complete = |turn: &str, status: &str| json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":turn,"status":status}}});
+        use NotificationKind::{Failed, Finished};
+        let (events, errored) = notices(vec![complete("broken", "failed")]);
+        assert_eq!(events, [Failed]);
+        assert!(errored);
+        // The failed turn leaves its error banner in place. The next turn
+        // completed, which the recorded result reports as a success.
+        let (events, errored) = notices(vec![complete("recovered", "completed")]);
+        assert_eq!(events, [Finished]);
+        assert!(errored);
+        // A turn the user stopped is not a failure either, with the same stale
+        // error still set.
+        let (events, errored) = notices(vec![complete("stopped", "interrupted")]);
+        assert_eq!(events, [Finished]);
+        assert!(errored);
+    }
+
+    #[test]
+    fn a_subagent_child_that_fails_raises_no_failure_alert() {
+        use crate::{links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        for (id, parent) in [("parent", None), ("child", Some("parent"))] {
+            store.catalog.insert(
+                serde_json::from_value(json!({
+                    "id":id,"cwd":scope.project,"modelProvider":"openai","name":id,
+                    "parentThreadId":parent,
+                }))
+                .unwrap(),
+            );
+            store.transcripts.entry(id.into()).or_default();
+        }
+        // Take the initial state before the turns finish, so the projection has
+        // an unfinished previous value to compare against.
+        let mut state = store.host_snapshot(&scope);
+        for id in ["parent", "child"] {
+            let transcript = store.transcripts.get_mut(id).unwrap();
+            transcript.record_result("turn", true, false);
+            transcript.last_finished = Some("turn".into());
+            transcript.error = Some("the turn failed".into());
+        }
+        let mut changed = Changed::default();
+        changed.transcript("parent");
+        changed.transcript("child");
+        let changes = store.host_project(&scope, &changed, &mut state);
+        let notified: Vec<_> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Notification { thread, event, .. } => Some((thread.as_str(), *event)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notified, [("parent", NotificationKind::Failed)]);
+    }
+
+    #[test]
     fn only_a_confirmed_goal_on_the_matching_successful_turn_changes_the_alert() {
         use crate::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
         let scope = Scope {
@@ -809,6 +935,70 @@ mod session_change_tests {
                 complete("failed", "failed")
             ]),
             [(Failed, false)],
+        );
+    }
+
+    #[test]
+    fn host_projection_carries_only_a_validated_lock_screen_pair() {
+        use crate::{
+            asks::{Ask, Decision, LockScreenDecisions},
+            links::codex,
+            runtime::{RequestId, Route},
+            store::Profile,
+        };
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let pair = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        store.asks.push(Ask {
+            command: None,
+            id: RequestId::Number(1),
+            thread: Some("thread".into()),
+            turn: None,
+            item: None,
+            title: "Run command".into(),
+            detail: String::new(),
+            questions: vec![],
+            decisions: vec![
+                Decision::new("Allow once", json!({})),
+                Decision::new("Deny", json!({})),
+            ],
+            lock_screen: Some(pair),
+        });
+        assert_eq!(store.host_snapshot(&scope).asks[0].lock_screen, Some(pair));
+
+        store.asks[0]
+            .decisions
+            .push(Decision::new("Cancel turn", json!({})));
+        assert_eq!(
+            store.host_snapshot(&scope).asks[0].lock_screen,
+            None,
+            "a third decision is never projected with a two-decision pair"
+        );
+        store.asks[0].decisions.pop();
+        store.asks[0].lock_screen = Some(LockScreenDecisions {
+            allow_once: 2,
+            deny: 1,
+        });
+        assert_eq!(
+            store.host_snapshot(&scope).asks[0].lock_screen,
+            None,
+            "an out-of-bounds pair is never projected"
         );
     }
 }

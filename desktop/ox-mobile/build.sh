@@ -112,10 +112,13 @@ from pathlib import Path
 bundle = plistlib.loads(Path(sys.argv[1]).read_bytes())["CFBundleIdentifier"]
 Path(sys.argv[2]).write_bytes(plistlib.dumps({"application-identifier": f"OXMOBILECI.{bundle}"}))
 PY
-  # Exercise layouts against the 1008 KiB usable stack reported on the iPhone.
-  # The simulator would otherwise use the more generous macOS stack.
+  # The iPhone gives the main thread 1008 KiB of usable stack. The simulator
+  # gets half of that (512 KiB) by default, so every screen checked in CI keeps
+  # a 2x margin. OX_IOS_SIM_STACK overrides it to find where a build breaks;
+  # check-ios-launch.sh reads the same variable. The value must be a multiple
+  # of the 16 KiB page size.
   simulator_link_flags=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$entitlements"
-    -Xlinker -stack_size -Xlinker 0xfc000)
+    -Xlinker -stack_size -Xlinker "${OX_IOS_SIM_STACK:-0x80000}")
 fi
 
 # Opt-in only: compile the existing app-side ActivityKit bridge and its C shim
