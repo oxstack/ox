@@ -261,6 +261,8 @@ impl Engine {
                                 _ => wire::NotificationKind::Failed,
                             },
                             goal_reached: false,
+                            detail: String::new(),
+                            approval: None,
                         }],
                     )?;
                 }

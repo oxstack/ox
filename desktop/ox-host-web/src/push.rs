@@ -1507,6 +1507,8 @@ mod tests {
                         title: "Fix login\u{7}".into(),
                         event: kind,
                         goal_reached: false,
+                        detail: String::new(),
+                        approval: None,
                     },
                 ],
             };
@@ -1539,6 +1541,88 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn push_payloads_never_carry_the_alert_detail() {
+        use ox_desk_core::{
+            asks::LockScreenDecisions,
+            host_protocol::{ApprovalRef, AskView, Change},
+            runtime::{RequestId, Route},
+        };
+        // The detail is what an alert says in the desktop; a phone payload never carries it.
+        const DETAIL: &str = "DETAIL-SECRET-5b2e";
+        let kinds = [
+            NotificationKind::Finished,
+            NotificationKind::Failed,
+            NotificationKind::Approval,
+        ];
+        for (n, kind) in kinds.into_iter().enumerate() {
+            let scope = Scope {
+                project: "/home/me/project".into(),
+                route: Route::CODEX_SUBSCRIPTION,
+            };
+            let ask = AskView {
+                command: None,
+                id: RequestId::Number(7),
+                token: "TOKEN-SECRET-91fd".into(),
+                thread: Some("thread-1".into()),
+                turn: None,
+                item: None,
+                choice_details: vec![],
+                title: "Run cargo test?".into(),
+                detail: format!("cargo test {DETAIL}"),
+                choices: vec!["Allow once".into(), "Deny".into()],
+                questions: vec![],
+                held_for_parent: false,
+                lock_screen: Some(LockScreenDecisions {
+                    allow_once: 0,
+                    deny: 1,
+                }),
+            };
+            let frame = Server::Delta {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1 + n as u64,
+                },
+                scope,
+                changes: vec![
+                    Change::Asks { asks: vec![ask] },
+                    Change::Notification {
+                        thread: "thread-1".into(),
+                        title: "Fix login".into(),
+                        event: kind,
+                        goal_reached: false,
+                        detail: DETAIL.into(),
+                        approval: Some(ApprovalRef {
+                            id: RequestId::Number(7),
+                            decisions: LockScreenDecisions {
+                                allow_once: 0,
+                                deny: 1,
+                            },
+                            reference: crate::approval_ref::ask_ref(&"7a".repeat(16)).unwrap(),
+                        }),
+                    },
+                ],
+            };
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains(DETAIL));
+            let Notices::Delta(_, payloads) =
+                notices(&bytes, None, &mut ActiveAsks::default()).unwrap()
+            else {
+                panic!("delta frame was not processed");
+            };
+            assert_eq!(payloads.len(), 1, "{kind:?}");
+            let text = String::from_utf8(payloads[0].bytes.clone()).unwrap();
+            assert!(!text.contains(DETAIL), "{kind:?} payload leaked: {text}");
+            assert!(!text.contains("TOKEN-SECRET"), "{kind:?} payload: {text}");
+            let (_, native) =
+                notices_native(&bytes, None, &mut ActiveAsks::default(), |_| true).unwrap();
+            for alert in &native {
+                let fields = format!("{} {:?}", alert.reference, alert.session);
+                assert!(!fields.contains(DETAIL), "{kind:?} native alert: {fields}");
+            }
+        }
+    }
+
     #[test]
     fn push_endpoint_and_destination_are_constrained() {
         let (mut sub, _) = fixture();
