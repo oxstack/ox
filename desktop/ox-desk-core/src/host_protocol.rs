@@ -805,6 +805,11 @@ pub enum Change {
         event: NotificationKind,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         goal_reached: bool,
+        /// One bounded line saying what the alert is about: the request, the
+        /// question, the error, or the end of the reply. Empty when the host has
+        /// nothing to say. Phone push payloads never carry it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
     },
     Session {
         session: SessionView,
@@ -856,6 +861,25 @@ pub enum NotificationKind {
 
 #[cfg(test)]
 #[test]
+fn detail_is_additive_to_the_notification_change() {
+    let legacy = serde_json::json!({"kind":"notification","thread":"t","title":"Example","event":"approval"});
+    let parsed: Change = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(&parsed, Change::Notification { detail, .. } if detail.is_empty()));
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    let next = serde_json::to_value(Change::Notification {
+        thread: "t".into(),
+        title: "Example".into(),
+        event: NotificationKind::Approval,
+        goal_reached: false,
+        detail: "Run cargo test".into(),
+    })
+    .unwrap();
+    assert_eq!(next["detail"], "Run cargo test");
+    assert!(next.get("goal_reached").is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn goal_reached_is_additive_to_the_v1_finished_notification() {
     #[derive(Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
@@ -881,6 +905,7 @@ fn goal_reached_is_additive_to_the_v1_finished_notification() {
         title: "Example".into(),
         event: NotificationKind::Finished,
         goal_reached: true,
+        detail: String::new(),
     })
     .unwrap();
     assert_eq!(next["goal_reached"], true);

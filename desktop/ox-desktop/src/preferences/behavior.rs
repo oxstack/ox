@@ -331,6 +331,23 @@ impl Preferences {
                             .text_size(p.text(Step::Meta))
                             .text_color(rgb(p.muted))
                             .child("Titles may appear on your lock screen."),
+                    )
+                    .child(
+                        Switch::new("desktop-alert-details")
+                            .label("Include request and result details")
+                            .checked(current.details)
+                            .color(rgb(p.accent))
+                            .on_change(cx.listener(|s, checked: &bool, _, cx| {
+                                let mut settings = *cx.default_global::<Settings>();
+                                settings.details = *checked;
+                                s.save_notifications(settings, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child("Commands, questions, errors and replies may appear on your lock screen."),
                     ),
             )
     }

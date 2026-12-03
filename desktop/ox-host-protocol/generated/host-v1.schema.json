@@ -829,6 +829,10 @@
       "oneOf": [
         {
           "properties": {
+            "detail": {
+              "description": "One bounded line saying what the alert is about: the request, the\nquestion, the error, or the end of the reply. Empty when the host has\nnothing to say. Phone push payloads never carry it.",
+              "type": "string"
+            },
             "event": {
               "$ref": "#/$defs/NotificationKind"
             },

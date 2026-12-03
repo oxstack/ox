@@ -5080,6 +5080,7 @@ mod tests {
                         title: "Title".into(),
                         event: ox_desk_core::host_protocol::NotificationKind::Finished,
                         goal_reached: false,
+                        detail: String::new(),
                     },
                 ],
             )

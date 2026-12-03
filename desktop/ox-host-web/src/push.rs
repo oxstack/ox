@@ -1468,6 +1468,7 @@ mod tests {
                         title: "Fix login\u{7}".into(),
                         event: kind,
                         goal_reached: false,
+                        detail: String::new(),
                     },
                 ],
             };

@@ -31,6 +31,7 @@ struct StoredSettings {
     failed: Option<bool>,
     goal: bool,
     titles: bool,
+    details: bool,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -43,6 +44,7 @@ pub(crate) struct Settings {
     failed: bool,
     pub goal: bool,
     pub titles: bool,
+    pub details: bool,
 }
 impl From<StoredSettings> for Settings {
     fn from(saved: StoredSettings) -> Self {
@@ -56,6 +58,7 @@ impl From<StoredSettings> for Settings {
             failed: saved.failed.unwrap_or(true),
             goal: saved.goal,
             titles: saved.titles,
+            details: saved.details,
         }
     }
 }
@@ -82,6 +85,7 @@ impl From<Settings> for StoredSettings {
             failed: Some(settings.failed),
             goal: settings.goal,
             titles: settings.titles,
+            details: settings.details,
         }
     }
 }
@@ -126,9 +130,11 @@ impl Settings {
         let dir = ox_desk_core::desktop_behavior::directory()
             .ok_or_else(|| std::io::Error::other("Desktop settings directory unavailable"))?;
         crate::workspace_state::write_json(&dir.join("notifications.json"), &self)?;
-        let hide_titles = cx.default_global::<Self>().titles && !self.titles;
+        let previous = *cx.default_global::<Self>();
+        let hide_details = previous.details && !self.details;
+        let hide_titles = previous.titles && !self.titles;
         cx.set_global(self);
-        if !self.enabled || hide_titles {
+        if !self.enabled || hide_titles || hide_details {
             dismiss_where(cx, |_| true);
         }
         Ok(())
@@ -206,6 +212,8 @@ pub(crate) struct Notice {
     pub title: String,
     pub kind: NotificationKind,
     pub goal_reached: bool,
+    /// One bounded line from the host; shown only when `Settings::details` is on.
+    pub detail: String,
 }
 #[derive(Clone)]
 struct Target {
@@ -274,18 +282,21 @@ impl Notice {
             .as_deref()
             .or_else(|| link.remote().map(|h| h.name.as_str()))
             .unwrap_or("This computer");
-        let clean = |s: &str| {
+        let clean = |s: &str, limit: usize| {
             s.chars()
                 .filter(|c| !c.is_control())
-                .take(128)
+                .take(limit)
                 .collect::<String>()
         };
-        let body = if settings.titles {
-            clean(&self.title)
-        } else {
-            String::new()
-        };
-        let title = format!("{} · {event}", clean(host));
+        let mut lines = Vec::new();
+        if settings.titles {
+            lines.push(clean(&self.title, 128));
+        }
+        if settings.details {
+            lines.push(clean(&self.detail, 240));
+        }
+        let body = lines.join("\n");
+        let title = format!("{} · {event}", clean(host, 128));
         #[cfg(target_os = "linux")]
         if let Some(sender) = &cx.default_global::<Notifications>().sender {
             let _ = sender.send(linux::Command::Show { tag, title, body });

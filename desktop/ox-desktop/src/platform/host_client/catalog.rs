@@ -39,6 +39,7 @@ impl CatalogEvent {
                 title: notice.title,
                 kind: notice.kind,
                 goal_reached: notice.goal_reached,
+                detail: notice.detail,
             }),
         }
     }
