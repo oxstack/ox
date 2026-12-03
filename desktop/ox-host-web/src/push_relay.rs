@@ -199,6 +199,8 @@ pub enum Error {
     UnsupportedMediaType,
     /// This relay has no adapter for the requested push provider.
     ProviderUnavailable,
+    /// The relay does not advertise support for versioned FCM approval actions.
+    ApprovalActionsUnavailable,
     /// The host enqueue window is full. `retry_after` is the relay's whole
     /// seconds when present and within the bound; this client does not retry.
     RateLimited { retry_after: Option<Duration> },
@@ -238,6 +240,9 @@ impl fmt::Display for Error {
             Self::PayloadTooLarge => "the approval relay rejected the request size",
             Self::UnsupportedMediaType => "the approval relay rejected the content type",
             Self::ProviderUnavailable => "the approval relay does not support this push provider",
+            Self::ApprovalActionsUnavailable => {
+                "the approval relay does not support FCM approval actions"
+            }
             Self::RateLimited { .. } => "the approval relay is rate limiting this host",
             Self::InvalidToken => "the push provider no longer knows this phone",
             Self::NotDelivered => "the approval relay could not deliver the alert",
@@ -601,7 +606,7 @@ impl Client {
 
     /// `PUT /v1/registrations`.
     pub async fn register(&self, installation: &Installation) -> Result<RegistrationStatus, Error> {
-        self.register_inner(installation, None).await
+        self.register_inner(installation, None, None).await
     }
 
     /// Register or rotate with the installation's durable host generation.
@@ -610,7 +615,61 @@ impl Client {
         installation: &Installation,
         version: u64,
     ) -> Result<RegistrationStatus, Error> {
-        self.register_inner(installation, Some(MutationOrder::new(version)?))
+        self.register_inner(installation, Some(MutationOrder::new(version)?), None)
+            .await
+    }
+
+    /// Check whether the credentialed relay supports versioned FCM approval
+    /// actions. An older deployment omits this endpoint.
+    pub async fn supports_fcm_approval_actions(&self) -> Result<bool, Error> {
+        if self.is_stateless() {
+            return Ok(false);
+        }
+        let response = self
+            .send(Method::GET, "/v1/capabilities/approval-actions", Vec::new())
+            .await?;
+        match response.status().as_u16() {
+            200 => {}
+            401 => return Err(Error::Unauthorized),
+            404 => return Ok(false),
+            code => return Err(Error::UnexpectedStatus(code)),
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Capabilities {
+            approval_actions: u8,
+        }
+        let body = bounded_body(response).await?;
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::UnexpectedResponse);
+        }
+        match serde_json::from_slice::<Capabilities>(&body) {
+            Ok(Capabilities {
+                approval_actions: 0,
+            }) => Ok(false),
+            Ok(Capabilities {
+                approval_actions: 1,
+            }) => Ok(true),
+            _ => Err(Error::UnexpectedResponse),
+        }
+    }
+
+    /// Register a canonical FCM installation with an explicit action opt-in.
+    pub async fn register_fcm_approval_actions_versioned(
+        &self,
+        installation: &Installation,
+        version: u64,
+    ) -> Result<RegistrationStatus, Error> {
+        let order = MutationOrder::new(version)?;
+        if installation.provider != Provider::Fcm
+            || !crate::approval_ref::is_ref(&installation.installation_id.0)
+        {
+            return Err(Error::BadRequest);
+        }
+        if !self.supports_fcm_approval_actions().await? {
+            return Err(Error::ApprovalActionsUnavailable);
+        }
+        self.register_inner(installation, Some(order), Some(true))
             .await
     }
 
@@ -618,6 +677,7 @@ impl Client {
         &self,
         installation: &Installation,
         order: Option<MutationOrder>,
+        approval_actions: Option<bool>,
     ) -> Result<RegistrationStatus, Error> {
         // A stateless worker keeps no registration: the host's own record is
         // the whole enrollment.
@@ -636,6 +696,8 @@ impl Client {
             installation_id: &'a str,
             provider: Provider,
             routing_token: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            approval_actions: Option<bool>,
             #[serde(flatten)]
             order: Option<MutationOrder>,
         }
@@ -643,6 +705,7 @@ impl Client {
             installation_id: &installation.installation_id.0,
             provider: installation.provider,
             routing_token: &installation.routing_token.0,
+            approval_actions,
             order,
         })
         .map_err(|_| Error::UnexpectedResponse)?;

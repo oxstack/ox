@@ -370,6 +370,83 @@ fn record_body(record: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn fcm_action_registration_requires_an_explicit_relay_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        {"status": 404, "body": {}},
+        {"status": 200, "body": {"approvalActions": 0}},
+        {"status": 401, "body": {}},
+        {"status": 200, "body": {"approvalActions": true}},
+        {"status": 200, "body": [1]},
+        {"status": 200, "body": {"approvalActions": 1, "sessionAlerts": 1}},
+        {"status": 200, "body": {"approvalActions": 1}},
+        {"status": 200, "body": {"status": "registered", "version": 3}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let ca =
+        reqwest::Certificate::from_pem(&std::fs::read(dir.path().join("ca.pem")).unwrap()).unwrap();
+    let address: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let http = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .resolve("relay.fixture.test", address)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(9))
+        .build()
+        .unwrap();
+    let client = client_with("https://relay.fixture.test", http);
+    let id = "A".repeat(43);
+    let installation = Installation::new(
+        InstallationId::new(&id).unwrap(),
+        Provider::Fcm,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+    );
+    for error in [
+        Error::ApprovalActionsUnavailable,
+        Error::ApprovalActionsUnavailable,
+        Error::Unauthorized,
+        Error::UnexpectedResponse,
+        Error::UnexpectedResponse,
+        Error::UnexpectedResponse,
+    ] {
+        assert_eq!(
+            client
+                .register_fcm_approval_actions_versioned(&installation, 3)
+                .await,
+            Err(error)
+        );
+    }
+    assert_eq!(
+        client
+            .register_fcm_approval_actions_versioned(&installation, 3)
+            .await,
+        Ok(RegistrationStatus::Registered)
+    );
+    assert!(server.wait().unwrap().success());
+    let records: Vec<Value> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 8);
+    let bearer = format!("Bearer {}", credential());
+    for probe in &records[..7] {
+        assert_eq!(probe["path"], "/v1/capabilities/approval-actions");
+        assert_eq!(probe["method"], "GET");
+        assert_eq!(probe["authorization"], bearer);
+        assert_eq!(probe["body"], "");
+    }
+    let registration = &records[7];
+    assert_eq!(registration["method"], "PUT");
+    assert_eq!(registration["path"], "/v1/registrations");
+    let body = record_body(registration);
+    assert_eq!(body["installationId"], id);
+    assert_eq!(body["provider"], "fcm");
+    assert_eq!(body["version"], 3);
+    assert_eq!(body["approvalActions"], true);
+}
+
+#[tokio::test]
 async fn wire_requests_follow_the_relay_contract() {
     let dir = tempfile::tempdir().unwrap();
     let scenario = json!([
