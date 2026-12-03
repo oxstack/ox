@@ -88,6 +88,7 @@ mod qr_decode;
 mod reconnect;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+mod rotation;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod route_picker;
 #[cfg(any(target_os = "ios", target_os = "android"))]

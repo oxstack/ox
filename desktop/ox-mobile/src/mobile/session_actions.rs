@@ -11,10 +11,10 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, ElementId, Entity, Focusable as _,
-    IntoElement, ParentElement as _, Styled as _, Subscription, Window, div, rgb,
+    IntoElement, ParentElement as _, Styled as _, Subscription, Window, div, px, rgb,
 };
 use gpui_component::{
-    Disableable as _, Selectable as _,
+    Disableable as _,
     button::ButtonVariants as _,
     input::{Input, InputEvent, InputState},
 };
@@ -29,6 +29,9 @@ enum Step {
     Menu,
     Rename,
 }
+
+/// Every explicit Close meets the Apple HIG touch target.
+pub(super) const CLOSE_HEIGHT: f32 = arcade::TOUCH_TARGET;
 
 /// What the phone has asked the host to do and has not seen answered yet.
 #[derive(Clone, PartialEq, Eq)]
@@ -172,16 +175,6 @@ impl SessionActions {
             problem: None,
         });
     }
-    fn show_step(&mut self, step: Step) {
-        if let Some(open) = self.open.as_mut() {
-            open.step = step;
-            open.problem = None;
-            if step != Step::Rename {
-                open.input = None;
-                self._rename_draft = None;
-            }
-        }
-    }
     fn start_rename(&mut self, input: Entity<InputState>, subscription: Subscription) {
         if let Some(open) = self.open.as_mut() {
             open.step = Step::Rename;
@@ -262,28 +255,118 @@ impl SessionActions {
 }
 
 impl Mobile {
-    /// The conversation header button that opens the sheet.
-    pub(crate) fn session_actions_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The three thread edits for the unified Tools sheet: Rename, Fork and
+    /// Archive, with the host's own availability beside each.
+    pub(crate) fn session_edit_rows(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.screen != Screen::Conversation {
             return None;
         }
         let thread = self.owner()?.to_owned();
-        let open = self.session_actions.thread() == Some(thread.as_str());
-        if !open
-            && !Availability::of(self.store()?, &thread).any
-            && self.session_terminal_target().is_none()
-        {
+        let store = self.store()?;
+        if store.selected() != Some(thread.as_str()) {
             return None;
         }
-        let label = if open { "Close" } else { "Actions" };
+        let availability = Availability::of(store, &thread);
+        if !availability.any {
+            return None;
+        }
+        let waiting = self.session_actions.has_pending();
+        let p = Palette::get(cx);
+        let rename_thread = thread.clone();
+        let fork_thread = thread.clone();
+        let archive_thread = thread;
         Some(
-            button("session-actions", label)
-                .selected(open)
+            super::column()
+                .gap_1()
+                .child(action_row(
+                    "tools-session-rename",
+                    "Rename",
+                    availability.rename,
+                    waiting,
+                    false,
+                    p,
+                    cx.listener(move |app, _, window, cx| {
+                        if app.owner() != Some(rename_thread.as_str()) {
+                            return;
+                        }
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.conversation_tools_open = false;
+                        app.session_actions.open_menu(rename_thread.clone(), false);
+                        app.begin_rename(window, cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(action_row(
+                    "tools-session-fork",
+                    "Fork",
+                    availability.fork,
+                    waiting,
+                    false,
+                    p,
+                    cx.listener(move |app, _, window, cx| {
+                        if app.owner() != Some(fork_thread.as_str()) {
+                            return;
+                        }
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.conversation_tools_open = false;
+                        app.session_actions.open_menu(fork_thread.clone(), false);
+                        app.fork_session(window, cx);
+                    }),
+                ))
+                .child(action_row(
+                    "tools-session-archive",
+                    "Archive",
+                    availability.archive,
+                    waiting,
+                    true,
+                    p,
+                    cx.listener(move |app, _, window, cx| {
+                        if app.owner() != Some(archive_thread.as_str()) {
+                            return;
+                        }
+                        app.conversation_tools_open = false;
+                        app.session_actions.open_menu(archive_thread.clone(), false);
+                        app.archive_session(window, cx);
+                    }),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// The session terminal row for the Tools sheet's WORKERS & TERMINAL group.
+    pub(crate) fn session_terminal_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.screen != Screen::Conversation {
+            return None;
+        }
+        let (pairing, scope, thread) = self.session_terminal_target()?;
+        let (pairing, scope, thread) = (pairing.to_owned(), scope.clone(), thread.to_owned());
+        Some(
+            button("session-terminal", "Session terminal")
+                .w_full()
+                .disabled(self.session_actions.has_pending())
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.toggle_session_actions(thread.clone(), window, cx);
+                    if app.session_terminal_target()
+                        == Some((pairing.as_str(), &scope, thread.as_str()))
+                        && !app.session_actions.has_pending()
+                        && let Some(client) = app.client.clone()
+                    {
+                        app.conversation_tools_open = false;
+                        app.show_terminal(client, scope.clone(), Some(thread.clone()), window, cx);
+                    }
                 }))
                 .into_any_element(),
         )
+    }
+
+    /// Whether the Tools sheet has any thread action to show.
+    pub(crate) fn session_actions_available(&self) -> bool {
+        if self.screen != Screen::Conversation {
+            return false;
+        }
+        let (Some(thread), Some(store)) = (self.owner(), self.store()) else {
+            return false;
+        };
+        Availability::of(store, thread).any || self.session_terminal_target().is_some()
     }
 
     /// The inline sheet, shown only for the thread the conversation shows.
@@ -300,17 +383,30 @@ impl Mobile {
         let step = self.session_actions.step().unwrap_or(Step::Menu);
         let waiting = self.session_actions.has_pending();
         let p = Palette::get(cx);
-        let mut card =
-            arcade::card(p)
-                .border_color(rgb(p.line_strong))
-                .child(arcade::section_rule(
+        let mut card = arcade::card(p).border_color(rgb(p.line_strong)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(arcade::section_rule(
                     p,
                     match step {
-                        Step::Menu => "SESSION ACTIONS",
+                        Step::Menu => "SESSION",
                         Step::Rename => "RENAME SESSION",
                     },
                     cx,
-                ));
+                )))
+                .child(
+                    button("session-actions-close", "Close")
+                        .min_h(px(CLOSE_HEIGHT))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.session_actions.close();
+                            cx.notify();
+                        })),
+                ),
+        );
         match step {
             Step::Menu => {
                 card = card
@@ -344,26 +440,28 @@ impl Mobile {
                 if let Some((pairing, scope, thread)) = self.session_terminal_target() {
                     let (pairing, scope, thread) =
                         (pairing.to_owned(), scope.clone(), thread.to_owned());
-                    card = card.child(arcade::section_rule(p, "TERMINAL", cx)).child(
-                        button("session-terminal", "Open session terminal")
-                            .w_full()
-                            .disabled(waiting)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if app.session_terminal_target()
-                                    == Some((pairing.as_str(), &scope, thread.as_str()))
-                                    && !app.session_actions.has_pending()
-                                    && let Some(client) = app.client.clone()
-                                {
-                                    app.show_terminal(
-                                        client,
-                                        scope.clone(),
-                                        Some(thread.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    );
+                    card = card
+                        .child(arcade::section_rule(p, "WORKERS & TERMINAL", cx))
+                        .child(
+                            button("session-terminal", "Open session terminal")
+                                .w_full()
+                                .disabled(waiting)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.session_terminal_target()
+                                        == Some((pairing.as_str(), &scope, thread.as_str()))
+                                        && !app.session_actions.has_pending()
+                                        && let Some(client) = app.client.clone()
+                                    {
+                                        app.show_terminal(
+                                            client,
+                                            scope.clone(),
+                                            Some(thread.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        );
                 }
                 if waiting {
                     // A user-controlled way out of a request whose answer never
@@ -408,11 +506,13 @@ impl Mobile {
                                         }),
                                     ),
                                 )
-                                .child(
-                                    button("session-rename-cancel", "Cancel").on_click(
-                                        cx.listener(|app, _, _, cx| app.return_to_menu(cx)),
-                                    ),
-                                ),
+                                .child(button("session-rename-cancel", "Cancel").on_click(
+                                    cx.listener(|app, _, _, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.session_actions.close();
+                                        cx.notify();
+                                    }),
+                                )),
                         );
                     if !availability.rename.enabled {
                         card = card.child(arcade::banner(
@@ -444,29 +544,6 @@ impl Mobile {
             }
         }
         Some(card.into_any_element())
-    }
-
-    fn toggle_session_actions(
-        &mut self,
-        thread: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.session_actions.thread() == Some(thread.as_str()) {
-            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-            self.session_actions.close();
-        } else {
-            window.blur(cx);
-            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-            self.conversation_tools_open = false;
-            self.access_picker.close();
-            // Only an opening thread is a request the replica can still
-            // confirm; every other wait is resettable by looking again.
-            let keep_pending = matches!(self.session_actions.pending, Some(Pending::Fork { .. }))
-                && self.store().is_some_and(Store::opening_thread);
-            self.session_actions.open_menu(thread, keep_pending);
-        }
-        cx.notify();
     }
 
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -557,11 +634,6 @@ impl Mobile {
         cx.notify();
     }
 
-    fn return_to_menu(&mut self, cx: &mut Context<Self>) {
-        self.session_actions.show_step(Step::Menu);
-        cx.notify();
-    }
-
     fn cancel_wait(&mut self, cx: &mut Context<Self>) {
         self.session_actions.cancel_pending();
         cx.notify();
@@ -624,4 +696,24 @@ fn action_row(
         row = row.child(div().text_xs().text_color(rgb(p.muted)).child(reason));
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_explicit_close_meets_the_touch_target() {
+        assert!(CLOSE_HEIGHT >= 44.);
+        assert_eq!(CLOSE_HEIGHT, arcade::TOUCH_TARGET);
+    }
+
+    #[test]
+    fn a_closed_sheet_has_no_thread_and_no_pending_request() {
+        let mut sheet = SessionActions::default();
+        assert!(sheet.thread().is_none());
+        sheet.close();
+        assert!(sheet.thread().is_none());
+        assert!(!sheet.has_pending());
+    }
 }

@@ -16,6 +16,55 @@ use patch::{Cursor, Excerpt, Selection};
 
 type FileKey = (String, String, String);
 
+/// One review diff line's ink and row tint, matching the transcript's diff.
+fn diff_line_style(line: &str, p: Palette) -> (Option<u32>, Option<u32>) {
+    if line.starts_with("+++") || line.starts_with("---") {
+        (None, None)
+    } else if line.starts_with('+') {
+        (
+            Some(p.success),
+            Some(crate::appearance::mix(p.panel, p.success, 12)),
+        )
+    } else if line.starts_with('-') {
+        (
+            Some(p.error),
+            Some(crate::appearance::mix(p.panel, p.error, 12)),
+        )
+    } else if line.starts_with("@@") {
+        (Some(p.muted), None)
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Palette, diff_line_style};
+
+    #[test]
+    fn review_diff_uses_the_transcript_semantic_inks_and_tints() {
+        let p = Palette::default();
+        assert_eq!(
+            diff_line_style("+added", p),
+            (
+                Some(p.success),
+                Some(crate::appearance::mix(p.panel, p.success, 12))
+            )
+        );
+        assert_eq!(
+            diff_line_style("-removed", p),
+            (
+                Some(p.error),
+                Some(crate::appearance::mix(p.panel, p.error, 12))
+            )
+        );
+        assert_eq!(diff_line_style("@@ -1 +1 @@", p), (Some(p.muted), None));
+        assert_eq!(diff_line_style("+++ b/file", p), (None, None));
+        assert_eq!(diff_line_style("--- a/file", p), (None, None));
+        assert_eq!(diff_line_style(" context", p), (None, None));
+    }
+}
+
 struct FileSelection {
     key: FileKey,
     range: Option<Selection>,
@@ -306,6 +355,9 @@ impl Workbench {
         if !files.is_empty() {
             let thread = owner.to_owned();
             let turn = turn.to_owned();
+            let copy_key = format!("copy-turn-patch:{thread}:{turn}");
+            let copied = crate::kit::copied_recently(&copy_key);
+            let mark_key = copy_key.clone();
             pane = pane.child(
                 row()
                     .justify_between()
@@ -317,7 +369,11 @@ impl Workbench {
                     .child(button(
                         p,
                         "copy-turn-patch",
-                        "Copy turn patch",
+                        if copied {
+                            "Copied ✓"
+                        } else {
+                            "Copy turn patch"
+                        },
                         false,
                         true,
                         cx.listener(move |s, _, _, cx| {
@@ -328,6 +384,7 @@ impl Workbench {
                                 .and_then(|t| t.reviews.get(&turn))
                             {
                                 cx.write_to_clipboard(ClipboardItem::new_string(review.patch()));
+                                crate::kit::mark_copied(mark_key.clone(), cx);
                             }
                         }),
                     )),
@@ -345,6 +402,11 @@ impl Workbench {
                 .and_then(|p| p.to_str())
                 .unwrap_or(path);
             let bodies = patches.iter().map(|p| p.diff.clone()).collect::<Vec<_>>();
+            let file_copy_key = format!("copy-file-patch:{owner}:{turn}:{index}");
+            let file_copied = crate::kit::copied_recently(&file_copy_key);
+            let file_mark_key = file_copy_key.clone();
+            let (added, removed) =
+                super::super::transcript::cards::diff_stats(bodies.iter().map(|body| &**body));
             let mut file = col()
                 .gap_1()
                 .border_t_1()
@@ -379,10 +441,29 @@ impl Workbench {
                             .min_w_0()
                             .tooltip(path.to_owned()),
                         )
+                        .when(added > 0 || removed > 0, |row| {
+                            row.child(
+                                crate::kit::row()
+                                    .flex_shrink_0()
+                                    .gap(px(4.))
+                                    .font_family("monospace")
+                                    .text_size(p.text(Step::Meta))
+                                    .child(
+                                        div().text_color(rgb(p.success)).child(format!("+{added}")),
+                                    )
+                                    .child(
+                                        div().text_color(rgb(p.error)).child(format!("−{removed}")),
+                                    ),
+                            )
+                        })
                         .child(button(
                             p,
                             ("copy-file-patch", index),
-                            "Copy patch",
+                            if file_copied {
+                                "Copied ✓"
+                            } else {
+                                "Copy patch"
+                            },
                             false,
                             bodies.iter().any(|s| !s.is_empty()),
                             move |_, _, cx| {
@@ -394,6 +475,7 @@ impl Workbench {
                                     text.push_str(body);
                                 }
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                crate::kit::mark_copied(file_mark_key.clone(), cx);
                             },
                         )),
                 );
@@ -455,12 +537,8 @@ impl Workbench {
                     );
                 }
                 for (line_index, line) in page.lines.into_iter().enumerate() {
-                    let color = match line.text.as_bytes().first() {
-                        Some(b'+') => p.accent,
-                        Some(b'-') => p.error,
-                        Some(b'@') => p.warning,
-                        _ => p.fg,
-                    };
+                    let (ink, tint) = diff_line_style(&line.text, p);
+                    let color = ink.unwrap_or(p.fg);
                     let content = div()
                         .w_full()
                         .min_w_0()
@@ -468,25 +546,33 @@ impl Workbench {
                         .text_size(p.text(Step::Meta))
                         .text_color(rgb(color))
                         .child(line.text);
-                    let Some(selecting) = selecting else {
-                        file = file.child(content);
-                        continue;
-                    };
-                    let selected = selecting
-                        .range
-                        .as_ref()
-                        .zip(line.location.as_ref())
-                        .is_some_and(|(range, line)| range.includes(&patches, line));
+                    let selected = selecting.is_some_and(|selecting| {
+                        selecting
+                            .range
+                            .as_ref()
+                            .zip(line.location.as_ref())
+                            .is_some_and(|(range, line)| range.includes(&patches, line))
+                    });
                     let gutter = if let Some(location) = line.location {
-                        let description = location.description();
-                        let source = location.source(&patches).clone();
-                        let selection_key = key.clone();
-                        crate::kit::toolbar_button(
-                            p,
-                            SharedString::from(format!("review-line-{index}-{line_index}")),
-                            location.label(),
-                            true,
-                            cx.listener(move |s, _, _, cx| {
+                        let number = location.label();
+                        let base = div()
+                            .w(px(46.))
+                            .h(px(21.))
+                            .px_1()
+                            .flex_shrink_0()
+                            .font_family("monospace")
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted));
+                        if selecting.is_some() {
+                            let description = location.description();
+                            let source = location.source(&patches).clone();
+                            let selection_key = key.clone();
+                            base.id(SharedString::from(format!(
+                                "review-line-{index}-{line_index}"
+                            )))
+                            .cursor_pointer()
+                            .aria_label(description)
+                            .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(selection) = s
                                     .review
                                     .selection
@@ -500,17 +586,12 @@ impl Workbench {
                                     ));
                                     cx.notify();
                                 }
-                            }),
-                        )
-                        .accessibility_label(description)
-                        .font_family("monospace")
-                        .text_size(p.text(Step::Meta))
-                        .w(px(46.))
-                        .flex_shrink_0()
-                        .h(px(21.))
-                        .px_1()
-                        .text_color(rgb(color))
-                        .into_any_element()
+                            }))
+                            .child(number)
+                            .into_any_element()
+                        } else {
+                            base.child(number).into_any_element()
+                        }
                     } else {
                         div().w(px(46.)).flex_shrink_0().into_any_element()
                     };
@@ -518,6 +599,9 @@ impl Workbench {
                         row()
                             .items_start()
                             .when(selected, |line| line.bg(rgb(p.hover)).rounded_sm())
+                            .when(!selected, |line| {
+                                line.when_some(tint, |line, tint| line.bg(rgb(tint)))
+                            })
                             .child(gutter)
                             .child(content),
                     );

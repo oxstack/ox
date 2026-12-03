@@ -17,7 +17,7 @@ use crate::{
     activity,
     appearance::Palette,
     col,
-    kit::button,
+    kit::{button, choice_button},
     platform, row, settings, small,
     workspace_state::{LastWorkspace, SeenResults},
 };
@@ -710,7 +710,7 @@ impl Host {
         let (picker, _) = self.model_picker.as_ref()?;
         let p = Palette::get(cx);
         let runtime = self.model_runtime;
-        let mut runtimes = div().flex().gap_1().child(button(
+        let mut runtimes = div().flex().gap_1().child(choice_button(
             p,
             "model-runtime-codex",
             Runtime::Codex.name(),
@@ -722,7 +722,7 @@ impl Host {
             }),
         ));
         if !self.models.read(cx).is_empty() {
-            runtimes = runtimes.child(button(
+            runtimes = runtimes.child(choice_button(
                 p,
                 "model-runtime-claude",
                 Runtime::Claude.name(),
@@ -738,6 +738,7 @@ impl Host {
             div()
                 .absolute()
                 .inset_0()
+                .bg(gpui::black().opacity(0.54))
                 .occlude()
                 .flex()
                 .justify_center()
@@ -752,6 +753,7 @@ impl Host {
                 .child(
                     div()
                         .w(px(440.))
+                        .rounded(px(crate::kit::OVERLAY_RADIUS))
                         .p_2()
                         .bg(rgb(p.panel))
                         .border_1()

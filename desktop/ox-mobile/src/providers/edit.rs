@@ -1,11 +1,13 @@
-use super::{Message, Providers, SaveKind, button, column, field, hint, section, wire_label};
-use crate::{mobile::keyboard, provider_setup::display_name};
+use super::{Message, Providers, SaveKind, button, field, hint, wire_label};
+use crate::{
+    arcade::{self, Palette},
+    mobile::keyboard,
+    provider_setup::display_name,
+};
 use gpui::{
     AppContext as _, Context, Entity, ParentElement as _, Styled as _, Subscription, Window,
 };
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, button::ButtonVariants as _, input::InputState,
-};
+use gpui_component::{Disableable as _, input::InputState};
 
 pub(super) struct Editor {
     target: display_name::Target,
@@ -90,11 +92,9 @@ impl Providers {
     }
 
     pub(super) fn provider_name_form(&self, editor: &Editor, cx: &mut Context<Self>) -> gpui::Div {
-        let mut view = column()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
-            .child(section("Edit provider name", cx))
+        let palette = Palette::get(cx);
+        let mut view = arcade::card(palette)
+            .child(arcade::section_rule(palette, "EDIT PROVIDER", cx))
             .child(hint(format!("ID: {}", editor.target.id), cx));
         if let Some(provider) = editor.target.current(&self.rows, &self.revision) {
             let endpoint = provider
@@ -121,16 +121,19 @@ impl Providers {
                 ))
                 .child(hint("Use the provider ID to reset the label.", cx))
                 .child(
-                    button("save-provider-name", "Save name")
-                        .primary()
-                        .disabled(self.busy || !can_save)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.save_provider_name(window, cx)),
-                        ),
+                    arcade::primary_keycap(
+                        button("save-provider-name", "Save name").w_full(),
+                        palette,
+                    )
+                    .disabled(self.busy || !can_save)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.save_provider_name(window, cx)),
+                    ),
                 );
         }
         view.child(
             button("cancel-provider-name", "Cancel")
+                .w_full()
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.provider_editor = None;

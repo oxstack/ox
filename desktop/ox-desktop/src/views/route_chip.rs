@@ -2,7 +2,7 @@ use super::model_picker::{self, ModelPicker, ModelPickerEvent};
 use super::workbench::Workbench;
 use crate::{
     appearance::Palette,
-    kit::{button, col, small},
+    kit::{choice_button, col, small},
 };
 use gpui::*;
 use ox_desk_core::runtime::{Billing, Runtime};
@@ -258,7 +258,7 @@ impl Workbench {
         };
         let choice = choice.clone();
         let owner = owner.clone();
-        button(
+        choice_button(
             p,
             ("model-choice", index),
             label,
@@ -430,7 +430,7 @@ impl Workbench {
                     .rounded(px(crate::kit::OVERLAY_RADIUS))
                     .bg(rgb(p.panel))
                     .border_1()
-                    .border_color(rgb(p.line))
+                    .border_color(rgb(p.line_strong))
                     .occlude()
                     .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                         s.model_picker = None;

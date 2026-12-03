@@ -353,15 +353,6 @@ impl Workbench {
                         .child(small(p, "Loading history…")),
                 )
             })
-            .when_some(transcript.error(), |d, error| {
-                d.child(
-                    crate::row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(small(p, error.to_owned()))
-                        .child(crate::kit::copy_message(p, "copy-transcript-error", error)),
-                )
-            })
             .when(transcript.has_older() && !transcript.is_loading(), |d| {
                 let id = id.clone();
                 d.child(button(
@@ -690,6 +681,11 @@ impl Workbench {
                             group = group.child(cards::detail(
                                 entry,
                                 offset,
+                                format!(
+                                    "copy-tool:{owner}:{}:{}:{offset}",
+                                    item_key.turn, item_key.item
+                                )
+                                .into(),
                                 group_size > 1,
                                 p,
                                 &mono,

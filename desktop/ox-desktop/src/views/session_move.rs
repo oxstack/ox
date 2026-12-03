@@ -2,7 +2,7 @@
 use super::{handoff_sheet::HandoffReady, workbench::Workbench, worker_sheet::OpenWorkerHosts};
 use crate::{
     appearance::Palette,
-    kit::{button, col, row, small, toolbar_button},
+    kit::{button, choice_button, col, row, small, toolbar_button},
     platform::{MoveDestination, MovePhase, MoveStatus},
 };
 use gpui::{
@@ -152,7 +152,7 @@ impl Workbench {
                     || target.name.clone(),
                     |reason| format!("{} · {reason}", target.name),
                 );
-                choices = choices.child(button(
+                choices = choices.child(choice_button(
                     p,
                     ("live-move-target", index),
                     label,
