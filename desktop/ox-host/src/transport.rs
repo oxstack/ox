@@ -81,7 +81,7 @@ impl Backlog {
                 .map_err(|_| "large frame still pending".into())
         } else {
             self.bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
                     (bytes + len <= QUEUE_BYTES).then_some(bytes + len)
                 })
                 .map(|_| ())
