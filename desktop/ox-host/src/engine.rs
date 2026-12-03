@@ -415,6 +415,7 @@ mod move_receive;
 mod move_send;
 mod notices;
 mod opencode;
+mod session_messages;
 mod source_moves;
 mod target_moves;
 
@@ -1001,6 +1002,18 @@ impl Engine {
                     Ok(project) => self.query_hosts(project, HostQuery::List(reply, false)),
                     Err(e) => self.answer(reply, Err(e.to_string())),
                 }
+            }
+            Client::MessageSession {
+                id: key,
+                thread,
+                text,
+            } => {
+                let reply = Replier::Client(id, key);
+                if !key_ok(&reply) {
+                    return self.answer(reply, Err("Invalid session message request.".into()));
+                }
+                let result = self.message_session(None, &thread, text);
+                self.answer(reply, result)
             }
             Client::ListProcesses { id: key } => {
                 let processes = self.processes();
@@ -2137,12 +2150,7 @@ impl Engine {
                 entry.marks.steered += 1;
             } else if operator_turn {
                 entry.marks.continued += 1;
-                entry.marks.cancelled = false;
-                // A new run: the earlier answer is superseded and the runtime budget
-                // starts over, so an old finished worker is not expired at once.
-                entry.marks.expired = false;
-                entry.marks.last = None;
-                entry.marks.run_started_at = crate::durable::unix_now();
+                entry.marks.begin_run();
             }
             if access.is_some() {
                 entry.marks.access = access;
@@ -2453,6 +2461,10 @@ impl Engine {
         let mut changes = live
             .store
             .host_project_rows(&dirty, &mut live.state, |row| {
+                let messages = self.ledger.data.worker_notices.outgoing(scope, &row.id);
+                if !messages.is_null() {
+                    row.detail["session_messages"] = messages;
+                }
                 self.move_send.project_row(
                     &self.source_moves.ledger,
                     &self.state_dir,
@@ -2461,6 +2473,19 @@ impl Engine {
                     row,
                 )
             })?;
+        // A worker that reports its result to a parent agent does not alert the
+        // operator about its own failed turn: the failure reaches the agent as
+        // a tool result and the agent decides what happens next.
+        changes.retain(|change| {
+            !matches!(
+                change,
+                Change::Notification {
+                    thread,
+                    event: wire::NotificationKind::Failed,
+                    ..
+                } if self.workers.reports_to_parent(scope, thread)
+            )
+        });
         crate::yolo::merge(
             &self.asking,
             self.mode_requests
@@ -3326,6 +3351,18 @@ impl Engine {
                 }
                 return Ok(json!({ "bound": bound }));
             }
+            ParentCall::ListSessions | ParentCall::MessageSession { .. } => {
+                let crate::workers::Resolved::Hosted { scope, session } = me else {
+                    return Err("Peer tools require a session on this OX host.".into());
+                };
+                let sender = (scope, session);
+                return match call {
+                    ParentCall::MessageSession { thread, text } => {
+                        self.message_session(Some(sender), &thread, text)
+                    }
+                    _ => Ok(self.list_peer_sessions(&sender)),
+                };
+            }
             ParentCall::ListHosts => unreachable!("host inventory is answered asynchronously"),
             ParentCall::List => {
                 let mut jobs: Vec<u64> = self
@@ -3398,6 +3435,8 @@ impl Engine {
         match call {
             ParentCall::List
             | ParentCall::ListHosts
+            | ParentCall::ListSessions
+            | ParentCall::MessageSession { .. }
             | ParentCall::Bind { .. }
             | ParentCall::Status { .. }
             | ParentCall::ReadThread { .. } => self.job_status(job_id),
@@ -4351,6 +4390,7 @@ fn restore_row(row: &mut wire::SessionView, saved: &wire::SessionView) {
         "worker_marks",
         "origin",
         "worker_notice",
+        "session_messages",
         "last_result",
         "memory_attachment",
         "memory_activity",
@@ -5704,6 +5744,7 @@ mod tests {
                 detail: "cargo test".into(),
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
+                lock_screen: None,
             };
             let (l, log) = live(
                 &worker,
@@ -5891,6 +5932,7 @@ mod tests {
                 detail: "cargo test".into(),
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
+                lock_screen: None,
             };
             let (l, log) = live(
                 &worker,
@@ -7315,6 +7357,7 @@ mod tests {
                 detail: String::new(),
                 choices: vec!["Allow".into()],
                 questions: vec![],
+                lock_screen: None,
             };
             engine.running.insert(
                 source.clone(),
@@ -8627,6 +8670,232 @@ mod tests {
                 .find(|s| s.id == lead)
                 .unwrap();
             assert_eq!(row.detail["worker_notice"]["job_id"], job);
+        }
+
+        #[test]
+        fn hosted_codex_and_claude_exchange_session_messages_at_turn_boundaries() {
+            use ox_desk_core::codex::{
+                activity::{Activity, Change as ActivityChange},
+                frame::RequestId,
+                reply::{Reply, TurnStatus},
+            };
+            use ox_desk_core::session_message::GUIDANCE;
+
+            let root = tempfile::tempdir().unwrap();
+            let (claude, claude_id, mut engine, rx) = warm_claude(root.path());
+            let codex = Scope {
+                project: claude.project.clone(),
+                route: Route::CODEX_SUBSCRIPTION,
+            };
+            let codex_id = "codex-peer";
+            let frame = |id, reply| {
+                LinkEvent::Frame(Frame::Reply {
+                    id: RequestId::Number(id),
+                    result: Ok(reply),
+                })
+            };
+            let account = || {
+                Reply::Account(
+                    serde_json::from_value(json!({
+                        "account":{"type":"chatgpt","email":"fixture@example.test"}
+                    }))
+                    .unwrap(),
+                )
+            };
+            let mut live = local_live(&codex);
+            live.store.apply(frame(1, Reply::Acknowledged));
+            live.store.apply(frame(2, account()));
+            live.store
+                .dispatch(Action::SendText(None, "codex first turn".into()))
+                .unwrap();
+            live.store.apply(frame(
+                4,
+                Reply::Opened(
+                    serde_json::from_value(json!({
+                        "thread":{"id":codex_id,"modelProvider":"openai","cwd":codex.project},
+                        "modelProvider":"openai","model":"stock-model",
+                        "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
+                        "approvalsReviewer":"user","activePermissionProfile":null
+                    }))
+                    .unwrap(),
+                ),
+            ));
+            live.store.apply(frame(5, account()));
+            live.store.apply(frame(
+                6,
+                Reply::Turn(TurnStatus {
+                    id: "working".into(),
+                    status: "inProgress".into(),
+                }),
+            ));
+            assert!(live.store.thread_busy(codex_id));
+            engine.running.insert(codex.clone(), live);
+            engine.process(&codex, vec![], true).unwrap();
+
+            let claude_access = engine.running[&claude]
+                .store
+                .applied_access(Some(&claude_id));
+            engine
+                .running
+                .get_mut(&claude)
+                .unwrap()
+                .store
+                .dispatch(Action::SendText(
+                    Some(claude_id.clone()),
+                    "claude working".into(),
+                ))
+                .unwrap();
+            let peers = engine
+                .parent_call(&thread(&codex, codex_id), ParentCall::ListSessions)
+                .unwrap();
+            assert_eq!(peers["sessions"].as_array().unwrap().len(), 1);
+            assert_eq!(peers["sessions"][0]["thread"], claude_id);
+            assert_eq!(peers["sessions"][0]["runtime"], "claude");
+            assert_eq!(peers["sessions"][0]["busy"], true);
+
+            let send =
+                |engine: &mut Engine, scope: &Scope, sender: &str, target: &str, text: &str| {
+                    engine.parent_call(
+                        &thread(scope, sender),
+                        ParentCall::MessageSession {
+                            thread: target.into(),
+                            text: text.into(),
+                        },
+                    )
+                };
+            send(
+                &mut engine,
+                &codex,
+                codex_id,
+                &claude_id[..8],
+                "Check the rename",
+            )
+            .unwrap();
+            let pending = &engine.ledger.data.worker_notices.pending;
+            assert_eq!(pending.len(), 1);
+            assert!(!pending[0].submitted, "Claude is busy");
+            let request = pending[0].text.clone();
+            assert!(request.contains(GUIDANCE));
+            assert!(request.contains(&format!("thread {codex_id}")));
+            let completed = || {
+                LinkEvent::Frame(Frame::Activity(Activity {
+                    thread: codex_id.into(),
+                    turn: "working".into(),
+                    change: ActivityChange::TurnCompleted {
+                        error: None,
+                        interrupted: false,
+                    },
+                }))
+            };
+            engine.process(&codex, vec![completed()], false).unwrap();
+            assert!(!engine.running[&codex].store.thread_busy(codex_id));
+            engine
+                .running
+                .get_mut(&codex)
+                .unwrap()
+                .store
+                .edit(Some(codex_id), "unfinished user draft".into());
+            while !engine.ledger.data.worker_notices.pending[0].submitted {
+                engine
+                    .process(
+                        &claude,
+                        vec![rx.recv_timeout(Duration::from_secs(3)).unwrap()],
+                        false,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                engine.running[&claude]
+                    .store
+                    .transcript(&claude_id)
+                    .unwrap()
+                    .user_messages(&request, &[]),
+                1
+            );
+            // This idle session was a worker whose previous run started long ago.
+            engine.workers.stamp(
+                &codex,
+                codex_id,
+                Origin {
+                    by_operator: true,
+                    route: codex.route.clone(),
+                    ..origin(workers_parent(&claude, &claude_id), Ceiling::Read)
+                },
+            );
+            let marks = &mut engine.workers.get_mut(&codex, codex_id).unwrap().marks;
+            let old_start = crate::durable::unix_now() - 120;
+            marks.run_started_at = old_start;
+            marks.max_minutes = Some(1);
+
+            send(&mut engine, &claude, &claude_id, codex_id, "Rename checked").unwrap();
+            let marks = &engine.workers.get(&codex, codex_id).unwrap().marks;
+            assert!(marks.run_started_at > old_start);
+            assert_eq!(
+                marks.continued, 0,
+                "a peer wake is not an operator continuation"
+            );
+            let pending = &engine.ledger.data.worker_notices.pending;
+            assert_eq!(pending.len(), 2);
+            assert!(
+                pending[1].submitted,
+                "the reply wakes idle Codex immediately"
+            );
+            assert!(pending[1].text.contains("Rename checked"));
+            assert_eq!(
+                engine.running[&codex].store.draft(Some(codex_id)),
+                "unfinished user draft"
+            );
+            engine
+                .process(
+                    &codex,
+                    vec![
+                        frame(7, account()),
+                        frame(
+                            8,
+                            Reply::Turn(TurnStatus {
+                                id: "reply".into(),
+                                status: "inProgress".into(),
+                            }),
+                        ),
+                    ],
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                engine.running[&codex]
+                    .store
+                    .transcript(codex_id)
+                    .unwrap()
+                    .active_turn(),
+                Some("reply")
+            );
+            engine.expire_workers().unwrap();
+            assert!(!engine.workers.get(&codex, codex_id).unwrap().marks.expired);
+            pump_engine(&mut engine, &claude, &rx, &|engine| {
+                engine.ledger.data.worker_notices.pending.is_empty()
+            });
+            assert_eq!(
+                engine.running[&claude]
+                    .store
+                    .applied_access(Some(&claude_id)),
+                claude_access
+            );
+            assert_eq!(
+                engine.running[&codex].store.applied_access(Some(codex_id)),
+                Some(ox_desk_core::runtime::Access::ReadOnly)
+            );
+            for (scope, id, text) in [
+                (&codex, codex_id, "Check the rename"),
+                (&claude, claude_id.as_str(), "Rename checked"),
+            ] {
+                let session = engine.running[scope]
+                    .state
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == id)
+                    .unwrap();
+                assert_eq!(session.detail["session_messages"][0]["text"], text);
+            }
         }
 
         #[test]

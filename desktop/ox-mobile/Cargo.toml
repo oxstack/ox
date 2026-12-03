@@ -44,6 +44,7 @@ gpui-kit-assets = "=0.10.0"
 stacksafe = "1"
 base64 = "0.22"
 ox-desk-core = { path = "../ox-desk-core" }
+libc = "0.2"
 
 flume = { version = "0.12", default-features = false, features = ["async"] }
 ox-host-web = { path = "../ox-host-web", features = ["client"] }

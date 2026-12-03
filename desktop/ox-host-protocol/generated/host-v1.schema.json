@@ -728,6 +728,17 @@
             "null"
           ]
         },
+        "lock_screen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LockScreenDecisions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The exact allow-once and deny decision indices a lock-screen action may\nsend, when the host proved that pair. Absent on older hosts and for\nevery approval that is not the stock two-decision form."
+        },
         "questions": {
           "items": {
             "$ref": "#/$defs/Question"
@@ -1483,6 +1494,32 @@
         },
         {
           "additionalProperties": false,
+          "description": "Queue a message from the host owner on the local CLI. Answers WorkerReply.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "thread",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Ask for the live processes the host runs. Answered by `Server::Processes`.\nOnly clients that send this receive that frame, so older clients are unaffected.",
           "properties": {
             "id": {
@@ -2136,6 +2173,26 @@
         }
       ]
     },
+    "LockScreenDecisions": {
+      "description": "Exact decision indices a lock-screen approval action may send: the one that\nallows this action once and the one that denies it. The host sets this only\nwhen the runtime offered exactly those two machine decisions and no other\nchoice, and never by reading their labels.",
+      "properties": {
+        "allow_once": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deny": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "allow_once",
+        "deny"
+      ],
+      "type": "object"
+    },
     "ModeRequest": {
       "description": "What a launcher asks for. `Inherit` is the default. On the wire it is a\nstring: `inherit`, a level name or a native preset name.",
       "type": "string"
@@ -2251,6 +2308,40 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "list_sessions",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "message_session",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "thread",
+            "text"
           ],
           "type": "object"
         },
