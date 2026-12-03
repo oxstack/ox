@@ -6,18 +6,17 @@
 set -eu
 ubuntu=/etc/apt/sources.list.d/ubuntu.sources
 ports='^(URIs:[[:space:]]+)https?://ports\.ubuntu\.com/ubuntu-ports/?([[:space:]]*)$'
+ports_fallback='# OX ARM64 CI: the Ubuntu ports archive replaced an unavailable snapshot'
 
-# The snapshot these stanzas were pinned to by this invocation, and its
-# timestamp. A runner that already carries a snapshot keeps it: only a first
-# pin may fall back.
+# A runner keeps its snapshot or ports fallback for later package operations.
+# Only the first refresh can switch them.
 snapshot=
-stamp=
 if [ -f "$ubuntu" ]; then
     # ARM64 runners can see a new signed InRelease and old Packages files
     # while ports.ubuntu.com is syncing. Use one Ubuntu snapshot for both
     # update and install. Later refreshes on this runner keep that timestamp.
     if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "${RUNNER_ARCH:-}" = ARM64 ]; then
-        if grep -Eq "$ports" "$ubuntu"; then
+        if ! grep -Fxq "$ports_fallback" "$ubuntu" && grep -Eq "$ports" "$ubuntu"; then
             stamp=$(date -u +%Y%m%dT%H%M%SZ)
             snapshot="https://snapshot.ubuntu.com/ubuntu/${stamp}/"
             sudo sed -Ei "s|${ports}|\\1${snapshot}\\2|" "$ubuntu"
@@ -53,21 +52,12 @@ if ! grep -F -- "$snapshot" "$log" | grep -Eq '[[:space:]]50[234][[:space:]]'; t
     exit "$status"
 fi
 
-# Retry once at the snapshot two hours earlier, rounded down to the hour. Every
-# stanza with that URI changes, so update and install keep one snapshot.
-iso=$(printf '%s\n' "$stamp" | sed -E 's|^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$|\1-\2-\3T\4:\5:\6Z|')
-older=$(date -u -d "${iso} -2 hours" +%Y%m%dT%H0000Z 2>/dev/null) || older=
-case $older in
-    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9]0000Z) ;;
-    *)
-        echo "::warning::could not derive an earlier snapshot from ${stamp}" >&2
-        exit "$status"
-        ;;
-esac
-fallback="https://snapshot.ubuntu.com/ubuntu/${older}/"
+# The snapshot service can fail across timestamps. Switch the whole Ubuntu
+# source to the canonical ARM archive and keep its existing signing key.
+fallback=https://ports.ubuntu.com/ubuntu-ports/
 echo "::warning::snapshot.ubuntu.com answered 502/503/504; retrying at ${fallback}" >&2
 pin=$(printf '%s\n' "$snapshot" | sed 's/[.]/\\./g')
-sudo sed -i "s|${pin}|${fallback}|g" "$ubuntu"
+sudo sed -i -e "s|${pin}|${fallback}|g" -e "\$a\\${ports_fallback}" "$ubuntu"
 if grep -Fq -- "$snapshot" "$ubuntu"; then
     echo "::error::could not switch every Ubuntu source from ${snapshot} to ${fallback}" >&2
     exit 1
