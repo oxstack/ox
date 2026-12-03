@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 from host_fixture import session_host
-from probe_input import probe_press
+from probe_input import probe_key, probe_press
 import shutil
 import socket
 import subprocess
@@ -291,7 +291,8 @@ def run(gui, codex, root, drop_probe=None, fleet_harness=None):
         key("End")
         # Let the tool complete while keeping its turn open so we can also save the name live.
         server.release_tool_reply.clear()
-        key("1", "ctrl", "alt")
+        # Dispatch approval in the app so the virtual keyboard's Alt state cannot affect later typing.
+        probe_key(env["OX_DESK_STATS_SOCKET"], "ctrl-alt-1")
         wait_for("the tool result during the open turn", lambda: (
             (project / "approved.txt").exists() and (view := stats()).get("visible_turn")
             and not view["selected_requests"]
