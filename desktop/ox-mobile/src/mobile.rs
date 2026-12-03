@@ -560,6 +560,7 @@ pub(crate) struct Mobile {
     invitation_note: Option<String>,
     /// A new pairing's conversation target, consumed after the directory read.
     invitation_pending: crate::pairing_open::Pending,
+    invitation_opening: bool,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     recovery: Recovery,
@@ -1019,6 +1020,7 @@ impl Mobile {
             notice: None,
             invitation_note: None,
             invitation_pending: Default::default(),
+            invitation_opening: false,
             request: None,
             events: None,
             recovery: Recovery::default(),
@@ -2082,10 +2084,8 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
-        // An invitation target belongs to the Projects screen it was armed on.
-        // Any other navigation by the user cancels it before resolution starts.
         if screen != Screen::Projects {
-            self.invitation_pending.clear();
+            self.cancel_invitation_open();
         }
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         if self.opening_cross_host_tap && self.tap.phase().is_some() && self.screen != screen {
@@ -2497,9 +2497,17 @@ impl Mobile {
         }
     }
 
+    fn cancel_invitation_open(&mut self) {
+        self.invitation_pending.clear();
+        if std::mem::take(&mut self.invitation_opening) {
+            self.request = None;
+            self.busy = false;
+        }
+    }
+
     /// Resolve an invitation's conversation after its pairing is already saved.
     ///
-    /// The user may leave the Pair screen while this one-shot catalog read is
+    /// The user may leave Projects while this one-shot catalog read is
     /// in flight. Leaving, switching hosts or replacing the pairing wins; the
     /// saved credential and the host's projects remain available.
     fn open_invitation(
@@ -2518,12 +2526,14 @@ impl Mobile {
         let epoch = self.pairing_epoch;
         let pairing = client.local_pairing_id().to_owned();
         let resolving_origin = origin.clone();
+        self.invitation_opening = true;
         self.busy = true;
         let task = cx
             .background_spawn(async move { remote::resolve_invitation(&client, &origin, &target) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                app.invitation_opening = false;
                 app.busy = false;
                 if app.pairing_epoch != epoch
                     || app
@@ -2607,7 +2617,7 @@ impl Mobile {
         self.temporary_host = false;
         self.clear_move_offer();
         self.key_transfer.reset();
-        self.invitation_pending.clear();
+        self.cancel_invitation_open();
         self.invitation_note = None;
         self.flush_drafts();
         self.draft_save = None;
@@ -2988,6 +2998,7 @@ impl Mobile {
             SessionOpen::Invitation { origin, thread } => Some((origin.clone(), thread.clone())),
             _ => None,
         };
+        self.invitation_opening = invitation.is_some();
         let invitation_task = invitation.clone();
         let task = cx.background_spawn(async move {
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -3070,6 +3081,9 @@ impl Mobile {
                     return;
                 }
                 app.busy = false;
+                if invitation.is_some() {
+                    app.invitation_opening = false;
+                }
                 if invitation.as_ref().is_some_and(|(origin, _)| {
                     app.origin != origin.as_str() || app.screen != Screen::Projects
                 }) {

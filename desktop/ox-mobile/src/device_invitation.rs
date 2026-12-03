@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The iOS camera adapter's predicate for a pairing payload.
 pub(crate) fn is_pairing_invitation(text: &str) -> bool {
-    text.starts_with("https://") && text.contains("#pair=") && Invitation::parse(text, "").is_ok()
+    Invitation::is_qr_payload(text)
 }
 
 #[derive(Clone)]
@@ -209,6 +209,10 @@ mod tests {
         let target = ox_host_web::phone_link::session_target(&scope, "thread-1").unwrap();
         assert!(is_pairing_invitation(&format!(
             "https://one.example.ts.net/#pair={}&thread={target}",
+            "A".repeat(43)
+        )));
+        assert!(is_pairing_invitation(&format!(
+            "https://one.example.ts.net/#thread={target}&pair={}",
             "A".repeat(43)
         )));
         for text in [

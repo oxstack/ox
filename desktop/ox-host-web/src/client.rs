@@ -75,6 +75,11 @@ impl Invitation {
         })
     }
 
+    /// Check a camera payload against the native pairing form’s invitation parser.
+    pub fn is_qr_payload(text: &str) -> bool {
+        text.starts_with("https://") && text.contains('#') && Self::parse(text, "").is_ok()
+    }
+
     /// The scoped conversation this invitation names, if it names one.
     pub fn target(&self) -> Option<&str> {
         self.target.as_ref().map(|target| target.as_str())
@@ -656,11 +661,12 @@ impl PairedClient {
         })
     }
 
-    /// A local storage key for this credential's per-pairing preferences.
+    /// The canonical HTTPS origin bound to this paired client.
     pub fn origin(&self) -> &str {
         &self.origin
     }
 
+    /// A local storage key for this credential's per-pairing preferences.
     pub fn local_pairing_id(&self) -> &str {
         &self.local_pairing_id
     }
