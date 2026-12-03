@@ -170,8 +170,6 @@ pub(super) struct ProjectsUi {
     /// The one default-route edit in flight. It has its own slot so it can run
     /// while the picked route's conversation opens.
     default_task: Option<Task<()>>,
-    /// The project whose Delete tap is waiting for Confirm delete.
-    delete_confirm_project: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -228,7 +226,6 @@ impl ProjectsUi {
         }
         if screen != Screen::Project {
             self.rules_picker = None;
-            self.delete_confirm_project = None;
         }
     }
 }
@@ -1889,61 +1886,9 @@ impl Mobile {
             {
                 view = view.child(self.rules_section(project, rules, cx));
             }
+            let delete_id = project.id.clone();
             let name = project.name.clone();
-            let delete_armed =
-                self.projects_ui.delete_confirm_project.as_deref() == Some(project.id.as_str());
-            let arm_id = project.id.clone();
-            let confirm_id = project.id.clone();
-            let danger = if delete_armed {
-                arcade::card(palette)
-                    .border_color(rgb(palette.error))
-                    .child(arcade::banner(
-                        palette,
-                        Tone::Error,
-                        "DELETE PROJECT",
-                        format!(
-                            "Deleting {name} removes its definition and worker rules. Its folders, files and sessions stay on the host, and its recent threads move to Home's unassigned list."
-                        ),
-                        cx,
-                    ))
-                    .child(
-                        row()
-                            .child(
-                                button("project-delete-cancel", "Cancel")
-                                    .flex_1()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        app.projects_ui.delete_confirm_project = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                button("project-delete-confirm", "Confirm delete")
-                                    .danger()
-                                    .flex_1()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        if app.projects_ui.delete_confirm_project.as_deref()
-                                            != Some(confirm_id.as_str())
-                                        {
-                                            return;
-                                        }
-                                        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                                        app.projects_ui.delete_confirm_project = None;
-                                        let Some(project) = app.find_project(&confirm_id).cloned()
-                                        else {
-                                            return;
-                                        };
-                                        app.send_edit(
-                                            Ok(defined::delete(&project)),
-                                            After::Home(format!("Deleted the project {name}.")),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-            } else {
+            return view.child(arcade::section_rule(palette, "DELETE", cx)).child(
                 arcade::card(palette)
                     .child(note(
                         "Deleting removes only this project's definition. Its folders, files and sessions stay on the host, and its recent threads move to Home's unassigned list.",
@@ -1954,17 +1899,22 @@ impl Mobile {
                             button("project-delete", "Delete project")
                                 .danger()
                                 .disabled(busy)
-                                .on_click(cx.listener(move |app, _, _, cx| {
+                                .on_click(cx.listener(move |app, _, window, cx| {
                                     arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                                    app.projects_ui.delete_confirm_project = Some(arm_id.clone());
-                                    cx.notify();
+                                    let Some(project) = app.find_project(&delete_id).cloned()
+                                    else {
+                                        return;
+                                    };
+                                    app.send_edit(
+                                        Ok(defined::delete(&project)),
+                                        After::Home(format!("Deleted the project {name}.")),
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         ),
-                    )
-            };
-            return view
-                .child(arcade::section_rule(palette, "DELETE", cx))
-                .child(danger);
+                    ),
+            );
         }
 
         let new_thread_id = project.id.clone();

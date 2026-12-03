@@ -9938,33 +9938,43 @@ impl Mobile {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
+                        .justify_between()
                         .gap_2()
                         .child(arcade::eyebrow(palette, Tone::Accent, label, cx))
-                        .child(div().flex_1())
                         .child(
-                            button("find-match-prev", "↑ Older")
-                                .disabled(!multiple)
-                                .accessibility_label("Previous match, older in the transcript")
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.step_find_match(1, window, cx)
-                                })),
-                        )
-                        .child(
-                            button("find-match-next", "↓ Newer")
-                                .disabled(!multiple)
-                                .accessibility_label("Next match, newer in the transcript")
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.step_find_match(-1, window, cx)
-                                })),
-                        )
-                        .child(
-                            button("find-match-dismiss", "×")
-                                .accessibility_label("Dismiss match bar")
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.find_jump = None;
-                                    cx.notify();
-                                })),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    button("find-match-prev", "↑ Older")
+                                        .disabled(!multiple)
+                                        .accessibility_label(
+                                            "Previous match, older in the transcript",
+                                        )
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.step_find_match(1, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button("find-match-next", "↓ Newer")
+                                        .disabled(!multiple)
+                                        .accessibility_label("Next match, newer in the transcript")
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.step_find_match(-1, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button("find-match-dismiss", "×")
+                                        .accessibility_label("Dismiss match bar")
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.find_jump = None;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
                 .into_any_element(),

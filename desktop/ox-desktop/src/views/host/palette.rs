@@ -1489,9 +1489,9 @@ impl Host {
                                                     return Some(
                                                         div()
                                                             .id(("palette-section", i))
-                                                            .h(px(28.))
+                                                            .h(px(44.))
                                                             .px_2()
-                                                            .pt(px(4.))
+                                                            .pt(px(14.))
                                                             .flex()
                                                             .items_center()
                                                             .gap_2()
