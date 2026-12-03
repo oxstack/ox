@@ -160,6 +160,55 @@ class VerificationTests(unittest.TestCase):
 
 
 class SafetyTests(unittest.TestCase):
+    def test_the_transport_uses_one_connection_and_a_bounded_read(self):
+        calls = []
+
+        class Response:
+            status = 200
+
+            def read(self, size):
+                calls.append(("read", size))
+                return b'{"ok":true}'
+
+        class Connection:
+            def __init__(self, host, timeout):
+                calls.append(("connect", host, timeout))
+
+            def request(self, method, path, body, headers):
+                calls.append(("request", method, path, body, headers))
+
+            def getresponse(self):
+                return Response()
+
+            def close(self):
+                calls.append(("close",))
+
+        with patch.object(play.http.client, "HTTPSConnection", Connection):
+            self.assertEqual(
+                play.https_request("androidpublisher.googleapis.com", "GET", "/x", {"A": "b"}, None),
+                (200, b'{"ok":true}'),
+            )
+        self.assertEqual(calls[0], ("connect", "androidpublisher.googleapis.com", 60))
+        self.assertEqual(calls[1], ("request", "GET", "/x", None, {"A": "b"}))
+        self.assertEqual(calls[2], ("read", play.MAX_JSON + 1))
+        self.assertEqual(calls[3], ("close",))
+
+    def test_a_broken_connection_is_retryable(self):
+        class Broken:
+            def __init__(self, host, timeout):
+                pass
+
+            def request(self, *args, **kwargs):
+                raise ConnectionResetError()
+
+            def close(self):
+                pass
+
+        with patch.object(play.http.client, "HTTPSConnection", Broken):
+            with self.assertRaises(play.TransportError) as raised:
+                play.https_request("androidpublisher.googleapis.com", "GET", "/x", {}, None)
+        self.assertTrue(raised.exception.retryable)
+
     def test_publisher_uses_the_fixed_api_path_for_every_edit_operation(self):
         calls = []
 
@@ -271,6 +320,7 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(play.ResponseError(403, "permissionsError").retryable)
         self.assertFalse(play.ResponseError(409, "versionCodeAlreadyUsed").retryable)
         self.assertTrue(play.ResponseError(409, "concurrentEditError").retryable)
+        self.assertTrue(play.ResponseError(409).retryable)
         self.assertTrue(play.ResponseError(429).retryable)
         self.assertTrue(play.ResponseError(503).retryable)
         self.assertEqual(play.error_reason(
