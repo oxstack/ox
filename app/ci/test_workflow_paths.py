@@ -50,8 +50,9 @@ class WorkflowPathTests(unittest.TestCase):
         mobile = set(referenced_paths((WORKFLOWS / "mobile.yml").read_text(encoding="utf-8")))
         desktop = set(referenced_paths((WORKFLOWS / "desktop.yml").read_text(encoding="utf-8")))
         self.assertTrue({"app/ci/macos-keychain.sh", "app/ci/macos-sign-cli.sh", "app/ci/release-assets.sh",
-                         "app/ci/stock_client_downloads.py"} <= ci)
-        self.assertTrue({"app/ox-mobile/sign-testflight.sh", "app/ox-mobile/set-testflight-notes.py"} <= mobile)
+                         "app/ci/stock_client_downloads.py", "app/ci/release_version.py"} <= ci)
+        self.assertTrue({"app/ox-mobile/sign-testflight.sh", "app/ox-mobile/set-testflight-notes.py",
+                         "app/ox-mobile/sign-android-bundle.sh", "app/ox-mobile/play_bundle.py"} <= mobile)
         self.assertTrue(any(path.startswith("app/ci/macos-") for path in desktop))
         self.assertIn(".github/actions/stock-client-downloads", desktop)
 

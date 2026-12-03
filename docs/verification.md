@@ -87,7 +87,9 @@ For maintainers. Both publishing jobs depend on the baseline stock-client checks
   not need to match it.
 - **Version numbers.** A dev build is the highest stable version with the
   patch raised by one, then `-dev.` and the workflow run number. With no
-  stable release it is `0.0.1-dev.N`.
+  stable release it is `0.0.1-dev.N`. On main, CI records the visible version and
+  Play version code together in the SHA’s `delivery/release-version` status
+  using the original main push run number. Retries reuse both values.
 
 Documentation-only PR and queue runs check local Markdown links, anchors and shortcut parity. Scoped code PRs build the Linux x86-64 CLI and run the additional lanes selected for the change. The optional `full-ci` label adds all release targets and unsigned package checks. To request a merge, the maintainer comments `/queue <full-head-sha>` on the PR. The existing scoped run and exact-head reviews must pass. Code merge candidates always run that matrix. Use `python3 app/ci/queue_timing.py RUN_ID` on a completed merge-group CI run to distinguish time waiting to start from execution and total queue residence. On main the rolling dev release and TestFlight each cover outstanding commits to their own inputs. Each main release run also reports, in the job `Could the merge candidate's build be released (observation)`, whether the merge queue's own build of the newest commit that changes what dev ships is present and passes the release asset list. It releases nothing from that build and is never red. Ordinary docs affect neither channel. A tag-protection rule or ruleset that covers
 
@@ -99,13 +101,15 @@ step.
 
 ## Checking delivery
 
-The lightweight tags `delivered/dev` and `delivered/testflight` identify the latest main commit confirmed for each channel. Dev confirmation includes installing the public build. TestFlight confirmation requires Apple’s VALID processing state for the uploaded OX Mobile build number. FAILED and INVALID fail delivery. CI records the rejection against the exact receipt and a later main run can submit a replacement for the outstanding iOS change. Pending, unavailable and not-yet-visible results are checked again against the existing upload.
+The lightweight tags `delivered/dev`, `delivered/testflight` and `delivered/android` identify the latest main commit confirmed for each channel. Dev confirmation includes installing the public build. TestFlight confirmation requires Apple’s VALID processing state for the uploaded OX Mobile build number. FAILED and INVALID fail delivery. CI records the rejection against the exact receipt and a later main run can submit a replacement for the outstanding iOS change. Pending, unavailable and not-yet-visible results are checked again against the existing upload.
+
+Android confirmation requires the exact version code and shared release version to be on the Google Play `internal` track. The publisher reads the track in a fresh edit after committing and exits successfully only on an exact match; `delivered/android` moves after that check. The `ox-android-submission` artifact records the commit, version code, version name and upload time. The initial baseline is the main commit that introduced the Play publisher. Subsequent Android changes stay due across failed builds and documentation-only pushes. The hourly recheck and the publisher share a concurrency group because both open Play edits. A later main run sees that receipt and verifies the same build instead of uploading it again. A version code that is still absent after 30 minutes is marked rejected so a replacement can be submitted. A code from a newer build is never replaced by a late retry.
 
 The **Check delivery age** workflow runs at minute 17 each hour and supports a manual run on main. It reports the oldest relevant merge more than two hours past landing, alongside the last delivered SHA. GitHub schedules can start late. Use `git log --first-parent delivered/testflight..origin/main` to inspect the range and `app/ci/pr_scope.py` to see which inputs affect the channel.
 
-**Nightly release recovery** checks at 00:17 and 03:17 UTC. It defers when it sees a queued or running main CI run. When main is idle, it dispatches the normal CI workflow for the exact main commit, which reuses the existing dev and TestFlight delivery positions. If those channels are already current, or TestFlight is processing that commit, it does not upload another build. If main moved before the dispatch starts, the stale request does no release work. The Android APK build on push is unchanged; verified Google Play delivery and a recovery marker are separate work.
+**Nightly release recovery** checks at 00:17 and 03:17 UTC. It defers when it sees a queued or running main CI run. When main is idle, it dispatches the normal CI workflow for the exact main commit, which checks the dev and TestFlight delivery positions and, when Play delivery is enabled, the Android position. Verified positions and pending mobile receipts suppress repeat uploads. A stale request does no release work. Android APKs continue to build on relevant pushes.
 
-To rehearse the dispatcher without starting production CI, run **Nightly release recovery** manually with **Dry run** enabled. After merge, verify a no-op when both delivery positions are current and inspect the first real recovery's main CI run, publication and delivery markers. Normal manual CI runs still allow an explicit rebuild.
+To rehearse the dispatcher without starting production CI, run **Nightly release recovery** manually with **Dry run** enabled. After merge, verify a no-op when all enabled channels are current and inspect the first real recovery's main CI run, publication and delivery markers. Normal manual CI runs still allow an explicit rebuild.
 
 ## Live smoke checks
 

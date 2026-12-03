@@ -91,6 +91,8 @@ def delivery_channels(paths):
     for path in paths:
         if documentation_only([path]):
             continue
+        if android_input(path):
+            channels.add("android")
         if path.startswith("app/ox-mobile/"):
             relative = path.removeprefix("app/ox-mobile/")
             android_only = ("android/*", "src/android_*.rs", "src/native_pairing.rs", "src/native_transcript.rs",

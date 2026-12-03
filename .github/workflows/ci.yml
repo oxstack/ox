@@ -28,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       recovery_sha:
-        description: Recover outstanding dev and TestFlight deliveries for this exact main SHA
+        description: Recover outstanding deliveries for enabled channels on this exact main SHA
         required: false
         type: string
   schedule:
@@ -57,61 +57,27 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  version:
-    name: Resolve the build version
-    permissions:
-      contents: read
-      actions: read
-      statuses: read
+  release-version:
+    name: Resolve the release identity
     if: >-
       github.event_name != 'schedule' &&
       (!inputs.recovery_sha || (github.ref == 'refs/heads/main' && inputs.recovery_sha == github.sha))
+    permissions:
+      actions: read
+      contents: read
+      statuses: write
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      channel: ${{ steps.resolve.outputs.channel }}
-      platforms: ${{ steps.platforms.outputs.platforms }}
-      native: ${{ steps.scope.outputs.native }}
-      packages: ${{ steps.scope.outputs.packages }}
-      mac_package: ${{ steps.scope.outputs.mac_package }}
-      focused: ${{ steps.scope.outputs.focused }}
-      full: ${{ steps.scope.outputs.full }}
-      mobile: ${{ steps.scope.outputs.mobile }}
-      docs_only: ${{ steps.scope.outputs.docs_only || steps.delivery.outputs.docs_only }}
-      dev_due: ${{ steps.delivery.outputs.dev_due }}
-      testflight_due: ${{ steps.delivery.outputs.testflight_due }}
-      android: ${{ steps.delivery.outputs.android }}
     env:
       GH_TOKEN: ${{ github.token }}
       REF: ${{ github.ref }}
       REF_NAME: ${{ github.ref_name }}
       RUN_NUMBER: ${{ github.run_number }}
+    outputs:
+      version: ${{ steps.identity.outputs.version || steps.resolve.outputs.version }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      play_code: ${{ steps.identity.outputs.play_code }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.recovery_sha
-        with:
-          fetch-depth: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' || inputs.recovery_sha) && '0' || '2' }}
-          persist-credentials: false
-      - name: Select tests for the proposed merge commit
-        id: scope
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        env:
-          FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
-          # A queue entry is compared with the commit it was built on.
-          SCOPE_BASE: ${{ github.event.merge_group.base_sha }}
-        run: |
-          if [ -n "${SCOPE_BASE}" ]; then git fetch --no-tags --depth=1 origin "${SCOPE_BASE}"; fi
-          python3 app/ci/pr_scope.py
-      - name: Select outstanding deliveries on main
-        id: delivery
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.recovery_sha)
-        env:
-          # Recovery covers channels with delivery markers, not this push's Android build.
-          BEFORE: ${{ inputs.recovery_sha || github.event.before }}
-        run: python3 app/ci/delivery.py plan --before "$BEFORE"
-      # A guard against a mistaken tag, not a security boundary: who may create
-      # v* tags is set by the repository's tag ruleset.
       - name: Require a release tag to point at a commit on main
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -151,11 +117,81 @@ jobs:
             echo "::error::resolved an invalid version: ${version}"
             exit 1
           fi
+          echo "base=${version%-dev.*}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "channel=${channel}" >> "${GITHUB_OUTPUT}"
-          echo "Building ox ${version} (${channel})"
-          echo "- ox ${version} (${channel})" >> "${GITHUB_STEP_SUMMARY}"
 
+      # This job can write the main commit status. Only main runs repository code here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        with:
+          persist-credentials: false
+          sparse-checkout: app/ci
+      - id: identity
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          VERSION_BASE: ${{ steps.resolve.outputs.base }}
+        run: python3 app/ci/release_version.py
+      - name: Report the build version
+        env:
+          VERSION: ${{ steps.identity.outputs.version || steps.resolve.outputs.version }}
+          CHANNEL: ${{ steps.resolve.outputs.channel }}
+        run: echo "- ox $VERSION ($CHANNEL)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  version:
+    needs: release-version
+    name: Select checks and deliveries
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ needs.release-version.outputs.version }}
+      play_code: ${{ needs.release-version.outputs.play_code }}
+      channel: ${{ needs.release-version.outputs.channel }}
+      platforms: ${{ steps.platforms.outputs.platforms }}
+      native: ${{ steps.scope.outputs.native }}
+      packages: ${{ steps.scope.outputs.packages }}
+      mac_package: ${{ steps.scope.outputs.mac_package }}
+      focused: ${{ steps.scope.outputs.focused }}
+      full: ${{ steps.scope.outputs.full }}
+      mobile: ${{ steps.scope.outputs.mobile }}
+      docs_only: ${{ steps.scope.outputs.docs_only || steps.delivery.outputs.docs_only }}
+      dev_due: ${{ steps.delivery.outputs.dev_due }}
+      testflight_due: ${{ steps.delivery.outputs.testflight_due }}
+      android_due: ${{ steps.delivery.outputs.android_due || steps.manual_play.outputs.android_due }}
+      android: ${{ steps.delivery.outputs.android }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OX_ANDROID_PLAY_RELEASE: ${{ vars.OX_ANDROID_PLAY_RELEASE }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) && '0' || '2' }}
+          persist-credentials: false
+      - name: Select tests for the proposed merge commit
+        id: scope
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          # A queue entry is compared with the commit it was built on.
+          SCOPE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [ -n "${SCOPE_BASE}" ]; then git fetch --no-tags --depth=1 origin "${SCOPE_BASE}"; fi
+          python3 app/ci/pr_scope.py
+      - name: Select outstanding deliveries on main
+        id: delivery
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.recovery_sha)
+        env:
+          # Recovery covers channels with delivery markers, not this push's Android build.
+          BEFORE: ${{ inputs.recovery_sha || github.event.before }}
+        run: python3 app/ci/delivery.py plan --before "$BEFORE"
+      - name: Check Play delivery on a manual main run
+        id: manual_play
+        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha && vars.OX_ANDROID_PLAY_RELEASE == '1'
+        run: python3 app/ci/delivery.py plan --before ""
       - name: Choose the release platforms
         id: platforms
         env:
@@ -941,13 +977,17 @@ jobs:
     needs: version
     if: >-
       needs.version.outputs.mobile == 'true' || needs.version.outputs.testflight_due == 'true' ||
+      (needs.version.outputs.android_due == 'true' && vars.OX_ANDROID_PLAY_RELEASE == '1') ||
       needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha)
     uses: ./.github/workflows/mobile.yml
     secrets: inherit
     with:
-      build_android: ${{ needs.version.outputs.android != 'false' }}
+      build_android: ${{ needs.version.outputs.android != 'false' || (needs.version.outputs.android_due == 'true' && vars.OX_ANDROID_PLAY_RELEASE == '1') }}
       build_ios: ${{ needs.version.outputs.testflight_due != 'false' }}
       deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha) }}
+      deliver_android: ${{ needs.version.outputs.android_due == 'true' && vars.OX_ANDROID_PLAY_RELEASE == '1' }}
+      play_code: ${{ needs.version.outputs.play_code }}
+      build_version: ${{ needs.version.outputs.version }}
 
   testflight-position:
     name: Record TestFlight processing result
@@ -969,11 +1009,37 @@ jobs:
           persist-credentials: false
       - run: python3 app/ci/delivery.py advance testflight "$GITHUB_SHA"
         if: needs.mobile.outputs.processing == 'VALID'
-      - run: python3 app/ci/delivery.py reject "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
+      - run: python3 app/ci/delivery.py reject testflight "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
         if: needs.mobile.outputs.processing == 'INVALID' || needs.mobile.outputs.processing == 'FAILED'
         env:
           RECEIPT_ID: ${{ needs.mobile.outputs.receipt_id }}
           STATE: ${{ needs.mobile.outputs.processing }}
+
+  android-position:
+    name: Record Google Play delivery result
+    needs: mobile
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      contains(fromJSON('["DELIVERED","REJECTED"]'), needs.mobile.outputs.android_state)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 app/ci/delivery.py advance android "$GITHUB_SHA"
+        if: needs.mobile.outputs.android_state == 'DELIVERED'
+      - run: python3 app/ci/delivery.py reject android "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
+        if: needs.mobile.outputs.android_state == 'REJECTED'
+        env:
+          RECEIPT_ID: ${{ needs.mobile.outputs.android_receipt_id }}
+          STATE: REJECTED
 
   # The publish jobs run for the first time on main or a tag. This runs their
   # asset check on full-ci PRs and integrated code candidates, which build the
