@@ -95,6 +95,9 @@ jobs:
           path: ${{ runner.temp }}/ox-package-debs/*.deb
           key: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-${{ hashFiles('app/ci/linux-deps.sh', 'app/ci/apt_archives.py', '.github/workflows/desktop.yml') }}-${{ steps.apt-image.outputs.version }}
           restore-keys: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-
+      # The index main saved today or yesterday, so linux-deps.sh below needs
+      # neither snapshot.ubuntu.com nor ports.ubuntu.com.
+      - uses: ./.github/actions/apt-index
       - id: downloads
         uses: ./.github/actions/kept-downloads
         with:
