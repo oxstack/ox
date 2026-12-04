@@ -109,7 +109,7 @@ def delivery_channels(paths):
                               "app/ox-desk-probe/", "app/ci/", "app/tests/", "app/packaging/")) or path in (
                                   "install.sh", "app/package.sh", "app/gate.toml"):
             channels.add("dev")
-        elif path.startswith(("mobile-push-worker/", "mobile-push-relay/")):
+        elif path.startswith(("mobile-push-worker/", "mobile-push-relay/", "relay-gate/")):
             continue  # Independently deployed services.
         else:
             channels.update(("dev", "testflight"))

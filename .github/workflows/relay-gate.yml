@@ -1,0 +1,38 @@
+name: Relay gate
+
+on:
+  pull_request:
+    paths:
+      - 'relay-gate/**'
+      - '.github/workflows/relay-gate.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'relay-gate/**'
+      - '.github/workflows/relay-gate.yml'
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+# Tests only. The gate is deployed by hand with relay-gate/deploy.sh for now,
+# so no job here holds a Cloudflare token or the relay's hook token.
+jobs:
+  test:
+    name: Test the relay gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - run: node --test relay-gate/test/*.test.js
+      - run: bash -n relay-gate/deploy.sh && shellcheck relay-gate/deploy.sh

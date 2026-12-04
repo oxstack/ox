@@ -13,7 +13,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 # `desktop` is the folder `app` used to be: any path under it is stale.
-TOP = ("app", "desktop", "src", "tests", "docs", "examples", "mobile-push-worker", "mobile-push-relay", ".github")
+TOP = ("app", "desktop", "src", "tests", "docs", "examples", "mobile-push-worker", "mobile-push-relay", "relay-gate",
+       ".github")
 PATH = re.compile(
     r"(?<![\w$./~-])(?:\./)?((?:" + "|".join(re.escape(top) for top in TOP) + r")/[A-Za-z0-9_./-]+"
     r"|install\.sh|Cargo\.toml|Cargo\.lock)"
