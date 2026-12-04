@@ -5,7 +5,10 @@
 //! on a crisp `40×24` grid, auto-pauses with score preserved on approvals or
 //! turn completion, and drops completely on close.
 
-use ox_desk_core::pocket_arcade::{BOARD_W, PauseReason, PocketGame};
+use ox_desk_core::{
+    host_protocol::SessionOutcome,
+    pocket_arcade::{BOARD_W, PauseReason, PocketGame},
+};
 use std::time::{Duration, Instant};
 
 /// Live agent status mirrored into the Pocket Cabinet's header strip.
@@ -42,6 +45,30 @@ impl TurnStatus {
             Self::NeedsApproval => "NEEDS YOU · INSERT COIN",
             Self::Done => "DONE · HIGH SCORE",
             Self::Failed => "GAME OVER · TURN FAILED",
+        }
+    }
+
+    /// Derive the cabinet's live lifecycle state from real conversation state,
+    /// independently of whether decorative finale animations are enabled under
+    /// Reduce Motion.
+    #[allow(dead_code)]
+    pub(crate) fn for_conversation(
+        has_ask: bool,
+        active_label: Option<&'static str>,
+        last_outcome: Option<SessionOutcome>,
+        transcript_ended: bool,
+    ) -> Self {
+        if has_ask {
+            return Self::NeedsApproval;
+        }
+        if let Some(label) = active_label {
+            return Self::Running(label);
+        }
+        match last_outcome {
+            Some(SessionOutcome::Completed) => Self::Done,
+            Some(SessionOutcome::Failed | SessionOutcome::Stopped) => Self::Failed,
+            None if transcript_ended => Self::Failed,
+            None => Self::Idle,
         }
     }
 }
@@ -684,6 +711,34 @@ mod tests {
         assert_eq!(
             TurnStatus::Failed.auto_pause_on_transition(&TurnStatus::Running("Testing")),
             Some(PauseReason::TurnFailed)
+        );
+    }
+
+    #[test]
+    fn conversation_status_detects_done_and_failed_without_finale_animation() {
+        let running = TurnStatus::for_conversation(false, Some("Thinking"), None, false);
+        assert_eq!(running, TurnStatus::Running("Thinking"));
+
+        let done =
+            TurnStatus::for_conversation(false, None, Some(SessionOutcome::Completed), false);
+        assert_eq!(done, TurnStatus::Done);
+        assert_eq!(
+            done.auto_pause_on_transition(&running),
+            Some(PauseReason::TurnDone)
+        );
+
+        let failed = TurnStatus::for_conversation(false, None, Some(SessionOutcome::Failed), true);
+        assert_eq!(failed, TurnStatus::Failed);
+        assert_eq!(
+            failed.auto_pause_on_transition(&running),
+            Some(PauseReason::TurnFailed)
+        );
+
+        let ask = TurnStatus::for_conversation(true, Some("Thinking"), None, false);
+        assert_eq!(ask, TurnStatus::NeedsApproval);
+        assert_eq!(
+            ask.auto_pause_on_transition(&running),
+            Some(PauseReason::NeedsApproval)
         );
     }
 

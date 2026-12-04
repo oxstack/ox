@@ -1222,12 +1222,20 @@ impl Mobile {
             app.finale.clear();
             cx.notify();
         });
-        let arcade_play = cx.subscribe(&app.arcade_runner, |app, _, event: &PlayRequested, cx| {
-            app.open_pocket_cabinet(event.game, cx);
-        });
-        let lobby_play = cx.subscribe(&app.lobby_ox, |app, _, event: &PlayRequested, cx| {
-            app.open_pocket_cabinet(event.game, cx);
-        });
+        let arcade_play = cx.subscribe_in(
+            &app.arcade_runner,
+            window,
+            |app, _, event: &PlayRequested, window, cx| {
+                app.open_pocket_cabinet(event.game, window, cx);
+            },
+        );
+        let lobby_play = cx.subscribe_in(
+            &app.lobby_ox,
+            window,
+            |app, _, event: &PlayRequested, window, cx| {
+                app.open_pocket_cabinet(event.game, window, cx);
+            },
+        );
         app._subscriptions.push(arcade_finished);
         app._subscriptions.push(arcade_play);
         app._subscriptions.push(lobby_play);
@@ -1978,10 +1986,11 @@ impl Mobile {
             // The sheet carries its own editor; the message composer would cover
             // it and its draft stays in the store until the sheet closes.
             Screen::Conversation
-                if self
-                    .session_actions
-                    .thread()
-                    .is_some_and(|thread| self.owner() == Some(thread))
+                if self.cabinet.is_some()
+                    || self
+                        .session_actions
+                        .thread()
+                        .is_some_and(|thread| self.owner() == Some(thread))
                     || self.access_picker.belongs_to(self.owner()) =>
             {
                 ComposerOwner::Hidden
@@ -6026,8 +6035,8 @@ impl Render for Mobile {
                 header.child(
                     div()
                         .id("home-arcade-marquee")
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.tap_home_marquee(cx);
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.tap_home_marquee(window, cx);
                         }))
                         .child(arcade::marquee(palette, shimmer, true)),
                 )
@@ -6241,6 +6250,7 @@ impl Render for Mobile {
             .when_some(activity_strip, |root, strip| root.child(strip))
             .child(
                 column()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .pt(padding)
@@ -6329,7 +6339,6 @@ impl Render for Mobile {
                         )
                     })
                     .when_some(alert_offer, |root, offer| root.child(offer))
-                    .when_some(self.cabinet.clone(), |root, cabinet| root.child(cabinet))
                     .when_some(
                         self.stashed_cabinet
                             .filter(|_| self.cabinet.is_none() && self.ask().is_none()),
@@ -6349,11 +6358,11 @@ impl Render for Mobile {
                                         .gap(px(4.))
                                         .pr(px(8.))
                                         .child(button("resume-stashed-cabinet", "Resume").on_click(
-                                            cx.listener(|app, _, _, cx| {
+                                            cx.listener(|app, _, window, cx| {
                                                 arcade::haptics::trigger(
                                                     arcade::haptics::Haptic::Light,
                                                 );
-                                                app.resume_stashed_cabinet(cx);
+                                                app.resume_stashed_cabinet(window, cx);
                                             }),
                                         ))
                                         .child(
@@ -6371,7 +6380,25 @@ impl Render for Mobile {
                             )
                         },
                     )
-                    .child(body),
+                    .child(body)
+                    .when_some(self.cabinet.clone(), |root, cabinet| {
+                        root.child(
+                            div()
+                                .id("pocket-cabinet-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(rgb(palette.bg))
+                                .flex()
+                                .flex_col()
+                                .min_h_0()
+                                .pt(padding)
+                                .pr(insets.right + padding)
+                                .pb(body_bottom)
+                                .pl(insets.left + padding)
+                                .child(scroll("pocket-cabinet-scroll").child(cabinet)),
+                        )
+                    }),
             )
             .when_some(bottom_bar, |root, bar| root.child(bar))
             .when_some(done_bar, |root, bar| root.child(bar))
@@ -6383,24 +6410,33 @@ impl Mobile {
         if self.screen != Screen::Conversation {
             return TurnStatus::Idle;
         }
-        if self.ask().is_some() {
-            return TurnStatus::NeedsApproval;
-        }
-        match activity.map(|(scene, _)| scene) {
-            Some(Scene::Waiting) => TurnStatus::NeedsApproval,
-            Some(Scene::Done) => TurnStatus::Done,
-            Some(Scene::GameOver | Scene::Stopped) => TurnStatus::Failed,
-            Some(scene) => TurnStatus::Running(scene.label()),
-            None => TurnStatus::Idle,
-        }
+        let owner = self.owner();
+        let store = self.store();
+        let transcript = owner.and_then(|id| store?.transcript(id));
+        let has_ask = self.ask().is_some()
+            || matches!(activity.map(|(scene, _)| scene), Some(Scene::Waiting));
+        let active_turn = transcript.and_then(Transcript::active_turn).is_some();
+        let active_label = active_turn.then(|| {
+            activity.map_or("Thinking", |(scene, _)| match scene {
+                Scene::Done | Scene::GameOver | Scene::Stopped => "Thinking",
+                other => other.label(),
+            })
+        });
+        let last_outcome = owner
+            .and_then(|id| store?.last_result(id))
+            .map(|result| result.outcome);
+        let transcript_ended = transcript.is_some_and(|t| t.error().is_some() || t.interrupted());
+        TurnStatus::for_conversation(has_ask, active_label, last_outcome, transcript_ended)
     }
 
     fn mount_pocket_cabinet(
         &mut self,
         game: ox_desk_core::pocket_arcade::PocketGame,
         status: TurnStatus,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        Self::dismiss_keyboard(window, cx);
         let cabinet = cx.new(|_| PocketCabinet::new(game, status));
         let sub = cx.subscribe(&cabinet, |app, _, event: &CabinetEvent, cx| match event {
             CabinetEvent::Close => {
@@ -6423,6 +6459,7 @@ impl Mobile {
     fn open_pocket_cabinet(
         &mut self,
         kind: ox_desk_core::pocket_arcade::CartridgeGame,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.cabinet.is_some() {
@@ -6431,7 +6468,10 @@ impl Mobile {
             cx.notify();
             return;
         }
-        let status = self.current_turn_status(None);
+        let live = self
+            .owner()
+            .and_then(|id| scene::live_for_thread(self.store()?, id));
+        let status = self.current_turn_status(live);
         let game = if let Some(mut saved) = self.stashed_cabinet.take() {
             saved.resume();
             saved
@@ -6439,18 +6479,21 @@ impl Mobile {
             self.cabinet_seed = self.cabinet_seed.wrapping_add(1);
             ox_desk_core::pocket_arcade::PocketGame::new(kind, self.cabinet_seed)
         };
-        self.mount_pocket_cabinet(game, status, cx);
+        self.mount_pocket_cabinet(game, status, window, cx);
     }
 
-    fn resume_stashed_cabinet(&mut self, cx: &mut Context<Self>) {
+    fn resume_stashed_cabinet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut saved) = self.stashed_cabinet.take() {
             saved.resume();
-            let status = self.current_turn_status(None);
-            self.mount_pocket_cabinet(saved, status, cx);
+            let live = self
+                .owner()
+                .and_then(|id| scene::live_for_thread(self.store()?, id));
+            let status = self.current_turn_status(live);
+            self.mount_pocket_cabinet(saved, status, window, cx);
         }
     }
 
-    fn tap_home_marquee(&mut self, cx: &mut Context<Self>) {
+    fn tap_home_marquee(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         let unlocked = self.marquee_egg.tap(std::time::Instant::now());
         self.marquee_shimmer_task = Some(cx.spawn(async move |this, cx| {
@@ -6468,7 +6511,11 @@ impl Mobile {
         }));
         if unlocked {
             arcade::haptics::trigger(arcade::haptics::Haptic::Success);
-            self.open_pocket_cabinet(ox_desk_core::pocket_arcade::CartridgeGame::Breakout, cx);
+            self.open_pocket_cabinet(
+                ox_desk_core::pocket_arcade::CartridgeGame::Breakout,
+                window,
+                cx,
+            );
         } else {
             cx.notify();
         }

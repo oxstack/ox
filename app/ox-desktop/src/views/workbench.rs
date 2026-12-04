@@ -1195,6 +1195,15 @@ impl Workbench {
                 _ => TurnStatus::Idle,
             };
         }
+        if let Some(id) = store.selected()
+            && let Some(result) = store.last_result(id)
+        {
+            return match result.outcome {
+                ox_desk_core::host_protocol::SessionOutcome::Completed => TurnStatus::Done,
+                ox_desk_core::host_protocol::SessionOutcome::Failed
+                | ox_desk_core::host_protocol::SessionOutcome::Stopped => TurnStatus::Failed,
+            };
+        }
         TurnStatus::Idle
     }
 
