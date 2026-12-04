@@ -1,13 +1,13 @@
-use super::{Incoming, Inventory, MemoryEdit};
+use super::{Incoming, Inventory, Link, LinkEdit, MemoryEdit};
 use crate::{
     arcade::{self, Palette, Tone},
-    mobile::{button, scroll},
+    mobile::{Mobile, button, scroll},
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window,
     div, prelude::FluentBuilder as _, px, rgb,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _};
+use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
 use ox_desk_core::modes::Level;
 use ox_host_web::client::{self, PairedClient};
 use serde_json::json;
@@ -69,6 +69,76 @@ impl WorkerLinks {
         self.inventory
             .as_ref()
             .is_some_and(|inventory| inventory.matches(edit))
+    }
+
+    fn add_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        match Mobile::read_clipboard(cx)
+            .ok_or("Copy a worker invitation from the receiving host first.")
+            .and_then(LinkEdit::from_clipboard)
+        {
+            Ok(edit) => self.change_link(edit, window, cx),
+            Err(error) => {
+                self.notice = None;
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn remove_link(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .inventory
+            .as_ref()
+            .is_some_and(|inventory| inventory.contains(&link))
+        {
+            self.change_link(LinkEdit::Remove(link), window, cx);
+        }
+    }
+
+    fn change_link(&mut self, edit: LinkEdit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime().map_err(|_| LOAD_FAILED)?;
+            runtime.block_on(async {
+                let reply = client.settings(edit.request()).await;
+                let inventory = read_inventory(&client).await?;
+                let result = match reply {
+                    Ok(reply) => edit.verified(&reply, &inventory),
+                    Err(_) => {
+                        Err("The change could not be confirmed. Review the refreshed links before trying again.")
+                    }
+                };
+                Ok((inventory, result))
+            })
+        });
+        self._request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                view.inventory = None;
+                match result {
+                    Ok((inventory, result)) => {
+                        view.inventory = Some(inventory);
+                        match result {
+                            Ok(notice) => view.notice = Some(notice),
+                            Err(error) => view.error = Some(error),
+                        }
+                    }
+                    Err(error) => view.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn save_memory(&mut self, edit: &MemoryEdit, window: &mut Window, cx: &mut Context<Self>) {
@@ -278,6 +348,21 @@ impl Render for WorkerLinks {
         let palette = Palette::get(cx);
         scroll("worker-links")
             .child(
+                arcade::card(palette)
+                    .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                        "Copy the link from ox host pair --worker-host on the receiving host.",
+                    ))
+                    .child(
+                        button("add-worker-link", "Pair from clipboard")
+                            .w_full()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                view.add_link(window, cx);
+                            })),
+                    ),
+            )
+            .child(
                 button(
                     "refresh-worker-links",
                     if self.busy {
@@ -307,7 +392,8 @@ impl Render for WorkerLinks {
                             ),
                         )
                     })
-                    .children(inventory.outgoing.iter().map(|link| {
+                    .children(inventory.outgoing.iter().enumerate().map(|(index, link)| {
+                        let binding = link.link().filter(|link| inventory.contains(link));
                         arcade::card(palette)
                             .child(title(link.name.clone(), palette))
                             .child(
@@ -319,6 +405,24 @@ impl Render for WorkerLinks {
                                     .text_color(rgb(palette.muted))
                                     .child(link.origin.clone()),
                             )
+                            .when_some(binding, |card, binding| {
+                                card.child(
+                                    button(("remove-worker-link", index), "Remove link")
+                                        .danger()
+                                        .w_full()
+                                        .disabled(self.busy)
+                                        .accessibility_label(format!(
+                                            "Remove worker link to {}",
+                                            link.name
+                                        ))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Warning,
+                                            );
+                                            view.remove_link(binding.clone(), window, cx);
+                                        })),
+                                )
+                            })
                     }))
                     .child(arcade::section_rule(palette, "INCOMING LINKS", cx))
                     .when(inventory.incoming.is_empty(), |view| {

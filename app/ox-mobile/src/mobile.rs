@@ -2899,8 +2899,8 @@ impl Mobile {
         }
     }
 
-    /// The user-triggered clipboard read for [`Self::paste_session_link`].
-    fn read_clipboard(cx: &mut Context<Self>) -> Option<String> {
+    /// Read the system clipboard from an explicit user action.
+    pub(crate) fn read_clipboard(cx: &gpui::App) -> Option<String> {
         #[cfg(target_os = "android")]
         {
             let _ = cx;

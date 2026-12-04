@@ -203,6 +203,11 @@ The app opened Home, and the headless host reported one paired phone with
 terminal access off. Revocation returned the roster to empty. This run used
 the emulator camera image input and the public host-key transport.
 
+The ARM64 Android 16 emulator also paired an outgoing worker link from a
+second headless host's `ox host pair --iroh --worker-host` invitation. The
+receiving host listed the worker grant after pairing. **Remove link** removed
+the outgoing row and returned the receiving host's roster to its initial state.
+
 ### Accessibility evidence for G8
 
 The iPhone transcript reader opens from the native composer's VoiceOver
