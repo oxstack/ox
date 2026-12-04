@@ -2,6 +2,7 @@
 //! subscription is live only; a caller must reconcile history and approvals
 //! after disconnect. The OX host owns the durable session registry.
 
+mod api;
 mod asks;
 mod bootstrap;
 mod events;
@@ -178,7 +179,18 @@ pub enum Decision {
     Reject,
 }
 
+/// Which session contract the installed server offers. The server's own
+/// answers decide, never its version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Contract {
+    /// `/session`, `/permission` and `/question` of OpenCode 1.
+    Sessions,
+    /// `/api` of OpenCode 2.
+    Api,
+}
+
 pub struct Adapter {
+    contract: Contract,
     client: Client,
     origin: Url,
     password: String,
@@ -199,7 +211,8 @@ impl Adapter {
         }
         let origin = Url::parse(&format!("http://{address}/"))
             .map_err(|_| Error::InvalidInput("Invalid OpenCode endpoint"))?;
-        let adapter = Self {
+        let mut adapter = Self {
+            contract: Contract::Sessions,
             client: Client::builder()
                 .no_proxy()
                 .redirect(Policy::none())
@@ -211,28 +224,37 @@ impl Adapter {
             profile,
             fenced: HashSet::new(),
         };
-        let health: Health = adapter.json(
+        match adapter.json::<Health>(
             "check server health",
             Method::GET,
             &["global", "health"],
             &[],
             None,
-        )?;
-        if !health.healthy {
-            return Err(Error::InvalidResponse("OpenCode server reported unhealthy"));
+        ) {
+            Ok(health) if health.healthy => {}
+            Ok(_) => return Err(Error::InvalidResponse("OpenCode server reported unhealthy")),
+            // OpenCode 2 answers this path with its web page.
+            Err(Error::IncompatibleReply(_)) if adapter.offers_api() => {
+                adapter.contract = Contract::Api;
+            }
+            Err(error) => return Err(error),
         }
-        let paths: NativePaths = adapter.json(
-            "attest the route's profile",
-            Method::GET,
-            &["path"],
-            &[],
-            None,
-        )?;
-        if paths.directory != adapter.profile.owner().project()
-            || paths.state != adapter.profile.state_home().join("opencode")
-            || paths.config != adapter.profile.config_home().join("opencode")
-        {
-            return Err(Error::OwnerMismatch);
+        if adapter.contract == Contract::Api {
+            adapter.api_attest()?;
+        } else {
+            let paths: NativePaths = adapter.json(
+                "attest the route's profile",
+                Method::GET,
+                &["path"],
+                &[],
+                None,
+            )?;
+            if paths.directory != adapter.profile.owner().project()
+                || paths.state != adapter.profile.state_home().join("opencode")
+                || paths.config != adapter.profile.config_home().join("opencode")
+            {
+                return Err(Error::OwnerMismatch);
+            }
         }
         // These reads must work before a turn can be safely tracked or approved.
         // Session-specific operations verify their own replies when used.
@@ -244,6 +266,9 @@ impl Adapter {
 
     pub fn create(&self, owner: &Owner, title: &str) -> Result<Session> {
         self.check_owner(owner)?;
+        if self.contract == Contract::Api {
+            return self.session(self.api_create(title)?);
+        }
         let native: NativeSession = self.json(
             "create a session",
             Method::POST,
@@ -262,13 +287,17 @@ impl Adapter {
 
     fn native_session(&self, native_id: &str) -> Result<NativeSession> {
         check_id(native_id, "ses_")?;
-        let native: NativeSession = self.json(
-            "reopen the session",
-            Method::GET,
-            &["session", native_id],
-            &[],
-            None,
-        )?;
+        let native: NativeSession = if self.contract == Contract::Api {
+            self.api_session(native_id)?
+        } else {
+            self.json(
+                "reopen the session",
+                Method::GET,
+                &["session", native_id],
+                &[],
+                None,
+            )?
+        };
         if native.id != native_id {
             return Err(Error::InvalidResponse(
                 "OpenCode returned a different session",
@@ -289,6 +318,9 @@ impl Adapter {
     ) -> Result<()> {
         let id = self.mutable_session(owner, session)?;
         check_id(message_id, "msg_")?;
+        if self.contract == Contract::Api {
+            return self.api_prompt(id, message_id, text);
+        }
         self.request(
             "send a prompt",
             Method::POST,
@@ -316,6 +348,9 @@ impl Adapter {
             return Err(Error::InvalidInput(
                 "OpenCode history requires a bounded page and valid cursor",
             ));
+        }
+        if self.contract == Contract::Api {
+            return self.api_history(id, limit, before);
         }
         let count = limit.to_string();
         let mut query = vec![("limit", count.as_str())];
@@ -374,14 +409,18 @@ impl Adapter {
         let response = self.request(
             "open the native event stream",
             Method::GET,
-            &["event"],
+            if self.contract == Contract::Api {
+                &["api", "event"]
+            } else {
+                &["event"]
+            },
             &[],
             None,
             // The blocking client default applies to each read. An override on
             // the request would also expire the entire live response body.
             (StatusCode::OK, None),
         )?;
-        Events::new(response, session)
+        Events::new(response, session, self.contract == Contract::Api)
     }
 
     pub fn pending(&self, owner: &Owner, session: &Session) -> Result<Vec<PermissionRequest>> {
@@ -391,6 +430,9 @@ impl Adapter {
 
     pub fn is_idle(&self, owner: &Owner, session: &Session) -> Result<bool> {
         let id = self.check_session(owner, session)?;
+        if self.contract == Contract::Api {
+            return self.api_is_idle(id);
+        }
         Ok(self
             .session_statuses()?
             .get(id)
@@ -398,6 +440,9 @@ impl Adapter {
     }
 
     fn session_statuses(&self) -> Result<HashMap<String, NativeStatus>> {
+        if self.contract == Contract::Api {
+            return self.api_statuses().map(|()| HashMap::new());
+        }
         self.json(
             "read session status",
             Method::GET,
@@ -419,7 +464,7 @@ impl Adapter {
         if !self.pending_in(id)?.iter().any(|ask| ask.id == request_id) {
             return Err(Error::UnknownPermission);
         }
-        match self.reply(request_id, decision) {
+        match self.reply(id, request_id, decision) {
             Err(Error::NativeStatus {
                 status: StatusCode::NOT_FOUND,
                 ..
@@ -451,17 +496,21 @@ impl Adapter {
     ) -> Result<()> {
         let id = self.check_session(owner, session)?.to_owned();
         self.fenced.insert(id.clone());
-        let aborted: bool = self.json(
-            "abort the turn",
-            Method::POST,
-            &["session", &id, "abort"],
-            &[],
-            Some(json!({})),
-        )?;
-        if !aborted {
-            return Err(Error::InvalidResponse(
-                "OpenCode did not acknowledge cancellation",
-            ));
+        if self.contract == Contract::Api {
+            self.api_interrupt(&id)?;
+        } else {
+            let aborted: bool = self.json(
+                "abort the turn",
+                Method::POST,
+                &["session", &id, "abort"],
+                &[],
+                Some(json!({})),
+            )?;
+            if !aborted {
+                return Err(Error::InvalidResponse(
+                    "OpenCode did not acknowledge cancellation",
+                ));
+            }
         }
         let deadline = Instant::now() + IO_TIMEOUT;
         while !self.is_idle(owner, session)? {
@@ -549,6 +598,9 @@ impl Adapter {
     }
 
     fn permission_requests(&self) -> Result<Vec<PermissionRequest>> {
+        if self.contract == Contract::Api {
+            return self.api_permissions();
+        }
         self.json(
             "list pending permissions",
             Method::GET,
@@ -558,7 +610,10 @@ impl Adapter {
         )
     }
 
-    fn reply(&self, request: &str, decision: Decision) -> Result<()> {
+    fn reply(&self, session: &str, request: &str, decision: Decision) -> Result<()> {
+        if self.contract == Contract::Api {
+            return self.api_reply(session, request, decision);
+        }
         let reply = match decision {
             Decision::AllowOnce => "once",
             Decision::Reject => "reject",
@@ -600,7 +655,15 @@ impl Adapter {
 
     fn verify_authentication(&self) -> Result<()> {
         let response = self
-            .request_builder(Method::GET, &["session", "status"], &[])?
+            .request_builder(
+                Method::GET,
+                if self.contract == Contract::Api {
+                    &["api", "session", "active"]
+                } else {
+                    &["session", "status"]
+                },
+                &[],
+            )?
             .timeout(IO_TIMEOUT)
             .send()?;
         if !matches!(

@@ -210,9 +210,14 @@ impl Worker<'_> {
             Command::Answer(thread, request, token, choice) => {
                 let id = thread.parse().map_err(|_| Error::UnknownSession)?;
                 let result = match (&request, choice) {
-                    (RequestId::Text(id_text), 0) if id_text.starts_with("que_") => self
-                        .runtime
-                        .answer_question(owner, id, &request, &token, None),
+                    // Stock names a question `que_` in OpenCode 1 and a form
+                    // `frm_` in OpenCode 2.
+                    (RequestId::Text(id_text), 0)
+                        if id_text.starts_with("que_") || id_text.starts_with("frm_") =>
+                    {
+                        self.runtime
+                            .answer_question(owner, id, &request, &token, None)
+                    }
                     (_, 0) => self
                         .runtime
                         .answer(owner, id, &request, &token, Decision::AllowOnce),

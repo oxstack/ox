@@ -87,6 +87,10 @@ class Provider(BaseHTTPRequestHandler):
         if payload["model"] != "local":
             self.send_error(400, "OX did not map the model alias to its upstream ID")
             return
+        # The client declares its own tools. OpenCode 1 has `bash`, `task` and
+        # a read tool that takes `filePath`. OpenCode 2 has `shell`, `subagent`
+        # and a read tool that takes `path`.
+        self.tools = {tool["name"]: tool for tool in payload.get("tools", [])}
         last_user = next(row["content"] for row in reversed(payload["messages"]) if row["role"] == "user")
         case = " ".join(part.get("text", "") for part in last_user if part["type"] == "text")
         self.respond(case)
@@ -102,6 +106,9 @@ class Provider(BaseHTTPRequestHandler):
             # Cancellation closes the upstream stream.
             pass
 
+    def shell_tool(self):
+        return "bash" if "bash" in self.tools else "shell"
+
     def write_event(self, kind, **fields):
         self.wfile.write(event(kind, **fields))
         self.wfile.flush()
@@ -115,7 +122,8 @@ class Provider(BaseHTTPRequestHandler):
         })
         if filename:
             self.write_event("content_block_start", index=0, content_block={
-                "type": "tool_use", "id": f"toolu_fixture_{response_id}", "name": "bash", "input": {},
+                "type": "tool_use", "id": f"toolu_fixture_{response_id}", "name": self.shell_tool(),
+                "input": {},
             })
             self.write_event("content_block_delta", index=0, delta={
                 "type": "input_json_delta", "partial_json": json.dumps({
@@ -187,6 +195,8 @@ class Events:
         for line in self.stream:
             if line.startswith(b"data:"):
                 record = json.loads(line[5:])
+                # OpenCode 2 carries an event's fields in `data`.
+                record.setdefault("properties", record.get("data"))
                 self.records.append(record)
                 if record["type"] == name and condition(record["properties"]):
                     return record
