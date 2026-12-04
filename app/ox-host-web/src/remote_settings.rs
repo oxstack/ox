@@ -349,6 +349,12 @@ pub(super) async fn settings(
                 }
                 DeviceAction::Devices => {
                     let reply = state.reply(None);
+                    // The address this device reaches the host on.
+                    let address = if identity == crate::iroh_link::LOGIN {
+                        reply.iroh
+                    } else {
+                        reply.origin
+                    };
                     let devices = reply
                         .devices
                         .into_iter()
@@ -360,7 +366,7 @@ pub(super) async fn settings(
                         .filter(|d| d.login == identity)
                         .collect();
                     Some(
-                        json!({"devices":devices,"worker_hosts":worker_hosts,"self":id,"origin":reply.origin,"window":reply.window,"pending":reply.pending.into_iter().filter(|p| p.login == identity).collect::<Vec<_>>()}),
+                        json!({"devices":devices,"worker_hosts":worker_hosts,"self":id,"origin":address,"window":reply.window,"pending":reply.pending.into_iter().filter(|p| p.login == identity).collect::<Vec<_>>()}),
                     )
                 }
                 // A paired device speaks for the login it is paired under, so

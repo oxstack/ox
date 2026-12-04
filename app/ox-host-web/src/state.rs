@@ -109,8 +109,19 @@ struct Disk {
     https_port: Option<u16>,
     devices: HashMap<String, Registered>,
     vapid: Option<String>,
+    /// The host also answers on its own key, without Tailscale.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    iroh: bool,
 }
 impl Disk {
+    /// What the worker-host registry is bound to: the Serve origin, or the
+    /// host key for a host that never had one.
+    fn anchor(&self) -> Option<String> {
+        self.last_origin
+            .clone()
+            .or_else(|| self.origin.clone())
+            .or_else(|| self.iroh.then(|| "iroh".to_owned()))
+    }
     fn split(mut self) -> (Self, WorkerDisk) {
         let (hosts, devices) = self
             .devices
@@ -118,7 +129,7 @@ impl Disk {
             .partition(|(_, r)| r.device.class == DeviceClass::Host);
         self.devices = devices;
         let workers = WorkerDisk {
-            origin: self.last_origin.clone().or_else(|| self.origin.clone()),
+            origin: self.anchor(),
             devices: hosts,
         };
         (self, workers)
@@ -189,6 +200,8 @@ struct Challenge {
 pub(crate) struct State {
     dir: PathBuf,
     disk: Disk,
+    /// The host's key address while its iroh listener runs.
+    iroh: Option<String>,
     invites: HashMap<String, Invite>,
     /// A deliberate, short-lived window in which any login this host
     /// authenticated may enrol without an invitation code.
@@ -264,9 +277,7 @@ impl State {
         disk.devices
             .retain(|_, r| r.device.class != DeviceClass::Host && r.device.worker.is_none());
         let workers: WorkerDisk = read_registry(&dir.join("incoming-worker-hosts.json"))?;
-        if workers.origin.as_ref() == disk.last_origin.as_ref().or(disk.origin.as_ref())
-            && workers.origin.is_some()
-        {
+        if workers.origin == disk.anchor() && workers.origin.is_some() {
             disk.devices
                 .extend(workers.devices.into_iter().filter(|(_, r)| {
                     r.device.class == DeviceClass::Host
@@ -288,6 +299,7 @@ impl State {
         let mut state = Self {
             dir: dir.into(),
             disk,
+            iroh: None,
             invites: HashMap::new(),
             window: None,
             pending: HashMap::new(),
@@ -342,7 +354,10 @@ impl State {
             self.update(|d| {
                 if let Some(next) = &origin {
                     if d.last_origin.as_ref().or(d.origin.as_ref()) != Some(next) {
-                        d.devices.clear();
+                        // Devices paired to the host key do not depend on the
+                        // Serve address.
+                        d.devices
+                            .retain(|_, r| r.device.login == crate::iroh_link::LOGIN);
                     }
                     d.last_origin = Some(next.clone());
                 } else if let Some(prior) = &d.origin {
@@ -366,6 +381,77 @@ impl State {
             })?
         }
         Ok(())
+    }
+    /// The host's own secret key, created on first use. It is the host's
+    /// address for every device paired over iroh, so it is never replaced.
+    pub fn iroh_key(&self) -> io::Result<[u8; 32]> {
+        #[derive(Default, Serialize, Deserialize)]
+        struct HostKey {
+            key: Option<String>,
+        }
+        let saved: HostKey = read_registry(&self.dir.join("iroh-key.json"))?;
+        if let Some(key) = saved.key {
+            return B64
+                .decode(key)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| io::Error::other("Stored host key is unreadable"));
+        }
+        let mut bytes = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("The host key needs OS randomness"))?;
+        let key = HostKey {
+            key: Some(B64.encode(bytes)),
+        };
+        write_registry(&self.dir, "iroh-key.json", &key)?;
+        Ok(bytes)
+    }
+    /// Whether the saved configuration answers on the host key.
+    pub fn iroh_enabled(&self) -> bool {
+        self.disk.iroh
+    }
+    /// Record that the iroh listener started on `origin`, or that the user
+    /// turned the host key off. The choice is saved; a listener that fails to
+    /// start leaves it saved for the next start.
+    pub fn set_iroh(&mut self, origin: Option<String>) -> io::Result<()> {
+        let enabled = origin.is_some();
+        if enabled != self.disk.iroh {
+            self.update(|d| d.iroh = enabled)?;
+        }
+        if origin != self.iroh {
+            self.iroh = origin;
+            if self.iroh.is_none() {
+                let iroh =
+                    |login: &Option<String>| login.as_deref() == Some(crate::iroh_link::LOGIN);
+                self.invites.retain(|_, v| !iroh(&v.login));
+                self.pending
+                    .retain(|_, p| p.login != crate::iroh_link::LOGIN);
+                if self.window.as_ref().is_some_and(|w| iroh(&w.login)) {
+                    self.window = None;
+                }
+            }
+            self.signal();
+        }
+        Ok(())
+    }
+    /// Whether requests under this identity can arrive at all: over the host
+    /// key for the iroh identity, through Tailscale Serve for any other.
+    fn reachable(&self, login: &str) -> bool {
+        if login == crate::iroh_link::LOGIN {
+            self.iroh.is_some()
+        } else {
+            self.disk.origin.is_some()
+        }
+    }
+    /// The address an invitation or window for `login` is redeemed on.
+    fn door(&self, login: Option<&str>) -> io::Result<&String> {
+        if login == Some(crate::iroh_link::LOGIN) {
+            self.iroh.as_ref()
+        } else {
+            self.disk.origin.as_ref()
+        }
+        .ok_or_else(|| io::Error::other("Enable remote access first"))
     }
     fn signal(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1))
@@ -436,6 +522,7 @@ impl State {
             push_service: None,
             enabled: self.disk.origin.is_some(),
             origin: self.disk.origin.clone(),
+            iroh: self.iroh.clone(),
             port: self.disk.port,
             https_port: self.https_port(),
             devices,
@@ -499,11 +586,7 @@ impl State {
         terminal: bool,
         worker: bool,
     ) -> io::Result<Pairing> {
-        let origin = self
-            .disk
-            .origin
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Enable remote access first"))?;
+        let origin = self.door(login.as_deref())?.clone();
         if let Some(login) = &login
             && (login.is_empty()
                 || login.len() > 254
@@ -598,6 +681,9 @@ impl State {
             .login
             .as_deref()
             .is_some_and(|expected| expected != login)
+            // Only an invitation made for the host key is redeemable on it.
+            || (login == crate::iroh_link::LOGIN
+                && invitation.login.as_deref() != Some(crate::iroh_link::LOGIN))
             || invitation.expires <= now()
             || invitation
                 .issuer
@@ -619,9 +705,7 @@ impl State {
         &mut self,
         login: Option<String>,
     ) -> io::Result<crate::admin::PairingWindow> {
-        if self.disk.origin.is_none() {
-            return Err(io::Error::other("Enable remote access first"));
-        }
+        self.door(login.as_deref())?;
         if let Some(login) = &login
             && (login.is_empty()
                 || login.len() > 254
@@ -662,10 +746,13 @@ impl State {
         let window = self.window.as_ref().filter(|w| w.expires > now())?;
         // Abandoned requests must not keep the window full forever.
         self.pending.retain(|_, p| p.expires > now());
+        // A window opened for Tailscale logins is not open on the host key.
+        let iroh = crate::iroh_link::LOGIN;
         if window
             .login
             .as_deref()
             .is_some_and(|expected| expected != login)
+            || (login == iroh && window.login.as_deref() != Some(iroh))
             || window.paired + (self.pending.len() as u8) >= WINDOW_PAIRS
             || source.is_some() != (class == DeviceClass::Host)
             || label.trim().is_empty()
@@ -860,7 +947,7 @@ impl State {
         Some((t, id))
     }
     pub fn identity(&self, login: &str, cookie: &str) -> Option<String> {
-        if self.disk.origin.is_none() || cookie.len() != 43 {
+        if !self.reachable(login) || cookie.len() != 43 {
             return None;
         }
         let hash = digest(cookie);
@@ -871,7 +958,10 @@ impl State {
             .map(|r| r.device.id.clone())
     }
     pub fn alive(&self, id: &str) -> bool {
-        self.disk.origin.is_some() && self.disk.devices.get(id).is_some_and(|r| r.current())
+        self.disk
+            .devices
+            .get(id)
+            .is_some_and(|r| r.current() && self.reachable(&r.device.login))
     }
     pub fn device_class(&self, id: &str) -> Option<DeviceClass> {
         Some(self.disk.devices.get(id)?.device.class)
@@ -1975,6 +2065,150 @@ mod tests {
         at(paired + 31 * 24 * 3600);
         assert_eq!(s.identity("me", &cookie).as_deref(), Some(id.as_str()));
     }
+    /// The host key and the Serve origin are two doors with their own
+    /// devices. Changing or losing one never admits or forgets the other's.
+    #[test]
+    fn host_key_devices_outlive_serve_changes_and_restarts() {
+        use crate::iroh_link::LOGIN as IROH;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(
+            tmp.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("host-id"),
+            "b302b350-a07d-435d-bb7b-b675156681db",
+        )
+        .unwrap();
+        let source = "74b2c731-b9f0-4b05-8672-3c42062b190a";
+        let address = format!("iroh://{}", "0a".repeat(32));
+        let key = SigningKey::random(&mut OsRng);
+        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let mut state = State::load(tmp.path()).unwrap();
+        // Nothing is issued for the key before the host answers on it.
+        assert!(state.invite(Some(IROH.into()), false).is_err());
+        assert!(state.open_window(Some(IROH.into())).is_err());
+        let first = state.iroh_key().unwrap();
+        assert_eq!(
+            state.iroh_key().unwrap(),
+            first,
+            "the host key is created once"
+        );
+        state.set_iroh(Some(address.clone())).unwrap();
+
+        let invite = state.invite(Some(IROH.into()), false).unwrap();
+        assert_eq!(invite.url.split_once("/#pair=").unwrap().0, address);
+        let code = invite.short_code.unwrap();
+        // A Tailscale login cannot redeem it, and the key cannot redeem an
+        // invitation that names no door.
+        assert!(
+            state
+                .pair(
+                    "me@example.test",
+                    &code,
+                    &public,
+                    &sign(&key, &code),
+                    "Phone",
+                    DeviceClass::Phone
+                )
+                .is_none()
+        );
+        let phone = state
+            .pair(
+                IROH,
+                &code,
+                &public,
+                &sign(&key, &code),
+                "Phone",
+                DeviceClass::Phone,
+            )
+            .unwrap();
+        let phone_id = state.identity(IROH, &phone).unwrap();
+        assert!(state.identity("me@example.test", &phone).is_none());
+        let worker = state
+            .local_worker_invite(Some(IROH.into()))
+            .unwrap()
+            .short_code
+            .unwrap();
+        let host = state
+            .pair(
+                IROH,
+                &worker,
+                &public,
+                &sign(&key, &format!("{worker}.host.{source}")),
+                "Studio",
+                Enrollment {
+                    class: DeviceClass::Host,
+                    source: Some(source),
+                },
+            )
+            .unwrap();
+
+        // A host that never had a Serve origin keeps its worker links.
+        let mut state = State::load(tmp.path()).unwrap();
+        assert!(state.iroh_enabled());
+        assert!(
+            state.identity(IROH, &phone).is_none(),
+            "not before the listener runs"
+        );
+        state.set_iroh(Some(address.clone())).unwrap();
+        assert!(state.identity(IROH, &phone).is_some());
+        assert!(state.identity(IROH, &host).is_some());
+
+        // Enabling, moving and disabling Serve leaves them alone.
+        state
+            .set_origin(Some("https://one.fixture.ts.net".into()), 8443)
+            .unwrap();
+        let serve = state.invite(None, false).unwrap().short_code.unwrap();
+        assert!(
+            state
+                .pair(
+                    IROH,
+                    &serve,
+                    &public,
+                    &sign(&key, &serve),
+                    "Phone",
+                    DeviceClass::Phone
+                )
+                .is_none(),
+            "an invitation for Tailscale logins is not redeemable on the key"
+        );
+        let tailnet = state
+            .pair(
+                "me@example.test",
+                &serve,
+                &public,
+                &sign(&key, &serve),
+                "Laptop",
+                DeviceClass::Desktop,
+            )
+            .unwrap();
+        state
+            .set_origin(Some("https://two.fixture.ts.net".into()), 8443)
+            .unwrap();
+        assert!(state.identity("me@example.test", &tailnet).is_none());
+        state.set_origin(None, 0).unwrap();
+        let mut state = State::load(tmp.path()).unwrap();
+        state.set_iroh(Some(address.clone())).unwrap();
+        assert_eq!(
+            state.identity(IROH, &phone).as_deref(),
+            Some(phone_id.as_str())
+        );
+        assert!(state.identity(IROH, &host).is_some());
+
+        // Turning the key off withdraws what was issued for it and shuts its
+        // devices out.
+        state.invite(Some(IROH.into()), false).unwrap();
+        state.open_window(Some(IROH.into())).unwrap();
+        state.set_iroh(None).unwrap();
+        assert!(!state.iroh_enabled());
+        assert!(state.window().is_none() && state.invites.is_empty());
+        assert!(state.identity(IROH, &phone).is_none());
+        assert!(!state.alive(&phone_id));
+        assert!(!State::load(tmp.path()).unwrap().iroh_enabled());
+    }
+
     #[test]
     fn only_canonical_https_serve_origins_are_valid() {
         for v in [

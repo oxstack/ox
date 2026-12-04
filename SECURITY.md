@@ -30,7 +30,8 @@ without the user having chosen it:
   or terminal output go to a provider or host the user did not pick.
 - **Lets someone else in.** A request without the user's Tailscale login, a
   paired device and a valid signature reaches a session, a terminal or the
-  settings. A revoked device keeps working. A signed request can be replayed.
+  settings. On the host's own key, where there is no Tailscale login, a
+  request without a device paired on that key and a valid signature does. A revoked device keeps working. A signed request can be replayed.
 - **Gives more access than was granted.** A device opens a terminal without
   the terminal grant. A worker gets more than the session that started it. An
   agent answers its own approval through a worker tool. The local operator
@@ -39,8 +40,9 @@ without the user having chosen it:
   or the signature rule on a signed macOS installation, without the user's
   override.
 - **Weakens a file or socket.** A secret is written with group or other
-  permissions, or through a link another user controls. A listener binds
-  anything but loopback.
+  permissions, or through a link another user controls. A TCP listener binds
+  anything but loopback. The host's own key is the one deliberate way in from
+  other networks, and only while the user has turned it on.
 - **Exposes release secrets.** A workflow lets a job that runs third-party
   code, or a pull request from outside, read the signing secrets or the
   auto-queue token.

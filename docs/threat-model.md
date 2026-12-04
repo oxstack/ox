@@ -9,7 +9,8 @@ system those rules apply to.
 OX runs stock Codex and Claude Code for one person on machines that person
 owns. It is a local relay to model providers, a desktop workbench, a session
 host that keeps sessions running, and a phone and multi-host view reached over
-the owner's Tailscale network.
+the owner's Tailscale network or, when the owner turns it on, by the host's
+own key.
 
 OX is a power tool. Its user is a developer who chose to give an agent a shell.
 **The user may do anything to their own machine, through OX or through the
@@ -30,6 +31,7 @@ install code that is not ours.
 | The model and the agent | Trusted as much as the user's chosen permission mode says. Their actions are the user's actions. |
 | A paired device (phone, desktop, worker host) | Trusted as the user, within the grants the user gave that device. |
 | The user's Tailscale network | Trusted to deliver the identity of the tailnet user. Not trusted alone: a request also needs a paired device's cookie and signature. |
+| iroh relays and address lookup (Number 0's public service by default) | Not trusted with content. They carry traffic that is encrypted end to end to the host's key and cannot read or alter it. They see network addresses, which keys connect and how much. They can refuse service. |
 | The model provider a key was saved for | Trusted with that key and the prompts sent to it. |
 | Other local users, other tailnet users, the public internet | Not trusted. |
 | GitHub releases of `oxstack/ox` | Trusted as the source of updates, together with the signature check on macOS. |
@@ -66,8 +68,11 @@ install code that is not ours.
 - Only a paired operator device can start it, with a signed request. The user
   reviews the destination, the key names and what would be replaced, and the
   send is refused if anything changed since the review.
-- A destination added from the web view must be an untagged machine of the
-  same Tailscale user. A host already paired from the desktop can be chosen
+- A destination named by its key (`iroh://…`) has no tailnet owner to check.
+  The invitation the operator carried from that host names it, as it does for
+  a host paired from the desktop.
+- A destination added from the web view by its Tailscale address must be an
+  untagged machine of the same Tailscale user. A host already paired from the desktop can be chosen
   without that check: the paired operator is trusted to pick the recipient.
   A tagged machine is refused by the direct path and names its tag in the
   error, because Tailscale cannot say which person owns a tag.
@@ -87,6 +92,13 @@ install code that is not ours.
   gate. `ox host pair --for LOGIN`, an invitation minted by a paired device,
   and the phone's "Pair another device" all bind one login when the operator
   wants that stronger rule.
+- On the host's own key there is no Tailscale login. An invitation or window
+  made for the key is redeemable only on the key, and one made for Tailscale
+  logins only through Serve. Every device paired on the key shares one fixed
+  identity, so what tells them apart is each device's own credential and
+  signing key. Anyone who learns the key can reach the pairing routes; the
+  one-time code, its five minute life, and the operator's acceptance of a
+  window request remain the gate.
 - A pairing window is the alternative to carrying a code: the operator opens
   it on the host (desktop, phone or `ox host pair --window`) for five
   minutes, and a device that reaches that origin may ask to pair meanwhile.
@@ -114,6 +126,14 @@ install code that is not ours.
 
 ### What is reachable from where
 
+- With `ox host pair --iroh` or `ox host iroh on`, the host also answers on
+  its own key over QUIC (iroh), reachable from other networks. That door
+  serves only the API, never the browser client, and takes no identity from
+  any header. The connection is encrypted and authenticated end to end to the
+  host's key, which the paired device pinned from the invitation. The key is
+  in `iroh-key.json` in the host's state directory, mode 0600. `ox host iroh
+  off` closes the door; devices paired on it stop working until it is on
+  again. It is off until the user turns it on.
 - The relay, gateway and host web server bind their TCP listeners to loopback.
   Tailscale Serve targets a Unix socket in an owner-private directory. The host uses its state directory when the socket path fits, or a private per-user directory under `/tmp` for long paths.
   Existing TCP mappings migrate on startup or through Remote access when
@@ -258,6 +278,10 @@ Report these.
   saved for.
 - A key bound to one provider URL is sent to another URL, including after a
   settings change made from a paired device.
+- On the host's own key, anyone without a device paired on that key reaches
+  a session, a terminal or the settings; a header names an identity there; a
+  device paired through Tailscale is accepted there, or the reverse; or the
+  door answers while it is turned off.
 - Anyone who is not the user's Tailscale login with a paired device reaches a
   session, a terminal or the settings. This includes a request arriving through
   Funnel, with a forged or duplicated identity header, or from another local

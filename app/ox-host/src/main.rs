@@ -195,6 +195,9 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
                             invite another OX host to launch workers here
   pair --window [--for LOGIN] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
                             wait five minutes for any device on the tailnet to pair
+  pair --iroh [--terminal | --worker-host | --window]
+                            pair by this host's own key, without Tailscale
+  iroh [on|off]             show, start or stop remote access by this host's own key
   update [setting]          install when idle or set automatic, download, manual, stable or dev
   name [NAME]               show or set the name shown to clients
   policy [set POLICY]       show or set the starting mode for this host
@@ -267,7 +270,11 @@ fn entry() -> io::Result<()> {
                         println!("Remote access: {origin} → 127.0.0.1:{}", reply.port);
                     }
                     (true, Some(origin)) => println!("Remote access: {origin}"),
-                    _ => println!("Remote access: off"),
+                    _ if reply.iroh.is_none() => println!("Remote access: off"),
+                    _ => (),
+                }
+                if let Some(origin) = reply.iroh {
+                    println!("Remote access by host key: {origin}");
                 }
             }
             Ok(())
@@ -297,6 +304,7 @@ fn entry() -> io::Result<()> {
         (Some("policy"), rest) => pairing::mode_policy(&paths, rest),
         (Some("update"), rest) => updates::cli(&paths, rest),
         (Some("pair"), rest) => pairing::pair_cli(&paths, rest).map_err(io::Error::other),
+        (Some("iroh"), rest) => pairing::iroh(&paths, rest).map_err(io::Error::other),
         (Some("devices"), []) => pairing::devices(&paths).map_err(io::Error::other),
         (Some("terminal"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {
             println!("Usage: ox host terminal <device> on|off");

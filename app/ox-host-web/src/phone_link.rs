@@ -76,6 +76,15 @@ pub fn parse_invitation(address: &str, manual: &str) -> io::Result<Invitation> {
         (None, _) => crate::pairing::normalize_code(manual)?,
     };
     let target = fragment.and_then(|fragment| fragment.1);
+    if address.starts_with(crate::pairing::IROH_SCHEME) {
+        let origin = crate::pairing::iroh_origin(address)
+            .ok_or_else(|| io::Error::other("Enter the host key printed by ox host pair."))?;
+        return Ok(Invitation {
+            origin,
+            code,
+            target,
+        });
+    }
     let raw = if address.contains("://") {
         address.to_owned()
     } else {
@@ -171,6 +180,50 @@ pub fn invitation_link(url: &str, target: &str) -> io::Result<(String, String)> 
 mod tests {
     use super::*;
     use ox_desk_core::runtime::Route;
+
+    #[test]
+    fn a_host_key_invitation_parses_like_a_serve_one() {
+        let origin = format!("iroh://{}", "0a".repeat(32));
+        let code = "A".repeat(43);
+        let link = format!("{origin}/#pair={code}");
+        let parsed = parse_invitation(&link, "").unwrap();
+        assert_eq!(
+            (parsed.origin.as_str(), parsed.code.as_str()),
+            (origin.as_str(), code.as_str())
+        );
+        let manual = parse_invitation(&origin, "c7h6-6aaw-26ms").unwrap();
+        assert_eq!(
+            (manual.origin.as_str(), manual.code.as_str()),
+            (origin.as_str(), "C7H66AAW26MS")
+        );
+        // A conversation target rides on the same link either way.
+        let scope = Scope {
+            project: "/fixture".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let target = session_target(&scope, "thread").unwrap();
+        let with_thread = session_url(&link, &target).unwrap();
+        let parsed = parse_invitation(&with_thread, "").unwrap();
+        assert_eq!(parsed.origin, origin);
+        assert_eq!(
+            parsed.target.as_ref().map(|t| t.as_str()),
+            Some(target.as_str())
+        );
+        assert_eq!(
+            crate::serve::session_url(&origin, "thread").as_deref(),
+            Some(format!("{origin}#thread=thread").as_str())
+        );
+        for refused in [
+            format!(
+                "{}/#pair={code}",
+                origin.to_uppercase().replace("IROH", "iroh")
+            ),
+            format!("{}#pair={code}", &origin[..origin.len() - 2]),
+            format!("{origin}/path#pair={code}"),
+        ] {
+            assert!(parse_invitation(&refused, "").is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn paired_session_fragment_accepts_both_orders() {

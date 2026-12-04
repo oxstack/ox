@@ -327,7 +327,7 @@ fn pairing_window(
             div()
                 .text_sm()
                 .text_color(rgb(p.muted))
-                .child("Open a five-minute pairing window for another device signed in to the same Tailscale account."),
+                .child("Open a five-minute pairing window for another device. On a host paired through Tailscale, that device signs in to the same Tailscale account."),
         );
     }
     let action_button = if open {

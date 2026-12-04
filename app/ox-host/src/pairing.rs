@@ -10,6 +10,9 @@ use std::{
 };
 
 const PAIR_USAGE: &str = "Usage: ox host pair [--terminal | --worker-host | --window] [--for LOGIN] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
+       ox host pair --iroh [--terminal | --worker-host | --window]
+  --iroh              pair by this host's own key, without Tailscale. The connection is encrypted
+                      end to end and goes directly between the devices when the networks allow
   --terminal          grant terminal access on this host to the device that redeems the invitation
   --worker-host       create an invitation for another OX host to launch workers here
   --window            wait five minutes for any device on the tailnet to pair, with no code to carry
@@ -22,6 +25,8 @@ pub struct PairOptions {
     pub https_port: Option<u16>,
     pub loopback_port: Option<u16>,
     pub for_login: Option<String>,
+    /// Pair by the host's own key instead of through Tailscale Serve.
+    pub iroh: bool,
 }
 
 fn parse_port(flag: &str, value: &str) -> Result<u16, String> {
@@ -41,6 +46,7 @@ pub fn parse_pair_args(args: &[String]) -> Result<Option<PairOptions>, String> {
     let mut https_port = None;
     let mut loopback_port = None;
     let mut for_login = None;
+    let mut iroh = false;
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
         match arg {
@@ -51,6 +57,7 @@ pub fn parse_pair_args(args: &[String]) -> Result<Option<PairOptions>, String> {
             "--terminal" => terminal = true,
             "--worker-host" => worker = true,
             "--window" => window = true,
+            "--iroh" => iroh = true,
             "--for" => {
                 let value = iter
                     .next()
@@ -84,6 +91,12 @@ pub fn parse_pair_args(args: &[String]) -> Result<Option<PairOptions>, String> {
     if [terminal, worker, window].iter().filter(|on| **on).count() > 1 {
         return Err("Choose one of --terminal, --worker-host or --window.".into());
     }
+    if iroh && (for_login.is_some() || https_port.is_some() || loopback_port.is_some()) {
+        return Err(
+            "--for, --port and --listen-port configure Tailscale Serve. Leave them out with --iroh."
+                .into(),
+        );
+    }
     access::validate_ports(https_port, loopback_port)?;
     let operation = if window {
         Operation::OpenWindow {
@@ -102,6 +115,7 @@ pub fn parse_pair_args(args: &[String]) -> Result<Option<PairOptions>, String> {
         https_port,
         loopback_port,
         for_login,
+        iroh,
     }))
 }
 
@@ -121,6 +135,9 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
     let Some(opts) = parse_pair_args(args)? else {
         return Ok(());
     };
+    if opts.iroh {
+        return pair_iroh(paths, opts.operation);
+    }
     pair_with_ports(
         paths,
         opts.operation,
@@ -128,6 +145,76 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
         opts.loopback_port,
         opts.for_login,
     )
+}
+
+/// Pair by the host's own key. Nothing here touches Tailscale: the host
+/// starts answering on its key, and the invitation or window is made for it.
+fn pair_iroh(paths: &Paths, operation: Operation) -> Result<(), String> {
+    access::status(paths)?;
+    let request = |r: Request| admin::request(&paths.state_dir, &r).map_err(|e| e.to_string());
+    let origin = request(Request::Iroh { enabled: true })?
+        .iroh
+        .ok_or("The host did not start answering on its key")?;
+    let login = Some(ox_host_web::iroh_link::LOGIN.to_owned());
+    match operation {
+        Operation::OpenWindow { .. } => {
+            request(Request::OpenWindow { login })?
+                .window
+                .ok_or("The host did not open a pairing window")?;
+            println!("Waiting five minutes for a device to pair.");
+            println!("On your phone, enter this address to ask to pair: {origin}");
+            println!(
+                "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id>`."
+            );
+            println!("Anyone who has this address may ask. Nothing pairs until you approve it.");
+        }
+        Operation::PairWorker { .. } => {
+            let pairing = request(Request::WorkerInvitation { login })?
+                .pairing
+                .ok_or("The host did not issue an invitation")?;
+            println!(
+                "The new link starts with every grant on: worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off."
+            );
+            println!(
+                "Paste this invitation in Settings → Remote access → Worker host links on the sending host. It expires in five minutes.\n{}",
+                pairing.url
+            );
+        }
+        Operation::Pair { terminal, .. } => {
+            let pairing = request(Request::Pair { login, terminal })?
+                .pairing
+                .ok_or("The host did not issue an invitation")?;
+            if terminal {
+                println!(
+                    "This invitation grants terminal access on this host to the device that redeems it."
+                );
+            }
+            println!(
+                "Scan this invitation with OX on your phone, or enter the address and code below. It expires in five minutes."
+            );
+            println!("{}", invitation_output(&pairing, Some(&origin))?);
+        }
+        _ => return Err(PAIR_USAGE.into()),
+    }
+    Ok(())
+}
+
+/// Turn the host's own key on or off as a way in, or say which it is.
+pub fn iroh(paths: &Paths, args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "Usage: ox host iroh [on|off]";
+    access::status(paths)?;
+    let request = |r: Request| admin::request(&paths.state_dir, &r).map_err(|e| e.to_string());
+    let reply = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => request(Request::Status)?,
+        ["on"] => request(Request::Iroh { enabled: true })?,
+        ["off"] => request(Request::Iroh { enabled: false })?,
+        _ => return Err(USAGE.into()),
+    };
+    match reply.iroh {
+        Some(origin) => println!("Remote access by host key: {origin}"),
+        None => println!("Remote access by host key: off"),
+    }
+    Ok(())
 }
 
 pub fn pair_with_ports(
@@ -250,7 +337,7 @@ fn invitation_output(pairing: &admin::Pairing, origin: Option<&str>) -> Result<S
     if let Some(origin) = origin {
         out.push_str("\nAddress     ");
         out.push_str(origin);
-        if !origin.trim_start_matches("https://").contains(':') {
+        if origin.starts_with("https://") && !origin.trim_start_matches("https://").contains(':') {
             // A bare host entered with a manual code defaults to OX's port 8443.
             // Show 443 explicitly when Tailscale Serve uses the standard HTTPS port.
             out.push_str(":443");

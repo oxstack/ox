@@ -151,7 +151,9 @@ prompt on Android are system dialogs and keep the system's behaviour.
 
 1. On your desktop or host, enable Remote access and connect both devices
    to the same Tailscale network. Open a pairing window or copy a fresh
-   pairing link in **Settings → Remote access**.
+   pairing link in **Settings → Remote access**. Without Tailscale, run
+   `ox host pair --iroh` on the host and scan the QR code it prints. The
+   phone then reaches the host by its key from any network.
 2. On the phone, enter the host address for a pairing window, paste the
    invitation link, or enter the host address and pairing code. Accept a
    pending request on the host if you used a window.

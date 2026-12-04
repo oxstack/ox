@@ -77,7 +77,7 @@ pub fn configuration(v: &Value, authority: &str, https: &str, proxy: &str) -> Co
 pub use crate::pairing::origin;
 
 pub fn session_url(input: &str, thread: &str) -> Option<String> {
-    let mut url = url::Url::parse(&origin(input)?).ok()?;
+    let mut url = url::Url::parse(&crate::pairing::host_origin(input)?).ok()?;
     let fragment = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("thread", thread)
         .finish();

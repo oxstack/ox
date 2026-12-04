@@ -61,6 +61,10 @@ pub enum Request {
         ticket: String,
     },
     Disable,
+    /// Answer on the host's own key, without Tailscale, or stop doing so.
+    Iroh {
+        enabled: bool,
+    },
     Pair {
         /// Only this Tailscale login may redeem the invitation. Omit it to
         /// accept any login Tailscale Serve authenticated on this origin.
@@ -203,6 +207,9 @@ pub struct Reply {
     pub update: Option<crate::host_updates::Status>,
     pub enabled: bool,
     pub origin: Option<String>,
+    /// The host's key address (`iroh://…`) while it answers on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<String>,
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https_port: Option<u16>,

@@ -89,6 +89,7 @@ const HOST_COMMANDS: &[&str] = &[
     "status",
     "doctor",
     "pair",
+    "iroh",
     "pending",
     "approve",
     "deny",
@@ -115,6 +116,9 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
                             invite another OX host to launch workers here
   pair --window [--for LOGIN] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
                             wait five minutes for any device on the tailnet to pair
+  pair --iroh [--terminal | --worker-host | --window]
+                            pair by this host’s own key, without Tailscale
+  iroh [on|off]             show, start or stop remote access by this host’s own key
   pending                   list devices waiting to pair through a window
   approve <request-id>      accept one of them, registering the device
   deny <request-id>         refuse it
@@ -153,7 +157,7 @@ mod tests {
     #[test]
     fn the_host_wrapper_delegates_the_pairing_commands_its_output_names() {
         for command in [
-            "pair", "pending", "approve", "deny", "devices", "terminal", "revoke",
+            "pair", "iroh", "pending", "approve", "deny", "devices", "terminal", "revoke",
         ] {
             assert!(
                 HOST_COMMANDS.contains(&command),

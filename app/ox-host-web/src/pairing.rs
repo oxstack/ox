@@ -18,6 +18,25 @@ pub fn origin(input: &str) -> Option<String> {
     .then(|| u.origin().ascii_serialization())
 }
 
+pub const IROH_SCHEME: &str = "iroh://";
+
+/// Accepts and normalizes exactly `iroh://<64 lowercase hex characters>`: a
+/// host addressed by its public key.
+pub fn iroh_origin(input: &str) -> Option<String> {
+    let key = input.trim_end_matches('/').strip_prefix(IROH_SCHEME)?;
+    (key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| format!("{IROH_SCHEME}{key}"))
+}
+
+/// Every address a paired client may hold for a host: its Tailscale Serve
+/// origin or its key.
+pub fn host_origin(input: &str) -> Option<String> {
+    iroh_origin(input).or_else(|| origin(input))
+}
+
 pub fn manual_code(input: &str) -> Option<String> {
     let text: String = input
         .bytes()
@@ -56,6 +75,10 @@ pub const DEFAULT_HTTPS_PORT: u16 = 8443;
 #[cfg(feature = "client")]
 pub(crate) fn window_origin(address: &str) -> io::Result<String> {
     let address = address.trim().trim_end_matches('/');
+    if address.starts_with(IROH_SCHEME) {
+        return iroh_origin(address)
+            .ok_or_else(|| io::Error::other("Enter the host key printed by ox host pair."));
+    }
     let with_scheme = if address.contains("://") {
         address.to_owned()
     } else {

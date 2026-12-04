@@ -15,6 +15,8 @@ pub mod host_profile;
 pub mod host_updates;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod inventory;
+#[cfg(feature = "client")]
+pub mod iroh_link;
 #[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod paired_hosts;
 mod pairing;
