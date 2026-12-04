@@ -9,9 +9,8 @@ use gpui::ClipboardItem;
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, rgb,
 };
-use gpui_component::Disableable as _;
+use gpui_component::{Disableable as _, switch::Switch};
 use ox_host_web::client::{self, PairedClient};
-use serde_json::json;
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Default)]
@@ -21,6 +20,9 @@ pub(super) struct State {
     expiry: Option<Task<()>>,
     code: Option<PairingCode>,
     notice: Option<&'static str>,
+    /// What the next invitation grants besides the device link.
+    terminal: bool,
+    worker: bool,
 }
 
 impl State {
@@ -41,9 +43,16 @@ fn is_current(owner: &Owner, app: &Mobile) -> bool {
     )
 }
 
-async fn issue(client: PairedClient, origin: String) -> Option<PairingCode> {
+async fn issue(
+    client: PairedClient,
+    origin: String,
+    terminal: bool,
+    worker: bool,
+) -> Option<PairingCode> {
     let reply = client
-        .settings(json!({"action":"pair_device"}))
+        .settings(crate::device_invitation::pair_device_request(
+            terminal, worker,
+        ))
         .await
         .ok()?;
     PairingCode::from_reply(
@@ -67,9 +76,13 @@ fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<
         return;
     };
     let origin = owner.origin.clone();
+    let (terminal, worker) = (state.terminal, state.worker);
     state.notice = None;
-    let request =
-        cx.background_spawn(async move { client::runtime().ok()?.block_on(issue(client, origin)) });
+    let request = cx.background_spawn(async move {
+        client::runtime()
+            .ok()?
+            .block_on(issue(client, origin, terminal, worker))
+    });
     state.request = Some(cx.spawn_in(window, async move |view, cx| {
         let code = request.await;
         let _ = view.update_in(cx, |app, window, cx| {
@@ -103,6 +116,10 @@ fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<
                         cx.background_executor().timer(pause).await;
                     }
                 }));
+            } else if state.terminal {
+                state.notice = Some(
+                    "Could not create a pairing code on this host. Only a device with terminal access can pass it on.",
+                );
             } else {
                 state.notice = Some("Could not create a pairing code on this host.");
             }
@@ -193,6 +210,43 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             pairing: client.local_pairing_id().to_owned(),
             origin: app.origin.clone(),
         };
+        let locked = app.devices.busy || state.request.is_some();
+        for (id, label, checked, terminal) in [
+            (
+                "pairing-grants-terminal",
+                "Allow terminal access on this host",
+                state.terminal,
+                true,
+            ),
+            (
+                "pairing-grants-worker",
+                "Allow it to run workers here (for another OX host)",
+                state.worker,
+                false,
+            ),
+        ] {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(gpui::px(arcade::TOUCH_TARGET))
+                    .child(
+                        Switch::new(id)
+                            .label(label)
+                            .checked(checked)
+                            .disabled(locked)
+                            .on_change(cx.listener(move |app, on: &bool, _, cx| {
+                                let state = &mut app.devices.invitation;
+                                if terminal {
+                                    state.terminal = *on;
+                                } else {
+                                    state.worker = *on;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         card = card.child(
             button(
                 "create-pairing-code",

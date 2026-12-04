@@ -80,10 +80,40 @@ impl PairingCode {
     }
 }
 
+/// The host refuses terminal access this phone does not have itself. A grant
+/// is named only when it is on, so a host of the previous release, which
+/// knows no grants, still issues a plain invitation.
+pub(crate) fn pair_device_request(terminal: bool, worker: bool) -> serde_json::Value {
+    let mut request = serde_json::json!({"action":"pair_device"});
+    if terminal {
+        request["terminal"] = true.into();
+    }
+    if worker {
+        request["worker"] = true.into();
+    }
+    request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_invitation_request_names_only_the_grants_that_are_on() {
+        assert_eq!(
+            pair_device_request(false, false),
+            json!({"action":"pair_device"})
+        );
+        assert_eq!(
+            pair_device_request(true, true),
+            json!({"action":"pair_device","terminal":true,"worker":true})
+        );
+        assert_eq!(
+            pair_device_request(false, true),
+            json!({"action":"pair_device","worker":true})
+        );
+    }
 
     const ONE: &str = "iroh://1111111111111111111111111111111111111111111111111111111111111111";
     const OTHER: &str = "iroh://2222222222222222222222222222222222222222222222222222222222222222";
