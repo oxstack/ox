@@ -166,7 +166,11 @@ impl Store {
             return remote.can(id, "access");
         }
         if self.is_antigravity() {
-            return self.can_send(Some(id)) && !self.antigravity_access_choices(id).is_empty();
+            return self.can_send(Some(id))
+                && self
+                    .transcript(id)
+                    .is_some_and(|t| t.active_turn().is_none())
+                && !self.antigravity_access_choices(id).is_empty();
         }
         (self.can_send(Some(id))
             || self.can_configure_saved_claude(id)

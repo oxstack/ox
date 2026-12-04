@@ -18,7 +18,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsString,
     fs::File,
     io,
@@ -42,7 +42,7 @@ pub struct Project {
     sessions: HashMap<i64, Session>,
     permissions: HashMap<RequestId, (i64, RequestId)>,
     image_capability: Option<bool>,
-    image_results: HashMap<String, (String, bool)>,
+    image_results: HashMap<String, (u64, Vec<ImageResult>)>,
 }
 
 #[derive(Debug)]
@@ -64,11 +64,13 @@ struct Session {
     start_mode: Option<Access>,
     embedded_context: bool,
     image_input: bool,
-    image_request: Option<String>,
+    opening_image_request: Option<String>,
+    prompts: BTreeMap<i64, SentPrompt>,
+    turn_result: Option<PromptOutcome>,
     first_context: Option<String>,
     first_attachment: Option<crate::memory::Attachment>,
     handoff: bool,
-    pending: Option<(i64, Pending, Option<Instant>)>,
+    pending: Option<(i64, Pending, Instant)>,
     options: SessionOptions,
     stream: Stream,
 }
@@ -79,7 +81,50 @@ enum Pending {
     StartMode(Access),
     Mode(Access),
     Model(String),
-    Prompt(PromptInput, Option<crate::memory::Attachment>),
+}
+
+struct SentPrompt {
+    input: PromptInput,
+    attachment: Option<crate::memory::Attachment>,
+    image_request: Option<String>,
+}
+
+enum PromptOutcome {
+    Rejected(String),
+    Completed,
+    Failed(String),
+    Stopped,
+}
+
+impl PromptOutcome {
+    fn from_reply(result: Result<Value, String>) -> Self {
+        match result {
+            Err(error) => Self::Rejected(error),
+            Ok(value) => match value["stopReason"].as_str() {
+                Some("cancelled") => Self::Stopped,
+                Some("end_turn" | "max_tokens" | "max_turn_requests") => Self::Completed,
+                Some("refusal") => Self::Failed("Antigravity refused the request.".into()),
+                _ => Self::Failed("Antigravity returned an unknown stop reason.".into()),
+            },
+        }
+    }
+
+    // Successful injection receipts and rejected follow-ups can both arrive
+    // after the runtime has reported how the turn ended.
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Stopped, _) | (_, Self::Stopped) => Self::Stopped,
+            (failed @ Self::Failed(_), _) | (_, failed @ Self::Failed(_)) => failed,
+            (Self::Completed, _) | (_, Self::Completed) => Self::Completed,
+            (_, rejected) => rejected,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ImageResult {
+    request: String,
+    accepted: bool,
 }
 
 #[derive(Clone)]
@@ -183,10 +228,13 @@ fn save_row(index: &Path, row: &ThreadRow, turn: u64) -> io::Result<()> {
 
 impl Session {
     fn request(&mut self, id: i64, kind: Pending, method: &str, params: Value) -> io::Result<()> {
+        if !self.prompts.is_empty() {
+            return Err(io::Error::other(
+                "Wait for the Antigravity turn to finish before changing settings.",
+            ));
+        }
         self.link.request(id, method, params)?;
-        let deadline =
-            (!matches!(kind, Pending::Prompt(..))).then(|| Instant::now() + CONTROL_TIMEOUT);
-        self.pending = Some((id, kind, deadline));
+        self.pending = Some((id, kind, Instant::now() + CONTROL_TIMEOUT));
         Ok(())
     }
 }
@@ -366,7 +414,9 @@ impl Store {
             handoff,
             embedded_context: false,
             image_input: false,
-            image_request: None,
+            opening_image_request: None,
+            prompts: BTreeMap::new(),
+            turn_result: None,
             first_context,
             first_attachment,
             pending: None,
@@ -394,9 +444,13 @@ impl Store {
     pub(super) fn antigravity_can_submit(&self, owner: Option<&str>) -> bool {
         match owner {
             None => !self.antigravity_opening(),
-            Some(id) => self
-                .agy_generation(id)
-                .is_some_and(|generation| self.agy().sessions[&generation].pending.is_none()),
+            Some(id) => {
+                self.agy_generation(id)
+                    .is_some_and(|generation| self.agy().sessions[&generation].pending.is_none())
+                    && self
+                        .transcript(id)
+                        .is_some_and(|t| t.stop_requested.is_none())
+            }
         }
     }
 
@@ -476,30 +530,51 @@ impl Store {
         input.append_to(&mut prompt)?;
         let item = user_item(input.text.clone(), input.images.len());
         let params = json!({"sessionId": native_id(&id), "prompt":prompt});
-        let number = session
-            .stream
-            .turn
-            .max(session.stream.turn_floor)
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("Antigravity session turn numbers are exhausted."))?;
-        session.request(
+        // An overlapping session/prompt steers the live ACP turn. Its reply and the
+        // original reply may arrive in either order, with updates between them.
+        let starting = session.prompts.is_empty();
+        let number = if starting {
+            session
+                .stream
+                .turn
+                .max(session.stream.turn_floor)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    io::Error::other("Antigravity session turn numbers are exhausted.")
+                })?
+        } else {
+            session.stream.turn
+        };
+        session.link.request(seq, "session/prompt", params)?;
+        if starting {
+            session.stream.turn = number;
+            session.stream.tools.clear();
+        }
+        session.prompts.insert(
             seq,
-            Pending::Prompt(input, sent_attachment),
-            "session/prompt",
-            params,
-        )?;
-        session.stream.turn = number;
+            SentPrompt {
+                input,
+                attachment: sent_attachment,
+                image_request: session.opening_image_request.take(),
+            },
+        );
         session.stream.chunk = None;
-        session.stream.tools.clear();
         let turn = number.to_string();
         let transcript = self.transcripts.entry(id.clone()).or_default();
-        transcript.error = None;
-        transcript.apply_activity(Activity {
-            thread: id.clone(),
-            turn: turn.clone(),
-            change: Change::TurnStarted,
-        });
-        transcript.observe_item(turn, "user".into(), item, true, None);
+        if starting {
+            transcript.error = None;
+            transcript.apply_activity(Activity {
+                thread: id.clone(),
+                turn: turn.clone(),
+                change: Change::TurnStarted,
+            });
+        }
+        let user_id = if starting {
+            "user".into()
+        } else {
+            format!("steer:{seq}")
+        };
+        transcript.observe_item(turn, user_id, item, true, None);
         if let Some(row) = self.catalog.get_mut(&id) {
             row.updated_at = now_secs();
             if let Err(e) = save_row(
@@ -546,13 +621,8 @@ impl Store {
         {
             let _ = self.antigravity_stop(id);
         }
-        if let Some(request) = self
-            .antigravity_remove(generation)
-            .and_then(|s| s.image_request)
-        {
-            self.agy_mut()
-                .image_results
-                .insert(id.into(), (request, true));
+        if let Some(session) = self.antigravity_remove(generation) {
+            self.antigravity_close_images(&session, id, true);
         }
         self.ended_threads.insert(id.into());
         self.changed.mark(Changed::THREADS);
@@ -586,12 +656,39 @@ impl Store {
                 None => session.first_prompt.is_some(),
             });
         if let Some(session) = session {
-            session.image_request = Some(request.to_owned());
+            if let Some(mut latest) = session.prompts.last_entry() {
+                latest.get_mut().image_request = Some(request.to_owned());
+            } else {
+                session.opening_image_request = Some(request.to_owned());
+            }
         }
     }
 
-    pub(super) fn antigravity_image_result(&self, id: &str) -> Option<&(String, bool)> {
-        self.agy().image_results.get(id)
+    fn antigravity_close_images(&mut self, session: &Session, id: &str, accepted: bool) {
+        for request in session.opening_image_request.iter().chain(
+            session
+                .prompts
+                .values()
+                .filter_map(|p| p.image_request.as_ref()),
+        ) {
+            self.antigravity_record_image(id, session.stream.turn, request.clone(), accepted);
+        }
+    }
+
+    fn antigravity_record_image(&mut self, id: &str, turn: u64, request: String, accepted: bool) {
+        let (previous, results) = self.agy_mut().image_results.entry(id.into()).or_default();
+        if *previous != turn {
+            *previous = turn;
+            results.clear();
+        }
+        results.push(ImageResult { request, accepted });
+    }
+
+    pub(super) fn antigravity_image_results(&self, id: &str) -> &[ImageResult] {
+        self.agy()
+            .image_results
+            .get(id)
+            .map_or(&[], |(_, results)| results.as_slice())
     }
 
     pub(super) fn antigravity_accepts_images(&self, id: Option<&str>) -> bool {
@@ -702,7 +799,7 @@ impl Store {
                 self.agy()
                     .sessions
                     .values()
-                    .filter_map(|s| s.pending.as_ref()?.2)
+                    .filter_map(|s| s.pending.as_ref().map(|p| p.2))
                     .min()
             })
             .flatten()
@@ -713,7 +810,7 @@ impl Store {
             .agy()
             .sessions
             .iter()
-            .filter_map(|(generation, s)| (s.pending.as_ref()?.2? <= now).then_some(*generation))
+            .filter_map(|(generation, s)| (s.pending.as_ref()?.2 <= now).then_some(*generation))
             .collect();
         for generation in expired {
             self.antigravity_failed(
@@ -736,16 +833,16 @@ impl Store {
             let t = self.transcripts.entry(id.clone()).or_default();
             t.error = Some(why.clone());
             let resumed = self.resume_sends.remove(id);
-            if let Some(request) = &session.image_request {
-                self.agy_mut()
-                    .image_results
-                    .insert(id.clone(), (request.clone(), false));
-            } else if resumed {
+            self.antigravity_close_images(&session, id, false);
+            if resumed && session.opening_image_request.is_none() {
                 let text = self.draft(Some(id)).to_owned();
                 if !text.is_empty() {
                     self.restored_drafts.insert(
                         id.clone(),
-                        (format!("antigravity-resume-{generation}"), text),
+                        vec![super::RestoredDraft {
+                            message: format!("antigravity-resume-{generation}"),
+                            text,
+                        }],
                     );
                 }
             }
@@ -787,6 +884,10 @@ impl Store {
                     .sessions
                     .get_mut(&generation)
                     .expect("active session");
+                if let Some(prompt) = session.prompts.remove(&id) {
+                    self.antigravity_finish(generation, id, prompt, result);
+                    return Ok(());
+                }
                 if session.pending.as_ref().is_none_or(|p| p.0 != id) {
                     return Ok(());
                 }
@@ -811,16 +912,6 @@ impl Store {
     ) -> io::Result<()> {
         let get_owner = |store: &Self| store.agy().sessions[&generation].owner.clone();
         let response = match (pending, result) {
-            (Pending::Prompt(input, attachment), result) => {
-                let id = get_owner(self).expect("prompt session");
-                if result.is_ok()
-                    && let Some(attachment) = attachment
-                {
-                    self.remember_memory_attachment(&id, attachment);
-                }
-                self.antigravity_finish(generation, &id, input, result);
-                return Ok(());
-            }
             (Pending::Mode(_) | Pending::Model(_), Err(error)) => {
                 self.post_notice(&error);
                 self.changed.mark(Changed::THREADS);
@@ -952,7 +1043,6 @@ impl Store {
                 let id = session.owner.clone().expect("model session");
                 self.antigravity_publish_options(&id);
             }
-            Pending::Prompt(..) => unreachable!("processed separately"),
         }
         self.changed.mark(Changed::THREADS);
         Ok(())
@@ -1019,47 +1109,57 @@ impl Store {
     fn antigravity_finish(
         &mut self,
         generation: i64,
-        id: &str,
-        input: PromptInput,
+        seq: i64,
+        prompt: SentPrompt,
         result: Result<Value, String>,
     ) {
-        self.antigravity_clear_asks(generation, true);
+        let session = &self.agy().sessions[&generation];
+        let id = session.owner.clone().expect("prompt session");
+        let id = id.as_str();
+        let number = session.stream.turn;
+        let turn = number.to_string();
+        if result.is_ok()
+            && let Some(attachment) = prompt.attachment
+        {
+            self.remember_memory_attachment(id, attachment);
+        }
+        let tracked = prompt.image_request.is_some();
+        if let Some(request) = prompt.image_request {
+            self.antigravity_record_image(id, number, request, result.is_ok());
+        }
+        if let Err(error) = &result {
+            if !tracked {
+                self.restored_drafts
+                    .entry(id.into())
+                    .or_default()
+                    .push(super::RestoredDraft {
+                        message: format!("antigravity-{generation}-{seq}"),
+                        text: prompt.input.text.clone(),
+                    });
+            }
+            prompt.input.restore(self, Some(id));
+            self.post_notice(error);
+        }
+        self.changed.mark(Changed::THREADS);
         let session = self
             .agy_mut()
             .sessions
             .get_mut(&generation)
-            .expect("active session");
-        let turn = session.stream.turn.to_string();
-        let request = session.image_request.take();
-        let tracked = request.is_some();
-        if let Some(request) = request {
-            self.agy_mut()
-                .image_results
-                .insert(id.into(), (request, result.is_ok()));
+            .expect("prompt session");
+        let outcome = PromptOutcome::from_reply(result);
+        let outcome = match session.turn_result.take() {
+            Some(prior) => prior.combine(outcome),
+            None => outcome,
+        };
+        if !session.prompts.is_empty() {
+            session.turn_result = Some(outcome);
+            return;
         }
-        let (interrupted, error) = match result {
-            Ok(value) => match value["stopReason"].as_str() {
-                Some("cancelled") => (true, None),
-                Some("end_turn" | "max_tokens" | "max_turn_requests") => (false, None),
-                Some("refusal") => (false, Some("Antigravity refused the request.".into())),
-                _ => (
-                    false,
-                    Some("Antigravity returned an unknown stop reason.".into()),
-                ),
-            },
-            Err(error) => {
-                if !tracked {
-                    self.restored_drafts.insert(
-                        id.into(),
-                        (
-                            format!("antigravity-{generation}-{turn}"),
-                            input.text.clone(),
-                        ),
-                    );
-                }
-                input.restore(self, Some(id));
-                (false, Some(error))
-            }
+        self.antigravity_clear_asks(generation, true);
+        let (interrupted, error) = match outcome {
+            PromptOutcome::Stopped => (true, None),
+            PromptOutcome::Completed => (false, None),
+            PromptOutcome::Failed(error) | PromptOutcome::Rejected(error) => (false, Some(error)),
         };
         if let Some(t) = self.transcripts.get_mut(id) {
             t.apply_activity(Activity {

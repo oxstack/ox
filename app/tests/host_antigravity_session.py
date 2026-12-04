@@ -207,6 +207,60 @@ def run(root, host, helper, log):
     print("PASS: Google account handoff carries the plan and ACP streams, changes model, answers, cancels and reopens")
 
 
+def steer(root, host, helper, log):
+    env = setup(root, host, helper)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    route = scope(root, "antigravity")
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as phone:
+        phone.send(type="surface", surface="phone")
+        ready(phone, route)
+        phone.act(route, "start", {"send_images": [None, "Start the steering test", [UPLOAD]]})
+        session = response(phone, "start", {"opened"})["thread"]
+        state = snapshot(phone, route)
+        row = next(r for r in state["sessions"] if r["id"] == session)
+        assert {"steer", "stop"} <= set(row["capabilities"]), row
+        assert not {"model_options", "access"} & set(row["capabilities"]), row
+        turn = state["transcripts"][session]["detail"]["active"]
+        assert turn is not None
+
+        phone.act(route, "steer", {"send_text": [session, "Steer while working"]})
+        approval = phone.until(ask)
+        state = snapshot(phone, route)
+        assert state["transcripts"][session]["detail"]["active"] == turn, state
+        assert texts(state["transcripts"][session], "user") == ["Start the steering test", "Steer while working"]
+        phone.act(route, "reject-image", {"send_images": [session, "Rejected steer", [UPLOAD]]})
+        phone.until(lambda f: any(c.get("session", {}).get("detail", {}).get("image_result", {}).get("request")
+                                  == "reject-image" for c in f.get("changes", [])))
+        state = snapshot(phone, route)
+        row = next(r for r in state["sessions"] if r["id"] == session)
+        assert row["detail"]["image_results"] == [{"request": "start", "accepted": True},
+                                                   {"request": "reject-image", "accepted": False}], row
+        rejected_texts = ["Reject the first text", "Reject the second text"]
+        for key, text in enumerate(rejected_texts):
+            phone.act(route, f"text-{key}", {"send_text": [session, text]})
+        phone.until(lambda f: any(c.get("session", {}).get("detail", {}).get("restored_drafts")
+                                  for c in f.get("changes", [])))
+        state = snapshot(phone, route)
+        row = next(r for r in state["sessions"] if r["id"] == session)
+        assert [r["text"] for r in row["detail"]["restored_drafts"]] == rejected_texts, row
+        phone.act(route, "again", {"send_text": [session, "Another steer"]})
+        phone.until(lambda f: "Still working" in json.dumps(f))
+        state = snapshot(phone, route)
+        assert state["transcripts"][session]["detail"]["active"] == turn, state
+        assert [a["id"] for a in state["asks"]] == [approval["id"]], state
+        phone.act(route, "answer", {"answer_ask": [approval["id"], 1]}, approval["token"])
+        finished(phone, session)
+        state = snapshot(phone, route)
+        assert state["transcripts"][session]["detail"]["active"] is None and not state["asks"], state
+        row = next(r for r in state["sessions"] if r["id"] == session)
+        assert row["detail"]["last_result"]["outcome"] == "completed", row
+        assert texts(state["transcripts"][session], "assistant") == ["Working", "Steered", "Still working"]
+    frames = [json.loads(line) for line in (root / "agy.jsonl").read_text().splitlines()]
+    assert [f["method"] for f in frames if "method" in f] == [
+        "initialize", "session/new", *(["session/prompt"] * 6)]
+    print("PASS: phone steers the running ACP turn, preserving approvals, image receipts and streamed output")
+
+
 def signed_out(root, host, helper, agy, log):
     env = setup(root, host, helper)
     if agy is None:
@@ -351,6 +405,7 @@ if __name__ == "__main__":
         raise SystemExit("Usage: host_antigravity_session.py OX_HOST OX [LINUX_AGY]")
     paths = [Path(value).resolve(strict=True) for value in sys.argv[1:]]
     check(run, *paths[:2])
+    check(steer, *paths[:2])
     check(yolo_with_memory, *paths[:2])
     check(text_only, *paths[:2])
     check(document_upload, *paths[:2])

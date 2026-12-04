@@ -238,8 +238,13 @@ impl Store {
                 unsent.push(draft.to_owned());
             }
             let text = unsent.join("\n");
-            self.restored_drafts
-                .insert(owner.to_owned(), (id, text.clone()));
+            self.restored_drafts.insert(
+                owner.to_owned(),
+                vec![crate::store::RestoredDraft {
+                    message: id,
+                    text: text.clone(),
+                }],
+            );
             self.edit(Some(owner), text);
             self.changed.mark(Changed::THREADS);
         }
