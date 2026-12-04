@@ -32,6 +32,7 @@ struct Link {
     origin: String,
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
 impl Outgoing {
     fn link(&self) -> Option<Link> {
         Some(Link {
