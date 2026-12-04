@@ -1023,6 +1023,41 @@ impl Store {
         }
         Ok(())
     }
+    fn apply_restored_drafts(&mut self, id: &str, data: &Value) {
+        let restores = data["restored_drafts"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(&data["restored_draft"]));
+        let seen = self.remote().and_then(|r| r.restored_seen.get(id));
+        let start = seen
+            .and_then(|seen| {
+                restores
+                    .iter()
+                    .position(|r| r["message"].as_str() == Some(seen))
+            })
+            .map_or(0, |index| index + 1);
+        let new = &restores[start..];
+        let Some(message) = new.last().and_then(|r| r["message"].as_str()) else {
+            return;
+        };
+        // An ACP batch can reject several prompts between host projections. Each
+        // rejection prepends its text to the host draft, newest receipt first.
+        let text = new
+            .iter()
+            .rev()
+            .filter_map(|r| r["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.remote_mut()
+            .restored_seen
+            .insert(id.into(), message.into());
+        self.changed.mark(Changed::DRAFT | Changed::NOTICE);
+        let draft = self.drafts.entry(Some(id.into())).or_default();
+        if !text.is_empty() && (restores.len() > 1 || draft.text != text) {
+            compose::Draft::with_input(text, vec![]).restore_before(draft);
+        }
+    }
+
     fn apply_session(&mut self, s: SessionView) {
         let result = s.last_result();
         let id = s.id;
@@ -1072,31 +1107,7 @@ impl Store {
         } else {
             self.terminal_threads.remove(&id);
         }
-        if let (Some(message), Some(text)) = (
-            data["restored_draft"]["message"].as_str(),
-            data["restored_draft"]["text"].as_str(),
-        ) && self
-            .remote()
-            .is_some_and(|r| r.restored_seen.get(&id).is_none_or(|seen| seen != message))
-        {
-            self.remote_mut()
-                .restored_seen
-                .insert(id.clone(), message.to_owned());
-            // The identity itself is state the phone has to keep: mark it even
-            // when the host text already matches the composer, or the marker
-            // would be forgotten and the same restore applied again on relaunch.
-            self.changed.mark(Changed::DRAFT | Changed::NOTICE);
-            // The host took the send and then lost it: the text is back in its
-            // composer, so it comes back here too, before anything typed since.
-            let current = self.drafts.entry(Some(id.clone())).or_default();
-            if current.text != text {
-                current.text = if current.text.is_empty() {
-                    text.to_owned()
-                } else {
-                    format!("{text}\n{}", current.text)
-                };
-            }
-        }
+        self.apply_restored_drafts(&id, data);
         let r = self.remote_mut();
         r.caps.insert(id.clone(), s.capabilities);
         if let Some(result) = result {
@@ -2287,6 +2298,24 @@ mod local_command_tests {
 
     fn drain_one(store: &mut Store, frame: Server) -> Changed {
         store.drain(vec![LinkEvent::Host(Box::new(frame))], Instant::now())
+    }
+
+    #[test]
+    fn batched_rejections_restore_each_unseen_message_once() {
+        let a = serde_json::json!({"message": "a", "text": "First"});
+        let b = serde_json::json!({"message": "b", "text": "Second"});
+        let batch = serde_json::json!({"restored_drafts": [a, b], "restored_draft": b});
+        let id = "thread";
+        for seen_first in [false, true] {
+            let (mut store, _) = counting_replica();
+            store.edit(Some(id), "Current draft".into());
+            if seen_first {
+                store.apply_restored_drafts(id, &serde_json::json!({"restored_draft": a}));
+            }
+            store.apply_restored_drafts(id, &batch);
+            store.apply_restored_drafts(id, &batch);
+            assert_eq!(store.draft(Some(id)), "Second\nFirst\nCurrent draft");
+        }
     }
 
     #[test]

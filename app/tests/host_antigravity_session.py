@@ -235,6 +235,14 @@ def steer(root, host, helper, log):
         row = next(r for r in state["sessions"] if r["id"] == session)
         assert row["detail"]["image_results"] == [{"request": "start", "accepted": True},
                                                    {"request": "reject-image", "accepted": False}], row
+        rejected_texts = ["Reject the first text", "Reject the second text"]
+        for key, text in enumerate(rejected_texts):
+            phone.act(route, f"text-{key}", {"send_text": [session, text]})
+        phone.until(lambda f: any(c.get("session", {}).get("detail", {}).get("restored_drafts")
+                                  for c in f.get("changes", [])))
+        state = snapshot(phone, route)
+        row = next(r for r in state["sessions"] if r["id"] == session)
+        assert [r["text"] for r in row["detail"]["restored_drafts"]] == rejected_texts, row
         phone.act(route, "again", {"send_text": [session, "Another steer"]})
         phone.until(lambda f: "Still working" in json.dumps(f))
         state = snapshot(phone, route)
@@ -249,7 +257,7 @@ def steer(root, host, helper, log):
         assert texts(state["transcripts"][session], "assistant") == ["Working", "Steered", "Still working"]
     frames = [json.loads(line) for line in (root / "agy.jsonl").read_text().splitlines()]
     assert [f["method"] for f in frames if "method" in f] == [
-        "initialize", "session/new", *(["session/prompt"] * 4)]
+        "initialize", "session/new", *(["session/prompt"] * 6)]
     print("PASS: phone steers the running ACP turn, preserving approvals, image receipts and streamed output")
 
 

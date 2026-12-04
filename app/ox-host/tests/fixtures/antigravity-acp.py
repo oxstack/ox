@@ -14,6 +14,7 @@ mode = "default"
 model = "fixture-gemini-a"
 prompt_id = None
 permission_id = None
+first_rejection = None
 cancelled = False
 
 
@@ -138,6 +139,13 @@ for line in sys.stdin:
         elif text == "Rejected steer":
             assert permission_id == "after-steer"
             send(id=key, error={"code": -32602, "message": "Fixture rejected the steer"})
+        elif text == "Reject the first text":
+            first_rejection = key
+        elif text == "Reject the second text":
+            assert first_rejection is not None
+            for rejected in (first_rejection, key):
+                send(id=rejected, error={"code": -32602, "message": "Fixture rejected text"})
+            first_rejection = None
         elif text == "Another steer":
             assert permission_id == "after-steer"
             reply(key, stopReason="end_turn")

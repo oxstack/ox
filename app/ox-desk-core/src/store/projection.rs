@@ -425,8 +425,11 @@ impl Store {
         });
         let detail = json!({"row":r,"worker":r.worker,"unread":r.unread,"order":r.activity_order.to_string(),"generated":r.generated_title,
             "owned":t.is_some(),"native_live":self.is_native_live(id).then(||self.native_app()),"changing":self.changing_options(id),"terminal":self.in_terminal(id),"sending":self.sending(Some(id)),
-            "route":self.thread_route(Some(id)),"options":t.map(|_|self.options(Some(id))),"access":self.applied_access(Some(id)),"resume_access":resume_access,"restored_draft":self.restored_drafts.get(id).map(|(message,text)|json!({"message":message,"text":text})),"command_caps":((self.is_session_scoped() || self.is_antigravity()) && t.is_some()).then(||composer_schema(self.command_caps(Some(id))))});
+            "route":self.thread_route(Some(id)),"options":t.map(|_|self.options(Some(id))),"access":self.applied_access(Some(id)),"resume_access":resume_access,"restored_draft":self.restored_drafts.get(id).and_then(|restores| restores.last()),"command_caps":((self.is_session_scoped() || self.is_antigravity()) && t.is_some()).then(||composer_schema(self.command_caps(Some(id))))});
         let mut detail = detail;
+        if let Some(restores) = self.restored_drafts.get(id).filter(|r| r.len() > 1) {
+            detail["restored_drafts"] = json!(restores);
+        }
         if self.is_antigravity() {
             detail["access_choices"] = json!(self.antigravity_access_choices(id));
             let results = self.antigravity_image_results(id);

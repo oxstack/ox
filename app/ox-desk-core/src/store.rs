@@ -45,6 +45,12 @@ pub enum Connection {
     Closed(String),
 }
 
+#[derive(serde::Serialize)]
+struct RestoredDraft {
+    message: String,
+    text: String,
+}
+
 pub use crate::codex::history::ThreadRow;
 
 #[derive(Debug)]
@@ -145,7 +151,7 @@ pub struct Store {
     unsaved_claude_drafts: HashSet<String>,
     /// Text the host put back in a session's composer after a send it had acknowledged
     /// failed (identified by the last unsent message). Cleared by the next send.
-    restored_drafts: HashMap<String, (String, String)>,
+    restored_drafts: HashMap<String, Vec<RestoredDraft>>,
     /// The launch contract of each hosted Claude worker session, kept with the session so
     /// every relaunch (cold resume, resume after a host restart, fork) starts under it.
     worker_contracts: HashMap<String, crate::claude_worker_contract::Contract>,

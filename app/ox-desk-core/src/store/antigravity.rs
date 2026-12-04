@@ -839,7 +839,10 @@ impl Store {
                 if !text.is_empty() {
                     self.restored_drafts.insert(
                         id.clone(),
-                        (format!("antigravity-resume-{generation}"), text),
+                        vec![super::RestoredDraft {
+                            message: format!("antigravity-resume-{generation}"),
+                            text,
+                        }],
                     );
                 }
             }
@@ -1126,13 +1129,13 @@ impl Store {
         }
         if let Err(error) = &result {
             if !tracked {
-                self.restored_drafts.insert(
-                    id.into(),
-                    (
-                        format!("antigravity-{generation}-{seq}"),
-                        prompt.input.text.clone(),
-                    ),
-                );
+                self.restored_drafts
+                    .entry(id.into())
+                    .or_default()
+                    .push(super::RestoredDraft {
+                        message: format!("antigravity-{generation}-{seq}"),
+                        text: prompt.input.text.clone(),
+                    });
             }
             prompt.input.restore(self, Some(id));
             self.post_notice(error);
