@@ -1227,6 +1227,11 @@ impl Mobile {
             app.run_session_scroll_test(window, cx);
             return app;
         }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--find-navigation-test") {
+            app.run_find_navigation_test(window, cx);
+            return app;
+        }
         let task = cx.background_spawn(async { remote::cached_client() });
         app.busy = true;
         app.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -10337,13 +10342,15 @@ impl Mobile {
         };
         if matched {
             let palette = Palette::get(cx);
-            div()
+            let highlight = div()
                 .rounded(px(arcade::CARD_RADIUS))
                 .border_1()
                 .border_color(rgb(palette.accent))
                 .bg(rgb(arcade::mix(palette.panel, palette.accent, 14)))
-                .child(element)
-                .into_any_element()
+                .child(element);
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            let highlight = scroll_test::find::observe_highlight(index, highlight);
+            highlight.into_any_element()
         } else {
             element
         }
