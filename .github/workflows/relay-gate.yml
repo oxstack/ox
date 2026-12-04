@@ -20,8 +20,6 @@ concurrency:
   group: relay-gate-${{ github.ref }}
   cancel-in-progress: false
 
-# Tests only. The gate is deployed by hand with relay-gate/deploy.sh for now,
-# so no job here holds a Cloudflare token or the relay's hook token.
 jobs:
   test:
     name: Test the relay gate
@@ -36,3 +34,27 @@ jobs:
           node-version: '22'
       - run: node --test relay-gate/test/*.test.js
       - run: bash -n relay-gate/deploy.sh && shellcheck relay-gate/deploy.sh
+
+  # Deployed only by hand from main: the relay trusts what this answers, so a
+  # change goes live when the maintainer runs it. The Cloudflare token and the
+  # relay's hook token are only here.
+  deploy:
+    name: Deploy the relay gate
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: push-relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Deploy and check the gate
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          OX_RELAY_GATE_HOSTNAME: ${{ vars.OX_RELAY_GATE_HOSTNAME }}
+          RELAY_HOOK_TOKEN: ${{ secrets.RELAY_HOOK_TOKEN }}
+          APPLE_APP_IDS: ${{ vars.APPLE_APP_IDS }}
+        run: relay-gate/deploy.sh

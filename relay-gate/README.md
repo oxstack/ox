@@ -147,7 +147,9 @@ keep Apple's attestation receipt.
 
 ## Deploying
 
-Deployment is manual for now. `deploy.sh` uploads `src/worker.js` with the
+Deploy from `main` with **Run workflow** on the Relay gate workflow, which runs
+`deploy.sh` in the `push-relay` environment; nothing deploys it on a push.
+`deploy.sh` uploads `src/worker.js` with the
 Cloudflare API, declares the Durable Object binding `GATE` and, on the first
 upload, the migration that creates the SQLite-backed class `RelayGate`. It then
 asks the deployed gate for a challenge and requires the hook to answer `false`
@@ -170,7 +172,7 @@ relay-gate/deploy.sh
 | `OX_RELAY_GATE_HOSTNAME`, `CLOUDFLARE_ZONE_ID` | variables, optional | Serve on this hostname in this zone and turn the `workers.dev` address off. Without both, the gate is served on its `workers.dev` address. |
 | `OX_RELAY_GATE_NAME` | variable, optional | The Worker's name. The default is `ox-relay-gate`. |
 
-The workflow `relay-gate.yml` runs the tests and checks the script's syntax.
+The workflow `relay-gate.yml` runs the tests and checks the script's syntax on every change, and deploys only when run by hand on `main`.
 It deploys nothing.
 
 ## What is verified
