@@ -66,7 +66,8 @@ fn activity_items() -> [TimelineItem; 6] {
             &command,
             json!({"item": {"CommandExecution": {
                 "command": command,
-                "status": "inProgress"
+                "status": "inProgress",
+                "aggregated_output": "Starting checks.\n"
             }}}),
         ),
         active_item(
@@ -309,6 +310,54 @@ impl Mobile {
         self.check_tool_frame(500, window, cx);
     }
 
+    fn check_streamed_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use ox_desk_core::host_protocol::{AppendTarget, Change};
+        const NEEDLE: &str = "streamed-find-426";
+        self.open_find_transcript(window, cx);
+        self.find_input
+            .update(cx, |field, cx| field.set_value(NEEDLE, window, cx));
+        let view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let entity = view.upgrade().unwrap();
+            entity.update(cx, |app, cx| {
+                assert!(app.find_results.as_ref().is_some_and(|(rows, _)| rows.is_empty()));
+                let delta = Server::Delta {
+                    scope: app.scope.clone().unwrap(),
+                    cursor: Cursor { epoch: "scroll-fixture".into(), seq: 2 },
+                    changes: vec![Change::Append {
+                        thread: THREAD.into(), turn: ACTIVE_TURN.into(), id: "command".into(),
+                        target: AppendTarget::Output, text: NEEDLE.into(), revision: 2,
+                    }],
+                };
+                app.store_mut().unwrap().drain(
+                    vec![LinkEvent::Host(Box::new(delta))], std::time::Instant::now(),
+                );
+                app.refresh_conversation(window, cx);
+                cx.notify();
+            });
+            window.on_next_frame(move |window, cx| {
+                let key = ItemKey { turn: ACTIVE_TURN.into(), item: "command".into() };
+                entity.update(cx, |app, cx| {
+                    assert!(app.screen == Screen::FindTranscript);
+                    let (rows, _) = app.find_results.as_ref().unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].0, key);
+                    assert!(rows[0].1.contains(NEEDLE));
+                    let binding = app.find_binding().unwrap();
+                    app.select_find_result(&binding, &key, window, cx);
+                });
+                window.on_next_frame(move |window, cx| entity.update(cx, |app, cx| {
+                    assert!(app.screen == Screen::Conversation && app.find_highlight(&key));
+                    let index = app.store().unwrap().transcript(THREAD).unwrap().row_index(&key).unwrap();
+                    let bounds = app.list.bounds_for_item(index).expect("streamed command row laid out");
+                    assert!(app.list.viewport_bounds().contains(&bounds.center()));
+                    eprintln!("OX Mobile open Find gained a streamed output match and jumped to its command");
+                    app.check_project_hub(window, cx);
+                }));
+            });
+        });
+    }
+
     fn check_project_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scope = self.scope.clone().unwrap();
         let project = "scroll-project";
@@ -422,7 +471,7 @@ impl Mobile {
                     assert!(app.find_highlight(&tool_key(500)));
                     assert_eq!(app.list.logical_scroll_top().item_ix, 500);
                     eprintln!("OX Mobile Model return and tool Find navigation verified");
-                    app.check_project_hub(window, cx);
+                    app.check_streamed_find(window, cx);
                 }
             });
         });
