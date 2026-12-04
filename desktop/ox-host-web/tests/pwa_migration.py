@@ -36,6 +36,9 @@ def check_routes(port, origin):
     assert fetch("/", login=False)[0] == 403
     assert fetch("/", host="wrong.example")[0] == 403
     assert fetch("/", **{"Tailscale-Funnel-Request": "1"})[0] == 403
+    for path in ("/manifest.webmanifest", "/app.js", "/style.css", "/operator.js", "/icon.png"):
+        status, _, _ = fetch(path)
+        assert status == 404, (path, status)
     for path, name, content_type in [
         ("/", "migration.html", "text/html; charset=utf-8"),
         ("/mobile-migration.css", "migration.css", "text/css"),

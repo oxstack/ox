@@ -67,8 +67,5 @@ mod fixture {
     }
 }
 
-#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
-mod cartridges;
-
 #[cfg(any(feature = "client", feature = "server"))]
 pub mod terminal_protocol;
