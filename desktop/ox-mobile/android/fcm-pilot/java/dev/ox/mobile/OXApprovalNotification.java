@@ -24,9 +24,6 @@ final class OXApprovalNotification {
     private OXApprovalNotification() {}
 
     static void show(Context context, Map<String, String> data, long sentTime, int ttl) {
-        // The review format is reserved for Android versions that support
-        // authenticated notification actions. Older devices use tray taps.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
         if (data.size() != 3) return;
         String format = data.get("ox_format");
         boolean withActions = ACTION_FORMAT.equals(format);
@@ -63,12 +60,14 @@ final class OXApprovalNotification {
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
                 .setTimeoutAfter(remaining);
-        KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
-        if (withActions && keyguard != null && keyguard.isDeviceSecure()) {
-            notice.addAction(action(context, key, reference, hint, OXApprovalActionActivity.ALLOW_ONCE,
-                    android.R.drawable.ic_menu_add, "Allow once"));
-            notice.addAction(action(context, key, reference, hint, OXApprovalActionActivity.DENY,
-                    android.R.drawable.ic_menu_close_clear_cancel, "Deny"));
+        if (withActions && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+            if (keyguard != null && keyguard.isDeviceSecure()) {
+                notice.addAction(action(context, key, reference, hint, OXApprovalActionActivity.ALLOW_ONCE,
+                        android.R.drawable.ic_menu_add, "Allow once"));
+                notice.addAction(action(context, key, reference, hint, OXApprovalActionActivity.DENY,
+                        android.R.drawable.ic_menu_close_clear_cancel, "Deny"));
+            }
         }
         try {
             notifications.notify(key, NOTIFICATION_ID, notice.build());

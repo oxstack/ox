@@ -48,6 +48,12 @@ use std::{
 /// a newer request.
 static NEXT_ENROLLMENT: AtomicU64 = AtomicU64::new(0);
 
+fn supports_approval_buttons() -> bool {
+    // Android 12 added authentication for notification actions. Keep this
+    // in step with the guard around creating buttons in OXApprovalNotification.
+    android_activity::AndroidApp::sdk_version() >= 31
+}
+
 fn next_enrollment() -> u64 {
     loop {
         let enrollment = NEXT_ENROLLMENT
@@ -363,9 +369,11 @@ impl Mobile {
                 card.child(div().text_sm().text_color(rgb(p.fg)).child(status_text))
             })
             .when_some(
-                alerts
-                    .actions
-                    .filter(|_| alerts.on && alerts.host == Some(HostStatus::Enabled)),
+                alerts.actions.filter(|enabled| {
+                    alerts.on
+                        && alerts.host == Some(HostStatus::Enabled)
+                        && (*enabled || supports_approval_buttons())
+                }),
                 |card, enabled| {
                     let label = if enabled {
                         "Turn off approval buttons"
@@ -951,7 +959,7 @@ impl Mobile {
             self.enroll_android(
                 EnrollmentCommand::Enable {
                     token: token.as_str().to_owned(),
-                    actions: self.alerts.actions == Some(true),
+                    actions: self.alerts.actions == Some(true) && supports_approval_buttons(),
                 },
                 window,
                 cx,
@@ -982,6 +990,9 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(command, EnrollmentCommand::SetActions(true)) && !supports_approval_buttons() {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
