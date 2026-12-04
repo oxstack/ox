@@ -262,6 +262,12 @@ you call it done.
   `app/ci/built-tests.py` and assembles the package. Do not add a `cargo`
   call to a step the Intel leg runs: build it in `intel-build` and archive
   it. The Intel leg skips documentation tests, which the other legs run.
+- **The first `/usr/bin/python3` on a macOS runner is slow.** It took up to
+  8 s on Intel and 1 s on Apple silicon, then 0.1 s. A fixture written as a
+  `#!/usr/bin/python3` script inherits that inside the test's own deadline:
+  `simultaneous_desktops_start_one_daemon_that_survives_their_exit` failed on
+  Intel when eight of them started cold against an 8 s wait. The package job
+  starts that Python once before the tests.
 - **An outside download in a merge candidate fails every candidate behind it.**
   On 2026-12-03 Ubuntu Snapshot and the npm registry failed 11 of 17 red
   queue runs, none caused by its pull request. Stock clients install through
