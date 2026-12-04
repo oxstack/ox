@@ -565,7 +565,7 @@ impl Host {
         let settings = self
             .preferences
             .as_ref()
-            .map(|p| p.read(cx).probe_state(cx));
+            .map(|p| p.read(cx).probe_state(window, cx));
         serde_json::json!({
             "windows": windows, "layout": layout, "settings": settings,
             "saved_sessions":self.discovery.rows.len(),"discovery_pending":self.discovery.pending,

@@ -201,6 +201,8 @@ fn x11(window: &Window) -> Option<u64> {
 #[derive(Serialize)]
 pub struct SettingsProbe {
     pub page: String,
+    pub favorites_nav_focused: bool,
+    pub alias_focused: bool,
     pub remote: Option<RemoteProbe>,
 }
 

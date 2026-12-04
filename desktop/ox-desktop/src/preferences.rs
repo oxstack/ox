@@ -102,6 +102,7 @@ pub struct Preferences {
     registry: Option<Registry>,
     legacy: Option<Legacy>,
     favorites: Vec<String>,
+    favorites_nav_focus: FocusHandle,
     alias: Entity<InputState>,
     keys: Vec<KeyField>,
     /// The first settings read has not returned, so the page may show its
@@ -196,6 +197,7 @@ impl Preferences {
             registry: None,
             legacy: None,
             favorites: vec![],
+            favorites_nav_focus: cx.focus_handle(),
             alias,
             keys: vec![],
             initial_loading: true,
@@ -1570,9 +1572,15 @@ fn input_row(label: &'static str, input: &Entity<InputState>, disabled: bool, p:
 }
 impl Preferences {
     /// Test-facing state of the open settings page for the desk stats probe.
-    pub fn probe_state(&self, cx: &App) -> crate::platform::layout_probe::SettingsProbe {
+    pub fn probe_state(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> crate::platform::layout_probe::SettingsProbe {
         crate::platform::layout_probe::SettingsProbe {
             page: format!("{:?}", self.page),
+            favorites_nav_focused: self.favorites_nav_focus.is_focused(window),
+            alias_focused: self.alias.read(cx).focus_handle(cx).is_focused(window),
             remote: self.remote.as_ref().map(|r| r.read(cx).probe_state()),
         }
     }
@@ -1690,7 +1698,7 @@ impl Preferences {
         for (group, items) in groups {
             rail_list = rail_list.child(rail_heading(p, group));
             for item in items {
-                rail_list = rail_list.child(rail::nav_rail_item(
+                let button = rail::nav_rail_item(
                     p,
                     item.title,
                     item.title,
@@ -1705,7 +1713,10 @@ impl Preferences {
                             s.goto(item.page, cx)
                         }
                     }),
-                ));
+                );
+                rail_list = rail_list.child(button.when(item.page == Page::Favorites, |button| {
+                    button.track_focus(&self.favorites_nav_focus)
+                }));
             }
         }
         let rail = div()
