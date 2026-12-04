@@ -308,6 +308,61 @@ impl Mobile {
         self.check_tool_frame(500, window, cx);
     }
 
+    fn check_project_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = self.scope.clone().unwrap();
+        let project = "scroll-project";
+        self.client = None;
+        self.directory.defined = Some(vec![
+            serde_json::from_value(json!({
+                "id": project, "name": "Scroll fixture", "folders": [scope.project]
+            }))
+            .unwrap(),
+        ]);
+        let history = (0..SESSIONS)
+            .map(|index| {
+                (
+                    scope.clone(),
+                    SessionView {
+                        id: format!("history-{index}"),
+                        title: format!("Historical conversation {index}"),
+                        parent: None,
+                        status: "idle".into(),
+                        updated_at: index as i64,
+                        capabilities: vec!["open".into()],
+                        detail: Value::Null,
+                    },
+                )
+            })
+            .collect();
+        let list = self.projects_ui.scroll_fixture_history(history);
+        BUILT.with(|built| built.set(Some((0, 0))));
+        self.open_project_screen(project.into(), window, cx);
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, _| {
+                let (count, furthest) = BUILT.with(|built| built.replace(Some((0, 0))).unwrap());
+                assert!(
+                    (1..SESSIONS / 4).contains(&count) && furthest < SESSIONS / 4,
+                    "initial Project Hub layout built {count} rows through {furthest}"
+                );
+                list.scroll_to(ListOffset {
+                    item_ix: SESSIONS / 2,
+                    offset_in_item: px(0.),
+                });
+                window.refresh();
+                window.on_next_frame(move |_, _| {
+                    let (middle, furthest) = BUILT.with(|built| built.take().unwrap());
+                    assert!(
+                        (1..SESSIONS / 4).contains(&middle) && furthest >= SESSIONS / 2,
+                        "Project Hub midpoint built {middle} rows through {furthest}"
+                    );
+                    assert!(list.bounds_for_item(SESSIONS / 2).is_some());
+                    eprintln!("OX Mobile Project Hub built {count} initial rows and {middle} midpoint rows for {SESSIONS} historical sessions");
+                    eprintln!("OX Mobile virtual Sessions and transcript rendered and scrolled");
+                });
+            });
+        });
+    }
+
     fn check_tool_frame(&self, index: usize, window: &mut Window, cx: &Context<Self>) {
         let view = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
@@ -328,7 +383,7 @@ impl Mobile {
                     assert!(app.find_highlight(&tool_key(500)));
                     assert_eq!(app.list.logical_scroll_top().item_ix, 500);
                     eprintln!("OX Mobile Model return and tool Find navigation verified");
-                    eprintln!("OX Mobile virtual Sessions and transcript rendered and scrolled");
+                    app.check_project_hub(window, cx);
                 }
             });
         });

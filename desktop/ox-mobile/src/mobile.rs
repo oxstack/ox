@@ -3425,7 +3425,7 @@ impl Mobile {
                 };
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
-                    app.projects_ui.invalidate_home();
+                    app.projects_ui.invalidate_lists();
                 }
                 #[cfg(target_os = "android")]
                 app.clear_native_transcript_entry();

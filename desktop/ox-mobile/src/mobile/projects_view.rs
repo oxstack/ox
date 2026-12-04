@@ -157,6 +157,8 @@ pub(super) struct ProjectsUi {
     history: Vec<(Scope, SessionView)>,
     home_list: super::scroll_rows::ScrollRows<HomeKey>,
     home_rows: Option<HomeRows>,
+    project_list: super::scroll_rows::ScrollRows<HomeKey>,
+    project_rows: Option<ProjectRows>,
     history_state: History,
     history_task: Option<Task<()>>,
     history_epoch: u64,
@@ -178,6 +180,26 @@ enum HomeKey {
     Project(String),
     Folder(PathBuf),
     Recent(Scope, String),
+}
+
+struct ProjectRows {
+    project: String,
+    revision: u64,
+    rows: Vec<ProjectRow>,
+}
+
+enum ProjectRow {
+    Section(&'static str, usize),
+    Thread(Recent),
+}
+
+impl ProjectRow {
+    fn key(&self) -> HomeKey {
+        match self {
+            Self::Section(label, _) => HomeKey::Section(label),
+            Self::Thread(thread) => HomeKey::Recent(thread.scope.clone(), thread.id.clone()),
+        }
+    }
 }
 
 struct HomeRows {
@@ -205,8 +227,19 @@ impl HomeRow {
 }
 
 impl ProjectsUi {
-    pub(super) fn invalidate_home(&mut self) {
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(super) fn scroll_fixture_history(
+        &mut self,
+        history: Vec<(Scope, SessionView)>,
+    ) -> gpui::ListState {
+        self.history = history;
+        self.invalidate_lists();
+        self.project_list.list.clone()
+    }
+
+    pub(super) fn invalidate_lists(&mut self) {
         self.home_rows = None;
+        self.project_rows = None;
     }
 
     pub(super) fn reset(&mut self) {
@@ -287,7 +320,7 @@ impl Mobile {
     /// The host's projects were read again: refresh the recent threads too.
     pub(super) fn projects_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.catalog.invalidate_rows();
-        self.projects_ui.invalidate_home();
+        self.projects_ui.invalidate_lists();
         let error = self.directory.projects_error.clone();
         self.projects_ui.health.listed(error);
         self.refresh_favorites(window, cx);
@@ -322,7 +355,7 @@ impl Mobile {
                 match result {
                     Ok(rows) => {
                         app.projects_ui.history = rows;
-                        app.projects_ui.invalidate_home();
+                        app.projects_ui.invalidate_lists();
                         app.projects_ui.history_state = History::Ready;
                     }
                     Err(error) => {
@@ -379,6 +412,7 @@ impl Mobile {
             return;
         };
         self.init_project_forms(&project, window, cx);
+        self.projects_ui.project_list.scroll_to_start();
         self.projects_ui.open = Some(id);
         self.projects_ui.rules_picker = None;
         self.projects_ui.show_settings = false;
@@ -503,7 +537,7 @@ impl Mobile {
                         if defined::is_current(app.directory.projects_revision, reply.revision) {
                             app.directory.defined = Some(reply.projects);
                             app.catalog.invalidate_rows();
-                            app.projects_ui.invalidate_home();
+                            app.projects_ui.invalidate_lists();
                             app.directory.projects_revision =
                                 reply.revision.or(app.directory.projects_revision);
                             // Every reply from such a host carries the default as saved.
@@ -658,7 +692,7 @@ impl Mobile {
                             if app.directory.support.new_thread_route {
                                 app.directory.new_thread_route = reply.new_thread_route;
                             }
-                            app.projects_ui.invalidate_home();
+                            app.projects_ui.invalidate_lists();
                         }
                         app.notice = Some(notice);
                     }
@@ -1730,20 +1764,106 @@ impl Mobile {
             .into_any_element()
     }
 
-    pub(super) fn project_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn project_screen(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let palette = Palette::get(cx);
-        let view = scroll("project");
         let Some(project) = self
             .projects_ui
             .open
             .as_deref()
             .and_then(|id| self.find_project(id))
         else {
-            return view.child(
-                arcade::card(palette)
-                    .child(note("This project is no longer on the host.", palette)),
-            );
+            return scroll("project")
+                .child(
+                    arcade::card(palette)
+                        .child(note("This project is no longer on the host.", palette)),
+                )
+                .into_any_element();
         };
+        if self.projects_ui.show_settings {
+            return scroll("project-settings-scroll")
+                .child(self.project_controls(project, cx))
+                .into_any_element();
+        }
+        let revision = self.catalog.data_revision();
+        if self
+            .projects_ui
+            .project_rows
+            .as_ref()
+            .is_none_or(|cached| cached.project != project.id || cached.revision != revision)
+        {
+            let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+            for thread in self.project_threads(project) {
+                let group = match thread.status {
+                    defined::Status::NeedsApproval => 0,
+                    defined::Status::Live => 1,
+                    defined::Status::Idle => 2,
+                };
+                groups[group].push(thread);
+            }
+            let mut rows = Vec::new();
+            for (label, threads) in ["NEEDS YOU", "LIVE", "RECENT"].into_iter().zip(groups) {
+                if !threads.is_empty() {
+                    rows.push(ProjectRow::Section(label, threads.len()));
+                    rows.extend(threads.into_iter().map(ProjectRow::Thread));
+                }
+            }
+            let cached = ProjectRows {
+                project: project.id.clone(),
+                revision,
+                rows,
+            };
+            self.projects_ui
+                .project_list
+                .replace(cached.rows.iter().map(ProjectRow::key).collect());
+            self.projects_ui.project_rows = Some(cached);
+        }
+        let entity = cx.weak_entity();
+        mobile_list(
+            self.projects_ui.project_list.list.clone(),
+            move |index, _, cx| {
+                let Some(entity) = entity.upgrade() else {
+                    return div().into_any_element();
+                };
+                entity.update(cx, |app, cx| app.project_row(index, cx))
+            },
+        )
+        .into_any_element()
+    }
+
+    fn project_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(cached) = &self.projects_ui.project_rows else {
+            return div().into_any_element();
+        };
+        let Some(project) = self.find_project(&cached.project) else {
+            return div().into_any_element();
+        };
+        let palette = Palette::get(cx);
+        if index == 0 {
+            return self.project_controls(project, cx).pb_2().into_any_element();
+        }
+        let row = match cached.rows.get(index - 1) {
+            Some(ProjectRow::Section(label, count)) => {
+                arcade::section_rule(palette, format!("{label} · {count}"), cx).into_any_element()
+            }
+            Some(ProjectRow::Thread(thread)) => {
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                super::scroll_test::record_row(index);
+                self.hub_thread_row(index, thread, project.folders.len() > 1, cx)
+            }
+            None if cached.rows.is_empty() => arcade::card(palette)
+                .child(note(
+                    "No threads in this project yet. Start one above.",
+                    palette,
+                ))
+                .into_any_element(),
+            None => return div().into_any_element(),
+        };
+        column().pb_2().child(row).into_any_element()
+    }
+
+    fn project_controls(&self, project: &Project, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let view = column();
         let busy = self.busy;
         let pinned = project.pinned_at.is_some();
         let several = project.folders.len() > 1;
@@ -1981,47 +2101,6 @@ impl Mobile {
             view = view
                 .child(arcade::section_rule(palette, "FOLDERS", cx))
                 .child(chips);
-        }
-        let threads = self.project_threads(project);
-        let needs: Vec<Recent> = threads
-            .iter()
-            .filter(|recent| recent.status == defined::Status::NeedsApproval)
-            .cloned()
-            .collect();
-        let live: Vec<Recent> = threads
-            .iter()
-            .filter(|recent| recent.status == defined::Status::Live)
-            .cloned()
-            .collect();
-        let recent: Vec<Recent> = threads
-            .iter()
-            .filter(|recent| recent.status == defined::Status::Idle)
-            .cloned()
-            .collect();
-        let mut ordinal = 0;
-        for (label, rows) in [("NEEDS YOU", needs), ("LIVE", live), ("RECENT", recent)] {
-            if rows.is_empty() {
-                continue;
-            }
-            view = view.child(arcade::section_rule(
-                palette,
-                format!("{label} · {}", rows.len()),
-                cx,
-            ));
-            for recent in rows {
-                view = view.child(
-                    column()
-                        .pb_2()
-                        .child(self.hub_thread_row(ordinal, &recent, several, cx)),
-                );
-                ordinal += 1;
-            }
-        }
-        if ordinal == 0 {
-            view = view.child(arcade::card(palette).child(note(
-                "No threads in this project yet. Start one above.",
-                palette,
-            )));
         }
         view
     }
