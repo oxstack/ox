@@ -4,7 +4,7 @@
 
 ## Verified client and API combinations
 
-This matrix records standalone relay tests. For the hosted desktop baselines see [desktop/gate.toml](../desktop/gate.toml). The relay tests use unmodified CLI binaries and loopback provider and Brave fixtures.
+This matrix records standalone relay tests. For the hosted desktop baselines see [app/gate.toml](../app/gate.toml). The relay tests use unmodified CLI binaries and loopback provider and Brave fixtures.
 “Coding” covers file reads, edits, and test commands. “Resume” restarts ox and resumes
 the same client session. “Switch” changes the vendor in the same Codex session.
 

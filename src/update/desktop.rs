@@ -696,7 +696,7 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         fs::write(
             bin.parent().unwrap().join("Info.plist"),
-            include_bytes!("../../desktop/packaging/Info.plist"),
+            include_bytes!("../../app/packaging/Info.plist"),
         )
         .unwrap();
         let source = dir.join("version.c");

@@ -10,9 +10,9 @@ Run this before tagging a release. CI covers most of it. The manual section cove
 | Native portability | Core, host and CLI tests on Linux ARM64, Apple silicon and Intel macOS | Native changes on PRs, main and releases |
 | Focused desktop checks | macOS desktop crate tests and Linux Chromium acceptance for the web host | Changes to the relevant application, fixtures, shared dependencies or build configuration |
 | Packages and windows | Packaged app, window tests, stock sessions and clean-account installation | Packaging or window-test changes, `full-ci`, main, nightly and tags |
-| Install as a new account | install, `ox host install`, doctor, restart, crash restart, reinstall restarts the host, uninstall keeps state, `--purge` removes it and leaves Codex and Claude Code data | `desktop/tests/host_clean_account.sh` (Linux systemd, macOS launchd) |
-| Upgrade mid-turn | turn keeps running during the drain, new turns refused with the reason, new host under a new epoch, client reconnects, session idle and continues | `desktop/tests/host_upgrade_session.py`, Claude floor and latest |
-| Host crash | SIGKILL mid-approval: new epoch, approval retired, session interrupted, stale answer refused, no native child left | `desktop/tests/host_stock_session.py` |
+| Install as a new account | install, `ox host install`, doctor, restart, crash restart, reinstall restarts the host, uninstall keeps state, `--purge` removes it and leaves Codex and Claude Code data | `app/tests/host_clean_account.sh` (Linux systemd, macOS launchd) |
+| Upgrade mid-turn | turn keeps running during the drain, new turns refused with the reason, new host under a new epoch, client reconnects, session idle and continues | `app/tests/host_upgrade_session.py`, Claude floor and latest |
+| Host crash | SIGKILL mid-approval: new epoch, approval retired, session interrupted, stale answer refused, no native child left | `app/tests/host_stock_session.py` |
 | Restart retirements | YOLO requests declined, unstarted handoffs failed, reasons name the update | `ox-host` `durable` and `handover` unit tests |
 | Remote rules | loopback bind, identity only via Serve, invitation and pairing expiry, revocation, Funnel refused, push payloads | `ox-host-web` unit tests, listed in [tailnet-check.md](tailnet-check.md) |
 | Diagnostics | doctor fails on a stopped host, a broken configured Serve mapping or Funnel, and warns for a stock client below its tested baseline | `ox-host` `doctor` unit tests |

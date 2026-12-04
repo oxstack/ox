@@ -2,7 +2,7 @@
  "confirmed": [
   {
    "title": "Unverified thread drops the turn-completed event and keeps a stale active turn that survives reopen",
-   "file": "desktop/ox-desk-core/src/store/notifications.rs",
+   "file": "app/ox-desk-core/src/store/notifications.rs",
    "line": 95,
    "severity": "medium",
    "scenario": "A thread is open on an API route with a turn in progress. Codex sends a thread settings notification whose model differs from the authorized alias (no pending option change). The Settings arm sets verified=false and ready=false but leaves transcript.active_turn set. The turn then completes. Frame::Activity (store.rs:702/717) only applies TurnCompleted when verified&&ready, or buffers it when loading; here neither holds, so the event is dropped and active_turn is never cleared. The sidebar still updates because catalog_activity (catalog.rs:284) runs first and sets the row to idle. Reopening the thread calls add_history (transcript.rs:116), which only sets active_turn for inProgress turns and never clears it, so the stale id persists. The thread then shows running with no working path: submit_operation (compose.rs:244) uses expected_turn = stale id, so every send becomes turn/steer to a finished turn, which fails and restores the draft. Stop also targets the dead turn. The thread stays unsendable until the app restarts.",
@@ -12,12 +12,12 @@
    "upheld": 2,
    "votes": 3,
    "refutations": [
-    "Refuted: the claimed failure chain breaks at two guards the claim does not mention.\n\n1. The sending consequence is blocked. In notifications.rs:94-96 a mismatch sets ready=false and verified=false. transmit() (compose.rs ~line 284) rejects any send when `!t.ready || !t.verified` with \"The active turn or billing route changed before sending\". So the thread never reaches the `turn/steer` path with a stale expected_turn while it is unverified. The \"every send becomes steer to a finished turn\" step cannot happen from this state.\n\n2. The reopen path the claim relies on is rejected. The claim says reopening runs add_history (transcript.rs:116), which is what would leave the stale id in place. But checked_read (history.rs:199-202) calls verify_identity first (history.rs:173-197). That returns an error when `expected_alias(id)` is Some and `identity.model` differs from it. A thread whose live Codex model really changed (the claim's own precondition) will normally fail verify_identity, so Read errors out, checked_resume never runs, verified is never set back to true, and add_history is never reached. The thread then just shows the error \"Thread belongs to a different project, provider, or model\".\n\nWhat remains is narrower than claimed: active_turn is not cleared on the failed reopen, so the transcript may keep reporting running, and Stop may target a dead turn. That requires the stored thread model to match the authorized alias while the live Settings model differs, which is an inconsistent backend state the claim does not establish. The lost TurnCompleted while unverified is intentional gating (the code marks the thread unverified on purpose), so the reported defect is not the dropped event itself. The reproduction is not shown to be reachable, and the main user-facing consequence is blocked by existing guards, so I am not reporting it.\n\nCode paths checked: desktop/ox-desk-core/src/store/notifications.rs:60-100 and 150-180; store.rs:430-480, 545-575, 672-720; store/history.rs:130-270; transcript.rs:82-125 and 255-270; store/compose.rs:236-300; store/routes_thread.rs:99-111. Note: I did not read the current origin/main or the plan document, so I cannot answer the separate question about whether the plan is based on main."
+    "Refuted: the claimed failure chain breaks at two guards the claim does not mention.\n\n1. The sending consequence is blocked. In notifications.rs:94-96 a mismatch sets ready=false and verified=false. transmit() (compose.rs ~line 284) rejects any send when `!t.ready || !t.verified` with \"The active turn or billing route changed before sending\". So the thread never reaches the `turn/steer` path with a stale expected_turn while it is unverified. The \"every send becomes steer to a finished turn\" step cannot happen from this state.\n\n2. The reopen path the claim relies on is rejected. The claim says reopening runs add_history (transcript.rs:116), which is what would leave the stale id in place. But checked_read (history.rs:199-202) calls verify_identity first (history.rs:173-197). That returns an error when `expected_alias(id)` is Some and `identity.model` differs from it. A thread whose live Codex model really changed (the claim's own precondition) will normally fail verify_identity, so Read errors out, checked_resume never runs, verified is never set back to true, and add_history is never reached. The thread then just shows the error \"Thread belongs to a different project, provider, or model\".\n\nWhat remains is narrower than claimed: active_turn is not cleared on the failed reopen, so the transcript may keep reporting running, and Stop may target a dead turn. That requires the stored thread model to match the authorized alias while the live Settings model differs, which is an inconsistent backend state the claim does not establish. The lost TurnCompleted while unverified is intentional gating (the code marks the thread unverified on purpose), so the reported defect is not the dropped event itself. The reproduction is not shown to be reachable, and the main user-facing consequence is blocked by existing guards, so I am not reporting it.\n\nCode paths checked: app/ox-desk-core/src/store/notifications.rs:60-100 and 150-180; store.rs:430-480, 545-575, 672-720; store/history.rs:130-270; transcript.rs:82-125 and 255-270; store/compose.rs:236-300; store/routes_thread.rs:99-111. Note: I did not read the current origin/main or the plan document, so I cannot answer the separate question about whether the plan is based on main."
    ]
   },
   {
    "title": "Cancel during worker launch is a silent no-op",
-   "file": "desktop/ox-host/src/engine.rs",
+   "file": "app/ox-host/src/engine.rs",
    "line": 1621,
    "severity": "medium",
    "scenario": "A parent agent calls cancel_ox_worker for a worker whose route is still opening (the launch is in the Stage::Opening window, up to 60 s). parent_call sees workers.job(job_id) is None and unstarted_job returns the 'starting' status from running[..].launching. The Cancel arm then runs withdraw(job_id), which only removes entries from self.asking (YOLO requests). For a launching job it returns Ok(None), so unwrap_or(status) returns {status:'starting'}. Nothing is cancelled, the launch completes, and the worker runs on while the parent believes it is still starting and does not retry. The cancel reply should not report success for a job it did not stop.",
@@ -47,7 +47,7 @@
   },
   {
    "title": "Subdirectory workers vanish on list refresh and are not rediscovered",
-   "file": "desktop/ox-desk-core/src/store/catalog.rs",
+   "file": "app/ox-desk-core/src/store/catalog.rs",
    "line": 118,
    "severity": "medium",
    "scenario": "A parent thread P in project /repo spawns worker W whose cwd is /repo/sub. observed_row accepts W because its parent is known (catalog.rs ~180-190), and discovery also accepts it (workers.rs ~91, starts_with). The Codex link then reconnects, or the list is refreshed. connected() calls list_more() with cursor None (store.rs ~401). On the first page reply, store.rs ~649 calls catalog.keep(&created_while_listing), which drops W because W was not created during this listing. The page loop at store.rs ~653 only re-inserts rows with cwd == project, so W is not restored. child_threads still holds W, so the spawn-triggered check at store.rs ~693 (`!self.child_threads.contains_key(id)`) is false and discover_children is not re-run. W stays hidden until P spawns another worker, which runs discover_children and restores it.",
@@ -99,7 +99,7 @@
   },
   {
    "title": "Refused worker/handoff start drops the whole phone socket instead of returning the host's error",
-   "file": "desktop/ox-host-web/src/bridge.rs",
+   "file": "app/ox-host-web/src/bridge.rs",
    "line": 232,
    "severity": "high",
    "scenario": "On the phone, open Start worker, set Runtime to Claude Code, Mode to Codex goal (or Runtime Codex with API model left blank, which is the default runtime), and tap Start worker. The phone's worker form (app.js ~1193-1206) does no pre-validation and sends start_worker. Host Access::permit returns false because WorkerStart::validate fails (origin.rs:196-208: 'Goal mode requires Codex...' / 'Choose an ox API model for a Codex worker.'), and session() at bridge.rs:232 then `break`s, closing the WebSocket. Every other in-flight act on that socket gets cb(false) and the banner 'Disconnected before confirmation. Check the conversation before retrying.' (app.js:294) shows. The specific validation message never reaches the phone, the reply-less refusal looks like a network failure, and the link reconnects. The same path is hit by Subscribe to an unknown scope and any other act failing permit.",
@@ -112,7 +112,7 @@
   },
   {
    "title": "Whitespace-only handoff request or worker task is accepted by the browser and then drops the socket",
-   "file": "desktop/ox-host-web/assets/app.js",
+   "file": "app/ox-host-web/assets/app.js",
    "line": 1198,
    "severity": "medium",
    "scenario": "The Task textarea (index.html `worker-task required`) and Request textarea (`handoff-request required`) accept whitespace-only input, because the HTML required check only tests for non-empty text. The phone sends the untrimmed value. Host validate() trims it (origin.rs:193 `self.task.trim().is_empty()`; handoff.rs:689 `self.request.trim().is_empty()`), permit returns false, and bridge.rs:232 closes the socket. The user sees a generic disconnect and a refused notice, not 'Provide a task...' or 'Write the request for the new session.'",
@@ -125,7 +125,7 @@
   },
   {
    "title": "Unrelated host errors cancel the auto-select of a session that is still opening",
-   "file": "desktop/ox-desk-core/src/store/replica.rs",
+   "file": "app/ox-desk-core/src/store/replica.rs",
    "line": 399,
    "severity": "medium",
    "scenario": "User sends the first message in a New draft (Submit(None) sets await_new = true, host starts the session). While it is still starting, any other action from the same desktop client gets a host Server::Error reply (for example a thread-starting PaletteCommand that the host refuses with 'Another session is opening on this route.', or a Stop/Rename the host rejects). apply_host's Error arm unconditionally runs remote_mut().await_new = false. When the host then sends Server::Opened for the new session, the Opened arm (line 324) sees await_new == false and skips select_replica. The new session runs in the background but the user is left on the blank draft, and the thread is not selected.",
@@ -138,7 +138,7 @@
   },
   {
    "title": "Terminal handoff is dropped when the requesting client is gone, leaving the thread stuck in terminal mode",
-   "file": "desktop/ox-host/src/engine.rs",
+   "file": "app/ox-host/src/engine.rs",
    "line": 1065,
    "severity": "medium",
    "scenario": "Desktop (or phone) sends TerminalText/Terminal for a Codex or Claude thread. The host records live.terminal = Some((client_id, key)) and starts LeaveForTerminal/release. Before the handoff is ready, that client disconnects or reconnects (the desktop reconnect loop re-subscribes with a new connection id). When the release finishes, process() runs take_handoff() (consuming handoff_ready) and then reply(client_id, Handoff) which silently drops the frame because self.clients no longer has that id (reply, line 393-398). Nothing retargets live.terminal on disconnect (Message::Disconnect at line 348 only removes the client), and a retry of the same action key hits the receipts replay path (engine.rs ~476-492), which returns the cached Ack without moving live.terminal to the new client, unlike the opening retarget. The thread stays in terminal_threads with no terminal opened; the user must find Resume here.",
@@ -148,7 +148,7 @@
    "upheld": 2,
    "votes": 3,
    "refutations": [
-    "Refuted as a user-facing bug. (1) The handoff frame is client-local: Server::Handoff carries argv for the requesting client to launch a local stock terminal, so dropping it when that client has disconnected is the intended behaviour, not a silent loss of something anyone can act on. (2) The thread is not left invisibly stuck. The host marks it in terminal_threads (desk-core store/commands.rs:398) and publishes terminal:true in the catalog row (replica.rs:585), so every reconnected client shows the thread in terminal mode with a visible \"Resume here after closing stock <runtime>\" button (desktop/ox-desktop/src/views/workbench.rs:725-740), which calls resume_here (commands.rs:409-428) and clears the state. That is the designed recovery path, so the claimed \"stuck\" outcome is overstated. (3) The one part that is a real gap, the receipts replay at engine.rs:476-492 not retargeting live.terminal, is unverified as reachable: it depends on the desktop re-sending the same action key after reconnect, which I could not confirm in the code, and the consequence is the same recoverable Resume-here state. Per the skeptic rule, unsure means refuted. Not checked: the plan-vs-main question from the relayed user request, which is outside this task."
+    "Refuted as a user-facing bug. (1) The handoff frame is client-local: Server::Handoff carries argv for the requesting client to launch a local stock terminal, so dropping it when that client has disconnected is the intended behaviour, not a silent loss of something anyone can act on. (2) The thread is not left invisibly stuck. The host marks it in terminal_threads (desk-core store/commands.rs:398) and publishes terminal:true in the catalog row (replica.rs:585), so every reconnected client shows the thread in terminal mode with a visible \"Resume here after closing stock <runtime>\" button (app/ox-desktop/src/views/workbench.rs:725-740), which calls resume_here (commands.rs:409-428) and clears the state. That is the designed recovery path, so the claimed \"stuck\" outcome is overstated. (3) The one part that is a real gap, the receipts replay at engine.rs:476-492 not retargeting live.terminal, is unverified as reachable: it depends on the desktop re-sending the same action key after reconnect, which I could not confirm in the code, and the consequence is the same recoverable Resume-here state. Per the skeptic rule, unsure means refuted. Not checked: the plan-vs-main question from the relayed user request, which is outside this task."
    ]
   }
  ],
@@ -165,7 +165,7 @@
    "upheld": 1,
    "votes": 3,
    "refutations": [
-    "The claimed scenario cannot happen in this tree, so the finding is refuted as unreachable. A hosted gateway (OX_HOST_LIFETIME_SOCKET set) never spawns a local WorkerProcess. In src/workers.rs start_job (about line 558), HostLink::find returns Some(Hosted) whenever the endpoint env is set, and the worker is then launched by the host via Launch. Local spawning happens only at src/workers.rs:582-585 after that check, and find() returns Err rather than None when the endpoint is set but no lease exists. So the local Command::new(current_exe) at src/workers/jobs.rs:368-391 runs only in an unhosted process, where OX_HOST_LIFETIME_SOCKET is absent, so supervise() returns early (src/host_lifetime.rs:34-36) and no worker lease is registered. The only other use of current_exe on the hosted path, jobs.rs:45-47, lives inside the same local command() builder. PARENT_LEASE is read but never set anywhere in the repo, but that matters only for host-launched workers, which the host owns and retires through its own Jobs lifecycle (desktop/ox-host/src/engine.rs, workers.rs). The lease.rs test loss_of_a_helper_retires_only_its_descendants exercises the cascade directly and does not show that a real hosted worker is affected. This is not a duplicate of bugs 1-5. Note that the unused PARENT_LEASE mechanism is at most a dead-code or design gap, not a user-facing runtime bug.",
+    "The claimed scenario cannot happen in this tree, so the finding is refuted as unreachable. A hosted gateway (OX_HOST_LIFETIME_SOCKET set) never spawns a local WorkerProcess. In src/workers.rs start_job (about line 558), HostLink::find returns Some(Hosted) whenever the endpoint env is set, and the worker is then launched by the host via Launch. Local spawning happens only at src/workers.rs:582-585 after that check, and find() returns Err rather than None when the endpoint is set but no lease exists. So the local Command::new(current_exe) at src/workers/jobs.rs:368-391 runs only in an unhosted process, where OX_HOST_LIFETIME_SOCKET is absent, so supervise() returns early (src/host_lifetime.rs:34-36) and no worker lease is registered. The only other use of current_exe on the hosted path, jobs.rs:45-47, lives inside the same local command() builder. PARENT_LEASE is read but never set anywhere in the repo, but that matters only for host-launched workers, which the host owns and retires through its own Jobs lifecycle (app/ox-host/src/engine.rs, workers.rs). The lease.rs test loss_of_a_helper_retires_only_its_descendants exercises the cascade directly and does not show that a real hosted worker is affected. This is not a duplicate of bugs 1-5. Note that the unused PARENT_LEASE mechanism is at most a dead-code or design gap, not a user-facing runtime bug.",
     "The claimed path is unreachable. In src/host_lifetime.rs, HostLink::find returns Hosted (or an error) whenever OX_HOST_LIFETIME_SOCKET is set, so a hosted gateway H never falls through to Jobs::start. src/workers.rs:557-575 (start_job) therefore always sends the worker Launch to the host, and the host owns the worker and its lease. The local WorkerProcess spawn at src/workers/jobs.rs:368-401 runs only when find() returned None, i.e. when H is not hosted, so H cannot spawn a local W that inherits the host endpoint. The hosted() wrapper branch at jobs.rs:384 is equally unreachable from H. The only lease-registering workers are host-owned ones, and those are retired through the host's own lifecycle. The claim that nothing sets OX_HOST_PARENT_LEASE is true (grep finds only reads), but with no reachable spawn of a hosted child it has no effect. The lease.rs cascade test is a unit test of Groups and does not show a live path that skips the parent link. Not a duplicate of known bugs 1-5. Refuted."
    ]
   },
@@ -189,7 +189,7 @@
  "lows": [
   {
    "title": "Images attached to the new-chat composer move into the created thread's draft while text stays behind",
-   "file": "desktop/ox-desk-core/src/store/compose.rs",
+   "file": "app/ox-desk-core/src/store/compose.rs",
    "line": 505,
    "severity": "low",
    "scenario": "The user sends the first message of a new chat, then attaches an image to the new-chat composer while thread/start is pending, then switches to another thread before the reply arrives. first_send takes drafts[None] (line 505). The else branch (line 511) moves only draft.text back to the new-chat composer. Line 542 inserts the whole draft, including draft.images, under the newly created thread id. The image the user attached for the next new chat now sits in a different thread's composer, and the new-chat composer loses it.",
@@ -199,7 +199,7 @@
   },
   {
    "title": "Title generation waits for stdout EOF before checking exit, and the group is not killed on success",
-   "file": "desktop/ox-desk-core/src/titles/inference.rs",
+   "file": "app/ox-desk-core/src/titles/inference.rs",
    "line": 155,
    "severity": "low",
    "scenario": "The reader thread only sends after stdout EOF, and recv_timeout runs before try_wait. If the stock client exits after writing its answer but a descendant still holds the stdout pipe, the code waits the full 30s and returns None. Because try_wait then reports the exit, the kill at line 194-199 is skipped, so the descendant survives. This is unverified against real stock Claude/Codex output, which is why severity is low.",
@@ -219,7 +219,7 @@
   },
   {
    "title": "Refused action IDs are cached as final results",
-   "file": "desktop/ox-host/src/engine.rs",
+   "file": "app/ox-host/src/engine.rs",
    "line": 598,
    "severity": "low",
    "scenario": "A client sends Act with key K while a transient refusal applies, such as 'Another session is opening on this route.' or 'A worker is starting on this parent.' The host stores the Err as a Server::Error receipt for (scope, K, generation, digest) at line 603. Any retry of K with the same payload in the same runtime generation returns that same refusal, even after the blocking session finishes opening. The retry only succeeds if the client mints a new key. Whether clients reuse keys on retry is not verified.",
@@ -229,7 +229,7 @@
   },
   {
    "title": "YOLO project-default grant silently denied on a transient snapshot failure, and runs ox snapshot on the actor thread",
-   "file": "desktop/ox-host/src/engine/flows.rs",
+   "file": "app/ox-host/src/engine/flows.rs",
    "line": 46,
    "severity": "low",
    "scenario": "yolo_grant() calls self.config.prepare() synchronously on the engine actor thread, which spawns an ox snapshot subprocess. A transient failure there hits .ok()? and returns None, so a YOLO child in a project listed in [workers] yolo_grant_projects is held for an operator ask even though the project is allowed. Every YOLO check also pays for a full subprocess on the single actor thread, which blocks all clients.",
@@ -239,7 +239,7 @@
   },
   {
    "title": "Legacy catalog subscribers receive full transcript deltas, contradicting the catalog-only rule",
-   "file": "desktop/ox-host/src/engine.rs",
+   "file": "app/ox-host/src/engine.rs",
    "line": 1733,
    "severity": "low",
    "scenario": "A client subscribed with Subscribe{scope: None} is stored as subscription Some(None). broadcast() sends it the full packet, which carries every scope's transcripts, not the catalog_row filtered version. The comment says sidebar subscribers must never get transcripts. This path is used by ox-host-web/src/push.rs:245 and by desktop catalog.rs when live_catalog is absent, so those clients receive whole transcripts for every scope. This is bandwidth and data exposure rather than a state divergence.",
@@ -319,7 +319,7 @@
   },
   {
    "title": "Subscribe refused for a scope not in the hello routes silently closes the socket, leaving the session stuck on Reconnecting",
-   "file": "desktop/ox-host-web/src/bridge.rs",
+   "file": "app/ox-host-web/src/bridge.rs",
    "line": 137,
    "severity": "low",
    "scenario": "The bridge only lets a detail socket subscribe to routes listed in the hello (bridge.rs:137-145), unless the scope was discovered. The hello routes come from `config.prepare().ok()` (engine.rs ~418-420: `.unwrap_or_default()` on failure, so routes=[]), and prepare() can fail when ox::snapshot errors (runtime.rs:154 `map_err`). If the host cannot read its config, the phone cannot subscribe to any session outside the discovered set. Each Subscribe returns false, the socket is closed without an Error, and the phone's Link.lost() (app.js:289-305) keeps retrying every 15 s with no message explaining why. Sessions that the host catalogs as cold but whose route is no longer listed behave the same way.",
@@ -329,7 +329,7 @@
   },
   {
    "title": "Deferred slash command silently discarded when pane is not front or selection moved",
-   "file": "desktop/ox-desktop/src/views/compose.rs",
+   "file": "app/ox-desktop/src/views/compose.rs",
    "line": 85,
    "severity": "low",
    "scenario": "User types /status in a Codex thread while command schema is still loading (has_command_schema false or commands_loading true), presses Enter; send_input stores pending_command. The user then switches to another pane or thread before discovery finishes. The workbench pump calls finish_command_discovery on every drain (views/workbench.rs:368), and the `pending_command.take()` runs before the `self.front` and `store.selected() == owner` checks, so the pending command is removed and never executed, with no notice. The draft still holds the text, so the user sees a 'Run command' button and nothing happened.",
@@ -339,7 +339,7 @@
   },
   {
    "title": "Test saved connection replaces the whole settings form with 'Loading settings\u2026'",
-   "file": "desktop/ox-desktop/src/preferences.rs",
+   "file": "app/ox-desktop/src/preferences.rs",
    "line": 1102,
    "severity": "low",
    "scenario": "User opens Settings > Providers, edits nothing, and clicks 'Test saved connection'. test_provider (line 446) sets self.busy = true, and draw() at line 1102 then renders only the text 'Loading settings\u2026' in place of the provider form for the whole network round trip. The user sees a message that says settings are loading, when a connection test is running, and the form controls vanish until the test returns. Nothing is lost since the input entities persist, but the status text is misleading and the page looks broken during slow provider calls.",

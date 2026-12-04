@@ -1,6 +1,6 @@
 # OX Arcade Design System (Desktop & Mobile)
 
-This is the single design reference for **OX Desktop** (`desktop/ox-desktop`) and **OX Mobile** (`desktop/ox-mobile`). Every UI change—whether built by a person or an agent—follows these rules so Desktop and Mobile feel like one finished, cohesive, joyful product.
+This is the single design reference for **OX Desktop** (`app/ox-desktop`) and **OX Mobile** (`app/ox-mobile`). Every UI change—whether built by a person or an agent—follows these rules so Desktop and Mobile feel like one finished, cohesive, joyful product.
 
 > **Core principle:** *The cabinet is pixel, the screen is clean.*
 > Chrome, navigation, status, and identity carry the 80s arcade palette, crisp key-cap bevels, and 7×7 / 20×11 pixel sprites. Transcripts, markdown, code, diffs, and forms stay calm, structured, and effortlessly legible at every text size.
@@ -9,7 +9,7 @@ This is the single design reference for **OX Desktop** (`desktop/ox-desktop`) an
 
 ## 1. Visual Language & Semantic Tokens
 
-Desktop (`desktop/ox-desktop/src/appearance.rs`) and Mobile (`desktop/ox-mobile/src/arcade.rs`) share one semantic token set in **OX Arcade Dark**, **OX Arcade Light**, and **System (Omarchy)** (with automatic WCAG AA ≥ 4.5:1 contrast guards and hairline clamping).
+Desktop (`app/ox-desktop/src/appearance.rs`) and Mobile (`app/ox-mobile/src/arcade.rs`) share one semantic token set in **OX Arcade Dark**, **OX Arcade Light**, and **System (Omarchy)** (with automatic WCAG AA ≥ 4.5:1 contrast guards and hairline clamping).
 
 | Token | Role | Dark | Light |
 | --- | --- | --- | --- |

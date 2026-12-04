@@ -62,7 +62,7 @@
   },
   {
    "title": "Composer Model picker cannot select a subscription route",
-   "file": "desktop/ox-desktop/src/views/route_chip.rs",
+   "file": "app/ox-desktop/src/views/route_chip.rs",
    "line": 29,
    "severity": "high",
    "experience": "The Model chip opens a picker built only from catalog aliases (model_entries, route_chip.rs:29-41). choices() returns nothing for Kind::Model (route_chip.rs:44). A user on an OX API alias cannot switch back to ChatGPT or Claude subscription from the composer; subscription routes are only reachable through the header route picker, which the composer chip does not mention.",
@@ -73,7 +73,7 @@
   },
   {
    "title": "Choosing a model in the Model picker silently opens a new session",
-   "file": "desktop/ox-desktop/src/views/route_chip.rs",
+   "file": "app/ox-desktop/src/views/route_chip.rs",
    "line": 75,
    "severity": "high",
    "experience": "choose_model (route_chip.rs:75-93) emits NewModelRoute for any alias on a different route, and host.rs:526-533 immediately opens that route and a NewDraft. The picker row (model_picker.rs:302-309) shows only the alias label. Only the Effort/Speed rows (choice_row, route_chip.rs:115-119) prefix 'New session \u00b7', and the Model kind never reaches choice_row because choices() returns empty for it. The user can lose the context of the current session without warning.",
@@ -84,7 +84,7 @@
   },
   {
    "title": "Model chip shows the window route, not the selected session's route",
-   "file": "desktop/ox-desktop/src/views/route_chip.rs",
+   "file": "app/ox-desktop/src/views/route_chip.rs",
    "line": 208,
    "severity": "medium",
    "experience": "Billing is read from store.profile().route (route_chip.rs:207), but a subscription session with no model shows self.route.label() (route_chip.rs:208), and self.route is the workbench's window route (workbench.rs:80). A ChatGPT session opened while the window is on Claude shows 'Claude subscription' in the Model chip. worker_sheet.rs:37-47 already states the session's route must be used, not the window's.",
@@ -95,7 +95,7 @@
   },
   {
    "title": "API Model chip drops the runtime name",
-   "file": "desktop/ox-desktop/src/views/route_chip.rs",
+   "file": "app/ox-desktop/src/views/route_chip.rs",
    "line": 212,
    "severity": "medium",
    "experience": "For Billing::Api the chip always reads 'OX API \u00b7 <alias>' (route_chip.rs:212-219), whatever the runtime. Route::label (ox-desk-core runtime.rs:92-93) renders a Claude Code API route as 'Claude Code \u00b7 OX API \u00b7 <alias>'. In the composer, a Claude Code route and a Codex route on the same alias look identical, so the harness is not visible on the chip that matters most for picking one.",
@@ -106,7 +106,7 @@
   },
   {
    "title": "Phone worker sheet offers an unlabeled 'Subscription (default)' even for Codex",
-   "file": "desktop/ox-host-web/assets/app.js",
+   "file": "app/ox-host-web/assets/app.js",
    "line": 1525,
    "severity": "medium",
    "experience": "fillWorkerModels always adds the option 'Subscription (default)' with value \"\" (app.js:1525). Switching the runtime select to Codex does not rebuild it (renderWorkerMode at app.js:1546-1571 only changes modes). The option does not say which account it bills (ChatGPT vs Claude). The desktop disables the subscription option for Codex workers (worker_sheet.rs:394-411, subscription_ok) and labels it via subscription_label (worker_sheet.rs:188-193). On the phone, a Codex worker with the subscription option is only refused by the host, and the notice then shows the host's text or the generic 'The host refused this worker.' (app.js:1606).",
@@ -117,7 +117,7 @@
   },
   {
    "title": "Phone sheets do not start from the parent session's route; handoff runtime is flipped",
-   "file": "desktop/ox-host-web/assets/app.js",
+   "file": "app/ox-host-web/assets/app.js",
    "line": 1573,
    "severity": "medium",
    "experience": "The desktop sheets start from the selected session's route (worker_sheet.rs:37-47 Choice::new sets runtime and model from route.billing). The phone's start-worker handler (app.js:1573) and the worker form keep whatever the last choice was, so a worker started from a Claude-API session defaults to subscription. The phone handoff handler also flips the runtime to the other one (app.js:1427-1428), while the desktop keeps route.runtime, so the same action defaults differently on the two surfaces.",
@@ -128,7 +128,7 @@
   },
   {
    "title": "Disabled Codex subscription button gives no reason",
-   "file": "desktop/ox-desktop/src/views/worker_sheet.rs",
+   "file": "app/ox-desktop/src/views/worker_sheet.rs",
    "line": 394,
    "severity": "low",
    "experience": "For a Codex worker, the subscription button is disabled (subscription_ok at worker_sheet.rs:395), and the model reads 'Choose a model\u2026' (line 398). Nothing says Codex workers need an OX API model. The error appears only after Start worker, from worker_start's validation.",
@@ -139,7 +139,7 @@
   },
   {
    "title": "Phone mode choices have no explanation",
-   "file": "desktop/ox-host-web/assets/app.js",
+   "file": "app/ox-host-web/assets/app.js",
    "line": 1541,
    "severity": "low",
    "experience": "The phone labels modes 'Codex goal' and 'Claude workflow' (app.js:1541-1545) with no description. The desktop shows a one-line note per mode (worker_sheet.rs:173-180 mode_note, rendered at line 481: 'Codex keeps working toward the task as an objective.' and 'Claude Code runs the task with its Workflow tool.'). Goal and Workflow are the least obvious terms in the sheet.",
@@ -150,7 +150,7 @@
   },
   {
    "title": "Blank Claude draft process is spawned at startup but never listed in Running, footer, or ox ps",
-   "file": "desktop/ox-desk-core/src/store/claude.rs",
+   "file": "app/ox-desk-core/src/store/claude.rs",
    "line": 748,
    "severity": "high",
    "experience": "Opening the desktop starts a Claude process for the empty draft (open_claude at store/claude.rs:384-389, prepare_claude_draft at :275-281). It is invisible: claude_live() excludes the blank owner (:748), so host processes() (ox-host/src/engine.rs:1996-1997, 'if threads.is_empty() continue') skips it. The user sees a Claude process burning resources with no row, no count, and no End button, which matches the 6 s opus process in the dogfood screenshot.",
@@ -161,7 +161,7 @@
   },
   {
    "title": "Footer and panel header use different counts for RUNNING",
-   "file": "desktop/ox-desktop/src/views/running.rs",
+   "file": "app/ox-desktop/src/views/running.rs",
    "line": 248,
    "severity": "high",
    "experience": "The panel header shows RUNNING \u00b7 {processes.len()} (all live rows, including idle ones, running.rs:248 and :378), while the sidebar footer shows running_count(), which counts only busy rows (running.rs:113, used at views/host.rs:1066 and :1412). With one idle Claude process the panel says RUNNING \u00b7 1 and the footer says RUNNING \u00b7 0, exactly as in the dogfood screenshot.",
@@ -172,7 +172,7 @@
   },
   {
    "title": "Title-generation processes are invisible and can bill API tokens",
-   "file": "desktop/ox-desk-core/src/titles/inference.rs",
+   "file": "app/ox-desk-core/src/titles/inference.rs",
    "line": 45,
    "severity": "medium",
    "experience": "generate_impl spawns a separate 'ox claude' or 'ox codex' child (inference.rs:45-48, with --model alias for API billing, line 55) for every new conversation title. It is not in the host's self.running, so it never appears in the Running panel, the footer, or ox ps. Each run can take up to 30 s (line 154) and costs API tokens with no visible indication.",
@@ -183,7 +183,7 @@
   },
   {
    "title": "Worker rows do not show their parent session",
-   "file": "desktop/ox-desk-core/src/host_protocol.rs",
+   "file": "app/ox-desk-core/src/host_protocol.rs",
    "line": 164,
    "severity": "medium",
    "experience": "ProcessView (host_protocol.rs:164-179) has no parent field, so a worker row only says 'Worker \u00b7 <project> \u00b7 up Xm' (running.rs:290-300). The user cannot tell which conversation spawned it, and ending it does not show what it belongs to. The engine already knows the owner via self.workers.get(scope, t) (ox-host/src/engine.rs:2003-2006), but does not send it.",
@@ -194,7 +194,7 @@
   },
   {
    "title": "Idle reaper is not explained in the Running panel",
-   "file": "desktop/ox-desktop/src/views/running.rs",
+   "file": "app/ox-desktop/src/views/running.rs",
    "line": 36,
    "severity": "medium",
    "experience": "Idle processes are ended after 30 minutes by default (DEFAULT_IDLE_MINUTES = 30, ox-host/src/engine.rs:259, override OX_HOST_IDLE_MINUTES) but the panel only shows 'idle 12m' (running.rs:40) and an 'End all idle' button. Nothing says a process will end on its own, when, or that sessions stay resumable (engine.rs:2148 doc). The user may be surprised when a process disappears.",
@@ -205,7 +205,7 @@
   },
   {
    "title": "Wrong-billing error shown as 'Sign in to Claude'",
-   "file": "desktop/ox-desk-core/src/links/claude.rs",
+   "file": "app/ox-desk-core/src/links/claude.rs",
    "line": 145,
    "severity": "high",
    "experience": "On the subscription route, if ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN is set in the environment, verify_initialization (line 286) returns PermissionDenied 'Claude Code reported a different billing route'. Line 145 maps every PermissionDenied on a subscription route to Event::SignInRequired, so the status line (workbench.rs:599, 607) says 'Sign in to Claude'. Signing in does not fix an env var, so the user is sent to the wrong fix.",
@@ -216,7 +216,7 @@
   },
   {
    "title": "Discovery error sticks in the banner and duplicates the status line",
-   "file": "desktop/ox-desktop/src/views/host/discovery.rs",
+   "file": "app/ox-desktop/src/views/host/discovery.rs",
    "line": 368,
    "severity": "high",
    "experience": "A failed discovery sets s.message to the raw error (for example '<path> must be a private directory owned by the current account'). Nothing clears it on a later successful discovery; only the banner's Dismiss (host.rs:1429) does. The same text also reaches the pane status via launch_error (workbench.rs:600-611), so the user sees it twice, and the banner outlives the fault after a host restart.",
@@ -227,7 +227,7 @@
   },
   {
    "title": "Permission-directory error loops on Reconnect",
-   "file": "desktop/ox-host-service/src/lib.rs",
+   "file": "app/ox-host-service/src/lib.rs",
    "line": 104,
    "severity": "high",
    "experience": "private_directory returns the raw 'must be a private directory owned by the current account' error. The only action offered is the full-width Reconnect button (workbench.rs:770). Reconnect runs ensure_running, which calls prepare again, so it fails the same way every time. The user is not told which path to fix or how.",
@@ -238,7 +238,7 @@
   },
   {
    "title": "Alias-mismatch error tells the user to confirm, but no confirm control appears",
-   "file": "desktop/ox-desk-core/src/store/claude.rs",
+   "file": "app/ox-desk-core/src/store/claude.rs",
    "line": 494,
    "severity": "medium",
    "experience": "Resuming a session whose bound API alias differs from the route returns 'Confirm the original OX API alias before resuming this session'. That text goes through Data::Failed into claude_closed, which sets Connection::Closed and shows Reconnect. Reconnect does not change the alias, so the user is stuck. The alias chooser that would fix this (host.rs:1313 'Choose the billing alias to resume') is only reached when route is None (host.rs:747-750).",
@@ -249,7 +249,7 @@
   },
   {
    "title": "Claude Code version-floor error offers a useless Reconnect and omits the found version",
-   "file": "desktop/ox-desk-core/src/links/claude.rs",
+   "file": "app/ox-desk-core/src/links/claude.rs",
    "line": 279,
    "severity": "medium",
    "experience": "verify_initialization already parses the actual version (line 270, 'actual') but the message at lines 277-283 only states the floor and says 'Check claude --version'. The error becomes Closed(reason), so Reconnect is shown (workbench.rs:591-594, 770). Reconnect respawns the same old CLI and fails again.",
@@ -260,7 +260,7 @@
   },
   {
    "title": "Raw transport errors shown as the connection status",
-   "file": "desktop/ox-desktop/src/views/workbench.rs",
+   "file": "app/ox-desktop/src/views/workbench.rs",
    "line": 608,
    "severity": "medium",
    "experience": "The status line shows Connection::Closed(reason) verbatim (workbench.rs:608). Reasons come from io errors, such as 'Session host disconnected' and 'Incomplete or oversized host frame' (host_client.rs:35-42), or 'Connection closed' and 'Claude Code closed its output' (process.rs:101-106). The user gets no hint about whether to restart the host, reinstall, or simply reconnect.",
@@ -271,7 +271,7 @@
   },
   {
    "title": "API Claude thread with empty model list is a dead end",
-   "file": "desktop/ox-desktop/src/views/host.rs",
+   "file": "app/ox-desktop/src/views/host.rs",
    "line": 750,
    "severity": "low",
    "experience": "When the thread needs a Claude alias but self.models is empty, the sidebar skips the alias picker (condition at line 750 requires !self.models.is_empty()). It shows 'Configure the saved provider <provider> in Settings', which does not name the missing alias or offer a retry of model discovery.",
@@ -282,7 +282,7 @@
   },
   {
    "title": "Private-directory error exposes raw path and jargon, shown twice",
-   "file": "desktop/ox-host-service/src/lib.rs",
+   "file": "app/ox-host-service/src/lib.rs",
    "line": 111,
    "severity": "high",
    "experience": "The user sees '<full path> must be a private directory owned by the current account' in the header and again in the red banner, above a full-width Reconnect button that will fail the same way. 'Private directory' and 'current account' do not say what to change.",
@@ -304,7 +304,7 @@
   },
   {
    "title": "'different billing route' is internal jargon with no next step",
-   "file": "desktop/ox-desk-core/src/links/claude.rs",
+   "file": "app/ox-desk-core/src/links/claude.rs",
    "line": 287,
    "severity": "medium",
    "experience": "A Claude session that starts under the wrong account shows 'Claude Code reported a different billing route'. 'Billing route' is an internal term and the user is not told which account to sign in to.",
@@ -315,7 +315,7 @@
   },
   {
    "title": "Unavailable-command error does not name the command or the route",
-   "file": "desktop/ox-desk-core/src/actions.rs",
+   "file": "app/ox-desk-core/src/actions.rs",
    "line": 136,
    "severity": "medium",
    "experience": "Typing an unsupported slash command shows 'This command is unavailable on this route.' The user cannot tell which command failed or which route is meant, and no next step is given.",
@@ -326,7 +326,7 @@
   },
   {
    "title": "Lease wait messages use internal wording and give no time or next step",
-   "file": "desktop/ox-desk-core/src/store/commands.rs",
+   "file": "app/ox-desk-core/src/store/commands.rs",
    "line": 415,
    "severity": "medium",
    "experience": "Resuming a thread can show 'Waiting for Codex to release the thread' or 'Waiting for Claude Code to release the session'. 'Release' and 'lease' are internal ideas. The user does not know whether to wait or act.",
@@ -337,7 +337,7 @@
   },
   {
    "title": "Handoff context-fit error uses 'minimum' and 'exchange' jargon",
-   "file": "desktop/ox-desk-core/src/handoff.rs",
+   "file": "app/ox-desk-core/src/handoff.rs",
    "line": 364,
    "severity": "medium",
    "experience": "Long handoffs fail with 'The new request and the minimum earlier context (the first request and the latest exchange, about N tokens) do not fit...'. The user has to work out what is being measured and what to cut.",
@@ -348,10 +348,10 @@
   },
   {
    "title": "Remote 'Allow terminal access' grants a host shell with no warning or confirm",
-   "file": "desktop/ox-desktop/src/preferences/remote.rs",
+   "file": "app/ox-desktop/src/preferences/remote.rs",
    "line": 306,
    "severity": "high",
-   "experience": "In Remote access > Paired devices, each device gets a plain secondary button 'Allow terminal access' (also 'Run in OX terminal' at line 197). Clicking it immediately gives a paired phone or device a terminal on this computer. The button looks like any other settings toggle, and the only explanation is the phone-side how-to in desktop/ox-host-web/assets/settings.js:417. A new user does not learn what the grant means before clicking.",
+   "experience": "In Remote access > Paired devices, each device gets a plain secondary button 'Allow terminal access' (also 'Run in OX terminal' at line 197). Clicking it immediately gives a paired phone or device a terminal on this computer. The button looks like any other settings toggle, and the only explanation is the phone-side how-to in app/ox-host-web/assets/settings.js:417. A new user does not learn what the grant means before clicking.",
    "fix": "Keep the label but add a one-line consequence under the device row, for example 'Lets this device run commands as you on this computer.' Put the grant behind a confirm step (the phone already has one: settings.js confirmAction, lines 336-355, with a danger button). Use the danger style for 'Allow terminal access' and keep 'Disable terminal access' as the neutral action.",
    "size": "S",
    "area": "settings-menus",
@@ -359,7 +359,7 @@
   },
   {
    "title": "Ending a busy session has three different names and an un-marked confirm",
-   "file": "desktop/ox-desktop/src/views/workbench/thread_menu.rs",
+   "file": "app/ox-desktop/src/views/workbench/thread_menu.rs",
    "line": 81,
    "severity": "medium",
    "experience": "The desktop menu item is 'End session' (thread_menu.rs:202), the palette says 'End session' (palette.rs:360), the inline confirm says 'End running session' (thread_menu.rs:81), and the phone menu says 'Stop' (index.html:168, which triggers the turn-level stop). The confirm button is a primary (Save-styled) button (thread_menu.rs:89-96), not a danger button. It does not say that the running turn, approvals and workers will be cancelled, which the code comment at line 43-44 says happens.",
@@ -370,7 +370,7 @@
   },
   {
    "title": "Permission mode labels on the phone repeat internal names and hide their meaning",
-   "file": "desktop/ox-host-web/assets/index.html",
+   "file": "app/ox-host-web/assets/index.html",
    "line": 263,
    "severity": "medium",
    "experience": "The phone worker and handoff mode pickers show 'Read (Read only \u00b7 Plan)', 'Write (Workspace \u00b7 Accept edits)', 'Classifier (Auto-review \u00b7 Auto)' and 'YOLO (YOLO \u00b7 bypass)' (index.html:259-263, and again at 288). These are internal mode names, and YOLO is repeated. The desktop uses 'YOLO \u00b7 bypass permissions' (desk-core runtime.rs:162). The plain-language descriptions that already exist in runtime.rs:169-181 are not shown on the phone, so a new user cannot tell what YOLO does before selecting it.",
@@ -381,18 +381,18 @@
   },
   {
    "title": "Reasoning and token options show raw config values as buttons",
-   "file": "desktop/ox-desktop/src/preferences/forms.rs",
+   "file": "app/ox-desktop/src/preferences/forms.rs",
    "line": 303,
    "severity": "medium",
    "experience": "In the provider editor, the choice buttons map only a few values to captions (forms.rs:303-307: responses, chat_completions, anthropic_messages, true, false). Everything else is shown raw: 'drop' and 'forward' under 'Reasoning effort' (forms.rs:80-82), 'max_tokens' and 'max_completion_tokens', 'off', 'adaptive', 'manual' under 'Thinking mode', and 'system' and 'developer' under 'Developer role'. The fields have no help text, so 'drop' or 'forward' tells the user nothing.",
-   "fix": "Add a caption arm for each value in the match at forms.rs:303-307, for example 'drop' => 'Drop (do not send)', 'forward' => 'Forward to provider', 'adaptive' => 'Adaptive', 'manual' => 'Manual budget'. Add a short hint string to each field spec in the Spec table (forms.rs:33-110) and render it under the label. Make the same change in the phone table at desktop/ox-host-web/assets/settings.js:22 and :28.",
+   "fix": "Add a caption arm for each value in the match at forms.rs:303-307, for example 'drop' => 'Drop (do not send)', 'forward' => 'Forward to provider', 'adaptive' => 'Adaptive', 'manual' => 'Manual budget'. Add a short hint string to each field spec in the Spec table (forms.rs:33-110) and render it under the label. Make the same change in the phone table at app/ox-host-web/assets/settings.js:22 and :28.",
    "size": "S",
    "area": "settings-menus",
    "upheld": 2
   },
   {
    "title": "Send-message and theme choices are unclear for new users",
-   "file": "desktop/ox-desktop/src/preferences/behavior.rs",
+   "file": "app/ox-desktop/src/preferences/behavior.rs",
    "line": 76,
    "severity": "low",
    "experience": "The 'Send messages' row offers 'Ctrl / Cmd + Enter' and 'Enter' (behavior.rs:78-91). It does not say which one sends by default or what Shift+Enter does. The theme row offers 'System (Omarchy)' (behavior.rs:101), which assumes the user knows Omarchy. The first-run default is Enter sends (see the test at behavior.rs:168).",
@@ -403,10 +403,10 @@
   },
   {
    "title": "Settings page names differ between desktop and phone",
-   "file": "desktop/ox-desktop/src/preferences.rs",
+   "file": "app/ox-desktop/src/preferences.rs",
    "line": 1105,
    "severity": "low",
-   "experience": "The desktop tabs (preferences.rs:1105-1113) are 'Providers', 'Starred models', 'Appearance & input', 'Legacy', 'Advanced'. The phone menu (desktop/ox-host-web/assets/settings.js:364-378) uses 'Providers & models', 'Favorites', 'Phone appearance & input' / 'Desktop appearance & input', 'Legacy Codex provider', 'Advanced configuration', and 'Install & notifications', which the desktop does not have as a tab. Someone who uses both sees different names for the same page. 'Accounts' and 'Credentials' also sit next to each other without saying that Credentials means API keys.",
+   "experience": "The desktop tabs (preferences.rs:1105-1113) are 'Providers', 'Starred models', 'Appearance & input', 'Legacy', 'Advanced'. The phone menu (app/ox-host-web/assets/settings.js:364-378) uses 'Providers & models', 'Favorites', 'Phone appearance & input' / 'Desktop appearance & input', 'Legacy Codex provider', 'Advanced configuration', and 'Install & notifications', which the desktop does not have as a tab. Someone who uses both sees different names for the same page. 'Accounts' and 'Credentials' also sit next to each other without saying that Credentials means API keys.",
    "fix": "Use one name table for both clients: 'Accounts', 'Providers & models', 'API keys' (replacing 'Credentials' in both places), 'Starred models', 'Web search', 'Advanced configuration', and 'Legacy Codex provider' (shown only when present). Change preferences.rs:1105-1113 and settings.js:364-378 to match, and make the phone's 'Appearance & input' entries share one name with a device suffix.",
    "size": "S",
    "area": "settings-menus",
@@ -414,7 +414,7 @@
   },
   {
    "title": "Idle-session reaper and sandbox status have no settings UI",
-   "file": "desktop/ox-desktop/src/preferences/behavior.rs",
+   "file": "app/ox-desktop/src/preferences/behavior.rs",
    "line": 159,
    "severity": "medium",
    "experience": "The idle reaper (default 30 min, off with 0) is set only by the OX_HOST_IDLE_MINUTES environment variable (docs/design/threads-plan.md:132). A user who wants it shorter or off cannot find it in Settings on desktop or phone. Write workers now need bwrap and socat for their sandbox, and without them they fall back to edits only (docs/design/threads-plan.md:135). Nothing in Settings shows whether that sandbox is available, so a user can think a write worker is sandboxed when it is not.",
@@ -425,7 +425,7 @@
   },
   {
    "title": "Footer RUNNING count disagrees with the panel above it",
-   "file": "desktop/ox-desktop/src/views/host.rs",
+   "file": "app/ox-desktop/src/views/host.rs",
    "line": 1412,
    "severity": "high",
    "experience": "The RUNNING section header (running.rs:378) uses processes.len(), which includes idle processes, while the footer at host.rs:1412 uses running_count() (running.rs:113), which counts only busy ones. The same sidebar shows 'RUNNING \u00b7 1' above and 'RUNNING \u00b7 0' below, as in the dogfood screenshot.",
@@ -436,7 +436,7 @@
   },
   {
    "title": "Footer row cannot shrink or wrap at sidebar widths",
-   "file": "desktop/ox-desktop/src/views/host.rs",
+   "file": "app/ox-desktop/src/views/host.rs",
    "line": 1388,
    "severity": "medium",
    "experience": "The footer is a non-wrapping row holding 'Back to thread' or 'Settings', the RUNNING label and a status dot, with justify_between. At the 190-256 px sidebar width used in tiling, the button and label have no flex_wrap or min_w_0 and can overflow or clip the sidebar edge.",
@@ -447,7 +447,7 @@
   },
   {
    "title": "Filter chips wrap to two lines in the sidebar",
-   "file": "desktop/ox-desktop/src/views/host.rs",
+   "file": "app/ox-desktop/src/views/host.rs",
    "line": 636,
    "severity": "medium",
    "experience": "The chip row is row().gap_1().px_2().flex_wrap() for 'Running', 'Needs you' and 'Finished'. Their combined width is more than the usable ~240 px inside the 256 px sidebar, so the chips split across two lines, which looks broken and takes vertical space in a short tile.",
@@ -458,7 +458,7 @@
   },
   {
    "title": "Window size fallback discards valid width or height",
-   "file": "desktop/ox-desktop/src/views/host/layout.rs",
+   "file": "app/ox-desktop/src/views/host/layout.rs",
    "line": 150,
    "severity": "medium",
    "experience": "window_size() falls back to 1130x760 when either axis is small. A saved short tile such as 1000x400 (height < 480) loses its valid width too, so the window reopens at a size the user did not choose in a tiling WM.",
@@ -469,7 +469,7 @@
   },
   {
    "title": "Connection error shown twice in the header",
-   "file": "desktop/ox-desktop/src/views/workbench.rs",
+   "file": "app/ox-desktop/src/views/workbench.rs",
    "line": 600,
    "severity": "medium",
    "experience": "The launch or connection error is shown as the status line under the thread title (status at workbench.rs:600) and again in the host-error banner (host.rs:1401-1411). In a narrow pane the same raw message wraps across both places and pushes the Reconnect control into the header.",
@@ -480,7 +480,7 @@
   },
   {
    "title": "No empty state when no thread is selected",
-   "file": "desktop/ox-desktop/src/views/workbench.rs",
+   "file": "app/ox-desktop/src/views/workbench.rs",
    "line": 652,
    "severity": "medium",
    "experience": "With no selected thread the main column still renders the header, composer and controls, with nothing explaining the empty area. A grep for empty or no-selection copy in workbench.rs and host.rs finds nothing.",
@@ -491,7 +491,7 @@
   },
   {
    "title": "Phone shell summary keeps the closing quote",
-   "file": "desktop/ox-host-web/assets/app.js",
+   "file": "app/ox-host-web/assets/app.js",
    "line": 862,
    "severity": "medium",
    "experience": "On the phone, a tool row for a wrapped shell command such as /bin/bash -lc \"git status\" shows the title `git status\"` with a stray trailing quote (same for single quotes). The regex strips only the opening quote. The desktop shell_summary in cards.rs:122-142 strips both quotes, so the two surfaces disagree.",
@@ -502,7 +502,7 @@
   },
   {
    "title": "Phone file-change rows show no paths and dump raw JSON",
-   "file": "desktop/ox-host-web/assets/app.js",
+   "file": "app/ox-host-web/assets/app.js",
    "line": 864,
    "severity": "high",
    "experience": "Every file-change tool row on the phone is titled \"File changes\" with no file names or counts. Expanding it shows JSON.stringify(data) (line 887), so each diff appears as one line with literal \\n escapes instead of readable patch text. Users cannot tell which file changed without expanding and decoding JSON.",
@@ -513,7 +513,7 @@
   },
   {
    "title": "Desktop file-change summary has no diff stats",
-   "file": "desktop/ox-desktop/src/views/transcript/cards.rs",
+   "file": "app/ox-desktop/src/views/transcript/cards.rs",
    "line": 147,
    "severity": "medium",
    "experience": "The collapsed header for a file change shows only the path or \"N changed files\" (cards.rs:147-150). Users cannot see how big a change is (+/- lines) before expanding, even though each FileChange carries the full diff text.",
@@ -524,7 +524,7 @@
   },
   {
    "title": "Diff output is unstyled and unwrapped in the desktop detail view",
-   "file": "desktop/ox-desktop/src/views/transcript/cards.rs",
+   "file": "app/ox-desktop/src/views/transcript/cards.rs",
    "line": 392,
    "severity": "medium",
    "experience": "Tool details, including file diffs, render as one plain mono text node in a 190 px scroll box with whitespace_nowrap (cards.rs:397-405). Added and removed lines look the same, and long lines run off to the side. Reviewing a diff in the transcript is hard.",
@@ -535,7 +535,7 @@
   },
   {
    "title": "Preview keeps only the first 40 lines of output",
-   "file": "desktop/ox-desktop/src/views/transcript/cards.rs",
+   "file": "app/ox-desktop/src/views/transcript/cards.rs",
    "line": 15,
    "severity": "medium",
    "experience": "Long command output shows only its first 40 lines or 6 KB, then says \"Preview truncated. Copy for the full output.\" (cards.rs:407-415). The end of the output, where errors, exit summaries and test totals usually are, is hidden unless the user copies everything. The phone has no cap at all (app.js toolText) and puts the full output in a pre.",
@@ -546,7 +546,7 @@
   },
   {
    "title": "Find-in-transcript scans and lowercases all output on every keystroke",
-   "file": "desktop/ox-desktop/src/views/transcript/tools.rs",
+   "file": "app/ox-desktop/src/views/transcript/tools.rs",
    "line": 48,
    "severity": "medium",
    "experience": "Each keystroke in the find box (InputEvent::Change at tools.rs:126) runs matches() on the UI thread. For every loaded tool item it builds the full text through cards::full_text, which copies the whole command output, then calls to_lowercase(). In long sessions with large outputs, typing lags.",
@@ -557,7 +557,7 @@
   },
   {
    "title": "Copy-the-line helper adds a false ellipsis for trailing newlines",
-   "file": "desktop/ox-desktop/src/views/transcript/cards.rs",
+   "file": "app/ox-desktop/src/views/transcript/cards.rs",
    "line": 116,
    "severity": "low",
    "experience": "A command or summary that ends with a newline, such as \"git status\\n\", is shown as \"git status\u2026\" in the header. compact() appends the ellipsis whenever the result is shorter than the input, and a trailing newline also makes it shorter.",
@@ -568,7 +568,7 @@
   },
   {
    "title": "Phone filter chips use different names and semantics than desktop",
-   "file": "desktop/ox-host-web/assets/index.html",
+   "file": "app/ox-host-web/assets/index.html",
    "line": 107,
    "severity": "high",
    "size": "S",
@@ -579,7 +579,7 @@
   },
   {
    "title": "Phone row status shows raw host status strings, not desktop labels",
-   "file": "desktop/ox-host-web/assets/app.js",
+   "file": "app/ox-host-web/assets/app.js",
    "line": 723,
    "severity": "high",
    "size": "S",
@@ -590,7 +590,7 @@
   },
   {
    "title": "Phone approval has no terminal-review path while the turn is running",
-   "file": "desktop/ox-host-web/assets/app.js",
+   "file": "app/ox-host-web/assets/app.js",
    "line": 1134,
    "severity": "high",
    "size": "M",
@@ -601,7 +601,7 @@
   },
   {
    "title": "Phone pairing copy names a menu path that does not exist on desktop",
-   "file": "desktop/ox-host-web/assets/index.html",
+   "file": "app/ox-host-web/assets/index.html",
    "line": 35,
    "severity": "medium",
    "size": "S",
@@ -612,7 +612,7 @@
   },
   {
    "title": "Push notification labels differ from desktop approval wording",
-   "file": "desktop/ox-host-web/assets/sw.js",
+   "file": "app/ox-host-web/assets/sw.js",
    "line": 67,
    "severity": "low",
    "size": "S",
@@ -623,7 +623,7 @@
   },
   {
    "title": "Needs-you blink from polish-plan 2.4 is not implemented",
-   "file": "desktop/ox-desktop/src/kit/mod.rs",
+   "file": "app/ox-desktop/src/kit/mod.rs",
    "line": 260,
    "severity": "medium",
    "experience": "The status marker for a 'Needs you' row is a static p.warning color (kit/mod.rs:260). Nothing animates it, so a session waiting on the user looks the same as an idle one. Separately, workbench.rs:626 explicitly excludes Scene::Waiting from the activity runner, so the waiting state has no motion at all. polish-plan.md:89 specifies a 1 Hz two-frame blink on the 'Needs you' chip that stops after 10 s, and the grep for blink/sparkle across ox-desktop/src finds nothing.",
@@ -634,7 +634,7 @@
   },
   {
    "title": "Running panel opens a new host socket and handshake every 5 s",
-   "file": "desktop/ox-desktop/src/views/running.rs",
+   "file": "app/ox-desktop/src/views/running.rs",
    "line": 22,
    "severity": "low",
    "experience": "While the sidebar panel is shown, the poll at running.rs:22 (POLL = 5 s) calls platform::list_processes() (running.rs:149). Each call runs connect_existing() (host_client.rs:61-70: Paths::discover, is_running, UnixStream::connect, Hello handshake) and then a ListProcesses round trip (host_client.rs:209-226). That is a full connection cycle every 5 s, even though the app already holds a live catalog subscription (host_client/catalog.rs watch_catalog). Running counts can disagree for up to 5 s, which is part of the RUNNING 1 vs 0 inconsistency in the dogfood shot.",
@@ -645,7 +645,7 @@
   },
   {
    "title": "Synchronous stat and canonicalize inside UI-thread click handlers",
-   "file": "desktop/ox-desktop/src/views/host.rs",
+   "file": "app/ox-desktop/src/views/host.rs",
    "line": 742,
    "severity": "low",
    "experience": "The open-project path calls project.is_dir() directly on the UI thread (host.rs:742), and the recent-directory menu item calls directory.canonicalize() and project.is_dir() inside an on_click closure (host.rs:1187-1188). For a project on a stalled network mount or sshfs, these syscalls can freeze the window at click time, which feels like the app hung.",
@@ -656,11 +656,11 @@
   },
   {
    "title": "Host ends busy sessions without the UI's busy confirmation",
-   "file": "desktop/ox-host/src/engine.rs",
+   "file": "app/ox-host/src/engine.rs",
    "line": 2053,
    "severity": "high",
-   "experience": "The busy confirmation lives only in the desktop UI (desktop/ox-desktop/src/views/workbench/thread_menu.rs:45-55, request_end). The host's end_thread (engine.rs:2053-2072) has no busy check. It calls store.end_session, which interrupts the running turn (compose.rs:467-500), then end_children cancels and ends running workers (engine.rs:2075). The web bridge accepts Action::EndSession with only approval.is_none() (desktop/ox-host-web/src/bridge.rs:235-236). A stale window, a web or remote client, or a repeated request can therefore kill a running turn and its workers with no prompt.",
-   "fix": "Add a `confirmed: bool` field to Action::EndSession (desktop/ox-desk-core/src/actions.rs:80). In end_thread, when thread_busy(thread) or any running worker exists and confirmed is false, return Err(\"This thread is busy. Confirm ending it, which cancels its running work.\"). The UI sets confirmed=true from its existing request_end confirmation path. Add a unit test next to the existing EndSession tests at engine.rs:3929.",
+   "experience": "The busy confirmation lives only in the desktop UI (app/ox-desktop/src/views/workbench/thread_menu.rs:45-55, request_end). The host's end_thread (engine.rs:2053-2072) has no busy check. It calls store.end_session, which interrupts the running turn (compose.rs:467-500), then end_children cancels and ends running workers (engine.rs:2075). The web bridge accepts Action::EndSession with only approval.is_none() (app/ox-host-web/src/bridge.rs:235-236). A stale window, a web or remote client, or a repeated request can therefore kill a running turn and its workers with no prompt.",
+   "fix": "Add a `confirmed: bool` field to Action::EndSession (app/ox-desk-core/src/actions.rs:80). In end_thread, when thread_busy(thread) or any running worker exists and confirmed is false, return Err(\"This thread is busy. Confirm ending it, which cancels its running work.\"). The UI sets confirmed=true from its existing request_end confirmation path. Add a unit test next to the existing EndSession tests at engine.rs:3929.",
    "size": "S",
    "area": "safety-nets",
    "upheld": 2
@@ -681,7 +681,7 @@
    "file": "src/workers/jobs.rs",
    "line": 194,
    "severity": "high",
-   "experience": "The only admission check is the global slot count (jobs.rs:194-199, MAX_RUNNING=4). Nothing checks whether another running job already writes to the same cwd. Four write workers can therefore edit one checkout at once, each with acceptEdits or workspace-write, and can clobber each other's files. Parent and worker also share cwd (jobs.rs:401 current_dir(cwd)). A grep for worktree, writer and lock in src/ and desktop/ finds no per-project write guard.",
+   "experience": "The only admission check is the global slot count (jobs.rs:194-199, MAX_RUNNING=4). Nothing checks whether another running job already writes to the same cwd. Four write workers can therefore edit one checkout at once, each with acceptEdits or workspace-write, and can clobber each other's files. Parent and worker also share cwd (jobs.rs:401 current_dir(cwd)). A grep for worktree, writer and lock in src/ and app/ finds no per-project write guard.",
    "fix": "In Jobs::start, before spawning, reject a write start when another non-finished job whose writes() is true has the same cwd, with \"Another worker is already writing in this project. Wait for it or start a read worker.\" Store cwd on the entry. The stronger option is to run each write worker in its own `git worktree` under the OX state directory and merge it back on review. Start with the reject rule.",
    "size": "M",
    "area": "safety-nets",
@@ -689,7 +689,7 @@
   },
   {
    "title": "YOLO grants never expire and outlive their session",
-   "file": "desktop/ox-host/src/engine/flows.rs",
+   "file": "app/ox-host/src/engine/flows.rs",
    "line": 159,
    "severity": "medium",
    "experience": "set_grant (flows.rs:145-169) stores {scope, session} in ledger.data.grants with no timestamp or expiry. The grant keeps covering every future YOLO child of that session and its handoffs (yolo_grant, flows.rs:23-50). It survives end_session, host restarts and days of inactivity. The grant on a session that was ended still authorizes YOLO for later starts from it.",
@@ -700,7 +700,7 @@
   },
   {
    "title": "Project-wide YOLO default applies silently to every new session",
-   "file": "desktop/ox-host/src/engine/flows.rs",
+   "file": "app/ox-host/src/engine/flows.rs",
    "line": 44,
    "severity": "medium",
    "experience": "yolo_grant falls back to the [workers] yolo_grant_projects list (flows.rs:44-50). A project listed there lets every future YOLO child start without the confirmation sheet. The operator may not remember the config entry, and a Codex or Claude start in that project becomes full-access with no prompt.",
@@ -733,7 +733,7 @@
   },
   {
    "title": "Handoff silently drops attachments and still says nothing was omitted",
-   "file": "desktop/ox-desk-core/src/handoff.rs",
+   "file": "app/ox-desk-core/src/handoff.rs",
    "line": 100,
    "severity": "medium",
    "experience": "user_text (line 100-110) keeps only parts that have a text field. An image or file the user attached is dropped with no trace. A message that was only an attachment is removed by the empty-text filter at line 90, so it is not counted in total. The preamble built at line 443 then tells the target \"Nothing was omitted.\" when the original conversation had images, so the agent does not know the screenshot existed.",
@@ -747,7 +747,7 @@
    "file": "src/workers/jobs.rs",
    "line": 436,
    "severity": "medium",
-   "experience": "Without a session host, a read worker on Claude Code is launched with --permission-mode dontAsk. The docs say read maps to Claude Plan: docs/configuration.md:756 and the start_ox_worker permission_mode description in src/workers.rs:870. The host path uses Level::preset (desktop/ox-desk-core/src/modes.rs:58, Plan). So the same level gets a different Claude mode depending on whether the host is running.",
+   "experience": "Without a session host, a read worker on Claude Code is launched with --permission-mode dontAsk. The docs say read maps to Claude Plan: docs/configuration.md:756 and the start_ox_worker permission_mode description in src/workers.rs:870. The host path uses Level::preset (app/ox-desk-core/src/modes.rs:58, Plan). So the same level gets a different Claude mode depending on whether the host is running.",
    "fix": "Either pass --permission-mode plan when !writes at jobs.rs:436 and confirm Plan works with --print and stream-json, or change the text at configuration.md:756 and workers.rs:870 to say read is dontAsk with read-only tools. Pick one and make the host and fallback paths match.",
    "size": "S",
    "area": "cross-runtime",
@@ -777,7 +777,7 @@
   },
   {
    "title": "Handoff notice names an unqualified alias as an API provider",
-   "file": "desktop/ox-desk-core/src/handoff.rs",
+   "file": "app/ox-desk-core/src/handoff.rs",
    "line": 545,
    "severity": "low",
    "experience": "provider() at lines 545-560 takes the part before '/' as the vendor name. For an alias with no slash, such as \"sonnet\", the notice reads \"sends the carried conversation to the sonnet API provider\". That misstates the billing recipient on the one line meant to make it clear. Aliases are documented as qualified, so this should only appear for bad input.",
