@@ -35,6 +35,7 @@ public final class OXSessionLiveActivityBridge {
     private let authorization = ActivityAuthorizationInfo()
     private let tokens = OXSessionLiveActivityTokenStore.shared
     private var coordinator = OXSessionLiveActivityGenerationCoordinator()
+    private var trackedActivity: Activity<OXSessionActivityAttributes>?
     private var tokenTask: Task<Void, Never>?
     private var stateTask: Task<Void, Never>?
 
@@ -102,7 +103,7 @@ public final class OXSessionLiveActivityBridge {
             staleDate: Date().addingTimeInterval(Self.staleAfter)
         )
         let activities = Activity<OXSessionActivityAttributes>.activities
-        let hasTrackedActivity = coordinator.trackedGeneration == generation && !activities.isEmpty
+        let hasTrackedActivity = coordinator.trackedGeneration == generation && trackedActivity != nil
 
         switch coordinator.plan(
             generation: generation,
@@ -114,22 +115,18 @@ public final class OXSessionLiveActivityBridge {
         case .endAll:
             return await end()
         case .reuseCurrent:
-            guard let primary = activities.first else {
+            guard let primary = trackedActivity else {
                 return ignoreCurrentGeneration(generation)
             }
-            // An activity can remain listed briefly after it ends. Reusing it
-            // would resurrect nothing and could serve a dead token, so treat
-            // any non-active state as closed.
+            // A fresh status may renew a stale activity. An ended or
+            // dismissed activity cannot be renewed.
             switch primary.activityState {
-            case .active:
+            case .active, .stale:
                 break
             default:
                 return ignoreCurrentGeneration(generation)
             }
             await primary.update(content)
-            for extra in activities.dropFirst() {
-                await extra.end(nil, dismissalPolicy: .immediate)
-            }
             return record(.updated)
         case .endCurrentAndStart:
             return await startGeneration(generation, content: content, existing: activities)
@@ -143,6 +140,7 @@ public final class OXSessionLiveActivityBridge {
     @discardableResult
     public func end() async -> OXSessionLiveActivityOutcome {
         cancelObservations()
+        trackedActivity = nil
         coordinator.close(generation: coordinator.trackedGeneration)
         tokens.clear()
         let finalContent = ActivityContent(state: OXSessionActivitySnapshot.ended(), staleDate: nil)
@@ -201,6 +199,7 @@ public final class OXSessionLiveActivityBridge {
         adoptGeneration(generation)
         tokens.begin(generation: generation)
         cancelObservations()
+        trackedActivity = nil
         for activity in existing {
             await activity.end(nil, dismissalPolicy: .immediate)
         }
@@ -211,13 +210,14 @@ public final class OXSessionLiveActivityBridge {
                 content: content,
                 pushType: .token
             )
+            trackedActivity = activity
             observe(activity: activity, generation: generation)
             return record(.started)
         } catch {
             // Some hosts and configurations refuse token updates. Keep the local
             // behavior: show the activity without a token.
             do {
-                _ = try Activity.request(
+                trackedActivity = try Activity.request(
                     attributes: OXSessionActivityAttributes(),
                     content: content,
                     pushType: nil
@@ -274,6 +274,7 @@ public final class OXSessionLiveActivityBridge {
             return
         }
         coordinator.close(generation: generation)
+        trackedActivity = nil
         tokens.clear()
         cancelObservations()
     }
@@ -284,6 +285,7 @@ public final class OXSessionLiveActivityBridge {
     private func ignoreCurrentGeneration(_ generation: UInt64) -> OXSessionLiveActivityOutcome {
         cancelObservations()
         coordinator.close(generation: generation)
+        trackedActivity = nil
         tokens.clear()
         return record(.unavailable)
     }
