@@ -1268,7 +1268,7 @@ impl Host {
             }
             Target::NewThreadOn(route) => {
                 self.close_palette(window, cx);
-                self.new_thread_on(Some(route), window, cx);
+                self.new_thread_in(None, Some(route), window, cx);
             }
             Target::NewProject => {
                 self.close_palette(window, cx);

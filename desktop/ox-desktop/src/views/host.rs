@@ -1829,14 +1829,7 @@ impl Host {
         {
             return;
         }
-        let (project, current) = (pane.project.clone(), pane.route.clone());
-        // A new session starts on the standard/default agent route, just like the
-        // command palette's New thread, while staying in the current folder.
-        let route = match self.standard_new_thread_route(Some(&current)) {
-            crate::defined::ThreadRoute::Start(route) => route,
-            crate::defined::ThreadRoute::Ask { .. } => current,
-        };
-        self.request_project_draft(project, route, w, cx);
+        self.new_thread_in(Some(pane.project.clone()), None, w, cx);
     }
     pub(crate) fn show_thread(
         &mut self,

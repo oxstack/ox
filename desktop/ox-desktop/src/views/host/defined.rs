@@ -107,14 +107,15 @@ impl Host {
     /// Start a thread outside every project: the host makes a folder for it, and it opens
     /// as any chosen folder does, on the route in use.
     pub(super) fn new_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.new_thread_on(None, w, cx);
+        self.new_thread_in(None, None, w, cx);
     }
 
-    /// Start a thread outside every project on `chosen`, or else on the route
+    /// Start a thread in the given folder or a new scratch folder on `chosen`, or the route
     /// `defined::standard_thread_route` picks. When none is usable, ask instead
     /// of starting.
-    pub(super) fn new_thread_on(
+    pub(super) fn new_thread_in(
         &mut self,
+        project: Option<PathBuf>,
         chosen: Option<Route>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -126,7 +127,11 @@ impl Host {
                 match self.standard_new_thread_route(Some(&in_use)) {
                     crate::defined::ThreadRoute::Start(route) => route,
                     crate::defined::ThreadRoute::Ask { unavailable } => {
-                        self.discovery.thread_ask = Some(unavailable);
+                        self.discovery.thread_ask = Some(discovery::ThreadRouteAsk {
+                            project,
+                            unavailable,
+                        });
+                        self.reveal_sidebar(w, cx);
                         cx.notify();
                         return;
                     }
@@ -134,6 +139,11 @@ impl Host {
             }
         };
         self.discovery.thread_ask = None;
+        if let Some(project) = project {
+            self.close_drawer(w, cx);
+            self.request_project_draft(project, route, w, cx);
+            return;
+        }
         let link = self.link.clone();
         let task = cx.background_spawn(async move { link.new_scratch() });
         cx.spawn_in(w, async move |this, cx| {
@@ -193,7 +203,11 @@ impl Host {
                 route.label()
             };
             menu = menu.item(crate::kit::menu_item(label).on_click(move |_, w, cx| {
-                let _ = h.update(cx, |s, cx| s.new_thread_on(Some(r.clone()), w, cx));
+                let _ = h.update(cx, |s, cx| {
+                    if let Some(ask) = s.discovery.thread_ask.take() {
+                        s.new_thread_in(ask.project, Some(r.clone()), w, cx);
+                    }
+                });
             }));
         }
         if !thread_default {
@@ -285,12 +299,12 @@ impl Host {
         ));
         // New thread found no usable route: say why and let the person choose.
         let line = match &self.discovery.thread_ask {
-            Some(unavailable) => col()
+            Some(ask) => col()
                 .child(line)
                 .child(
                     div().px(gutter).pt(px(SPACE_XS)).child(crate::kit::small(
                         p,
-                        match unavailable {
+                        match &ask.unavailable {
                             Some(route) => format!(
                                 "The default for new threads, {}, is not available on this host. Choose a route for the new thread.",
                                 route.label()
