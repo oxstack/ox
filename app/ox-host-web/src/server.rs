@@ -251,7 +251,7 @@ async fn administer(
             return Ok(reply);
         }
         Request::Status => {}
-        Request::OpenWindow => {
+        Request::OpenWindow { login: _ } => {
             if iroh.is_none() {
                 return Err(io::Error::other(
                     "Turn on remote access before opening a pairing window",
@@ -278,16 +278,22 @@ async fn administer(
             }
             app.state.lock().unwrap().set_iroh(None)?;
         }
-        Request::Pair {
-            mut grants,
-            terminal,
-        } => {
+        Request::Pair { .. } | Request::WorkerInvitation { .. } => {
             if iroh.is_none() {
                 return Err(io::Error::other(
                     "Turn on remote access before making an invitation",
                 ));
             }
-            grants.terminal |= terminal;
+            // `login` only addresses hosts of the previous release.
+            let grants = match req {
+                Request::Pair {
+                    grants, terminal, ..
+                } => crate::admin::Grants {
+                    terminal: grants.terminal || terminal,
+                    ..grants
+                },
+                _ => crate::admin::WORKER_HOST,
+            };
             pairing = Some(app.state.lock().unwrap().invite(grants)?);
         }
         Request::TerminalGrant { id, enabled } => {

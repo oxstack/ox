@@ -50,13 +50,30 @@ pub enum Request {
         enabled: bool,
     },
     /// Make an invitation. `grants` is what its holder may become here.
+    /// Build it with [`Request::pair`], which also fills the fields a host of
+    /// the previous release reads.
     Pair {
-        #[serde(default)]
+        /// Not sent for a device invitation, which `terminal` and `login`
+        /// express to a host of the previous release; that host refuses
+        /// this field.
+        #[serde(default, skip_serializing_if = "Grants::legacy_device")]
         grants: Grants,
-        /// Older desktops asked for terminal access with this field alone.
-        /// Accepted for one release; it adds terminal access to `grants`.
-        #[serde(default, skip_serializing)]
+        /// Terminal access. Adds terminal access to `grants`; the only way a
+        /// host of the previous release reads it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         terminal: bool,
+        /// Ignored. A host of the previous release makes an invitation
+        /// redeemable on its key only when it names [`KEY_LOGIN`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+    },
+    /// The previous release's worker host invitation. Read as an invitation
+    /// with [`Request::pair`]'s worker host grants (a device and a worker
+    /// link); sent for those grants because that host knows no `grants`.
+    WorkerInvitation {
+        /// Ignored, as for `Pair`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
     },
     WorkerLinks {
         command: WorkerLinkAction,
@@ -76,7 +93,13 @@ pub enum Request {
     },
     /// Open a window in which a device may ask to pair without an
     /// invitation code. Each request waits for the operator's decision.
-    OpenWindow,
+    /// Build it with [`Request::open_window`].
+    OpenWindow {
+        /// Ignored. A host of the previous release opens the window on its
+        /// key only when it names [`KEY_LOGIN`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+    },
     CloseWindow,
     ApprovePending {
         id: String,
@@ -91,6 +114,41 @@ pub enum Request {
         id: String,
         enabled: bool,
     },
+}
+
+/// The login a host of the previous release records for everything that
+/// arrives on its key (`iroh_link::LOGIN`). Its administration socket makes
+/// an invitation or a window for the key only when the request names it.
+pub const KEY_LOGIN: &str = "ox-iroh";
+
+/// What an invitation for another OX host's worker link grants: a device
+/// too, so the same invitation also pairs that machine's desktop.
+pub const WORKER_HOST: Grants = Grants {
+    device: true,
+    terminal: false,
+    worker: true,
+};
+
+impl Request {
+    /// An invitation that grants `grants`, in the shape both this release and
+    /// the previous one read when they can express it.
+    pub fn pair(grants: Grants) -> Self {
+        let login = Some(KEY_LOGIN.to_owned());
+        if grants == WORKER_HOST {
+            return Self::WorkerInvitation { login };
+        }
+        Self::Pair {
+            grants,
+            terminal: grants.legacy_device() && grants.terminal,
+            login,
+        }
+    }
+    /// A pairing window on the host key, for this release or the previous one.
+    pub fn open_window() -> Self {
+        Self::OpenWindow {
+            login: Some(KEY_LOGIN.to_owned()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,3 +366,125 @@ fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> 
 /// Accept the usual Crockford base32 substitutions when typing an invitation.
 pub use crate::pairing::manual_code;
 pub use crate::pairing::{Grants, Role};
+
+#[cfg(test)]
+mod previous_release_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The previous release's administration requests, as far as invitations
+    /// and windows go.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    enum OldRequest {
+        Pair {
+            #[serde(default)]
+            login: Option<String>,
+            #[serde(default)]
+            terminal: bool,
+        },
+        WorkerInvitation {
+            #[serde(default)]
+            login: Option<String>,
+        },
+        OpenWindow {
+            #[serde(default)]
+            login: Option<String>,
+        },
+    }
+
+    fn old(request: Request) -> OldRequest {
+        serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap()
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn the_key_login_is_the_one_the_previous_release_records() {
+        assert_eq!(KEY_LOGIN, crate::iroh_link::LOGIN);
+    }
+
+    #[test]
+    fn a_host_of_the_previous_release_reads_invitations_and_windows_for_its_key() {
+        let login = Some(KEY_LOGIN.to_owned());
+        assert_eq!(
+            old(Request::pair(Grants::DEVICE)),
+            OldRequest::Pair {
+                login: login.clone(),
+                terminal: false
+            }
+        );
+        let terminal = Grants {
+            terminal: true,
+            ..Grants::DEVICE
+        };
+        assert_eq!(
+            old(Request::pair(terminal)),
+            OldRequest::Pair {
+                login: login.clone(),
+                terminal: true
+            }
+        );
+        assert_eq!(
+            old(Request::pair(WORKER_HOST)),
+            OldRequest::WorkerInvitation {
+                login: login.clone()
+            }
+        );
+        assert_eq!(
+            old(Request::open_window()),
+            OldRequest::OpenWindow { login }
+        );
+        // Grants it cannot express are refused there, not narrowed.
+        let worker_only = Grants {
+            worker: true,
+            ..Grants::NONE
+        };
+        let sent = serde_json::to_value(Request::pair(worker_only)).unwrap();
+        assert!(serde_json::from_value::<OldRequest>(sent).is_err());
+    }
+
+    #[test]
+    fn this_release_reads_its_own_and_the_previous_releases_invitation_requests() {
+        let grants = |request: Request| match request {
+            Request::Pair {
+                grants, terminal, ..
+            } => Grants {
+                terminal: grants.terminal || terminal,
+                ..grants
+            },
+            Request::WorkerInvitation { .. } => WORKER_HOST,
+            _ => panic!("not an invitation"),
+        };
+        let read = |v: serde_json::Value| serde_json::from_value::<Request>(v).unwrap();
+        for sent in [
+            Grants::DEVICE,
+            Grants {
+                terminal: true,
+                ..Grants::DEVICE
+            },
+            WORKER_HOST,
+            Grants {
+                worker: true,
+                ..Grants::NONE
+            },
+        ] {
+            let wire = serde_json::to_value(Request::pair(sent)).unwrap();
+            assert_eq!(grants(read(wire)), sent);
+        }
+        // A desktop of the previous release names a login.
+        let old = read(json!({"type":"pair","login":"me@example.test","terminal":true}));
+        assert!(grants(old).terminal);
+        assert!(matches!(
+            read(json!({"type":"open_window","login":"me@example.test"})),
+            Request::OpenWindow { .. }
+        ));
+        assert!(matches!(
+            read(json!({"type":"open_window"})),
+            Request::OpenWindow { .. }
+        ));
+        assert_eq!(
+            grants(read(json!({"type":"worker_invitation"}))),
+            WORKER_HOST
+        );
+    }
+}

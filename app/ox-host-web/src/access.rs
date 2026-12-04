@@ -36,11 +36,7 @@ pub struct Report {
 }
 
 /// What `ox host pair --worker-host` grants.
-pub const WORKER_HOST: Grants = Grants {
-    device: true,
-    terminal: false,
-    worker: true,
-};
+pub use crate::admin::WORKER_HOST;
 
 pub fn status(paths: &ox_host_service::Paths) -> Result<Reply, String> {
     ox_host_service::ensure_running(paths).map_err(|e| e.to_string())?;
@@ -79,15 +75,9 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
     let host = match op {
         Operation::Status => prior,
         Operation::Iroh(enabled) => request(Request::Iroh { enabled })?,
-        Operation::Pair(grants) => request(Request::Pair {
-            grants,
-            terminal: false,
-        })?,
-        Operation::PairWorker => request(Request::Pair {
-            grants: WORKER_HOST,
-            terminal: false,
-        })?,
-        Operation::OpenWindow => request(Request::OpenWindow)?,
+        Operation::Pair(grants) => request(Request::pair(grants))?,
+        Operation::PairWorker => request(Request::pair(WORKER_HOST))?,
+        Operation::OpenWindow => request(Request::open_window())?,
         Operation::CloseWindow => request(Request::CloseWindow)?,
         Operation::ApprovePending { id } => request(Request::ApprovePending { id })?,
         Operation::DenyPending { id } => request(Request::DenyPending { id })?,

@@ -38,6 +38,11 @@ impl Grants {
         terminal: false,
         worker: false,
     };
+    /// A device invitation, with or without terminal access: what the
+    /// previous release's administration socket expresses without `grants`.
+    pub fn legacy_device(&self) -> bool {
+        self.device && !self.worker
+    }
     /// Whether this grants `role`.
     pub fn allows(self, role: Role) -> bool {
         match role {
