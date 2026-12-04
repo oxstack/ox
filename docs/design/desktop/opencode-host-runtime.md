@@ -35,13 +35,13 @@ Project plugins run inside the stock process. Choose OpenCode for projects you t
 Build the opt-in test executable.
 
 ```sh
-cargo test --manifest-path desktop/Cargo.toml -p ox-host --test opencode_stock_runtime --no-run
+cargo test --manifest-path app/Cargo.toml -p ox-host --test opencode_stock_runtime --no-run
 ```
 
 Run it against an official stock binary and an OX CLI containing the managed host helper. A fixed release can serve as a regression reference alongside the current stable release. The adapter asks the server which session contract it offers and reads no version. OpenCode 1 reports health as JSON on `/global/health`. OpenCode 2 serves its web page there and describes itself on `/api/info`; the adapter then uses the [`/api` contract](opencode-host-contract.md#the-api-contract-of-opencode-2). A server that offers neither keeps the route closed with the incompatible health reply. The test passes against the official 1.19.5 and 2.4.4 binaries.
 
 ```sh
-python3 desktop/tests/opencode_host_runtime.py STOCK OX TEST_BINARY
+python3 app/tests/opencode_host_runtime.py STOCK OX TEST_BINARY
 ```
 
 The fixture uses a mock localhost Messages provider. The project requests approval for Bash and file read and allows one exact Bash command. The test exercises send receipt duplication, stream loss with transcript recovery, history pages, explicit native ask and allow rules, typed question answers, foreground task approval and cancellation, session restart and a provider failure. Only fixture files are read or written.
@@ -50,5 +50,5 @@ The fixture uses a mock localhost Messages provider. The project requests approv
 The host socket fixture also exercises local desktop selection and the existing scoped action protocol. Build the session host from this branch, then run the fixture with the same stock OpenCode and gateway helper.
 
 ```sh
-python3 desktop/tests/host_opencode_session.py STOCK OX OX_HOST
+python3 app/tests/host_opencode_session.py STOCK OX OX_HOST
 ```

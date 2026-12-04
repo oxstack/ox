@@ -12,7 +12,7 @@ To reproduce the filesystem check, run the stock session test from the desktop R
 
 ## Handoff history
 
-A handoff into Codex starts a thread, calls `thread/inject_items` with raw Responses message items (role user or assistant), then starts the turn with the new request. On 0.171.0 and 0.172.0 the model sees the items in order after Codex's own context and before the request; they persist across `thread/resume`, need no experimental capability, and are not listed by `thread/read`. `desktop/tests/codex_inject_items.py` checks the stock behaviour and `desktop/ox-desk-core/tests/handoff_codex.rs` checks that the desktop store sends a real selection in order before the request. Both run in the protocol job for each release.
+A handoff into Codex starts a thread, calls `thread/inject_items` with raw Responses message items (role user or assistant), then starts the turn with the new request. On 0.171.0 and 0.172.0 the model sees the items in order after Codex's own context and before the request; they persist across `thread/resume`, need no experimental capability, and are not listed by `thread/read`. `app/tests/codex_inject_items.py` checks the stock behaviour and `app/ox-desk-core/tests/handoff_codex.rs` checks that the desktop store sends a real selection in order before the request. Both run in the protocol job for each release.
 
 ## Catalog and subscription observations
 
@@ -29,7 +29,7 @@ The Linux window fixture opens Alpha and Beta through the project picker. One st
 Run under Xvfb with xdotool, ImageMagick and Tesseract installed.
 
 ```sh
-xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/concurrent_window.py \
+xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/concurrent_window.py \
   /path/to/packaged/ox-desktop /path/to/stock/codex
 ```
 

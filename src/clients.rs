@@ -707,7 +707,7 @@ fn inject_settings(
 /// Root `claude` subcommands of the compatibility floor, Claude Code 2.1.331,
 /// read from the command table that builds its `claude --help` (hidden ones
 /// included). None of them starts a conversation. This is the only copy:
-/// `desktop/tests/claude_subcommands.py` reads it and fails the Claude protocol
+/// `app/tests/claude_subcommands.py` reads it and fails the Claude protocol
 /// job when a stock release lists a root command or alias missing here.
 const CLAUDE_SUBCOMMANDS: &[&str] = &[
     "agents",
