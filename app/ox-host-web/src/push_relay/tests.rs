@@ -1115,6 +1115,38 @@ fn a_configuration_without_a_credential_is_stateless() {
 }
 
 #[tokio::test]
+async fn stateless_registration_and_host_provider_selection_agree_on_both_built_in_names() {
+    for (origin, supports_fcm) in [
+        (crate::push_service::DEFAULT_ORIGIN, false),
+        ("https://push.0scar.no", false),
+        ("https://push.example", true),
+    ] {
+        let config = Config::stateless(origin).unwrap();
+        let client = Client::new(config.clone()).unwrap();
+        for (provider, supported) in [(Provider::Apns, true), (Provider::Fcm, supports_fcm)] {
+            #[cfg(feature = "server")]
+            assert_eq!(
+                config.supports(provider),
+                supported,
+                "{origin} {provider:?}"
+            );
+            let mut installation = installation();
+            installation.provider = provider;
+            let result = client.register_versioned(&installation, 1).await;
+            assert_eq!(
+                result,
+                if supported {
+                    Ok(RegistrationStatus::Registered)
+                } else {
+                    Err(Error::ProviderUnavailable)
+                },
+                "{origin} {provider:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_stateless_worker_gets_the_route_with_each_alert_and_no_registration() {
     let dir = tempfile::tempdir().unwrap();
     let scenario = json!([

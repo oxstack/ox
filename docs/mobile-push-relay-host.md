@@ -3,11 +3,15 @@
 ## The push service setting
 
 A host sends native push alerts through the built-in service,
-`https://push.0scar.no`, unless you choose otherwise. That service is the
+`https://push.ox.oxstack.eu`, unless you choose otherwise. That service is the
 stateless push worker ([`mobile-push-worker`](../mobile-push-worker/README.md)):
 it keeps no registration and no record of a host or a phone. A host contacts
 it only for a phone that turned alerts on, and then sends that phone's routing
 token, an opaque reference and the kind of alert, never a title or a prompt.
+
+Older releases and hosts configured with `https://push.0scar.no` reach the
+same worker directly. Both names support APNs and approval actions. An
+upgrade preserves an explicitly configured origin and its credential.
 
 Change it from the host:
 

@@ -7,7 +7,13 @@
 use serde::{Deserialize, Serialize};
 
 /// The stateless push worker OX uses unless the operator names another.
-pub const DEFAULT_ORIGIN: &str = "https://push.0scar.no";
+pub const DEFAULT_ORIGIN: &str = "https://push.ox.oxstack.eu";
+const LEGACY_ORIGIN: &str = "https://push.0scar.no";
+
+/// Both canonical origins serve the same built-in APNs worker directly.
+pub fn is_built_in_origin(origin: &str) -> bool {
+    matches!(origin, DEFAULT_ORIGIN | LEGACY_ORIGIN)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +44,7 @@ impl PushService {
     /// ignore the category, and a relay with a host credential uses another
     /// alert path. A disabled service delivers nothing.
     pub fn supports_approval_actions(&self) -> bool {
-        self.enabled && !self.credential && self.origin == DEFAULT_ORIGIN
+        self.enabled && !self.credential && is_built_in_origin(&self.origin)
     }
 }
 
