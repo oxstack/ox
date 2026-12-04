@@ -934,7 +934,7 @@ jobs:
             sudo apt-get install -y -o Acquire::Retries=3 imagemagick
           fi
           app/ci/browser-runtime.sh
-      - name: Exercise the mobile PWA in Chromium
+      - name: Check browser migration from the retired PWA
         if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
         env:
           OX_TEST_CARGO_PROFILE: release
