@@ -359,6 +359,7 @@ pub(crate) mod remote {
         generation: u64,
     ) {
         let mut previous = None;
+        let mut failures = 0;
         let mut fast_polls = 8u8;
         loop {
             let delay = if fast_polls > 0 && previous.is_none() {
@@ -371,15 +372,21 @@ pub(crate) mod remote {
             let Some(token) = token(generation) else {
                 continue;
             };
-            if previous.as_ref() == Some(&token) {
-                continue;
+            if previous.as_ref() != Some(&token) {
+                previous = Some(token.clone());
+                failures = 0;
             }
-            let request = serde_json::json!({
-                "action": "track_live_activity", "scope": scope, "thread": thread,
-                "turn": turn, "activity": id, "routing_token": token,
-            });
-            let _ = client.settings(request).await;
-            previous = Some(token);
+            if failures < 3 {
+                let request = serde_json::json!({
+                    "action": "track_live_activity", "scope": scope, "thread": thread,
+                    "turn": turn, "activity": id, "routing_token": token,
+                });
+                failures = if client.settings(request).await.is_ok() {
+                    3
+                } else {
+                    failures + 1
+                };
+            }
         }
     }
 }

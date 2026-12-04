@@ -155,6 +155,21 @@ impl Leases {
         {
             return false;
         }
+        if let Some(previous) = state
+            .devices
+            .get(device)
+            .filter(|previous| previous.id == lease.id)
+        {
+            if previous.scope != lease.scope
+                || previous.thread != lease.thread
+                || previous.turn != lease.turn
+            {
+                return false;
+            }
+            if previous.token == lease.token {
+                return true;
+            }
+        }
         state.devices.insert(device.to_owned(), lease);
         self.changed.notify_one();
         true
@@ -391,6 +406,9 @@ mod tests {
         assert!(!leases.set("device", lease("old", "a")));
         assert!(leases.set("device", lease("new", "b")));
         assert!(leases.set("device", lease("new", "c")));
+        let mut retargeted = lease("new", "d");
+        retargeted.turn = "wrong-turn".into();
+        assert!(!leases.set("device", retargeted));
         leases.clear("device", "old");
         assert_eq!(
             leases.completed(&scope("/fixture"), &[row("exact-thread", "selected-turn")]),
