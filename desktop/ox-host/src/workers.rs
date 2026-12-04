@@ -1123,6 +1123,7 @@ mod tests {
             let t = Timeline {
                 items,
                 detail: json!({"last_finished":"t"}),
+                ..Default::default()
             };
             status(
                 &entry,
@@ -1171,6 +1172,7 @@ mod tests {
                 detail: Value::Null,
             }],
             detail: json!({"last_finished":"t","interrupted":true}),
+            ..Default::default()
         };
         let stopped = status(
             &entry,
@@ -1244,6 +1246,7 @@ mod tests {
                 detail: Value::Null,
             }],
             detail: json!({"last_finished":"second","interrupted":true}),
+            ..Default::default()
         };
         let state = status(
             &entry,
@@ -1334,6 +1337,7 @@ mod tests {
                 detail: Value::Null,
             }],
             detail: json!({"last_finished":"t"}),
+            ..Default::default()
         };
         // No desktop or phone connected: the parent learns it must send the user there.
         let s = status(

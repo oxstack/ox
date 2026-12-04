@@ -35,6 +35,9 @@ pub struct Entry {
     pub revision: u64,
     pub output: String,
     position: i64,
+    /// The revision after the last change that was anything but a command
+    /// printing more. A copy made at or after it lacks only the end of the output.
+    printing_since: u64,
 }
 
 #[derive(Default)]
@@ -83,6 +86,45 @@ pub struct Transcript {
     pub(crate) read_updated: i64,
     pub(crate) loaded_updated: i64,
     pub(crate) before_resume: Vec<crate::codex::activity::Activity>,
+    items: std::sync::Mutex<ItemLog>,
+}
+
+/// Which items changed since a reader last compared its copy, so that a streamed
+/// reply costs that reader one item and not a pass over the whole history.
+#[derive(Default)]
+struct ItemLog {
+    /// Identifies the items and their order within the process: zero for the empty
+    /// default, and a number no other state has had after any change.
+    stamp: u64,
+    /// The stamp the reader last saw. `changed` is everything since.
+    read: u64,
+    /// Items changed or added at the end since `read`, oldest change first.
+    changed: Vec<ItemKey>,
+    /// Something else happened since `read`: items were put in front, or more
+    /// changed than is worth listing. The reader compares everything.
+    reshaped: bool,
+}
+impl ItemLog {
+    fn stamp() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    fn touch(&mut self, key: &ItemKey) {
+        self.stamp = Self::stamp();
+        if self.reshaped || self.changed.last() == Some(key) {
+            return;
+        }
+        if self.changed.len() == 64 {
+            self.reshape();
+        } else {
+            self.changed.push(key.clone());
+        }
+    }
+    fn reshape(&mut self) {
+        self.stamp = Self::stamp();
+        self.reshaped = true;
+        self.changed.clear();
+    }
 }
 
 impl Transcript {
@@ -98,11 +140,45 @@ impl Transcript {
     pub fn row_index(&self, key: &ItemKey) -> Option<usize> {
         usize::try_from(self.entries.get(key)?.position - self.front).ok()
     }
+    /// Whether a copy of this item made at `revision` differs from it only by what
+    /// its command has printed since.
+    pub(crate) fn only_printed_since(entry: &Entry, revision: u64) -> bool {
+        entry.printing_since <= revision && revision <= entry.revision
+    }
     pub fn entry(&self, key: &ItemKey) -> Option<&Entry> {
         self.entries.get(key)
     }
     pub fn prepended(&self) -> usize {
         self.prepended
+    }
+    fn item_log(&self) -> std::sync::MutexGuard<'_, ItemLog> {
+        self.items.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// See [`ItemLog::stamp`].
+    pub(crate) fn items_stamp(&self) -> u64 {
+        self.item_log().stamp
+    }
+    /// The items that changed, or were added at the end, since the reader saw
+    /// `stamp`. `None` when that is not known and the reader has to compare every
+    /// item. Calling this again with the stamp it had before returns the same.
+    pub(crate) fn items_changed_since(&self, stamp: u64) -> Option<Vec<ItemKey>> {
+        let log = self.item_log();
+        if stamp == 0 {
+            None
+        } else if stamp == log.stamp {
+            Some(Vec::new())
+        } else if stamp == log.read && !log.reshaped {
+            Some(log.changed.clone())
+        } else {
+            None
+        }
+    }
+    /// The reader's copy now matches. Later changes are listed from here.
+    pub(crate) fn items_read(&self) {
+        let mut log = self.item_log();
+        log.read = log.stamp;
+        log.changed.clear();
+        log.reshaped = false;
     }
     /// How many user messages carry exactly this text and these attachments (a local
     /// file by its path, anything else as `None`). A client compares it before and after
@@ -159,6 +235,7 @@ impl Transcript {
     }
 
     pub(crate) fn add_history(&mut self, page: TurnPage) -> io::Result<()> {
+        self.item_log().reshape();
         let already_open = self.ready;
         self.loading = false;
         self.ready = true;
@@ -239,6 +316,7 @@ impl Transcript {
                         revision: 0,
                         output: String::new(),
                         position: self.front,
+                        printing_since: 0,
                     });
                 }
             }
@@ -345,6 +423,8 @@ impl Transcript {
     }
 
     fn live_entry(&mut self, key: ItemKey, make: impl FnOnce() -> Item) -> &mut Entry {
+        // Every caller creates the entry at the end or goes on to change it.
+        self.item_log().touch(&key);
         let entry = self.entries.entry(key.clone()).or_insert_with(|| {
             let item = make();
             if is_tool(&item) {
@@ -364,6 +444,7 @@ impl Transcript {
                 revision: 0,
                 output: String::new(),
                 position: self.front + self.order.len() as i64 - 1,
+                printing_since: 0,
             }
         });
         self.remeasure.insert(entry.position);
@@ -445,10 +526,12 @@ impl Transcript {
             .turn(&key.turn, false)
             .observe_item(&key.item, &item, false);
         let output_key = output.as_ref().map(|_| key.clone());
+        self.item_log().touch(&key);
         if completed && let Some(entry) = self.entries.get_mut(&key) {
             self.remeasure.insert(entry.position);
             entry.item = item;
             entry.revision += 1;
+            entry.printing_since = entry.revision;
         } else {
             self.live_entry(key, || item);
         }
@@ -457,6 +540,7 @@ impl Transcript {
         {
             entry.output = text;
             entry.revision += 1;
+            entry.printing_since = entry.revision;
         }
     }
     pub(crate) fn observe_delta(
@@ -505,6 +589,7 @@ impl Transcript {
                 changes: Vec::new(),
             },
         });
+        let mut printed = false;
         match (&mut entry.item, target) {
             (Item::AgentMessage { text: body, .. }, DeltaTarget::Agent)
             | (Item::Plan { text: body }, DeltaTarget::Plan) => body.push_str(&text),
@@ -513,9 +598,13 @@ impl Transcript {
                     aggregated_output, ..
                 },
                 DeltaTarget::Command,
-            ) => aggregated_output
-                .get_or_insert_with(String::new)
-                .push_str(&text),
+            ) => {
+                // The first output turns "none" into text, which is more than an append.
+                printed = aggregated_output.is_some();
+                aggregated_output
+                    .get_or_insert_with(String::new)
+                    .push_str(&text)
+            }
             (Item::FileChange { .. }, DeltaTarget::File) => entry.output.push_str(&text),
             (Item::Reasoning { summary }, DeltaTarget::Summary(index)) => {
                 append_summary(summary, index, &text);
@@ -523,6 +612,9 @@ impl Transcript {
             _ => return,
         }
         entry.revision += 1;
+        if !printed {
+            entry.printing_since = entry.revision;
+        }
     }
 }
 
@@ -536,9 +628,53 @@ fn append_summary(summary: &mut Vec<String>, index: usize, text: &str) {
 
 impl Transcript {
     pub(crate) fn host_revision(&mut self, key: &ItemKey, revision: u64) {
+        self.item_log().touch(key);
         if let Some(e) = self.entries.get_mut(key) {
             e.revision = revision;
+            e.printing_since = revision;
         }
+    }
+    /// Put one item of a host's earlier page in front of everything held. The
+    /// caller passes a page newest first. Rows form as they do when the same
+    /// items arrive oldest first: a tool joins the tools of its turn.
+    pub(crate) fn prepend_host_item(
+        &mut self,
+        key: ItemKey,
+        item: Item,
+        output: Option<String>,
+        revision: u64,
+    ) {
+        if item.is_blank_reasoning() || self.entries.contains_key(&key) {
+            return;
+        }
+        self.item_log().reshape();
+        let tool = is_tool(&item);
+        if GROUP_TOOLS
+            && tool
+            && let Some(Row::Tools(group)) = self.order.front_mut()
+            && group.front().is_some_and(|other| other.turn == key.turn)
+        {
+            group.push_front(key.clone());
+            self.remeasure.insert(self.front);
+        } else {
+            self.front -= 1;
+            self.prepended += 1;
+            self.order.push_front(if tool {
+                Row::Tools(VecDeque::from([key.clone()]))
+            } else {
+                Row::Message(key.clone())
+            });
+        }
+        self.entries.insert(
+            key,
+            Entry {
+                item,
+                revision,
+                output: output.unwrap_or_default(),
+                position: self.front,
+                printing_since: revision,
+            },
+        );
     }
     pub(crate) fn host_history_replaced(&mut self, previous: usize) {
         if previous > 0 {

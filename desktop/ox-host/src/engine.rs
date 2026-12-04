@@ -2743,6 +2743,7 @@ impl Engine {
                     | Change::Sessions { .. }
                     | Change::TimelineState { .. }
                     | Change::Transcript { .. }
+                    | Change::Earlier { .. }
             )
         });
         if save_scope {
@@ -4154,14 +4155,38 @@ impl Engine {
                 });
             }
         }
+        // A client from before incremental timelines gets whole items instead. The
+        // translation reads the scope's state, which already holds these changes.
+        let older = |c: &ClientState| {
+            c.version
+                .is_some_and(|version| version < wire::INCREMENTAL_TIMELINE_VERSION)
+        };
+        let incremental = wire::needs_incremental_timeline(&changes);
+        let translated = if incremental && self.clients.values().any(older) {
+            self.running
+                .get(scope)
+                .and_then(|live| wire::changes_before_incremental_timeline(&changes, &live.state))
+                .map(|changes| {
+                    encode(&Server::Delta {
+                        cursor: self.replay.cursor.clone(),
+                        scope: scope.clone(),
+                        changes,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let packet = encode(&Server::Delta {
             cursor: self.replay.cursor.clone(),
             scope: scope.clone(),
             changes,
         })?;
-        self.replay.append(scope.clone(), packet.clone());
+        self.replay
+            .append(scope.clone(), packet.clone(), incremental);
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
+            let packet = translated.as_ref().filter(|_| older(c)).unwrap_or(&packet);
             !c.supports_scope(scope)
                 || match c.subscription.as_ref() {
                     Some(Some(s)) if s == scope => c.peer.send_for(packet.clone(), &what),
@@ -5317,6 +5342,7 @@ mod tests {
             timeline: wire::Timeline {
                 items: vec![],
                 detail: Value::Null,
+                ..Default::default()
             },
         };
         engine
@@ -5765,6 +5791,7 @@ mod tests {
                         Timeline {
                             items: vec![],
                             detail: json!({"active": "t1", "ready": true}),
+                            ..Default::default()
                         },
                     )
                 })
@@ -6182,6 +6209,7 @@ mod tests {
             let next = Timeline {
                 items: vec![],
                 detail: json!({"active": "t2", "ready": true}),
+                ..Default::default()
             };
             engine.running.insert(
                 scope.clone(),
@@ -7325,6 +7353,7 @@ mod tests {
                 } else {
                     json!({"ready": true})
                 },
+                ..Default::default()
             }
         }
         fn inherit(runtime: Runtime) -> WorkerStart {
@@ -9000,6 +9029,7 @@ mod tests {
                     }))
                     .unwrap(),
                 ],
+                ..Default::default()
             };
             let bundle = Bundle::capture(
                 laptop.path(),

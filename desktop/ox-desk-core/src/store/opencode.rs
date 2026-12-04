@@ -624,6 +624,7 @@ mod tests {
                     revision: 0,
                     detail: Value::Null,
                 }],
+                ..Default::default()
             },
             asks: Vec::new(),
             sequence: Some(1),

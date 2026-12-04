@@ -689,6 +689,21 @@
         }
       ]
     },
+    "AppendTarget": {
+      "description": "What an [`Change::Append`] extends.",
+      "oneOf": [
+        {
+          "const": "reply",
+          "description": "The text of an assistant message.",
+          "type": "string"
+        },
+        {
+          "const": "output",
+          "description": "What a running command has printed.",
+          "type": "string"
+        }
+      ]
+    },
     "ApprovalRef": {
       "description": "The approval an alert answers: the host's request id and the exact decision\nindices it proved. The approval token is never sent in a notification; a\nclient fetches it from the catalog when the user presses a button.",
       "properties": {
@@ -992,6 +1007,7 @@
           "type": "object"
         },
         {
+          "description": "More text for an item the client already has.",
           "properties": {
             "id": {
               "type": "string"
@@ -1004,6 +1020,9 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "target": {
+              "$ref": "#/$defs/AppendTarget"
             },
             "text": {
               "type": "string"
@@ -1022,6 +1041,30 @@
             "id",
             "text",
             "revision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Items that come before everything the client has for this thread, oldest first.",
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/TimelineItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "earlier",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "items"
           ],
           "type": "object"
         },
