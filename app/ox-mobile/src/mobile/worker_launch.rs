@@ -345,11 +345,15 @@ impl Mobile {
                 });
         }
         if let Some(error) = &form.error {
-            view = view.child(arcade::banner(
+            view = view.child(arcade::error_banner(
                 p,
-                Tone::Error,
-                "WORKER ERROR",
-                error.clone(),
+                ("worker-error", "Worker error"),
+                error,
+                (
+                    "Mobile → Start worker",
+                    self.scope.as_ref().map(|scope| scope.project.clone()),
+                ),
+                !self.busy,
                 cx,
             ));
         }

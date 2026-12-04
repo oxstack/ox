@@ -210,6 +210,7 @@ fn routes_back(route_back: Option<Screen>, pick: RoutePick) -> Screen {
 
 enum SessionOpen {
     Normal,
+    ErrorReport(ox_desk_core::error_report::ErrorReport),
     Recover,
     Catalog(catalog::PendingOpen),
     Invitation {
@@ -533,6 +534,8 @@ pub(crate) struct Mobile {
     /// A scratch folder "New thread" made: once its subscription opens, the
     /// phone goes straight to a new conversation instead of the session list.
     start_thread_in: Option<PathBuf>,
+    /// The report waiting for a route when New thread needs a choice.
+    error_report_route: Option<ox_desk_core::error_report::ErrorReport>,
     /// What the Routes screen is choosing a route for.
     route_pick: RoutePick,
     /// The screen the Routes picker was opened from, so Back returns there.
@@ -1044,6 +1047,7 @@ impl Mobile {
             projects_ui: projects_view::ProjectsUi::default(),
             last_route: None,
             start_thread_in: None,
+            error_report_route: None,
             route_pick: RoutePick::Folder,
             route_back: None,
             carry_draft: None,
@@ -2428,6 +2432,7 @@ impl Mobile {
         let leaving_route_back = self.route_back;
         if screen != Screen::Routes {
             self.route_pick = RoutePick::Folder;
+            self.error_report_route = None;
         }
         if screen == Screen::Routes {
             if from != Screen::Routes {
@@ -3048,6 +3053,7 @@ impl Mobile {
         self.favorites_task = None;
         self.last_route = None;
         self.start_thread_in = None;
+        self.error_report_route = None;
         self.sessions_list.replace(Vec::new());
         self.sessions_list.scroll_to_start();
         self.sessions_signature = None;
@@ -3755,6 +3761,12 @@ impl Mobile {
                 } else {
                     Recovery::Attached
                 };
+                let mut pending_report = match &intent {
+                    SessionOpen::ErrorReport(report) => {
+                        Some(report.prompt(None, session.host_info.as_ref()))
+                    }
+                    _ => None,
+                };
                 app.session = Some(session);
                 app.last_route = Some(resolved.route.clone());
                 let start_thread = app.start_thread_in.take() == Some(resolved.project.clone());
@@ -3775,6 +3787,9 @@ impl Mobile {
                     app.creating = false;
                 } else if worker.is_some() {
                     app.creating = false;
+                    app.navigate(Screen::Conversation, window, cx);
+                } else if pending_report.is_some() {
+                    app.creating = true;
                     app.navigate(Screen::Conversation, window, cx);
                 } else if start_thread && !from_tap {
                     // "New thread" made this folder for one new conversation.
@@ -3839,6 +3854,26 @@ impl Mobile {
                                     store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
                                         != 0
                                 });
+                                if app.screen != Screen::Conversation || !app.creating {
+                                    pending_report = None;
+                                }
+                                if pending_report.is_some()
+                                    && let Some(store) = app.store_mut()
+                                {
+                                    match store.state() {
+                                        Connection::Ready => {
+                                            if let Some(prompt) = pending_report.take()
+                                                && let Err(error) = store.start_error_report(prompt)
+                                            {
+                                                app.failure(error, cx);
+                                            }
+                                        }
+                                        Connection::Closed(_) | Connection::SignInRequired => {
+                                            pending_report = None;
+                                        }
+                                        Connection::Connecting => {}
+                                    }
+                                }
                                 if transport_closed
                                     && app.store().is_some_and(|store| {
                                         matches!(store.state(), Connection::Closed(_))
@@ -5893,6 +5928,7 @@ impl Render for Mobile {
             Screen::ProviderKeys => "API keys",
         }
         .to_owned();
+        let error_location = format!("Mobile → {title}");
         let back = self.screen_back(cx);
         let palette = Palette::get(cx);
         let mut activity = match self.screen {
@@ -6336,7 +6372,15 @@ impl Render for Mobile {
                     )
                     .when_some(self.error.as_ref(), |root, error| {
                         root.child(
-                            arcade::banner(palette, Tone::Error, "ERROR", error.clone(), cx).child(
+                            arcade::error_banner(
+                                palette,
+                                ("global-error", "Error"),
+                                error,
+                                (&error_location, None),
+                                self.client.is_some() && !self.busy,
+                                cx,
+                            )
+                            .child(
                                 div().flex().items_center().pr(px(8.)).child(
                                     button("dismiss-global-error", "Dismiss").ghost().on_click(
                                         cx.listener(|app, _, _, cx| {
@@ -9680,8 +9724,18 @@ impl Mobile {
                 cx,
             ));
         }
-        if let Some(error) = form.error.clone() {
-            view = view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx));
+        if let Some(error) = &form.error {
+            view = view.child(arcade::error_banner(
+                palette,
+                ("handoff-error", "Handoff error"),
+                error,
+                (
+                    "Mobile → Continue in",
+                    self.scope.as_ref().map(|scope| scope.project.clone()),
+                ),
+                !self.busy,
+                cx,
+            ));
         }
         if form.request_id.is_some() {
             view = view.child(arcade::banner(
@@ -11293,11 +11347,15 @@ impl Mobile {
             .when_some(
                 transcript.and_then(|transcript| transcript.error()),
                 |view, error| {
-                    view.child(arcade::banner(
+                    view.child(arcade::error_banner(
                         palette,
-                        Tone::Error,
-                        "TRANSCRIPT ERROR",
-                        error.to_owned(),
+                        ("transcript-error", "Transcript error"),
+                        error,
+                        (
+                            "Mobile → Conversation transcript",
+                            self.scope.as_ref().map(|scope| scope.project.clone()),
+                        ),
+                        !self.busy,
                         cx,
                     ))
                 },

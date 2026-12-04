@@ -168,7 +168,12 @@ impl Preferences {
             .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
             .ok_or_else(|| "Enter latitude and longitude separated by a comma.".to_owned())
             .and_then(|(lat, lon)| coordinates(lat, lon));
-        self.finish_location(before, point, cx);
+        self.finish_location(
+            before,
+            point,
+            "Desktop → Settings → Appearance & input → Weather → Use coordinates",
+            cx,
+        );
     }
     pub(super) fn locate_weather(&mut self, before: Behavior, cx: &mut Context<Self>) {
         if self.saving {
@@ -178,13 +183,19 @@ impl Preferences {
         self.saved = false;
         self.error = false;
         self.message.clear();
+        self.local_error = None;
         cx.notify();
         let pending = cx.background_spawn(async { locate() });
         cx.spawn(async move |view, cx| {
             let result = pending.await;
             let _ = view.update(cx, |s, cx| {
                 s.saving = false;
-                s.finish_location(before, result, cx);
+                s.finish_location(
+                    before,
+                    result,
+                    "Desktop → Settings → Appearance & input → Weather → Use my location",
+                    cx,
+                );
                 cx.notify();
             });
         })
@@ -194,6 +205,7 @@ impl Preferences {
         &mut self,
         before: Behavior,
         point: Result<[i16; 2], String>,
+        location: &'static str,
         cx: &mut Context<Self>,
     ) {
         match point {
@@ -206,12 +218,7 @@ impl Preferences {
                 },
                 cx,
             ),
-            Err(message) => {
-                self.error = true;
-                self.saved = false;
-                self.message = message;
-                cx.notify();
-            }
+            Err(message) => self.report_local_error(message, location, cx),
         }
     }
 }

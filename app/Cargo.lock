@@ -5794,6 +5794,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ox-memory",
+ "regex",
  "schemars",
  "serde",
  "serde_json",

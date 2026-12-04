@@ -585,6 +585,7 @@ struct Link {
     /// The host's fixed starting bound, if its Hello advertised one.
     host_start: Option<ox_desk_core::modes::Level>,
     host_id: Option<String>,
+    host_info: Option<ox_desk_core::host_protocol::HostInfo>,
 }
 
 /// The request id for the one process listing this phone asks for. The host
@@ -847,7 +848,7 @@ impl Link {
                         support,
                         projects,
                         routes,
-                        host_name: host.and_then(|host| host.name),
+                        host_name: host.as_ref().and_then(|host| host.name.clone()),
                         defined: None,
                         projects_error: None,
                         projects_revision: None,
@@ -856,6 +857,7 @@ impl Link {
                     overview,
                     host_start,
                     host_id,
+                    host_info: host,
                 })
             }
             Server::Error { message, .. } => Err(io::Error::other(message)),
@@ -869,6 +871,7 @@ impl Link {
 pub(crate) struct Session {
     pub store: Store,
     pub host_id: Option<String>,
+    pub host_info: Option<ox_desk_core::host_protocol::HostInfo>,
     /// The host-wide capabilities this subscription's Hello listed. The
     /// destination review reads `session_moves` from here, as the browser
     /// reads it from its own Hello.
@@ -883,6 +886,7 @@ impl Session {
         Self {
             store,
             host_id: None,
+            host_info: None,
             caps: Vec::new(),
             socket,
         }
@@ -1189,6 +1193,7 @@ fn subscribe_link(
             store,
             caps,
             host_id,
+            host_info: link.host_info,
             socket: close,
         },
         incoming,

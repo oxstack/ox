@@ -817,18 +817,25 @@ impl Workbench {
         // The reason a start was refused stays beside the button that was pressed.
         // In the scrolling fields it can sit below the fold, and the button then
         // looks as if it did nothing.
-        let refusal = div()
-            .id("launch-error")
-            .flex_1()
-            .min_w_0()
-            .text_size(p.text(Step::Meta))
-            .text_color(rgb(p.error))
-            .children(choice.error.clone());
+        let refusal = choice.error.as_deref().map(|error| {
+            let location = match kind {
+                LaunchKind::Handoff => "Desktop → Continue in → Start",
+                _ => "Desktop → Worker launch → Start",
+            };
+            crate::kit::error_banner(
+                p,
+                ("launch-error", "Copy"),
+                error,
+                (location, Some(self.project.clone())),
+                |_, report, _, cx| cx.emit(report),
+                cx,
+            )
+        });
         let footer = row()
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .child(refusal)
+            .child(div().flex_1())
             .child(toolbar_button(
                 p,
                 "launch-cancel",
@@ -874,6 +881,7 @@ impl Workbench {
                         .overflow_y_scrollbar()
                         .child(body),
                 )
+                .children(refusal)
                 .child(footer)
                 .into_any_element(),
         )

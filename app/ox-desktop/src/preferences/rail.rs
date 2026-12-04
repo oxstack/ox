@@ -169,6 +169,14 @@ pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
     ),
 ];
 
+pub(super) fn page_title(page: Page) -> &'static str {
+    RAIL_GROUPS
+        .iter()
+        .flat_map(|(_, entries)| *entries)
+        .find(|entry| entry.page == page)
+        .map_or("Settings", |entry| entry.title)
+}
+
 fn rail_matches(item: RailEntry, filter: &str) -> bool {
     let filter = filter.trim().to_lowercase();
     filter.is_empty()

@@ -15,6 +15,7 @@ pub mod claude;
 pub mod codex;
 pub mod conversation_drafts;
 pub mod desktop_behavior;
+pub mod error_report;
 #[cfg(test)]
 #[path = "../../../tests/common/executable.rs"]
 mod executable;
