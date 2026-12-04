@@ -7,8 +7,8 @@ publish = false
 [features]
 default = []
 fixture-transport = ["client", "dep:rustls"]
-client = ["dep:qrcode", "dep:tempfile", "dep:getrandom", "dep:secret-service", "dep:zbus", "dep:ox-desk-core", "dep:flume", "dep:security-framework", "dep:base64", "dep:p256", "dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:sha2", "reqwest/json", "tokio/rt-multi-thread"]
-server = ["client", "tokio/fs", "dep:flume", "dep:axum", "dep:base64", "dep:ox-desk-core", "dep:p256", "dep:reqwest", "dep:ring", "dep:tempfile", "dep:tokio", "dep:uuid"]
+client = ["dep:qrcode", "dep:tempfile", "dep:getrandom", "dep:secret-service", "dep:zbus", "dep:ox-desk-core", "dep:flume", "dep:security-framework", "dep:base64", "dep:p256", "dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:sha2", "reqwest/json", "tokio/rt-multi-thread", "dep:iroh", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
+server = ["client", "tokio/fs", "hyper/server", "hyper-util/service", "dep:flume", "dep:axum", "dep:base64", "dep:ox-desk-core", "dep:p256", "dep:reqwest", "dep:ring", "dep:tempfile", "dep:tokio", "dep:uuid"]
 
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
@@ -31,6 +31,12 @@ uuid = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
+# Dial-by-key QUIC between paired devices and hosts. The default features add
+# UPnP port mapping and metrics, which the phone must not pull in.
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"], optional = true }
+hyper = { version = "1", default-features = false, features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"], optional = true }
+http-body-util = { version = "0.1", optional = true }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 ox-pty = { path = "../ox-pty" }

@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, StreamExt};
 use ox_desk_core::host_protocol::Scope;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use reqwest::{Client, Response, header};
+use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,15 +16,15 @@ use tokio_tungstenite::{
 };
 
 const COOKIE: &str = "__Host-ox-device";
-pub(crate) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<Wire>>;
 const LIMIT: usize = 64 * 1024 * 1024;
 mod operator;
 pub use operator::Operator;
 
-/// Accepts and normalizes exactly the canonical HTTPS Tailscale origin of an
-/// OX host. Shared with the phone's paired-host store so both sides judge a
-/// stored origin the same way.
-pub use crate::pairing::origin as canonical_origin;
+/// Accepts and normalizes exactly the canonical address of an OX host: its
+/// key (`iroh://…`) or its HTTPS Tailscale origin. Shared with the phone's
+/// paired-host store so both sides judge a stored origin the same way.
+pub use crate::pairing::host_origin as canonical_origin;
 
 /// The host's answer to `PairedClient::edit_project`: the same data as
 /// `Server::Projects`.
@@ -77,7 +77,9 @@ impl Invitation {
 
     /// Check a camera payload against the native pairing form’s invitation parser.
     pub fn is_qr_payload(text: &str) -> bool {
-        text.starts_with("https://") && text.contains('#') && Self::parse(text, "").is_ok()
+        (text.starts_with("https://") || text.starts_with(crate::pairing::IROH_SCHEME))
+            && text.contains('#')
+            && Self::parse(text, "").is_ok()
     }
 
     /// The scoped conversation this invitation names, if it names one.
@@ -126,8 +128,113 @@ fn http() -> io::Result<Client> {
         .build()
         .map_err(io::Error::other)
 }
-async fn checked(response: Result<Response, reqwest::Error>, denied: &str) -> io::Result<Response> {
-    let response = response.map_err(|e| {
+/// The byte stream under a socket: TCP to a Serve origin, or one QUIC stream
+/// to a host addressed by its key.
+pub(crate) enum Wire {
+    Tcp(tokio::net::TcpStream),
+    Iroh(crate::iroh_link::Stream),
+}
+impl tokio::io::AsyncRead for Wire {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Wire::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Wire::Iroh(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+impl tokio::io::AsyncWrite for Wire {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Wire::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Wire::Iroh(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Wire::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Wire::Iroh(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Wire::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Wire::Iroh(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// A host's answer to one request, whichever way it travelled.
+struct Answer {
+    status: reqwest::StatusCode,
+    headers: header::HeaderMap,
+    body: Vec<u8>,
+}
+impl Answer {
+    fn json(&self) -> io::Result<Value> {
+        serde_json::from_slice(&self.body).map_err(io::Error::other)
+    }
+    /// The device credential a pairing answer sets.
+    fn credential(&self) -> io::Result<String> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()?.split(';').next()?.split_once('='))
+            .find(|(k, t)| *k == COOKIE && B64.decode(t).is_ok_and(|b| b.len() == 32))
+            .map(|(_, token)| token.to_owned())
+            .ok_or_else(|| io::Error::other("The host did not return a device credential"))
+    }
+}
+
+/// `POST {origin}/api/{path}` with a JSON body. A host addressed by its key
+/// gets the same request over its own stream.
+async fn send(
+    http: &Client,
+    origin: &str,
+    path: &str,
+    cookie: Option<&header::HeaderValue>,
+    data: &Value,
+    timeout: Option<Duration>,
+) -> io::Result<Answer> {
+    if crate::iroh_link::is_origin(origin) {
+        let answer = crate::iroh_link::post(
+            origin,
+            path,
+            cookie,
+            serde_json::to_vec(data)?,
+            timeout.unwrap_or(Duration::from_secs(12)),
+        )
+        .await?;
+        return Ok(Answer {
+            status: answer.status,
+            headers: answer.headers,
+            body: answer.body.to_vec(),
+        });
+    }
+    let mut request = http
+        .post(format!("{origin}/api/{path}"))
+        .header(header::ORIGIN, origin)
+        .json(data);
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie.clone());
+    }
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    let transport = |e: reqwest::Error| {
         let kind = if e.is_timeout() {
             io::ErrorKind::TimedOut
         } else if e.is_connect() {
@@ -136,9 +243,25 @@ async fn checked(response: Result<Response, reqwest::Error>, denied: &str) -> io
             io::ErrorKind::ConnectionAborted
         };
         io::Error::new(kind, e.without_url())
-    })?;
-    status_result(response.status(), denied)?;
-    Ok(response)
+    };
+    let response = request.send().await.map_err(transport)?;
+    let (status, headers) = (response.status(), response.headers().clone());
+    // A refusal is told by its status even when its body does not arrive.
+    let body = match response.bytes().await {
+        Ok(body) => body.to_vec(),
+        Err(_) if !status.is_success() => Vec::new(),
+        Err(e) => return Err(transport(e)),
+    };
+    Ok(Answer {
+        status,
+        headers,
+        body,
+    })
+}
+async fn checked(answer: io::Result<Answer>, denied: &str) -> io::Result<Answer> {
+    let answer = answer?;
+    status_result(answer.status, denied)?;
+    Ok(answer)
 }
 
 fn websocket_error(error: WebSocketError) -> io::Error {
@@ -351,16 +474,9 @@ async fn register_kind(
         let mut payload = json!({"code":invite.code, "signature":key.sign(&message)?,
             "key":key.public()?, "class":class,"label":label});
         if let Some(source) = source { payload["source"] = json!(source); }
-        let response = checked(
-            http.post(format!("{}/api/pair", invite.origin))
-                .header(header::ORIGIN, &invite.origin).json(&payload).send().await,
-            refusal,
-        ).await?;
-        response.headers().get_all(header::SET_COOKIE).iter()
-            .filter_map(|v| v.to_str().ok()?.split(';').next()?.split_once('='))
-            .find(|(k,t)| *k == COOKIE && B64.decode(t).is_ok_and(|b| b.len() == 32))
-            .map(|(_, token)| token.to_owned())
-            .ok_or_else(|| io::Error::other("The host did not return a device credential"))
+        checked(send(&http, &invite.origin, "pair", None, &payload, None).await, refusal)
+            .await?
+            .credential()
     }.await;
     let token = result.inspect_err(|_| {
         let _ = key.discard();
@@ -456,17 +572,14 @@ pub(crate) async fn window_status(origin: &str) -> io::Result<Option<(String, i6
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(io::Error::other)?;
-    let response = http
-        .post(format!("{origin}/api/pair/window/status"))
-        .header(header::ORIGIN, origin)
-        .json(&json!({}))
-        .send()
+    let brief = Some(Duration::from_secs(4));
+    let response = send(&http, origin, "pair/window/status", None, &json!({}), brief)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e.without_url()))?;
-    if !response.status().is_success() {
+        .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
+    if !response.status.is_success() {
         return Ok(None);
     }
-    let value: Value = response.json().await.map_err(io::Error::other)?;
+    let value = response.json()?;
     Ok(value["open"].as_bool().filter(|open| *open).map(|_| {
         (
             value["name"].as_str().unwrap_or_default().to_owned(),
@@ -506,15 +619,11 @@ async fn register_window_kind(
             payload["source"] = json!(source);
         }
         let response = checked(
-            http.post(format!("{origin}/api/pair/window"))
-                .header(header::ORIGIN, origin)
-                .json(&payload)
-                .send()
-                .await,
+            send(&http, origin, "pair/window", None, &payload, None).await,
             "That host is not waiting for a device to pair. Open a pairing window there and try again.",
         )
         .await?;
-        let request: Value = response.json().await.map_err(io::Error::other)?;
+        let request = response.json()?;
         let id = request["request"]
             .as_str()
             .ok_or_else(|| io::Error::other("The host did not name the pairing request"))?;
@@ -522,26 +631,14 @@ async fn register_window_kind(
         // request, so wait inside that rather than outliving the caller.
         let until = std::time::Instant::now() + Duration::from_secs(50);
         loop {
-            let response = http
-                .post(format!("{origin}/api/pair/window/poll"))
-                .header(header::ORIGIN, origin)
-                .json(&json!({"request": id}))
-                .send()
+            let poll = json!({"request": id});
+            let response = send(&http, origin, "pair/window/poll", None, &poll, None)
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e.without_url()))?;
-            if response.status() == reqwest::StatusCode::NO_CONTENT {
-                return response
-                    .headers()
-                    .get_all(header::SET_COOKIE)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok()?.split(';').next()?.split_once('='))
-                    .find(|(k, t)| *k == COOKIE && B64.decode(t).is_ok_and(|b| b.len() == 32))
-                    .map(|(_, token)| token.to_owned())
-                    .ok_or_else(|| {
-                        io::Error::other("The host did not return a device credential")
-                    });
+                .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
+            if response.status == reqwest::StatusCode::NO_CONTENT {
+                return response.credential();
             }
-            if response.status() != reqwest::StatusCode::ACCEPTED {
+            if response.status != reqwest::StatusCode::ACCEPTED {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "The host declined this device or the request expired.",
@@ -550,12 +647,8 @@ async fn register_window_kind(
             if std::time::Instant::now() >= until {
                 // Withdraw the request so an operator who reads it later does
                 // not register a device whose credential nobody can collect.
-                let _ = http
-                    .post(format!("{origin}/api/pair/window/cancel"))
-                    .header(header::ORIGIN, origin)
-                    .json(&json!({"request": id}))
-                    .send()
-                    .await;
+                let cancel = json!({"request": id});
+                let _ = send(&http, origin, "pair/window/cancel", None, &cancel, None).await;
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("No one accepted this device on {origin} within a minute. Ask for a fresh pairing window there and try again."),
@@ -631,7 +724,7 @@ impl PairedClient {
         Ok(())
     }
     pub fn new(origin: &str, credential: &Credential) -> io::Result<Self> {
-        let origin = crate::pairing::origin(origin)
+        let origin = crate::pairing::host_origin(origin)
             .ok_or_else(|| io::Error::other("Invalid saved host address"))?;
         if origin != credential.origin {
             return Err(io::Error::other(
@@ -677,19 +770,15 @@ impl PairedClient {
         denied: &str,
         timeout: Duration,
     ) -> io::Result<Value> {
-        let reply = checked(
-            self.http
-                .post(format!("{}/api/{path}", self.origin))
-                .timeout(timeout)
-                .header(header::ORIGIN, &self.origin)
-                .header(header::COOKIE, self.cookie.clone())
-                .json(&data)
-                .send()
-                .await,
-            denied,
-        )
-        .await?;
-        reply.json().await.map_err(io::Error::other)
+        let sent = send(
+            &self.http,
+            &self.origin,
+            path,
+            Some(&self.cookie),
+            &data,
+            Some(timeout),
+        );
+        checked(sent.await, denied).await?.json()
     }
     pub(crate) async fn proof(&self, purpose: &str, request: Option<&str>) -> io::Result<Value> {
         let reply = self
@@ -795,12 +884,17 @@ impl PairedClient {
         Ok(response)
     }
     pub(crate) async fn websocket(&self, path: &str, first: Value) -> io::Result<Socket> {
-        let mut req = format!(
-            "wss://{}/api/{path}",
-            self.origin.trim_start_matches("https://")
-        )
-        .into_client_request()
-        .map_err(io::Error::other)?;
+        let iroh = crate::iroh_link::is_origin(&self.origin);
+        let authority = self
+            .origin
+            .trim_start_matches("https://")
+            .trim_start_matches(crate::pairing::IROH_SCHEME);
+        // A stream to a host key is already encrypted to that key, so the
+        // socket on it is plain.
+        let scheme = if iroh { "ws" } else { "wss" };
+        let mut req = format!("{scheme}://{authority}/api/{path}")
+            .into_client_request()
+            .map_err(io::Error::other)?;
         req.headers_mut().insert(
             header::ORIGIN,
             self.origin.parse().map_err(io::Error::other)?,
@@ -810,7 +904,7 @@ impl PairedClient {
         let connect = async {
             #[cfg(any(test, feature = "fixture-transport"))]
             if let Some((addr, tls)) = &self.fixture {
-                let stream = tokio::net::TcpStream::connect(addr).await?;
+                let stream = Wire::Tcp(tokio::net::TcpStream::connect(addr).await?);
                 return tokio_tungstenite::client_async_tls_with_config(
                     req,
                     stream,
@@ -819,11 +913,21 @@ impl PairedClient {
                 )
                 .await;
             }
-            tokio_tungstenite::connect_async(req).await
+            let stream = if iroh {
+                Wire::Iroh(crate::iroh_link::open(&self.origin).await?)
+            } else {
+                let url = url::Url::parse(&self.origin).map_err(io::Error::other)?;
+                let host = url.host_str().unwrap_or_default();
+                let port = url.port_or_known_default().unwrap_or(443);
+                Wire::Tcp(tokio::net::TcpStream::connect((host, port)).await?)
+            };
+            tokio_tungstenite::client_async_tls_with_config(req, stream, None, None).await
         };
-        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(12), connect)
-            .await?
-            .map_err(websocket_error)?;
+        let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
+        if iroh && !matches!(connected, Ok(Ok(_))) {
+            crate::iroh_link::forget(&self.origin);
+        }
+        let (mut socket, _) = connected?.map_err(websocket_error)?;
         socket
             .send(Message::text(first.to_string()))
             .await

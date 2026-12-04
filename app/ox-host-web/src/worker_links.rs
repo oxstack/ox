@@ -71,6 +71,12 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
             && unchanged
     };
     let on_tailnet = |target: &str| -> io::Result<()> {
+        // A host addressed by its key is named by the invitation the operator
+        // carried, not by a tailnet. It is never this host: `acceptable`
+        // refuses a link whose host is the source.
+        if crate::iroh_link::is_origin(target) {
+            return Ok(());
+        }
         if origin.as_ref().is_some_and(|local| {
             local == target
                 || super::key_transfer::tailnet(local) != super::key_transfer::tailnet(target)
@@ -155,9 +161,7 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                 // An address with no code and no invitation fragment means the
                 // host is waiting in a pairing window, so nothing is redeemed.
                 let target = paired_hosts::window_origin(&address).map_err(|_| {
-                    io::Error::other(
-                        "Enter the host's HTTPS .ts.net address, or paste its invitation link.",
-                    )
+                    io::Error::other("Enter the host's address, or paste its invitation link.")
                 })?;
                 on_tailnet(&target)?;
                 let host = paired_hosts::enroll_window(
@@ -175,8 +179,8 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
         }
         Action::AddWorkerLinkWindow { origin: target } => {
             super::background_keychain().map_err(io::Error::other)?;
-            let target = crate::serve::origin(target.trim().trim_end_matches('/'))
-                .ok_or_else(|| io::Error::other("That is not an HTTPS tailnet address."))?;
+            let target = crate::pairing::host_origin(target.trim().trim_end_matches('/'))
+                .ok_or_else(|| io::Error::other("That is not an OX host address."))?;
             on_tailnet(&target)?;
             let host = paired_hosts::enroll_window(
                 &target,

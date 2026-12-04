@@ -44,7 +44,7 @@ impl Hosts {
             profile_fields: None,
             address: field(
                 "",
-                "Invitation link or https://host.tailnet.ts.net:8443",
+                "Invitation link, or a host address (https://host.tailnet.ts.net:8443 or iroh://…)",
                 false,
                 w,
                 cx,

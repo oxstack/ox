@@ -48,6 +48,8 @@ pub(crate) struct App {
 }
 #[path = "approval_lookup.rs"]
 mod approval_lookup;
+#[path = "iroh_serve.rs"]
+mod iroh_serve;
 #[path = "key_transfer.rs"]
 mod key_transfer;
 #[path = "operator.rs"]
@@ -162,6 +164,13 @@ async fn serve(
             }
         }
     }
+    let mut iroh = None;
+    if app.state.lock().unwrap().iroh_enabled() {
+        match start_iroh(&app).await {
+            Ok(active) => iroh = Some(active),
+            Err(e) => eprintln!("ox-host: could not restore remote access on the host key: {e}"),
+        }
+    }
     tokio::spawn(push::watch(app.clone()));
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
     let mut staged: Option<Staged> = None;
@@ -211,7 +220,7 @@ async fn serve(
             });
             continue;
         }
-        let result = administer(&app, &mut listener, &mut staged, req)
+        let result = administer(&app, &mut listener, &mut iroh, &mut staged, req)
             .await
             .map_err(|e| e.to_string());
         let lease = result.as_ref().ok().and_then(|r| r.reservation.clone());
@@ -259,14 +268,34 @@ struct Staged {
     ticket: String,
     change: ServeChange,
 }
+/// Start answering on the host key and record its address.
+async fn start_iroh(app: &App) -> io::Result<iroh_serve::Listener> {
+    let (origin, listener) = iroh_serve::start(app.clone()).await?;
+    let saved = app.state.lock().unwrap().set_iroh(Some(origin));
+    if let Err(e) = saved {
+        listener.stop().await;
+        return Err(e);
+    }
+    Ok(listener)
+}
 async fn administer(
     app: &App,
     listener: &mut Option<Listener>,
+    iroh: &mut Option<iroh_serve::Listener>,
     staged: &mut Option<Staged>,
     req: Request,
 ) -> io::Result<Reply> {
     let mut pairing = None;
     let mut reservation = None;
+    // An invitation or window for the host key needs only the iroh listener;
+    // any other needs the Serve listener and no setup in progress.
+    let closed = |login: &Option<String>| {
+        if login.as_deref() == Some(crate::iroh_link::LOGIN) {
+            iroh.is_none()
+        } else {
+            listener.is_none() || staged.is_some()
+        }
+    };
     if staged.is_some()
         && matches!(
             req,
@@ -313,7 +342,7 @@ async fn administer(
         }
         Request::Status => {}
         Request::WorkerInvitation { login } => {
-            if listener.is_none() || staged.is_some() {
+            if closed(&login) {
                 return Err(io::Error::other(
                     "Enable remote access before inviting a worker host",
                 ));
@@ -321,7 +350,7 @@ async fn administer(
             pairing = Some(app.state.lock().unwrap().local_worker_invite(login)?);
         }
         Request::OpenWindow { login } => {
-            if listener.is_none() || staged.is_some() {
+            if closed(&login) {
                 return Err(io::Error::other(
                     "Enable remote access before opening a pairing window",
                 ));
@@ -336,8 +365,19 @@ async fn administer(
             .approve_pending(&id)
             .ok_or_else(|| io::Error::other("That pairing request expired."))?,
         Request::DenyPending { id } => app.state.lock().unwrap().deny_pending(&id),
+        Request::Iroh { enabled: true } => {
+            if iroh.is_none() {
+                *iroh = Some(start_iroh(app).await?);
+            }
+        }
+        Request::Iroh { enabled: false } => {
+            if let Some(active) = iroh.take() {
+                active.stop().await;
+            }
+            app.state.lock().unwrap().set_iroh(None)?;
+        }
         Request::Pair { login, terminal } => {
-            if listener.is_none() || staged.is_some() {
+            if closed(&login) {
                 return Err(io::Error::other(
                     "Enable the local remote access listener first",
                 ));
@@ -510,8 +550,9 @@ async fn listen(
     let actual = backend.port;
     Ok((actual, start_listener(app, origin, backend)))
 }
-fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
-    let router = Router::new()
+/// Every route of the remote API, before the guard of the door it is served on.
+fn routes() -> Router<App> {
+    Router::new()
         .route(
             "/",
             get(|| async {
@@ -575,6 +616,20 @@ fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
         .route("/api/operator", get(operator::upgrade))
         .route("/api/socket", get(upgrade))
         .layer(DefaultBodyLimit::max(8192))
+}
+/// The remote API as served on the host's own key. The guard there replaces
+/// the Serve checks: the transport is already encrypted to this host's key.
+pub(crate) fn iroh_router(app: App) -> Router {
+    routes()
+        .layer(middleware::from_fn(iroh_guard))
+        .with_state(app)
+        .layer(axum::Extension(ConnectInfo(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            0,
+        )))))
+}
+fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
+    let router = routes()
         .layer(middleware::from_fn_with_state(origin, guard))
         .with_state(app);
     let (stop, rx) = oneshot::channel();
@@ -619,8 +674,9 @@ fn one<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
     let first = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(first)
 }
+const LOGIN_HEADER: &str = "tailscale-user-login";
 fn login(headers: &HeaderMap) -> Option<&str> {
-    one(headers, "tailscale-user-login").filter(|s| {
+    one(headers, LOGIN_HEADER).filter(|s| {
         !s.is_empty() && s.len() <= 254 && !s.bytes().any(|b| b.is_ascii_control() || b == b' ')
     })
 }
@@ -633,7 +689,8 @@ const FUNNEL_REFUSED: &str =
 fn permitted(origin: &str, peer: SocketAddr, path: &str, headers: &HeaderMap) -> bool {
     peer.ip().is_loopback()
         && !headers.contains_key(FUNNEL)
-        && login(headers).is_some()
+        // The iroh identity is never taken from a header.
+        && login(headers).is_some_and(|login| login != crate::iroh_link::LOGIN)
         && one(headers, "host") == origin.strip_prefix("https://")
         && (!path.starts_with("/api/") || one(headers, "origin") == Some(origin))
 }
@@ -670,6 +727,30 @@ async fn guard(
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&csp).expect("validated Serve origin"),
+    );
+    response
+}
+/// A request that arrived on the host's own key. No header a client sends
+/// names its identity: every such request is the one iroh identity, and what
+/// it may do rests on its device credential and signatures alone. Only the
+/// API is served there; the browser client needs a Serve origin.
+async fn iroh_guard(mut req: HttpRequest<Body>, next: Next) -> Response {
+    if !req.uri().path().starts_with("/api/") {
+        return DENY.into_response();
+    }
+    let headers = req.headers_mut();
+    headers.remove(FUNNEL);
+    headers.remove(LOGIN_HEADER);
+    headers.insert(
+        LOGIN_HEADER,
+        HeaderValue::from_static(crate::iroh_link::LOGIN),
+    );
+    let mut response = next.run(req).await;
+    let h = response.headers_mut();
+    h.insert("cache-control", HeaderValue::from_static("no-store"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
     );
     response
 }
@@ -1621,6 +1702,229 @@ mod tests {
         // Positive control: the paired device on the Serve path.
         let paired = challenge(Some(LOGIN), Some(&live.cookie));
         assert_eq!(send(live.addr, paired, true).await.0, 200);
+    }
+
+    /// The whole path a phone takes without Tailscale: the real client pairs
+    /// with the host by its key, signs a settings request, opens the session
+    /// socket, and loses it the moment the host revokes the device.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_pairs_and_works_over_the_host_key_until_revoked() {
+        use crate::{client, iroh_link};
+        let mut live = live::start().await;
+        let (origin, listener) = iroh_serve::start(live.app.clone()).await.unwrap();
+        iroh_link::know(listener.addr());
+        let state = live.app.state.clone();
+        state
+            .lock()
+            .unwrap()
+            .set_iroh(Some(origin.clone()))
+            .unwrap();
+
+        // An invitation made for Tailscale logins is not redeemable on the key.
+        let serve = state.lock().unwrap().invite(None, false).unwrap();
+        let code = serve.url.split_once("#pair=").unwrap().1;
+        let on_key = client::Invitation::parse(&origin, code).unwrap();
+        let refused = client::register_phone(on_key, "Phone").await.err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+
+        let invite = state
+            .lock()
+            .unwrap()
+            .invite(Some(iroh_link::LOGIN.into()), false)
+            .unwrap();
+        assert!(
+            invite.url.starts_with(&format!("{origin}/#pair=")),
+            "{}",
+            invite.url
+        );
+        assert!(client::Invitation::is_qr_payload(&invite.url));
+        let invitation = client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = client::register_phone(invitation, "Phone").await.unwrap();
+        assert_eq!(credential.origin(), origin);
+        let paired = client::PairedClient::new(&origin, &credential).unwrap();
+
+        let devices = paired
+            .settings(serde_json::json!({"action": "devices"}))
+            .await
+            .unwrap();
+        let id = devices["self"].as_str().unwrap().to_owned();
+        assert_ne!(id, live.id, "a new device, not the Tailscale one");
+
+        let session = paired.session().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), live.host_connected.recv())
+            .await
+            .expect("device authenticated over the host key")
+            .unwrap();
+        session.set_nonblocking(true).unwrap();
+        let mut session = UnixStream::from_std(session).unwrap();
+        let mut byte = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), session.read(&mut byte))
+                .await
+                .is_err(),
+            "socket stays open while the device is paired"
+        );
+        state.lock().unwrap().revoke(&id).unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(10), session.read(&mut byte))
+            .await
+            .expect("revocation did not close the live socket")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        let denied = paired
+            .settings(serde_json::json!({"action": "devices"}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        listener.stop().await;
+    }
+
+    /// Another host links to this one by its key, the way a worker link and a
+    /// session move reach it: enrolled as a host, with signed worker requests.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_host_links_over_the_host_key() {
+        use crate::{client, iroh_link};
+        const SOURCE: &str = "11111111-1111-4111-8111-111111111111";
+        const TARGET: &str = "22222222-2222-4222-8222-222222222222";
+        let live = live::start().await;
+        fs::write(live.state_dir().join("host-id"), TARGET).unwrap();
+        let (origin, listener) = iroh_serve::start(live.app.clone()).await.unwrap();
+        iroh_link::know(listener.addr());
+        let state = live.app.state.clone();
+        state
+            .lock()
+            .unwrap()
+            .set_iroh(Some(origin.clone()))
+            .unwrap();
+        let invite = state
+            .lock()
+            .unwrap()
+            .local_worker_invite(Some(iroh_link::LOGIN.into()))
+            .unwrap();
+        // An operator invitation does not enrol a host, on any door.
+        let operator = state
+            .lock()
+            .unwrap()
+            .invite(Some(iroh_link::LOGIN.into()), false)
+            .unwrap();
+        let wrong = client::Invitation::parse(&operator.url, "").unwrap();
+        assert!(
+            client::register_as(wrong, "Source host", Some(SOURCE))
+                .await
+                .is_err()
+        );
+        let invitation = client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = client::register_as(invitation, "Source host", Some(SOURCE))
+            .await
+            .unwrap();
+        let link = client::PairedClient::new(&origin, &credential).unwrap();
+        let info = link
+            .worker_request(serde_json::json!({"action": "info"}))
+            .await
+            .unwrap();
+        assert_eq!(info["id"], TARGET);
+        assert!(info["grant"].is_object(), "{info}");
+        // A host link is not an operator device: it has no settings access.
+        assert!(
+            link.settings(serde_json::json!({"action": "devices"}))
+                .await
+                .is_err()
+        );
+        link.worker_request(serde_json::json!({"action": "revoke_self"}))
+            .await
+            .unwrap();
+        assert!(
+            link.worker_request(serde_json::json!({"action": "info"}))
+                .await
+                .is_err()
+        );
+        listener.stop().await;
+    }
+
+    /// Nothing a peer sends on the host key names its identity, and a device
+    /// paired through Tailscale is not that device on the key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_host_key_grants_nothing_to_headers_or_to_another_doors_device() {
+        use crate::iroh_link;
+        let live = live::start().await;
+        let (origin, listener) = iroh_serve::start(live.app.clone()).await.unwrap();
+        iroh_link::know(listener.addr());
+        let state = live.app.state.clone();
+        state
+            .lock()
+            .unwrap()
+            .set_iroh(Some(origin.clone()))
+            .unwrap();
+
+        let raw = |head: String, body: &'static str| {
+            let origin = origin.clone();
+            async move {
+                let mut stream = iroh_link::open(&origin).await.unwrap();
+                let request = format!(
+                    "{head}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                let _ = stream.read_to_string(&mut reply).await;
+                reply.split(' ').nth(1).unwrap_or_default().to_owned()
+            }
+        };
+        // The Tailscale device's cookie with its login forged in a header.
+        let forged = format!(
+            "POST /api/challenge HTTP/1.1\r\nhost: {}\r\norigin: {}\r\ntailscale-user-login: {}\r\ncookie: __Host-ox-device={}\r\n",
+            live::HOST,
+            live::ORIGIN,
+            live::LOGIN,
+            live.cookie
+        );
+        assert_eq!(raw(forged, r#"{"purpose":"connect"}"#).await, "403");
+        // The browser client and its assets are not served on the key.
+        assert_eq!(raw("GET / HTTP/1.1\r\nhost: x\r\n".into(), "").await, "403");
+        // A window opened for Tailscale logins is closed on the key.
+        state.lock().unwrap().open_window(None).unwrap();
+        let ask = r#"{"key":"k","class":"phone","label":"Phone"}"#;
+        let window = "POST /api/pair/window HTTP/1.1\r\nhost: x\r\n".to_owned();
+        assert_eq!(raw(window.clone(), ask).await, "403");
+        assert!(state.lock().unwrap().reply(None).pending.is_empty());
+
+        // Turning the key off withdraws what was made for it and its devices.
+        let invite = state
+            .lock()
+            .unwrap()
+            .invite(Some(iroh_link::LOGIN.into()), false)
+            .unwrap();
+        let invitation = crate::client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = crate::client::register_phone(invitation, "Phone")
+            .await
+            .unwrap();
+        let paired = crate::client::PairedClient::new(&origin, &credential).unwrap();
+        paired
+            .settings(serde_json::json!({"action": "devices"}))
+            .await
+            .unwrap();
+        state.lock().unwrap().set_iroh(None).unwrap();
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .invite(Some(iroh_link::LOGIN.into()), false)
+                .is_err()
+        );
+        let off = paired
+            .settings(serde_json::json!({"action": "devices"}))
+            .await;
+        assert_eq!(off.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        // The Tailscale device is untouched by any of it.
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .identity(live::LOGIN, &live.cookie)
+                .as_deref(),
+            Some(live.id.as_str())
+        );
+        listener.stop().await;
     }
 
     #[tokio::test]

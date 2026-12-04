@@ -65,28 +65,36 @@ pub(super) async fn apply(
 
 fn execute(app: &App, device: &str, login: &str, action: KeyAction) -> Result<Value, &'static str> {
     super::background_keychain()?;
-    let (origin, registry) = {
+    let (serve, iroh, registry) = {
         let state = app.state.lock().unwrap();
         if !state.alive(device) {
             return Err("This device needs to pair again.");
         }
         (
-            state.configuration().ok_or("Remote access is disabled.")?.0,
+            state.configuration().map(|(origin, _)| origin),
+            state.reply(None).iroh,
             state.key_destinations_path(),
         )
     };
+    if serve.is_none() && iroh.is_none() {
+        return Err("Remote access is disabled.");
+    }
+    // This host under either of its addresses is never its own destination.
+    let own = |origin: &str| Some(origin) == serve.as_deref() || Some(origin) == iroh.as_deref();
     let hosts = paired_hosts::destinations(&registry)
         .map_err(|_| "Could not read this host’s paired destinations.")?;
     let host_by_id = |id: &str| {
         hosts
             .iter()
-            .find(|h| h.id == id && h.origin != origin)
+            .find(|h| h.id == id && !own(&h.origin))
             .cloned()
             .ok_or("That destination is no longer paired with this host.")
     };
     let prepare = |id: &str| {
         let h = host_by_id(id)?;
-        if h.web_destination {
+        // A destination paired by its key was named by the invitation the
+        // operator carried; there is no tailnet owner to check it against.
+        if h.web_destination && !crate::iroh_link::is_origin(&h.origin) {
             crate::access::verify_key_destination(&h.origin, login)?;
         }
         let bin = super::remote_settings::binary()
@@ -101,19 +109,24 @@ fn execute(app: &App, device: &str, login: &str, action: KeyAction) -> Result<Va
     };
     match action {
         KeyAction::KeyDestinations => Ok(
-            json!({"hosts":hosts.iter().filter(|h| h.origin!=origin).map(description).collect::<Vec<_>>()}),
+            json!({"hosts":hosts.iter().filter(|h| !own(&h.origin)).map(description).collect::<Vec<_>>()}),
         ),
         KeyAction::PairKeyDestination { address, code } => {
             let invite = Invitation::parse(&address, &code).map_err(
                 |_| "Paste a destination invitation or its HTTPS Serve address and pairing code.",
             )?;
-            if invite.origin == origin {
+            if own(&invite.origin) {
                 return Err("Choose a different host.");
             }
-            if tailnet(&origin).is_none() || tailnet(&origin) != tailnet(&invite.origin) {
-                return Err("Choose a destination on this host’s tailnet.");
+            if !crate::iroh_link::is_origin(&invite.origin) {
+                let origin = serve
+                    .as_deref()
+                    .ok_or("Choose a destination on this host’s tailnet.")?;
+                if tailnet(origin).is_none() || tailnet(origin) != tailnet(&invite.origin) {
+                    return Err("Choose a destination on this host’s tailnet.");
+                }
+                crate::access::verify_key_destination(&invite.origin, login)?;
             }
-            crate::access::verify_key_destination(&invite.origin, login)?;
             let local = paired_hosts::read_hosts(&registry)
                 .map_err(|_| "Could not read this host’s paired destinations.")?;
             let previous = local.iter().find(|h| h.origin == invite.origin);

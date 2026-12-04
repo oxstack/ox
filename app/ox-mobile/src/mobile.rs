@@ -2582,7 +2582,7 @@ impl Mobile {
                         ) {
                             io::Error::new(
                                 error.kind(),
-                                "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again.",
+                                "Couldn’t reach the host. Check that OX is running there and your phone is online, and connected to Tailscale if you paired through it, then try again.",
                             )
                         } else {
                             error
@@ -6761,7 +6761,7 @@ impl Mobile {
                     .text_sm()
                     .text_color(rgb(palette.muted))
                     .child(
-                        "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
+                        "Run ox host pair on your host, or open Remote access in OX Desktop. For a Tailscale invitation, connect your phone to the same Tailscale network first.",
                     ),
             )
             .child(

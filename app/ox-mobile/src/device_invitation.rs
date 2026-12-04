@@ -55,11 +55,13 @@ impl PairingCode {
             return None;
         }
         // A bare address in the recipient's manual form defaults to port 8443.
-        let address = if origin.strip_prefix("https://")?.contains(':') {
-            origin.to_owned()
-        } else {
-            format!("{origin}:443")
-        };
+        // A host addressed by its key has no port to complete.
+        let address =
+            if origin.starts_with("iroh://") || origin.strip_prefix("https://")?.contains(':') {
+                origin.to_owned()
+            } else {
+                format!("{origin}:443")
+            };
         if Invitation::parse(&address, &reply.short_code).ok()?.origin != origin {
             return None;
         }
