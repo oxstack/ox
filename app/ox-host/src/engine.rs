@@ -2086,7 +2086,9 @@ impl Engine {
         let sender = approved_mode
             .as_ref()
             .map_or_else(|| self.sender(id), |(_, sender)| sender.clone());
-        let first_moved_input = self.moved_claude_input(scope, &action)?;
+        let upload = crate::attachments::stage(&self.state_dir, &action)?;
+        let submitted = upload.as_ref().map_or(&action, |(prompt, _)| prompt);
+        let first_moved_input = self.moved_claude_input(scope, submitted)?;
         let live = self.running.get_mut(scope).expect("validated live scope");
         let mut fork_restore = None;
         if may_open {
@@ -2151,6 +2153,12 @@ impl Engine {
                 }
             }
         }
+        let (action, batch) = match upload {
+            Some((prompt, batch)) => (prompt, Some(batch)),
+            None => (action, None),
+        };
+        let antigravity_images = scope.route.runtime == Runtime::Antigravity
+            && matches!(&action, Action::SendImages(_, _, images) if images.iter().any(|image| matches!(image, ox_desk_core::mentions::ImageInput::Clipboard(..))));
         let sent = if let Some((move_id, native, request)) = first_moved_input {
             let access = live.store.claude_resume_access(&native);
             live.store
@@ -2164,6 +2172,14 @@ impl Engine {
             live.store.set_host_start(before);
         }
         sent?;
+        if antigravity_images {
+            live.store
+                .track_antigravity_image_request(target.as_deref(), key);
+        }
+        if let Some(batch) = batch {
+            // Retain files referenced by an accepted prompt, including on session resume.
+            let _ = batch.keep();
+        }
         if fork && let (Some(origin), Some(source)) = (&origin, &target) {
             live.fork_origin = Some(origin.fork(source));
         }

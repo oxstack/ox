@@ -10,7 +10,7 @@ pub(crate) enum Action {
     Edit(String),
     Submit(String),
     Stop,
-    Attach,
+    Attach(crate::mobile::attachment_picker::Source),
     /// The UIKit editor's selection together with the exact draft it sits in.
     /// `caret` is a collapsed insertion point in UTF-8 bytes, or `None` for a
     /// multi-character or otherwise unusable selection.
@@ -245,7 +245,8 @@ unsafe extern "C" fn ox_mobile_composer_event(
             }
         }
         2 => Action::Stop,
-        3 => Action::Attach,
+        3 => Action::Attach(crate::mobile::attachment_picker::Source::Files),
+        4 => Action::Attach(crate::mobile::attachment_picker::Source::Photos),
         _ => return,
     };
     EVENTS.with_borrow(|events| {

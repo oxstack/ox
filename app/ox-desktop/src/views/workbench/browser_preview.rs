@@ -9,7 +9,6 @@ use gpui::{prelude::FluentBuilder, *};
 use gpui_component::input::{Input, InputEvent, InputState, RopeExt as _};
 use ox_desk_core::{
     actions::Action,
-    runtime::Runtime,
     store::{Connection, Store},
 };
 use sha2::{Digest, Sha256};
@@ -395,9 +394,14 @@ impl Workbench {
             return;
         }
         let paused = phase.is_some_and(MovePhase::locks_composer);
+        let screenshots = self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.replica_can_attach_image(Some(&preview.owner)));
         preview.viewport.update(cx, |viewport, cx| {
-            if viewport.evidence_paused != paused {
+            if viewport.evidence_paused != paused || viewport.screenshot_supported != screenshots {
                 viewport.evidence_paused = paused;
+                viewport.screenshot_supported = screenshots;
                 cx.notify();
             }
         });
@@ -436,11 +440,9 @@ impl Workbench {
         else {
             return;
         };
-        let Some(store) = self
-            .store
-            .as_ref()
-            .filter(|store| store.can_compose(Some(&owner)))
-        else {
+        let Some(store) = self.store.as_ref().filter(|store| {
+            store.can_compose(Some(&owner)) && store.replica_can_attach_image(Some(&owner))
+        }) else {
             preview.viewport.update(cx, |viewport, cx| {
                 viewport.error =
                     Some("Wait for the composer to be ready, then add the screenshot.".into());
@@ -480,12 +482,21 @@ impl Workbench {
                     if store.profile().project != project
                         || store.profile().route != route
                         || !store.can_compose(Some(&owner))
+                        || !store.replica_can_attach_image(Some(&owner))
                         || MoveStatus::read(store, &owner)
                             .is_some_and(|mark| mark.phase.locks_composer())
                     {
                         return false;
                     }
-                    // The bounded viewport JPEG is already smaller than the local paste limit.
+                    if s.route.runtime == ox_desk_core::runtime::Runtime::Antigravity
+                        && let Err(error) = crate::platform::attachments::check_draft(
+                            store.draft_images(Some(&owner)),
+                            std::slice::from_ref(&image),
+                        )
+                    {
+                        s.launch_error = Some(error);
+                        return false;
+                    }
                     store.attach_image(Some(&owner), image);
                     true
                 });
@@ -661,7 +672,10 @@ impl Workbench {
         self.review.open = false;
         let project = self.project.clone();
         let label = session_label(&self.route, &owner);
-        let screenshot_supported = matches!(self.route.runtime, Runtime::Codex | Runtime::Claude);
+        let screenshot_supported = self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.replica_can_attach_image(Some(&owner)));
         let evidence_paused = self.live_move_locked();
         let viewport = cx.new(|cx| {
             let address =

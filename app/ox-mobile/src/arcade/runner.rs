@@ -5,6 +5,7 @@
 //! apps burn zero battery.
 
 use super::{Palette, flame, ox, scene};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas,
@@ -97,6 +98,7 @@ pub(crate) struct Runner {
     tick: Option<Task<()>>,
     bonus_frames: u8,
     bonus_kind: u8,
+    lobby: bool,
 }
 
 impl EventEmitter<Finished> for Runner {}
@@ -112,6 +114,15 @@ impl Runner {
             tick: None,
             bonus_frames: 0,
             bonus_kind: scene::BONUS_KINDS - 1,
+            lobby: false,
+        }
+    }
+
+    /// A still ox until tapped. Its cameo runs for two seconds and then rests.
+    pub(crate) fn lobby() -> Self {
+        Self {
+            lobby: true,
+            ..Self::new(Scene::Loading, 0)
         }
     }
 
@@ -146,7 +157,7 @@ impl Render for Runner {
         #[cfg(target_os = "ios")]
         let motion = motion && !super::reduce_motion_enabled();
         let frames = match self.left {
-            _ if motion => Some(1),
+            _ if motion && (!self.lobby || self.bonus_frames > 0) => Some(1),
             Some(left) => Some(u64::from(left)),
             None => None,
         };
@@ -168,7 +179,9 @@ impl Render for Runner {
                 });
             }));
         }
-        let sprite = if !motion {
+        let sprite = if self.lobby && (!motion || self.bonus_frames == 0) {
+            ox(p, 0, 3.).into_any_element()
+        } else if !motion {
             sprite_for(self.scene, p, self.seed, self.scene.key_frame(), false)
         } else if self.bonus_frames > 0 {
             cabinet(p, self.scene, 0, self.frame, Some(self.bonus_kind)).into_any_element()
@@ -180,6 +193,13 @@ impl Render for Runner {
         }
         div()
             .id(("ox-arcade-sprite", self.id))
+            .when(self.lobby, |ox| {
+                ox.w(px(72.))
+                    .h(px(48.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+            })
             .child(sprite)
             .on_click(cx.listener(|runner, _, _, cx| {
                 super::haptics::trigger(super::haptics::Haptic::Light);

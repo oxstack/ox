@@ -59,6 +59,17 @@ class QueueTiming(unittest.TestCase):
         next(j for j in jobs if j["name"] == "Release binaries (linux-x86_64)")["conclusion"] = "failure"
         self.assertEqual(timing.compare_scope(jobs, SCOPE)[0], "scoped not green")
 
+    def test_a_lost_intel_runner_does_not_make_a_scoped_run_red(self):
+        scope = dict(SCOPE, native=True)
+        name = "Native process and host tests (macos-26-intel)"
+        self.assertIn(name, timing.scoped_jobs(scope))
+        natives = [job(f"Native process and host tests ({runner})", "success")
+                   for runner in ("ubuntu-24.04-arm", "macos-26")]
+        for conclusion, verdict in (("failure", "both green"), ("timed_out", "both green"),
+                                    ("cancelled", "scoped not green")):
+            jobs = actual("success", natives + [job(name, conclusion)])
+            self.assertEqual(timing.compare_scope(jobs, scope)[0], verdict, conclusion)
+
     def test_a_failed_latest_client_job_does_not_hide_a_miss(self):
         def with_latest(conclusion, gate, extra=()):
             return [dict(row, conclusion=conclusion) if row["name"] in timing.OPTIONAL else row

@@ -56,6 +56,7 @@ fn image_size_label(img: &ImageInput) -> String {
             .ok()
             .map(|m| format_bytes(m.len()))
             .unwrap_or_default(),
+        ImageInput::Document { data, .. } => format_bytes(data.len() as u64 * 3 / 4),
         ImageInput::Clipboard(_, data) => {
             let b64_len = data.split_once(',').map_or(data.len(), |(_, b)| b.len());
             format_bytes((b64_len as u64 * 3) / 4)
@@ -240,6 +241,100 @@ impl Workbench {
         cx.notify();
         true
     }
+    /// Convert local Codex image selections before carrying the draft to ACP.
+    pub(super) fn prepare_route_images(
+        &mut self,
+        route: &ox_desk_core::runtime::Route,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        if route.runtime != Runtime::Antigravity
+            || self.route == *route
+            || store.selected().is_some()
+        {
+            return false;
+        }
+        let draft = store.draft_images(None);
+        let paths: Vec<_> = draft
+            .iter()
+            .filter_map(|i| match i {
+                ImageInput::File(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if paths.is_empty() {
+            return false;
+        }
+        if self.link.remote().is_some() {
+            self.launch_error =
+                Some("Choose these images on this desktop before switching models.".into());
+            cx.notify();
+            return true;
+        }
+        let original = draft.to_vec();
+        let destination = route.clone();
+        *self.image_work.entry(None).or_default() += 1;
+        let task = cx.background_spawn(async move {
+            let mut converted =
+                crate::platform::attachments::read_files(&paths, true, false)?.into_iter();
+            let updated: Vec<_> = original
+                .iter()
+                .map(|input| {
+                    if matches!(input, ImageInput::File(_)) {
+                        converted.next().expect("one image per selected path")
+                    } else {
+                        input.clone()
+                    }
+                })
+                .collect();
+            crate::platform::attachments::check_draft(&[], &updated)?;
+            Ok::<_, String>((original, updated))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.finish_image_work(&None);
+                if let Some(store) = &mut s.store
+                    && s.front
+                    && store.selected().is_none()
+                {
+                    match result {
+                        Ok((original, converted)) if store.draft_images(None) == original => {
+                            while !store.draft_images(None).is_empty() {
+                                store.remove_image(None, 0);
+                            }
+                            for image in converted {
+                                store.attach_image(None, image);
+                            }
+                            cx.emit(super::route_chip::NewModelRoute(destination));
+                        }
+                        Err(error) => s.launch_error = Some(error),
+                        _ => {}
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    fn finish_image_work(&mut self, owner: &Option<String>) {
+        if let Some(count) = self.image_work.get_mut(owner) {
+            *count -= 1;
+            if *count == 0 {
+                self.image_work.remove(owner);
+            }
+        }
+    }
+    pub(super) fn can_pick_files(&self, store: &Store, owner: Option<&str>) -> bool {
+        store.replica_can_attach_image(owner)
+            || store.replica_can_attach_file(owner)
+            || (self.link.remote().is_none() && self.route.runtime != Runtime::OpenCode)
+    }
     pub(super) fn prompt_attach_files(
         &mut self,
         owner: Option<String>,
@@ -274,28 +369,37 @@ impl Workbench {
         paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) {
-        if self.route.runtime == ox_desk_core::runtime::Runtime::Antigravity {
-            return;
-        }
         let project = self.project.clone();
         let Some(store) = &mut self.store else {
             return;
         };
-        if store.selected() != owner {
+        let inline_images = store.replica_can_attach_image(owner);
+        let documents = store.replica_can_attach_file(owner);
+        if store.selected() != owner || !store.can_compose(owner) {
             return;
         }
         if self.link.remote().is_some() {
+            if !inline_images && !documents {
+                return;
+            }
             let paths = paths.to_vec();
-            let task = cx
-                .background_spawn(async move { crate::platform::attachments::read_images(&paths) });
+            let task = cx.background_spawn(async move {
+                crate::platform::attachments::read_files(&paths, inline_images, documents)
+            });
             self.prepare_images(owner.map(str::to_owned), task, cx);
             return;
         }
         let owner_key = owner.map(str::to_owned);
         let mut heic_paths = Vec::new();
         let mut mention_tags = Vec::new();
+        let mut inline_paths = Vec::new();
         for path in paths {
-            if file_image(path) {
+            if inline_images
+                && self.route.runtime == Runtime::Antigravity
+                && (file_image(path) || file_heic(path))
+            {
+                inline_paths.push(path.clone());
+            } else if inline_images && file_image(path) {
                 if let Ok(meta) = std::fs::metadata(path)
                     && meta.len() > MAX_IMAGE_BYTES
                 {
@@ -308,7 +412,7 @@ impl Workbench {
                     continue;
                 }
                 store.attach_image(owner, ImageInput::File(path.clone()));
-            } else if file_heic(path) {
+            } else if inline_images && file_heic(path) {
                 if let Ok(meta) = std::fs::metadata(path)
                     && meta.len() > MAX_IMAGE_BYTES * 2
                 {
@@ -341,6 +445,12 @@ impl Workbench {
                 }
             }
             let _ = store.dispatch(DeskAction::DraftEdit(owner_key.clone(), draft));
+        }
+        if !inline_paths.is_empty() {
+            let task = cx.background_spawn(async move {
+                crate::platform::attachments::read_files(&inline_paths, true, false)
+            });
+            self.prepare_images(owner_key.clone(), task, cx);
         }
         if !heic_paths.is_empty() {
             *self.image_work.entry(owner_key.clone()).or_default() += 1;
@@ -383,12 +493,7 @@ impl Workbench {
                     if let Some(err) = errors.into_iter().next() {
                         s.launch_error = Some(err);
                     }
-                    if let Some(count) = s.image_work.get_mut(&owner_key) {
-                        *count -= 1;
-                        if *count == 0 {
-                            s.image_work.remove(&owner_key);
-                        }
-                    }
+                    s.finish_image_work(&owner_key);
                     cx.notify();
                 });
             })
@@ -402,19 +507,19 @@ impl Workbench {
         clip: &ClipboardItem,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.route.runtime == ox_desk_core::runtime::Runtime::Antigravity
-            || self
-                .store
-                .as_ref()
-                .is_none_or(|s| s.selected() != owner.as_deref())
-        {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        if store.selected() != owner.as_deref() || !store.can_compose(owner.as_deref()) {
             return false;
         }
+        let inline_images = store.replica_can_attach_image(owner.as_deref());
+        let can_pick = self.can_pick_files(store, owner.as_deref());
         let mut images = vec![];
         let mut handled = false;
         for entry in clip.entries() {
             match entry {
-                ClipboardEntry::Image(image) => {
+                ClipboardEntry::Image(image) if inline_images => {
                     handled = true;
                     if let Some(mime) = mime(image.format) {
                         if image.bytes.len() as u64 > MAX_IMAGE_BYTES {
@@ -430,7 +535,7 @@ impl Workbench {
                         self.launch_error = Some("Paste a PNG, JPEG, GIF or WebP image.".into());
                     }
                 }
-                ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => {
+                ClipboardEntry::ExternalPaths(paths) if can_pick && !paths.paths().is_empty() => {
                     self.attach_files(owner.as_deref(), paths.paths(), cx);
                     handled = true;
                 }
@@ -438,9 +543,10 @@ impl Workbench {
             }
         }
         if !images.is_empty() {
-            let remote = self.link.remote().is_some();
+            let bounded =
+                self.link.remote().is_some() || self.route.runtime == Runtime::Antigravity;
             let convert = cx.background_spawn(async move {
-                if remote {
+                if bounded {
                     crate::platform::attachments::check_limits(
                         images.len(),
                         images.iter().map(|(_, b)| b.len()).sum(),
@@ -470,7 +576,13 @@ impl Workbench {
             let _ = this.update(cx, |s, cx| {
                 if let Some(store) = &mut s.store {
                     let result = result.and_then(|added| {
-                        if s.link.remote().is_some() {
+                        if !accepted_attachments(store, owner.as_deref(), &added) {
+                            return Err(
+                                "The current model or host can no longer accept this attachment."
+                                    .into(),
+                            );
+                        }
+                        if s.link.remote().is_some() || s.route.runtime == Runtime::Antigravity {
                             crate::platform::attachments::check_draft(
                                 store.draft_images(owner.as_deref()),
                                 &added,
@@ -487,18 +599,36 @@ impl Workbench {
                         Err(error) => s.launch_error = Some(error),
                     }
                 }
-                if let Some(count) = s.image_work.get_mut(&owner) {
-                    *count -= 1;
-                    if *count == 0 {
-                        s.image_work.remove(&owner);
-                    }
-                }
+                s.finish_image_work(&owner);
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
     }
+}
+pub(super) fn accepted_attachments(
+    store: &Store,
+    owner: Option<&str>,
+    inputs: &[ImageInput],
+) -> bool {
+    inputs.iter().all(|input| match input {
+        ImageInput::Document { .. } => store.replica_can_attach_file(owner),
+        ImageInput::Clipboard(..) => store.replica_can_attach_image(owner),
+        ImageInput::File(_) => {
+            store.profile().route.runtime != Runtime::Antigravity
+                && store.replica_can_attach_image(owner)
+        }
+    })
+}
+
+pub(super) fn needs_model_schema(store: &Store, inputs: &[ImageInput]) -> bool {
+    matches!(
+        store.profile().route.runtime,
+        Runtime::Codex | Runtime::Claude
+    ) && inputs
+        .iter()
+        .any(|input| !matches!(input, ImageInput::Document { .. }))
 }
 fn insert_mention(
     input: &Entity<TextareaState>,
@@ -545,10 +675,11 @@ pub(super) fn composer_input(
     owner: Option<String>,
     store: &Store,
     encoding: bool,
+    can_attach: bool,
     current_match: usize,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    if store.profile().route.runtime == Runtime::OpenCode {
+    if !can_attach && store.profile().route.runtime == Runtime::OpenCode {
         return col().child(Textarea::new(&editor).appearance(false));
     }
     let p = Palette::get(cx);
@@ -556,7 +687,6 @@ pub(super) fn composer_input(
     let dest = owner.clone();
     let pasted = owner.clone();
     let dragging_owner = owner.clone();
-    let can_attach = store.profile().route.runtime != ox_desk_core::runtime::Runtime::Antigravity;
     let mut panel = col()
         .relative()
         .gap_1()
@@ -636,7 +766,7 @@ pub(super) fn composer_input(
     for (i, img) in store.draft_images(owner.as_deref()).iter().enumerate() {
         let target = owner.clone();
         let name = match img {
-            ImageInput::File(_) => img.label(),
+            ImageInput::File(_) | ImageInput::Document { .. } => img.label(),
             ImageInput::Clipboard(mime, _) => {
                 format!(
                     "{} image",
@@ -656,7 +786,9 @@ pub(super) fn composer_input(
                 .rounded(px(2.))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
-            ImageInput::Clipboard(..) => image_thumb_icon(p).into_any_element(),
+            ImageInput::Clipboard(..) | ImageInput::Document { .. } => {
+                image_thumb_icon(p).into_any_element()
+            }
         };
         let id = ElementId::from(("attached-image", i));
         let probe_label = SharedString::from(probe_label);
@@ -733,7 +865,18 @@ pub(super) fn composer_input(
         panel = panel.child(chips);
     }
     if !store.draft_images(owner.as_deref()).is_empty() {
-        if !store.has_command_schema() || store.commands_loading() {
+        if !accepted_attachments(
+            store,
+            owner.as_deref(),
+            store.draft_images(owner.as_deref()),
+        ) {
+            panel = panel.child(small(
+                p,
+                "This model or host cannot accept these attachments.",
+            ));
+        } else if needs_model_schema(store, store.draft_images(owner.as_deref()))
+            && (!store.has_command_schema() || store.commands_loading())
+        {
             panel = panel.child(small(p, "Checking model image support…"));
         }
         if let Some(warning) = store.image_model_warning(owner.as_deref()) {

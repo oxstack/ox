@@ -247,6 +247,12 @@ you call it done.
   into its base at once and reach nobody. See "Stacked pull requests".
 - **A platform a pull request skips is a platform it can break.** Linux ARM
   and macOS Intel run on every integrated code candidate, full PR diagnostic and main release.
+- **macOS Intel reports on a merge and decides a release.** Its hosted runner
+  was lost mid-build 5 times in 240 queue and main runs, each one rebuilding
+  every candidate behind it. On a pull request and a merge candidate a red
+  Intel job leaves `OX merge check` green and the asset check leaves Intel
+  out. `main` still requires it, so read a red Intel job before you merge.
+  Intel no longer compiles (next entry), which is where those runners were lost.
 - **macOS Intel tests and packages; it does not compile. This is deliberate.**
   The same test build took 15-26 minutes on `macos-26-intel` and 6-8 on
   `macos-26`, the tests ran equally fast, and every Intel runner we lost was

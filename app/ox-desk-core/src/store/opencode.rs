@@ -567,6 +567,7 @@ fn as_ask(view: &AskView) -> Ask {
         .lock_screen
         .and_then(|pair| pair.validate(decisions.len(), view.questions.len()));
     Ask {
+        reply_as_message: false,
         command: view.command.clone(),
         id: view.id.clone(),
         thread: view.thread.clone(),

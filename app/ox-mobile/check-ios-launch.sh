@@ -62,6 +62,7 @@ device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
 launch_ready() {
   local mode="$1" marker="$2" stderr="$3"
   grep -Fq "$marker" "$stderr" &&
+    { [[ "$mode" != sessions-scroll ]] || grep -Fq 'OX Mobile multiline composer aligned with Photos and Files' "$stderr"; } &&
     { [[ "$mode" != launch ]] || grep -Fq 'OX Mobile Keychain lookup succeeded' "$stderr"; }
 }
 

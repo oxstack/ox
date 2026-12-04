@@ -31,6 +31,7 @@ def lanes(paths, full_ci):
         "app/tests/host_service.py", ".github/workflows/desktop.yml",
         # Every package runner installs stock clients through these.
         "app/ci/npm.sh", ".github/actions/stock-client-downloads/*",
+        ".github/actions/upload-artifact/*",
     )
     window_tests = (
         "app/gate.toml", "app/ci/linux-deps.sh", "app/ci/apt-update.sh",

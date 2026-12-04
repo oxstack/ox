@@ -139,6 +139,7 @@ impl Ask {
             })
             .flatten();
         Self {
+            reply_as_message: false,
             command,
             id,
             thread: string("threadId"),

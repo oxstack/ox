@@ -63,6 +63,8 @@ fn decode_item(input: &Value) -> Option<Item> {
 
 #[derive(Clone, Debug)]
 pub struct ThreadItem {
+    /// Actionable only on a live completion event, never when reading history.
+    pub(crate) questions: Vec<crate::asks::Question>,
     pub id: String,
     pub item: Item,
 }
@@ -83,8 +85,54 @@ impl ThreadItem {
                 .unwrap_or_default()
                 .into(),
         });
-        Some(Self { id, item })
+        let questions = if matches!(item, Item::AgentMessage { .. }) && input["delivery"] == "async"
+        {
+            async_questions(&input["questions"]).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            id,
+            item,
+            questions,
+        })
     }
+}
+
+fn async_questions(value: &Value) -> Option<Vec<crate::asks::Question>> {
+    #[derive(Deserialize)]
+    struct AsyncQuestion {
+        title: String,
+        options: Option<Vec<String>>,
+    }
+
+    Vec::<AsyncQuestion>::deserialize(value)
+        .ok()?
+        .into_iter()
+        .enumerate()
+        .map(|(i, q)| {
+            if q.title.trim().is_empty() {
+                return None;
+            }
+            Some(crate::asks::Question {
+                id: i.to_string(),
+                question: q.title,
+                header: String::new(),
+                is_other: true,
+                is_secret: false,
+                multi_select: false,
+                options: q.options.map(|options| {
+                    options
+                        .into_iter()
+                        .map(|label| crate::asks::Choice {
+                            label,
+                            description: String::new(),
+                        })
+                        .collect()
+                }),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -225,9 +225,10 @@ pub(super) enum Update {
         message_id: Option<String>,
         text: String,
     },
-    UserText {
+    UserContent {
         message_id: Option<String>,
-        text: String,
+        // None is an inline image. Never copy its bytes into transcript text.
+        text: Option<String>,
     },
     Plan(String),
     Tool(ToolUpdate),
@@ -255,6 +256,15 @@ pub(super) fn update(params: Value) -> Option<(String, Update)> {
                 return None;
             }
             let message_id = update["messageId"].as_str().map(str::to_owned);
+            if tag == "user_message_chunk" && content["type"] == "image" {
+                return Some((
+                    session,
+                    Update::UserContent {
+                        message_id,
+                        text: None,
+                    },
+                ));
+            }
             let text = content_text(content)?.to_owned();
             // `agy` 1.5 replays an embedded resource as a text chunk of its own,
             // `Content of <uri>:` and the text, ahead of the operator's message.
@@ -269,7 +279,10 @@ pub(super) fn update(params: Value) -> Option<(String, Update)> {
             match tag {
                 "agent_message_chunk" => Update::AgentText { message_id, text },
                 "agent_thought_chunk" => Update::Thought { message_id, text },
-                _ => Update::UserText { message_id, text },
+                _ => Update::UserContent {
+                    message_id,
+                    text: Some(text),
+                },
             }
         }
         "plan" => Update::Plan(checklist(&update["entries"], "content")?),
@@ -633,7 +646,7 @@ mod tests {
         );
         for shown in ["Hey are u there?", "Content of ox://turn-context is odd"] {
             assert!(
-                matches!(chunk(shown), Some((_, Update::UserText { text, .. })) if text == shown)
+                matches!(chunk(shown), Some((_, Update::UserContent { text: Some(text), .. })) if text == shown)
             );
         }
     }

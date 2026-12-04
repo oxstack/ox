@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+base64 = "0.22"
 ox-desk-core = { path = "../ox-desk-core" }
 ox-memory = { path = "../ox-memory" }
 ox-host-service = { path = "../ox-host-service" }
