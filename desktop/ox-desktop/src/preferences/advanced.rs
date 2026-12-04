@@ -10,11 +10,11 @@ pub(super) struct Advanced {
 }
 impl Preferences {
     pub(super) fn open_advanced(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.saving {
             return;
         }
         self.goto(Page::Advanced, cx);
-        self.busy = true;
+        self.saving = true;
         let link = self.link.clone();
         cx.spawn_in(w, async move |view, cx| {
             let docs = cx
@@ -22,7 +22,7 @@ impl Preferences {
                 .spawn(async move { link.request::<Vec<Document>>(Request::ReadAdvanced) })
                 .await;
             let _ = view.update_in(cx, |s, w, cx| {
-                s.busy = false;
+                s.saving = false;
                 match docs {
                     Ok(docs) => {
                         s.install_documents(docs, None, w, cx);
@@ -78,7 +78,7 @@ impl Preferences {
         });
     }
     fn save_advanced(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.saving {
             return;
         }
         let Some(a) = &self.advanced else { return };
@@ -95,7 +95,8 @@ impl Preferences {
             text: field.read(cx).value().to_string(),
         };
         let id = d.id.clone();
-        self.busy = true;
+        self.saving = true;
+        self.saved = false;
         cx.notify();
         let link = self.link.clone();
         cx.spawn_in(w, async move |view, cx| {
@@ -109,13 +110,14 @@ impl Preferences {
                 }
             }).await;
             let _ = view.update_in(cx, |s, window, cx| {
-                s.busy = false;
+                s.saving = false;
                 match result {
                     Ok(Ok((docs, rows))) => {
                         s.install_documents(docs, Some(&id), window, cx);
                         s.install(rows, Some(Page::Advanced), window, cx);
                         if !s.error {
                             s.report(Ok(()), "Document saved.", cx);
+                            s.saved = true;
                         }
                     }
                     Ok(Err(revision)) => {
@@ -131,18 +133,22 @@ impl Preferences {
     }
     pub(super) fn advanced_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let Some(a) = &self.advanced else {
-            return div().child("Settings documents unavailable.");
+            return div().child(if self.saving {
+                "Loading settings documents…"
+            } else {
+                "Settings documents unavailable."
+            });
         };
         let mut tabs = div().flex().flex_wrap().gap_1();
         for (i, (doc, _)) in a.documents.iter().enumerate() {
-            tabs = tabs.child(crate::kit::button(
+            tabs = tabs.child(super::rail::segmented_button(
                 p,
                 ("document", i),
                 doc.title.clone(),
                 i == a.selected,
-                true,
+                !self.saving,
                 cx.listener(move |s, _, _, cx| {
-                    if s.busy {
+                    if s.saving {
                         return;
                     }
                     if let Some(a) = s.advanced.as_mut() {
@@ -162,7 +168,7 @@ impl Preferences {
                 .child(
                     div()
                         .h(px(330.))
-                        .child(Textarea::new(field).readonly(self.busy).h_full()),
+                        .child(Textarea::new(field).readonly(self.saving).h_full()),
                 )
                 .child(
                     div()
@@ -173,7 +179,7 @@ impl Preferences {
                             "save-document",
                             "Save document",
                             true,
-                            true,
+                            !self.saving,
                             cx.listener(|s, _, w, cx| s.save_advanced(w, cx)),
                         ))
                         .child(crate::kit::button(
@@ -181,9 +187,9 @@ impl Preferences {
                             "reload-documents",
                             "Discard text and reload",
                             false,
-                            true,
+                            !self.saving,
                             cx.listener(|s, _, w, cx| {
-                                if s.busy {
+                                if s.saving {
                                     return;
                                 }
                                 if let Some((doc, field)) = s

@@ -171,12 +171,19 @@ impl Preferences {
         self.finish_location(before, point, cx);
     }
     pub(super) fn locate_weather(&mut self, before: Behavior, cx: &mut Context<Self>) {
-        self.busy = true;
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        self.saved = false;
+        self.error = false;
+        self.message.clear();
+        cx.notify();
         let pending = cx.background_spawn(async { locate() });
         cx.spawn(async move |view, cx| {
             let result = pending.await;
             let _ = view.update(cx, |s, cx| {
-                s.busy = false;
+                s.saving = false;
                 s.finish_location(before, result, cx);
                 cx.notify();
             });
@@ -201,6 +208,7 @@ impl Preferences {
             ),
             Err(message) => {
                 self.error = true;
+                self.saved = false;
                 self.message = message;
                 cx.notify();
             }

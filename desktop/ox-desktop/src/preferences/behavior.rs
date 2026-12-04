@@ -74,12 +74,12 @@ impl Preferences {
     ) -> Div {
         let mut controls = div().flex().gap_1().flex_wrap();
         for &(caption, next) in options {
-            controls = controls.child(crate::kit::button(
+            controls = controls.child(super::rail::segmented_button(
                 p,
                 SharedString::from(format!("{label}:{caption}")),
                 caption,
                 next == current,
-                true,
+                !self.saving,
                 cx.listener(move |s, _, _, cx| s.save_behavior(current, next, cx)),
             ));
         }
@@ -90,11 +90,12 @@ impl Preferences {
             .child(
                 div()
                     .w(px(162.))
+                    .flex_shrink_0()
                     .text_size(p.text(Step::Ui))
                     .text_color(rgb(p.muted))
                     .child(label),
             )
-            .child(controls)
+            .child(controls.flex_1().min_w_0())
     }
     pub(super) fn save_behavior(
         &mut self,
@@ -102,10 +103,13 @@ impl Preferences {
         next: Behavior,
         cx: &mut Context<Self>,
     ) {
-        if current == next || self.busy {
+        if current == next || self.saving {
             return;
         }
-        self.busy = true;
+        self.saving = true;
+        self.saved = false;
+        self.message.clear();
+        self.error = false;
         cx.notify();
         let host = if self.page == Page::Accounts {
             self.link.remote().cloned()
@@ -131,17 +135,23 @@ impl Preferences {
         cx.spawn(async move |view, cx| {
             let result = write.await;
             let _ = view.update(cx, |s, cx| {
-                s.busy = false;
+                s.saving = false;
                 match result {
                     Ok(()) if remote => {
                         s.remote_behavior = Some(Ok(next));
-                        s.report(Ok(()), "Host preference saved.", cx);
+                        s.message.clear();
+                        s.error = false;
+                        s.saved = true;
+                        cx.notify();
                     }
                     Ok(()) => {
                         cx.set_global(Active(next));
                         crate::appearance::refresh(cx);
                         crate::sky::reload(cx);
-                        s.report(Ok(()), "Preference saved.", cx);
+                        s.message.clear();
+                        s.error = false;
+                        s.saved = true;
+                        cx.notify();
                     }
                     Err(e) => {
                         if remote {
@@ -382,18 +392,40 @@ impl Preferences {
         next: crate::app::notifications::Settings,
         cx: &mut Context<Self>,
     ) {
-        if let Err(e) = next.save(cx) {
-            self.message = e.to_string();
-            self.error = true;
+        match next.save(cx) {
+            Ok(()) => {
+                self.message.clear();
+                self.error = false;
+                self.saved = true;
+            }
+            Err(e) => {
+                self.message = e.to_string();
+                self.error = true;
+                self.saved = false;
+            }
         }
         cx.notify();
     }
     pub(super) fn behavior_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let b = cx.global::<Active>().0;
+        let idle_override = std::env::var("OX_HOST_IDLE_MINUTES")
+            .ok()
+            .filter(|value| value.trim().parse::<u64>().is_ok());
         div()
             .flex()
             .flex_col()
             .gap_4()
+            .when_some(idle_override, |view, value| {
+                view.child(
+                    div()
+                        .text_size(p.text(Step::Ui))
+                        .text_color(rgb(p.warning))
+                        .child(format!(
+                            "OX_HOST_IDLE_MINUTES={} overrides End idle sessions for this OX process. Unset it before starting OX to use the saved choice.",
+                            value.trim()
+                        )),
+                )
+            })
             .child(self.preference_choices(
                 "Send messages",
                 &[
@@ -595,25 +627,51 @@ impl Preferences {
                 p,
                 cx,
             ))
-            .child(gpui_component::input::Input::new(&self.weather_coordinates))
-            .child(crate::kit::button(
-                p,
-                "save-weather-location",
-                "Use coordinates",
-                false,
-                !self.busy,
-                cx.listener(move |s, _, _, cx| s.manual_location(b, cx)),
-            ))
-            .child(crate::kit::button(
-                p,
-                "locate-weather",
-                "Use my location",
-                false,
-                !self.busy,
-                cx.listener(move |s, _, _, cx| s.locate_weather(b, cx)),
-            ))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(162.))
+                            .flex_shrink_0()
+                            .text_size(p.text(Step::Ui))
+                            .text_color(rgb(p.muted))
+                            .child("Weather coordinates"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().min_w(px(180.)).flex_1().child(
+                                gpui_component::input::Input::new(&self.weather_coordinates),
+                            ))
+                            .child(crate::kit::button(
+                                p,
+                                "save-weather-location",
+                                "Use coordinates",
+                                false,
+                                !self.saving,
+                                cx.listener(move |s, _, _, cx| s.manual_location(b, cx)),
+                            ))
+                            .child(crate::kit::button(
+                                p,
+                                "locate-weather",
+                                "Use my location",
+                                false,
+                                !self.saving,
+                                cx.listener(move |s, _, _, cx| s.locate_weather(b, cx)),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(174.))
                     .text_size(p.text(Step::Meta))
                     .text_color(rgb(p.muted))
                     .child(match b.weather_coordinates {
