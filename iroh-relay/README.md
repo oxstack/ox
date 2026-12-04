@@ -49,7 +49,7 @@ If the provider has its own firewall, give it the same four inbound rules.
 ```sh
 systemctl status iroh-relay
 journalctl -u iroh-relay -n 50
-curl -s 127.0.0.1:9090/metrics | grep relayserver_accepts_total
+curl -s 127.0.0.1:9090/metrics | grep relayserver_accepts_total   # stays 0 while closed
 curl -s -o /dev/null -w '%{http_code}\n' https://relay-hel1.oxstack.eu/   # 200
 ```
 
@@ -68,8 +68,9 @@ IROH_RELAY_VERSION=1.7.0 RELAY_HOSTNAME=… ACME_CONTACT=… ADMIN_USER=… sh s
 
 ## Limits
 
-- Anyone who knows the name can use the relay. `iroh-relay` can restrict
-  access by token or by an allow list; that is not configured here.
+- The relay starts closed: `access = { allowlist = [] }` in `config.toml` refuses
+  every endpoint. It stays that way until the apps are given a way to be
+  admitted. Until then a refused endpoint simply never comes online on it.
 - There is no monitoring or alert when the relay is down.
 - The server keeps no state worth backing up: a new one is ready after one
   run of the script and a DNS change.
