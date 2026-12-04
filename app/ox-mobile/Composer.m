@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 extern void ox_ios_haptic(uint8_t kind);
+extern UIViewController *OXMakeTranscriptReader(NSArray<NSString *> *rows, BOOL limited);
 
 typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerEdit,
@@ -10,6 +11,7 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerStop,
     OXComposerFiles,
     OXComposerPhotos,
+    OXComposerReadTranscript,
 };
 
 // One suggestion row is an array of these fields. A command row has an empty
@@ -35,8 +37,10 @@ enum {
           enterSends:(BOOL)enterSends
          attachments:(BOOL)attachments
            canAttach:(BOOL)canAttach
+   canReadTranscript:(BOOL)canReadTranscript
                 text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions;
+- (void)showTranscript:(NSArray<NSString *> *)rows limited:(BOOL)limited epoch:(uint64_t)epoch;
 @end
 
 // The actions stack can change the editor width after the composer's layout
@@ -84,6 +88,8 @@ static UIColor *OXCErrorFill(void) { return OXComposerDynamicColor(0xf3a598, 0xa
 static __weak OXComposer *composer;
 
 @implementation OXComposer {
+    UIButton *_readTranscript;
+    __weak UIViewController *_transcriptReader;
     UIView *_topHairline;
     UITextView *_editor;
     UIToolbar *_keyboardBar;
@@ -112,11 +118,14 @@ static __weak OXComposer *composer;
     BOOL _enterSends;
     BOOL _hasAttachments;
     BOOL _canAttach;
+    BOOL _canReadTranscript;
     BOOL _mentionRows;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
 #if TARGET_OS_SIMULATOR
     BOOL _verifyActiveLayout;
+    BOOL _verifyTranscriptReader;
+    BOOL _openedTranscriptFixture;
 #endif
 }
 
@@ -127,6 +136,7 @@ static __weak OXComposer *composer;
     composer = self;
 #if TARGET_OS_SIMULATOR
     _verifyActiveLayout = [NSProcessInfo.processInfo.arguments containsObject:@"--sessions-scroll-test"];
+    _verifyTranscriptReader = [NSProcessInfo.processInfo.arguments containsObject:@"--transcript-reader-test"];
 #endif
     _deliveredText = @"";
     _suggestionsCaret = NSNotFound;
@@ -269,6 +279,17 @@ static __weak OXComposer *composer;
     _footer.alignment = UIStackViewAlignmentBottom;
     _footer.translatesAutoresizingMaskIntoConstraints = NO;
 
+    _readTranscript = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *readerConfiguration = [UIButtonConfiguration plainButtonConfiguration];
+    readerConfiguration.title = @"Read conversation transcript";
+    readerConfiguration.titleLineBreakMode = NSLineBreakByWordWrapping;
+    readerConfiguration.baseForegroundColor = OXCAccent();
+    _readTranscript.configuration = readerConfiguration;
+    _readTranscript.hidden = YES;
+    [_readTranscript addTarget:self action:@selector(openTranscript) forControlEvents:UIControlEventTouchUpInside];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(voiceOverChanged:)
+        name:UIAccessibilityVoiceOverStatusDidChangeNotification object:nil];
+
     // A bounded list sits between the transcript and the editor. Rows are
     // easier to read at thumb width than wrapped chips, and a fixed height
     // keeps the editor and Send in place while the list scrolls.
@@ -286,7 +307,7 @@ static __weak OXComposer *composer;
     // is scrollable, so a shorter window keeps every row reachable.
     _suggestionsHeight.priority = UILayoutPriorityRequired - 1;
 
-    _content = [[UIStackView alloc] initWithArrangedSubviews:@[_suggestionsScroll, _footer]];
+    _content = [[UIStackView alloc] initWithArrangedSubviews:@[_suggestionsScroll, _readTranscript, _footer]];
     _content.axis = UILayoutConstraintAxisVertical;
     _content.spacing = 8;
     _content.translatesAutoresizingMaskIntoConstraints = NO;
@@ -302,12 +323,14 @@ static __weak OXComposer *composer;
     NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *stopWidth = [_stop.widthAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *sendWidth = [_send.widthAnchor constraintGreaterThanOrEqualToConstant:48];
+    NSLayoutConstraint *readerHeight = [_readTranscript.heightAnchor constraintGreaterThanOrEqualToConstant:44];
     sendWidth.priority = stopWidth.priority = UILayoutPriorityRequired - 1;
     footerBottom.priority = UILayoutPriorityRequired - 1;
     attachHeight.priority = UILayoutPriorityRequired - 1;
     attachWidth.priority = UILayoutPriorityRequired - 1;
     sendHeight.priority = UILayoutPriorityRequired - 1;
     stopHeight.priority = UILayoutPriorityRequired - 1;
+    readerHeight.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
         [_topHairline.topAnchor constraintEqualToAnchor:self.topAnchor],
         [_topHairline.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
@@ -326,6 +349,7 @@ static __weak OXComposer *composer;
         stopHeight,
         stopWidth,
         sendWidth,
+        readerHeight,
         _editorHeight,
         _suggestionsHeight,
         [_suggestionsStack.topAnchor constraintEqualToAnchor:_suggestionsScroll.contentLayoutGuide.topAnchor],
@@ -605,9 +629,14 @@ static __weak OXComposer *composer;
           enterSends:(BOOL)enterSends
          attachments:(BOOL)attachments
            canAttach:(BOOL)canAttach
+   canReadTranscript:(BOOL)canReadTranscript
                 text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions {
     BOOL menuChanged = epoch != _epoch || !_attach.menu;
+    if (_epoch != epoch || !canReadTranscript) {
+        [_transcriptReader dismissViewControllerAnimated:NO completion:nil];
+        _transcriptReader = nil;
+    }
     if (_epoch != epoch) {
         if (!visible) {
             [_editor resignFirstResponder];
@@ -637,6 +666,14 @@ static __weak OXComposer *composer;
     _enterSends = enterSends;
     _hasAttachments = attachments;
     _canAttach = canAttach;
+    _canReadTranscript = canReadTranscript;
+    [self voiceOverChanged:nil];
+#if TARGET_OS_SIMULATOR
+    if (_verifyTranscriptReader && !_openedTranscriptFixture && !_readTranscript.hidden) {
+        _openedTranscriptFixture = YES;
+        [_readTranscript sendActionsForControlEvents:UIControlEventTouchUpInside];
+    }
+#endif
     if (menuChanged) {
         __weak OXComposer *weakSelf = self;
         UIAction *photos = [UIAction actionWithTitle:@"Photos" image:[UIImage systemImageNamed:@"photo.on.rectangle"]
@@ -683,6 +720,31 @@ static __weak OXComposer *composer;
 
 - (void)dismissKeyboard {
     [_editor resignFirstResponder];
+}
+
+- (void)voiceOverChanged:(NSNotification *)notification {
+    (void)notification;
+    BOOL voiceOver = UIAccessibilityIsVoiceOverRunning();
+#if TARGET_OS_SIMULATOR
+    voiceOver |= _verifyTranscriptReader;
+#endif
+    _readTranscript.hidden = !_canReadTranscript || !voiceOver;
+}
+
+- (void)openTranscript {
+    if (!self.hidden && !_readTranscript.hidden) {
+        [self emit:OXComposerReadTranscript text:nil];
+    }
+}
+
+- (void)showTranscript:(NSArray<NSString *> *)rows limited:(BOOL)limited epoch:(uint64_t)epoch {
+    if (_epoch != epoch || _readTranscript.hidden || self.hidden) return;
+    UIViewController *root = self.window.rootViewController;
+    if (!root || root.presentedViewController) return;
+    UIViewController *reader = OXMakeTranscriptReader(rows, limited);
+    _transcriptReader = reader;
+    [_editor resignFirstResponder];
+    [root presentViewController:reader animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
 }
 
 - (void)textViewDidChange:(UITextView *)textView {
@@ -793,7 +855,7 @@ static __weak OXComposer *composer;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
                           bool conversation, bool can_submit, bool running, bool enter_sends,
-                          bool attachments, bool can_attach,
+                          bool attachments, bool can_attach, bool can_read_transcript,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count) {
     NSString *value = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
@@ -822,8 +884,20 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
                       canSubmit:can_submit running:running enterSends:enter_sends
-                    attachments:attachments canAttach:can_attach
+                    attachments:attachments canAttach:can_attach canReadTranscript:can_read_transcript
                            text:value ?: @"" suggestions:rows];
+    });
+}
+
+void ox_ios_show_transcript(uint64_t epoch, const OXTranscriptRow *rows, size_t count, bool limited) {
+    NSMutableArray<NSString *> *messages = [NSMutableArray arrayWithCapacity:count];
+    for (size_t index = 0; index < count; index++) {
+        NSString *text = [[NSString alloc] initWithBytes:rows[index].text length:rows[index].len
+                                                 encoding:NSUTF8StringEncoding];
+        if (text) [messages addObject:text];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [composer showTranscript:messages limited:limited epoch:epoch];
     });
 }
 

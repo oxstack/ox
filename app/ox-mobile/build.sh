@@ -99,6 +99,11 @@ key_prompt_object="$out/ProviderKeyPrompt.o"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
   -c ProviderKeyPrompt.m -o "$key_prompt_object"
 objects+=("$key_prompt_object")
+
+transcript_reader_object="$out/TranscriptReader.o"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c TranscriptReader.m -o "$transcript_reader_object"
+objects+=("$transcript_reader_object")
 simulator_link_flags=()
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
   # Simulator Keychain reads the app's entitlement section. Use an isolated

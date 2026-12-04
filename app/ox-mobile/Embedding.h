@@ -43,9 +43,16 @@ typedef struct {
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
                           bool conversation, bool can_submit, bool running, bool enter_sends,
-                          bool attachments, bool can_attach,
+                          bool attachments, bool can_attach, bool can_read_transcript,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count);
+
+typedef struct {
+    const uint8_t *text;
+    size_t len;
+} OXTranscriptRow;
+
+void ox_ios_show_transcript(uint64_t epoch, const OXTranscriptRow *rows, size_t count, bool limited);
 // The editor's selection, reported after every text or selection change. The
 // bytes are the exact UTF-8 draft it shows and the range is UTF-16, as UIKit
 // keeps it. Rust maps a collapsed caret to the byte offset the draft store

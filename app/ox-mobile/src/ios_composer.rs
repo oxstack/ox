@@ -11,6 +11,7 @@ pub(crate) enum Action {
     Submit(String),
     Stop,
     Attach(crate::mobile::attachment_picker::Source),
+    ReadTranscript,
     /// The UIKit editor's selection together with the exact draft it sits in.
     /// `caret` is a collapsed insertion point in UTF-8 bytes, or `None` for a
     /// multi-character or otherwise unusable selection.
@@ -29,6 +30,7 @@ pub(crate) struct Controls {
     pub enter_sends: bool,
     pub attachments: bool,
     pub can_attach: bool,
+    pub can_read_transcript: bool,
 }
 
 struct Presentation {
@@ -85,11 +87,33 @@ unsafe extern "C" {
         enter_sends: bool,
         attachments: bool,
         can_attach: bool,
+        can_read_transcript: bool,
         text: *const u8,
         text_len: usize,
         suggestions: *const FfiSuggestion,
         suggestion_count: usize,
     );
+    fn ox_ios_show_transcript(epoch: u64, rows: *const TranscriptRow, count: usize, limited: bool);
+}
+
+#[repr(C)]
+struct TranscriptRow {
+    text: *const u8,
+    len: usize,
+}
+
+pub(crate) fn show_transcript(epoch: u64, snapshot: crate::native_transcript::Snapshot) {
+    let rows: Vec<_> = snapshot
+        .messages
+        .iter()
+        .map(|text| TranscriptRow {
+            text: text.as_ptr(),
+            len: text.len(),
+        })
+        .collect();
+    // UIKit copies the rows before returning and checks the composer epoch
+    // again when it presents the reader on the main queue.
+    unsafe { ox_ios_show_transcript(epoch, rows.as_ptr(), rows.len(), snapshot.limited) };
 }
 
 #[repr(C)]
@@ -164,6 +188,7 @@ pub(crate) fn show(
                 controls.enter_sends,
                 controls.attachments,
                 controls.can_attach,
+                controls.can_read_transcript,
                 text.as_ptr(),
                 text.len(),
                 if wire.is_empty() {
@@ -247,6 +272,7 @@ unsafe extern "C" fn ox_mobile_composer_event(
         2 => Action::Stop,
         3 => Action::Attach(crate::mobile::attachment_picker::Source::Files),
         4 => Action::Attach(crate::mobile::attachment_picker::Source::Photos),
+        5 => Action::ReadTranscript,
         _ => return,
     };
     EVENTS.with_borrow(|events| {

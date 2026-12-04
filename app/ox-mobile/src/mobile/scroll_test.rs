@@ -190,6 +190,11 @@ pub(super) fn observe_active_row(index: usize, row: Div) -> Div {
 }
 
 impl Mobile {
+    pub(super) fn open_transcript_reader_fixture(&mut self) {
+        self.prepare_scroll_fixture();
+        self.screen = Screen::Conversation;
+    }
+
     fn prepare_scroll_fixture(&mut self) {
         let scope = Scope {
             project: "/fixture".into(),

@@ -68,7 +68,7 @@ mod move_open;
 mod move_status;
 #[cfg(target_os = "android")]
 mod native_pairing;
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 mod native_transcript;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod new_thread_route;
