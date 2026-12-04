@@ -613,6 +613,8 @@ pub(crate) struct Mobile {
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     preview_refresh: Option<Task<()>>,
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    remote_activity: Option<crate::live_activity::remote::Registration>,
     qr_scanning: bool,
     _qr_events: Task<()>,
     /// The screen itself takes focus when a tap lands outside every field, which
@@ -1086,6 +1088,8 @@ impl Mobile {
             preview: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
             preview_refresh: None,
+            #[cfg(all(target_os = "ios", feature = "live-activity"))]
+            remote_activity: None,
             qr_scanning: false,
             _qr_events: qr_events,
             root_focus: cx.focus_handle(),
@@ -1628,7 +1632,7 @@ impl Mobile {
     /// Leaving the conversation, changing host or scope, and confirmed idle
     /// each end the activity. A quiet link is checked by a separate signed read.
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
-    fn sync_live_activity(&mut self) {
+    fn sync_live_activity(&mut self, cx: &mut Context<Self>) {
         let Some(preview) = self.preview.as_ref() else {
             return;
         };
@@ -1645,15 +1649,45 @@ impl Mobile {
         if let Some(preview) = self.preview.as_mut() {
             preview.mark_replica(Instant::now());
         }
-        self.apply_live_activity_observation(observation);
+        self.apply_live_activity_observation(observation, cx);
     }
 
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
-    fn apply_live_activity_observation(&mut self, observation: crate::live_activity::Observation) {
-        let command = self.preview.as_mut().and_then(|preview| {
-            preview.observe(observation, crate::live_activity::ObservationTime::now())
-        });
-        if let Some(command) = command {
+    fn apply_live_activity_observation(
+        &mut self,
+        observation: crate::live_activity::Observation,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::live_activity::{Command, ObservationTime, remote::Registration};
+
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let Some(command) = preview.observe(observation, ObservationTime::now()) else {
+            return;
+        };
+        if let Some(turn) = preview.turn().filter(|_| command != Command::End) {
+            if !self
+                .remote_activity
+                .as_ref()
+                .is_some_and(|active| active.turn == turn)
+            {
+                self.remote_activity = self.client.clone().and_then(|client| {
+                    Registration::start(
+                        client,
+                        preview.scope().scope.clone(),
+                        preview.thread().to_owned(),
+                        turn.to_owned(),
+                        cx.background_executor().clone(),
+                    )
+                });
+            }
+        } else {
+            self.remote_activity = None;
+        }
+        if let Some(active) = &self.remote_activity {
+            active.show(command);
+        } else {
             crate::live_activity::issue(command);
         }
     }
@@ -1728,7 +1762,7 @@ impl Mobile {
                         return false;
                     }
                     if preview.can_apply_read(began) {
-                        app.apply_live_activity_observation(observation);
+                        app.apply_live_activity_observation(observation, cx);
                         cx.notify();
                     }
                     true
@@ -1745,6 +1779,7 @@ impl Mobile {
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     fn stop_live_activity(&mut self) {
         self.preview_refresh = None;
+        self.remote_activity = None;
         if let Some(mut preview) = self.preview.take()
             && let Some(command) = preview.end()
         {
@@ -1768,7 +1803,7 @@ impl Mobile {
                 },
                 thread,
             ));
-            self.sync_live_activity();
+            self.sync_live_activity(cx);
             self.start_live_activity_refresh(window, cx, false);
         }
         cx.notify();
@@ -3816,7 +3851,7 @@ impl Mobile {
                                 cx.notify();
                                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                                 if host_update {
-                                    app.sync_live_activity();
+                                    app.sync_live_activity(cx);
                                 }
                             })
                             .is_err()

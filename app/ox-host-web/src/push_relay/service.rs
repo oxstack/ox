@@ -154,6 +154,7 @@ pub(crate) struct Service {
     /// Wakes the background task after a local mutation.
     notify: Notify,
     pub(crate) session_alerts: Mutex<session_alert::Cache>,
+    pub(crate) live_activities: crate::live_activity::Leases,
 }
 
 /// One durable, active enrollment a native alert may target.
@@ -172,6 +173,7 @@ impl Service {
             store: Arc::new(Mutex::new(None)),
             notify: Notify::new(),
             session_alerts: Mutex::default(),
+            live_activities: Default::default(),
         }
     }
 
