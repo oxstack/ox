@@ -175,13 +175,6 @@ A paired device doing any of this is the user acting remotely.
 - Known limit: on Linux the only check is the SHA-256, which comes from the
   same place as the download.
 
-### Web Push
-
-- A push carries a thread reference, the session title (at most 80
-  characters) and the kind of event, encrypted for the subscription. It never
-  carries commands, message text, tool arguments or diffs.
-- Push endpoints are limited to Apple's, Google's and Mozilla's services.
-
 ### Native approval push relay
 
 The pilot uses outbound HTTPS from an opted-in OX host to a relay. The host

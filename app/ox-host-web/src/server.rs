@@ -558,144 +558,17 @@ fn routes() -> Router<App> {
             get(|| async {
                 asset(
                     "text/html; charset=utf-8",
-                    include_bytes!("../assets/index.html"),
+                    include_bytes!("../cutover/migration.html"),
                 )
             }),
         )
         .route(
-            "/composer-tools.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/composer-tools.js"),
-                )
-            }),
-        )
-        .route(
-            "/activity.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/activity.js")) }),
-        )
-        .route(
-            "/app.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/app.js")) }),
-        )
-        .route(
-            "/wire.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/wire.js")) }),
-        )
-        .route(
-            "/settings.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/settings.js")) }),
-        )
-        .route(
-            "/settings.css",
-            get(|| async { asset("text/css", include_bytes!("../assets/settings.css")) }),
-        )
-        .route(
-            "/sky.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/sky.js")) }),
-        )
-        .route(
-            "/controls.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/controls.js")) }),
-        )
-        .route(
-            "/move-controls.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/move-controls.js"),
-                )
-            }),
-        )
-        .route(
-            "/model.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/model.js")) }),
-        )
-        .route(
-            "/pair-camera.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/pair-camera.js"),
-                )
-            }),
-        )
-        .route(
-            "/vendor/marked-18.3.0.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/vendor/marked-18.3.0.js"),
-                )
-            }),
-        )
-        .route(
-            "/vendor/jsQR-1.4.0.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/vendor/jsQR-1.4.0.js"),
-                )
-            }),
-        )
-        .route(
-            "/vendor/jsQR.LICENSE",
-            get(|| async {
-                asset(
-                    "text/plain",
-                    include_bytes!("../assets/vendor/jsQR.LICENSE"),
-                )
-            }),
-        )
-        .route(
-            "/device.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/device.js")) }),
-        )
-        .route(
-            "/style.css",
-            get(|| async { asset("text/css", crate::cartridges::stylesheet()) }),
+            "/mobile-migration.css",
+            get(|| async { asset("text/css", include_bytes!("../cutover/migration.css")) }),
         )
         .route(
             "/sw.js",
-            get(|| async {
-                const SCRIPT: &str = concat!(
-                    "const shell = \"ox-remote-shell-",
-                    env!("OX_PHONE_SHELL_REVISION"),
-                    "\";\n",
-                    include_str!("../assets/sw.js"),
-                );
-                asset("text/javascript", SCRIPT.as_bytes())
-            }),
-        )
-        .route(
-            "/marquee.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/marquee.png")) }),
-        )
-        .route(
-            "/horizon.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/horizon.png")) }),
-        )
-        .route(
-            "/cartridges.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/cartridges.png")) }),
-        )
-        .route(
-            "/icon.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/icon.png")) }),
-        )
-        .route(
-            "/icon-192.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/icon-192.png")) }),
-        )
-        .route(
-            "/manifest.webmanifest",
-            get(|| async {
-                asset(
-                    "application/manifest+json",
-                    include_bytes!("../assets/manifest.json"),
-                )
-            }),
+            get(|| async { asset("text/javascript", include_bytes!("../cutover/sw.js")) }),
         )
         .route(
             "/api/settings",
@@ -739,13 +612,8 @@ fn routes() -> Router<App> {
             "/api/move-cancel",
             post(crate::move_transport::cancel).layer(DefaultBodyLimit::max(256 * 1024)),
         )
-        .route("/api/push", post(subscribe))
         .route("/api/weather", post(weather::weather))
         .route("/api/operator", get(operator::upgrade))
-        .route(
-            "/operator.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/operator.js")) }),
-        )
         .route("/api/socket", get(upgrade))
         .layer(DefaultBodyLimit::max(8192))
 }
@@ -1069,14 +937,6 @@ async fn challenge(
     let nonce = s
         .challenge(&id, c.purpose)
         .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
-    let vapid = if c.purpose == Purpose::Push {
-        Some(
-            s.public_key()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        )
-    } else {
-        None
-    };
     let cookie = format!(
         "{COOKIE}={}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         token(&h)?,
@@ -1084,7 +944,7 @@ async fn challenge(
     );
     Ok((
         [(header::SET_COOKIE, cookie)],
-        Json(json!({"nonce":nonce,"vapid":vapid,"terminal":terminal})),
+        Json(json!({"nonce":nonce,"vapid":null,"terminal":terminal})),
     )
         .into_response())
 }
@@ -1176,34 +1036,6 @@ async fn worker_link(
         crate::inventory::report(inventory, grant.clone())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     ))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Subscribe {
-    proof: Proof,
-    subscription: Option<push::Subscription>,
-}
-async fn subscribe(
-    Extract(app): Extract<App>,
-    h: HeaderMap,
-    Json(input): Json<Subscribe>,
-) -> Result<StatusCode, ErrCode> {
-    let id = device(&app, &h)?;
-    let mut s = app.state.lock().unwrap();
-    if !s.prove(
-        &id,
-        Purpose::Push,
-        &input.proof.nonce,
-        &input.proof.signature,
-    ) {
-        return Err(DENY);
-    }
-    if input.subscription.as_ref().is_some_and(|sub| !sub.valid()) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    s.set_push(&id, input.subscription)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 async fn upgrade(
     Extract(app): Extract<App>,

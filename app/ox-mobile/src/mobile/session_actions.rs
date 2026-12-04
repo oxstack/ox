@@ -207,7 +207,7 @@ impl SessionActions {
         self.pending = None;
         self.pending_notice = None;
     }
-    fn has_pending(&self) -> bool {
+    pub(super) fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
     /// Read what the host published back and turn it into one inline line.
@@ -369,7 +369,14 @@ impl Mobile {
                         && let Some(client) = app.client.clone()
                     {
                         app.conversation_tools_open = false;
-                        app.show_terminal(client, scope.clone(), Some(thread.clone()), window, cx);
+                        app.show_terminal(
+                            client,
+                            scope.clone(),
+                            Some(thread.clone()),
+                            None,
+                            window,
+                            cx,
+                        );
                     }
                 }))
                 .into_any_element(),
@@ -474,6 +481,7 @@ impl Mobile {
                                             client,
                                             scope.clone(),
                                             Some(thread.clone()),
+                                            None,
                                             window,
                                             cx,
                                         );

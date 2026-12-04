@@ -36,6 +36,7 @@ def lanes(paths, full_ci):
     window_tests = (
         "app/gate.toml", "app/ci/linux-deps.sh", "app/ci/apt-update.sh",
         "app/ci/apt_archives.py", "app/ci/test_apt_archives.py",
+        ".github/actions/apt-index/*",
         "app/ci/browser-runtime.sh",
         "app/ci/*protocol.sh", "app/ci/test-bin.sh", "app/ci/wayland-smoke.sh",
         "app/ox-desk-probe/*", "app/tests/*_window.py", "app/tests/packaged-window*",

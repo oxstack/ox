@@ -7,8 +7,9 @@ use crate::{
     },
     state::State,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ox_desk_core::runtime::{Billing, Route, Runtime};
-use p256::ecdsa::{SigningKey, signature::Signer};
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use p256::elliptic_curve::rand_core::OsRng;
 use serde_json::json;
 use std::{
@@ -32,6 +33,10 @@ fn state_dir() -> tempfile::TempDir {
 }
 
 fn paired_phone(state: &mut State, label: &str) -> String {
+    paired_device(state, label, DeviceClass::Phone)
+}
+
+fn paired_device(state: &mut State, label: &str, class: DeviceClass) -> String {
     let key = SigningKey::random(&mut OsRng);
     let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
     let invite = state.invite(Some("me".into()), false).unwrap();
@@ -44,10 +49,111 @@ fn paired_phone(state: &mut State, label: &str) -> String {
             &public,
             &B64.encode(signature.to_bytes()),
             label,
-            DeviceClass::Phone,
+            class,
         )
         .unwrap();
     state.identity("me", &cookie).unwrap()
+}
+
+#[test]
+fn preferences_survive_restart_and_apply_only_to_the_paired_device() {
+    let dir = state_dir();
+    let (first, second) = {
+        let mut state = State::load(dir.path()).unwrap();
+        state
+            .set_origin(Some("https://test.tail.ts.net".into()), 0)
+            .unwrap();
+        let first = paired_phone(&mut state, "First");
+        let second = paired_phone(&mut state, "Second");
+        let old = state.push_preferences(&first, None).unwrap();
+        assert_eq!(old.preferences, Preferences::default());
+        let finished = PreferenceEdit {
+            event: Preference::Finished,
+            value: false,
+        };
+        state.push_preferences(&first, Some(finished)).unwrap();
+        let master = |value| PreferenceEdit {
+            event: Preference::Enabled,
+            value,
+        };
+        state.push_preferences(&first, Some(master(false))).unwrap();
+        assert!(!state.allows_push(&first, Event::Session(NotificationKind::Approval)));
+        state.push_preferences(&first, Some(master(true))).unwrap();
+        (first, second)
+    };
+    let state = crate::state::State::load(dir.path()).unwrap();
+    assert!(state.allows_push(&first, Event::Session(NotificationKind::Approval)));
+    assert!(!state.allows_push(&first, Event::Session(NotificationKind::Finished)));
+    assert!(state.allows_push(&second, Event::Session(NotificationKind::Finished)));
+    assert!(!state.allows_push(&second, Event::GoalReached));
+}
+
+#[test]
+fn fcm_session_alerts_defaults_off_for_old_preferences() {
+    let old: Preferences = serde_json::from_str(
+        r#"{"enabled":true,"approval":true,"question":true,"finished":true,"goal_reached":false,"failed":true}"#,
+    )
+    .unwrap();
+    assert!(!old.fcm_session_alerts);
+    assert_eq!(
+        serde_json::to_value(Preferences::default()).unwrap()["fcm_session_alerts"],
+        false
+    );
+}
+
+#[test]
+fn only_a_paired_phone_can_write_the_fcm_session_alert_opt_in() {
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let phone = paired_phone(&mut state, "Phone");
+    let initial = state.push_preferences(&phone, None).unwrap();
+    assert!(!initial.preferences.fcm_session_alerts);
+    state
+        .push_preferences(
+            &phone,
+            Some(PreferenceEdit {
+                event: Preference::FcmSessionAlerts,
+                value: true,
+            }),
+        )
+        .unwrap();
+    assert!(
+        state
+            .push_preferences(&phone, None)
+            .unwrap()
+            .preferences
+            .fcm_session_alerts
+    );
+    assert!(state.allows_fcm_session_alerts(&phone));
+
+    let desktop = paired_device(&mut state, "Desktop", DeviceClass::Desktop);
+    assert_eq!(
+        state
+            .push_preferences(
+                &desktop,
+                Some(PreferenceEdit {
+                    event: Preference::FcmSessionAlerts,
+                    value: true,
+                }),
+            )
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(!state.allows_fcm_session_alerts(&desktop));
+    // The existing per-event choices keep their existing write path.
+    state
+        .push_preferences(
+            &desktop,
+            Some(PreferenceEdit {
+                event: Preference::Enabled,
+                value: false,
+            }),
+        )
+        .unwrap();
 }
 
 fn app(dir: &Path, state: State, service: Arc<Service>) -> App {
@@ -272,7 +378,7 @@ fn native_alerts_follow_the_same_phone_scope_rule_as_a_tap_lookup() {
                 {"kind": "asks", "asks": [{"thread": "t", "token": token, "questions": []}]}
             ]
         });
-        let (Notices::Delta(_, _), native) = notices_native(
+        let (Some(_), native) = notices_native(
             &serde_json::to_vec(&frame).unwrap(),
             None,
             &mut ActiveAsks::default(),
@@ -386,18 +492,10 @@ async fn a_project_added_after_the_notification_feed_opens_remains_reachable() {
         .await
         .unwrap();
     });
-    let (browser, _browser_rx) = mpsc::channel(1);
     let (native, mut native_rx) = mpsc::channel(1);
     let feed_app = app.clone();
     let feed = tokio::spawn(async move {
-        notifications(
-            &feed_app,
-            &mut None,
-            &browser,
-            Some(&native),
-            &mut ActiveAsks::default(),
-        )
-        .await
+        notifications(&feed_app, &mut None, &native, &mut ActiveAsks::default()).await
     });
     let ask = tokio::time::timeout(Duration::from_secs(2), native_rx.recv())
         .await
@@ -423,7 +521,7 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
         ]
     });
     let mut asks = ActiveAsks::default();
-    let (Notices::Delta(_, payloads), native) = notices_native(
+    let (Some(_), native) = notices_native(
         &serde_json::to_vec(&frame).unwrap(),
         None,
         &mut asks,
@@ -432,7 +530,6 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
     .unwrap() else {
         panic!("expected a delta")
     };
-    assert_eq!(payloads.len(), 1);
     assert_eq!(native.len(), 1);
     assert_eq!(
         native[0].reference,
@@ -480,7 +577,7 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
     assert_eq!(native.len(), 1);
     assert!(crate::approval_ref::matches(&token, &native[0].reference));
 
-    // The old browser path can still carry a token outside the native format.
+    // A token outside the native format cannot produce a notification.
     let legacy = json!({
         "type": "delta",
         "cursor": {"epoch": "e", "seq": 1},
@@ -490,7 +587,7 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
             {"kind": "asks", "asks": [{"thread": "t", "token": "private-token", "questions": []}]}
         ]
     });
-    let (Notices::Delta(_, payloads), native) = notices_native(
+    let (Some(_), native) = notices_native(
         &serde_json::to_vec(&legacy).unwrap(),
         None,
         &mut ActiveAsks::default(),
@@ -499,7 +596,6 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
     .unwrap() else {
         panic!("expected a delta")
     };
-    assert_eq!(payloads.len(), 1);
     assert!(native.is_empty());
 
     // A snapshot is current state, not a new event, so it never queues alerts.
@@ -511,7 +607,7 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
             "asks": [{"thread": "t", "token": token, "questions": []}]
         }]
     });
-    let (Notices::Snapshot(_), native) = notices_native(
+    let (Some(_), native) = notices_native(
         &serde_json::to_vec(&snapshot).unwrap(),
         None,
         &mut ActiveAsks::default(),
@@ -538,7 +634,7 @@ fn a_request_held_for_the_parent_is_announced_when_the_hold_lifts() {
         .unwrap()
     };
     // The host lists the request but holds its alert for the parent agent.
-    let (Notices::Delta(_, payloads), native) = notices_native(
+    let (Some(_), native) = notices_native(
         &frame(
             1,
             json!([{"thread": "t", "token": token, "questions": [], "held_for_parent": true}]),
@@ -550,11 +646,10 @@ fn a_request_held_for_the_parent_is_announced_when_the_hold_lifts() {
     .unwrap() else {
         panic!("expected a delta")
     };
-    assert!(payloads.is_empty(), "a listed request is not a web push");
     assert!(native.is_empty(), "a held request is not an alert");
 
     // The grace ended and the host re-lists the request unheld.
-    let (Notices::Delta(_, payloads), native) = notices_native(
+    let (Some(_), native) = notices_native(
         &frame(
             2,
             json!([{
@@ -569,7 +664,6 @@ fn a_request_held_for_the_parent_is_announced_when_the_hold_lifts() {
     .unwrap() else {
         panic!("expected a delta")
     };
-    assert!(payloads.is_empty(), "the lifted hold is not a web push");
     assert_eq!(native.len(), 1, "the lifted hold alerts once");
     assert_eq!(
         native[0].reference,
@@ -943,14 +1037,6 @@ async fn an_answered_ask_cancels_an_in_flight_enqueue() {
 }
 
 #[test]
-fn native_watch_is_enabled_by_either_a_browser_or_a_relay() {
-    assert!(!watch_needed(false, false));
-    assert!(watch_needed(true, false));
-    assert!(watch_needed(false, true));
-    assert!(watch_needed(true, true));
-}
-
-#[test]
 fn native_expiry_is_short_and_inside_the_client_lifetime() {
     for (lifetime, expected) in [
         (Duration::from_secs(600), NATIVE_TTL),
@@ -985,12 +1071,11 @@ fn a_finished_or_failed_session_is_a_native_event_that_nothing_answers() {
         (2, "failed", true),
         (3, "finished", false),
     ] {
-        let (Notices::Delta(_, payloads), mut added) =
+        let (Some(_), mut added) =
             notices_native(&frame(seq, event, goal), None, &mut asks, |_| true).unwrap()
         else {
             panic!("expected a delta")
         };
-        assert_eq!(payloads.len(), 1);
         assert_eq!(added.len(), 1);
         native.append(&mut added);
     }

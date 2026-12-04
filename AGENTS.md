@@ -44,8 +44,8 @@ decides.
    merges it. A branch does not have to be current with `main`, so do not
    update one just to catch up.
 4. **On main**, each channel delivers outstanding changes to its inputs.
-   `delivered/dev` advances after a verified public installation. An iPhone
-   submission advances `delivered/testflight` only after App Store Connect
+   The dev delivery position advances after a verified public installation.
+   The TestFlight delivery position advances only after App Store Connect
    reports VALID. A CLI-only change creates no TestFlight obligation. Shared
    protocol changes count toward both. The hourly workflow rechecks pending
    uploads and reports outstanding relevant merges over two hours old.
@@ -257,6 +257,13 @@ you call it done.
   queue runs, none caused by its pull request. Stock clients install through
   `app/ci/npm.sh`, which reads the downloads `main` saved today or
   yesterday before asking the registry. A job on `main` deletes older days.
+- **Ubuntu Snapshot is a convenience, not a dependency.** On 2026-12-04
+  snapshot.ubuntu.com served the ARM64 package index at 25 kB/s for nine
+  minutes and then answered 500; ports.ubuntu.com served it in 3 seconds.
+  `app/ci/apt-update.sh` uses the index `main` saved today or yesterday
+  first (0.1 s, no network), then a snapshot for at most 120 seconds, then
+  ports. Install ARM64 packages through it or `linux-deps.sh`, after
+  `.github/actions/apt-index`.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
 - **A pinned download is fetched once, not on every run.** A required job

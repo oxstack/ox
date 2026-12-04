@@ -910,7 +910,7 @@ impl Store {
         let is_new = matches!(session, Session::New(_));
         let first_is_command = first
             .as_ref()
-            .is_some_and(|(_, text)| text.trim_start().starts_with('/'));
+            .is_some_and(|(_, text)| self.is_slash_input(Some(&owner), text));
         let deliver_brief_now = is_new && first.is_some() && !first_is_command;
         let memory_brief_pending = is_new && !deliver_brief_now;
         let (first_context, attachment) = if deliver_brief_now {
@@ -1140,7 +1140,7 @@ impl Store {
         }
         self.selected = Some(owner.clone());
         self.selection += 1;
-        let is_command = command.is_some() || text.trim_start().starts_with('/');
+        let is_command = command.is_some() || self.is_slash_input(Some(&owner), &text);
         let brief_pending = id.is_none()
             || self
                 .claude()

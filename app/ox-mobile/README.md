@@ -503,8 +503,8 @@ landed stay due across later pushes until a receipt or verified delivery covers 
 
 The job uploads, commits, and then opens a fresh edit to read the `internal`
 track. It succeeds only when the exact version code and version name are on
-that track. `delivered/android` moves only after that check. Until then, the
-`ox-android-submission` artifact records the commit, version code, version
+that track. The Android delivery position advances only after that check.
+Until then, the `ox-android-submission` artifact records the commit, version code, version
 name and upload time, so a retry verifies the same bundle instead of uploading
 it twice. An hourly recheck confirms a pending upload; a code that is still
 absent after 30 minutes is marked rejected so the next `main` run can submit a

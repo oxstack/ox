@@ -4187,7 +4187,7 @@ impl Mobile {
             );
             return;
         };
-        self.show_terminal(client, scope, None, window, cx);
+        self.show_terminal(client, scope, None, None, window, cx);
     }
 
     fn open_host_terminal(
@@ -4247,10 +4247,12 @@ impl Mobile {
         client: PairedClient,
         scope: Scope,
         thread: Option<String>,
+        initial_command: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, thread, window, cx)));
+        self.host_terminal =
+            Some(cx.new(|cx| Terminal::new(client, scope, thread, initial_command, window, cx)));
         self.host_terminal_back = self.screen;
         self.navigate(Screen::Terminal, window, cx);
     }
@@ -4301,6 +4303,11 @@ impl Mobile {
         })
     }
 
+    fn is_composer_command(&self, text: &str) -> bool {
+        self.store()
+            .is_some_and(|store| store.parse_command(self.owner(), text).is_some())
+    }
+
     /// The host advertised the scoped file search for this pairing and route,
     /// so this phone may ask it for `@` rows.
     fn can_mention(&self) -> bool {
@@ -4318,7 +4325,7 @@ impl Mobile {
         if !commands.is_empty() {
             return commands.into_iter().map(SuggestionRow::Command).collect();
         }
-        if text.trim_start().starts_with('/') || !self.can_mention() {
+        if self.is_composer_command(text) || !self.can_mention() {
             return Vec::new();
         }
         let Some(active) = cursor.and_then(|cursor| composer_mentions::active(text, cursor)) else {
@@ -4345,7 +4352,7 @@ impl Mobile {
         let query = (self.screen == Screen::Conversation
             && self.can_mention()
             && range.is_empty()
-            && !text.trim_start().starts_with('/'))
+            && !self.is_composer_command(&text))
         .then(|| composer_mentions::active(&text, range.start))
         .flatten()
         .filter(|active| active.query.len() <= composer_mentions::QUERY_LIMIT)
@@ -4573,11 +4580,8 @@ impl Mobile {
                 return;
             }
             Some(Command::Terminal) => {
-                if let Some(store) = self.store_mut() {
-                    store.edit(owner.as_deref(), String::new());
-                }
-                self.refresh_conversation(window, cx);
-                self.open_project_terminal(window, cx);
+                let command = draft.trim().to_owned();
+                self.open_composer_terminal(owner.as_deref(), command, window, cx);
                 return;
             }
             Some(_) => {
@@ -4596,6 +4600,42 @@ impl Mobile {
             #[cfg(target_os = "android")]
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             self.list.scroll_to_end();
+        }
+    }
+
+    fn open_composer_terminal(
+        &mut self,
+        owner: Option<&str>,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let plain_terminal = command == "/terminal";
+        let target = self
+            .session_terminal_target()
+            .map(|(_, scope, thread)| (scope.clone(), thread.to_owned()));
+        if let (Some(client), Some((scope, thread))) = (self.client.clone(), target)
+            && !self.session_actions.has_pending()
+        {
+            // The terminal input edits one line. Keep multiline drafts in
+            // the conversation and still open the reviewed session terminal.
+            let initial = (!plain_terminal && !command.contains(['\r', '\n'])).then_some(command);
+            self.show_terminal(client, scope, Some(thread), initial, window, cx);
+        } else if plain_terminal {
+            self.open_project_terminal(window, cx);
+        } else {
+            self.failure(
+                io::Error::other(
+                    "This command needs an available session terminal. Your draft is still here.",
+                ),
+                cx,
+            );
+        }
+        if plain_terminal && self.screen == Screen::Terminal {
+            if let Some(store) = self.store_mut() {
+                store.edit(owner, String::new());
+            }
+            self.flush_drafts();
         }
     }
 

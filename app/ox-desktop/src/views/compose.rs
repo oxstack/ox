@@ -10,8 +10,8 @@ use gpui_component::{
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::runtime::{Access, Runtime};
 
-fn native_command(runtime: Runtime, text: &str) -> bool {
-    matches!(runtime, Runtime::Codex | Runtime::Claude) && text.trim_start().starts_with('/')
+fn native_command(store: &ox_desk_core::store::Store, owner: Option<&str>) -> bool {
+    store.parse_command(owner, store.draft(owner)).is_some()
 }
 
 fn attachments_ready(store: &ox_desk_core::store::Store, owner: Option<&str>) -> bool {
@@ -92,9 +92,7 @@ impl Workbench {
         if self.image_work.contains_key(&owner.map(str::to_owned)) || store.selected() != owner {
             return;
         }
-        if !native_command(self.route.runtime, store.draft(owner))
-            && !attachments_ready(store, owner)
-        {
+        if !native_command(store, owner) && !attachments_ready(store, owner) {
             return;
         }
         let id = owner.map(str::to_owned);
@@ -122,7 +120,7 @@ impl Workbench {
             }
             return;
         }
-        let action = if native_command(self.route.runtime, store.draft(owner)) {
+        let action = if native_command(store, owner) {
             if !store.has_command_schema() || store.commands_loading() {
                 self.pending_command = Some((id, store.draft(owner).to_owned()));
                 cx.notify();
@@ -174,7 +172,7 @@ impl Workbench {
             .is_some_and(|t| t.active_turn().is_some());
         let enabled = store.can_compose(key)
             && !self.image_work.contains_key(&selected)
-            && (native_command(self.route.runtime, draft) || attachments_ready(store, key))
+            && (native_command(store, key) || attachments_ready(store, key))
             && (!draft.trim().is_empty() || !store.draft_images(key).is_empty());
         let enter_sends = cx
             .global::<crate::preferences::behavior::Active>()
@@ -247,7 +245,7 @@ impl Workbench {
                 }
             });
         }
-        let native_command = native_command(self.route.runtime, draft);
+        let native_command = native_command(store, key);
         let is_command = native_command || draft.trim() == "/model";
         if self.focus_editor_for.as_ref() == Some(&selected) {
             self.focus_editor_for = None;

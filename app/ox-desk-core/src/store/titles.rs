@@ -40,10 +40,10 @@ impl Store {
         });
     }
     pub(super) fn first_title_prompt(&mut self, id: &str, text: &str) {
-        if let Some(service) = &mut self.naming
-            && !text.trim().is_empty()
-            && !text.trim_start().starts_with('/')
-        {
+        if text.trim().is_empty() || self.is_slash_input(Some(id), text) {
+            return;
+        }
+        if let Some(service) = &mut self.naming {
             service
                 .first
                 .entry(id.into())
