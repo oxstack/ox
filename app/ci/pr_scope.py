@@ -37,7 +37,6 @@ def lanes(paths, full_ci):
         "app/gate.toml", "app/ci/linux-deps.sh", "app/ci/apt-update.sh",
         "app/ci/apt_archives.py", "app/ci/test_apt_archives.py",
         ".github/actions/apt-index/*",
-        "app/ci/browser-runtime.sh",
         "app/ci/*protocol.sh", "app/ci/test-bin.sh", "app/ci/built-tests.py", "app/ci/await-artifact.sh", "app/ci/wayland-smoke.sh",
         "app/ox-desk-probe/*", "app/tests/*_window.py", "app/tests/packaged-window*",
         "app/tests/probe_input.py", "app/tests/stock_*.py", "app/tests/gtk_drop.py",
@@ -57,7 +56,7 @@ def lanes(paths, full_ci):
     mac_desktop = (*shared, "app/ox-desktop/*", "app/ox-host-service/src/*",
                    "app/ox-host-web/src/*", "src/version.rs")
     # The phone settings tests launch the ox CLI against a temporary configuration.
-    browser = (*shared, "app/ox-host/*", "app/ox-host-web/*", "src/*", "app/ci/browser-runtime.sh")
+    browser = (*shared, "app/ox-host/*", "app/ox-host-web/*", "src/*")
     mobile = (*shared, "app/ox-host-web/src/*", "app/ox-host-protocol/*",
               "app/ox-mobile/*", "app/packaging/ox-desktop.png", "app/packaging/ox-mobile-icon.png",
               ".github/workflows/mobile.yml")
