@@ -505,21 +505,23 @@ pub struct ProjectPlacement {
     pub named: BTreeMap<String, String>,
 }
 
-/// Where a remote worker's results are kept: a branch, a ref, or on the tailnet.
+/// Where a remote worker's results are kept: a branch, a ref, or sent directly
+/// between the hosts. `tailnet`, the earlier name of `direct`, is still read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectResults {
     Branch,
     Ref,
-    Tailnet,
+    #[serde(alias = "tailnet")]
+    Direct,
 }
 impl ProjectResults {
     pub fn name(self) -> &'static str {
         match self {
             Self::Branch => "branch",
             Self::Ref => "ref",
-            Self::Tailnet => "tailnet",
+            Self::Direct => "direct",
         }
     }
 }
@@ -1357,7 +1359,7 @@ mod project_discovery_tests {
         );
         let full = serde_json::json!({
             "placement": {"default": "big", "os": "linux", "named": {"gpu": "label:gpu"}},
-            "results": "tailnet",
+            "results": "direct",
             "result_max_age_days": 3,
             "default_route": {"runtime": "codex", "billing": "subscription"},
             "default_max_minutes": 60,

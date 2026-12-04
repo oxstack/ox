@@ -298,7 +298,7 @@ fn results_label(results: ProjectResults) -> &'static str {
     match results {
         ProjectResults::Branch => "Branch",
         ProjectResults::Ref => "Ref",
-        ProjectResults::Tailnet => "Tailnet",
+        ProjectResults::Direct => "Directly between hosts",
     }
 }
 
@@ -2238,7 +2238,7 @@ impl Mobile {
         for (index, value) in [
             ProjectResults::Branch,
             ProjectResults::Ref,
-            ProjectResults::Tailnet,
+            ProjectResults::Direct,
         ]
         .into_iter()
         .enumerate()

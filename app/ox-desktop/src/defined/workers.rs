@@ -205,7 +205,7 @@ mod tests {
     fn an_untouched_form_saves_the_rules_it_was_given_unknown_fields_included() {
         let stored: ProjectWorkers = serde_json::from_value(serde_json::json!({
             "placement": {"default": "label:big", "named": {"gpu": "studio"}},
-            "results": "tailnet",
+            "results": "direct",
             "default_max_minutes": 90,
             "allowed_routes": [{"runtime": "codex", "billing": "subscription"}],
             "max_permission": "write",

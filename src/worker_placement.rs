@@ -60,8 +60,9 @@ pub fn result_settings(
         Some(item) => match item.as_str() {
             Some("branch") => "branch",
             Some("ref") => "ref",
-            Some("tailnet") => "tailnet",
-            _ => return Err("workers.results must be branch, ref or tailnet.".into()),
+            // `tailnet` is the earlier name of `direct`.
+            Some("direct" | "tailnet") => "direct",
+            _ => return Err("workers.results must be branch, ref or direct.".into()),
         },
     };
     let days = workers

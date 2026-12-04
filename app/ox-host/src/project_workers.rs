@@ -330,8 +330,13 @@ pub(crate) fn set(workers: &mut ProjectWorkers, key: &str, value: &str) -> Resul
         "placement.os" => placement(workers).os = Some(value.to_owned()),
         "results" => {
             workers.results = Some(
-                serde_json::from_value(json!(enumerated("branch,ref,tailnet")?))
-                    .map_err(|e| e.to_string())?,
+                // `tailnet` is the earlier name of `direct`.
+                serde_json::from_value(json!(if value == "tailnet" {
+                    "direct".to_owned()
+                } else {
+                    enumerated("branch,ref,direct")?
+                }))
+                .map_err(|e| e.to_string())?,
             )
         }
         "result_max_age_days" => workers.result_max_age_days = Some(number("a number of days")?),
@@ -503,8 +508,8 @@ mod tests {
             result_settings(repo.and_then(|d| d.get("workers")), defaults).unwrap()
         };
         assert_eq!(files(None), ("ref", 9));
-        assert_eq!(files(Some(&repo)), ("tailnet", 9));
-        assert_eq!(rules(json!({})).results(files(Some(&repo))), ("tailnet", 9));
+        assert_eq!(files(Some(&repo)), ("direct", 9));
+        assert_eq!(rules(json!({})).results(files(Some(&repo))), ("direct", 9));
         assert_eq!(
             rules(json!({"results": "branch"})).results(files(Some(&repo))),
             ("branch", 9)

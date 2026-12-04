@@ -206,7 +206,7 @@ pub fn finish(job: &Path, id: u64, completed: bool) -> io::Result<Report> {
         result.note = Some("The worker stopped before completion. Its partial changes were retained over the link.".into());
     }
     if completed
-        && policy.destination != Destination::Tailnet
+        && policy.destination != Destination::Direct
         && result.summary.commit != result.summary.snapshot
     {
         let publish = || -> io::Result<String> {
