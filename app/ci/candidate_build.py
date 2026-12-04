@@ -69,10 +69,10 @@ def published_version(repo):
 def observe(repo, head, directory):
     position = remote_position("dev")
     if not position:
-        return "no delivered/dev position to measure from"
+        return "no verified dev delivery to measure from"
     source = release_source(position, head)
     if not source:
-        return f"nothing after delivered/dev {position[:7]} changes what dev ships"
+        return f"nothing after verified dev delivery {position[:7]} changes what dev ships"
     run = candidate_run(repo, source)
     if not run:
         return f"no green merge-queue run of ci.yml built {source}"

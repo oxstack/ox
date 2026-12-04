@@ -73,7 +73,7 @@ pub struct Config {
 impl Config {
     #[cfg(feature = "server")]
     fn supports(&self, provider: Provider) -> bool {
-        self.origin != crate::push_service::DEFAULT_ORIGIN || provider == Provider::Apns
+        !crate::push_service::is_built_in_origin(&self.origin) || provider == Provider::Apns
     }
 
     /// `origin` must be a canonical HTTPS origin: no userinfo, path, query or
@@ -843,7 +843,7 @@ impl Client {
         // A stateless worker keeps no registration: the host's own record is
         // the whole enrollment.
         if self.is_stateless()
-            && self.origin == crate::push_service::DEFAULT_ORIGIN
+            && crate::push_service::is_built_in_origin(&self.origin)
             && installation.provider == Provider::Fcm
         {
             return Err(Error::ProviderUnavailable);
@@ -956,6 +956,42 @@ impl Client {
             // Its session reference cannot be sent as an ordinary approval.
             return Err(Error::SessionAlertsUnavailable);
         }
+        if notification.approval_actions
+            && notification.route.as_ref().is_some_and(|route| {
+                route.provider == Provider::Fcm && route.kind == Kind::Approval
+            })
+        {
+            return self.queue_fcm_approval_actions(notification).await;
+        }
+        self.enqueue_approval(notification, false).await
+    }
+
+    /// Request Android actions for a live, versioned FCM enrollment. Relays
+    /// that report no support receive the ordinary approval notification.
+    pub async fn queue_fcm_approval_actions(
+        &self,
+        notification: &Notification,
+    ) -> Result<QueueStatus, Error> {
+        if self.is_stateless() {
+            return Err(Error::ApprovalActionsUnavailable);
+        }
+        if notification.registration_version.is_none()
+            || !crate::approval_ref::is_ref(&notification.installation_id.0)
+            || !crate::approval_ref::is_ref(&notification.event_ref.0)
+        {
+            return Err(Error::BadRequest);
+        }
+        self.check_expiry(notification.expires_at)?;
+        let approval_actions = self.supports_fcm_approval_actions().await?;
+        self.check_expiry(notification.expires_at)?;
+        self.enqueue_approval(notification, approval_actions).await
+    }
+
+    async fn enqueue_approval(
+        &self,
+        notification: &Notification,
+        approval_actions: bool,
+    ) -> Result<QueueStatus, Error> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
@@ -964,12 +1000,15 @@ impl Client {
             expires_at: i64,
             #[serde(skip_serializing_if = "Option::is_none")]
             registration_version: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            approval_actions: Option<bool>,
         }
         let body = serde_json::to_vec(&Body {
             installation_id: &notification.installation_id.0,
             event_ref: &notification.event_ref.0,
             expires_at: notification.expires_at,
             registration_version: notification.registration_version,
+            approval_actions: approval_actions.then_some(true),
         })
         .map_err(|_| Error::UnexpectedResponse)?;
         self.enqueue(body).await

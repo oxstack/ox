@@ -491,6 +491,93 @@ fn capability_enabled() -> Value {
 }
 
 #[tokio::test]
+async fn fcm_action_enqueue_preserves_tray_delivery_on_older_relays() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        {"status": 404, "body": {}},
+        {"status": 202, "body": {"status": "queued"}},
+        {"status": 200, "body": {"approvalActions": 0}},
+        {"status": 202, "body": {"status": "queued"}},
+        {"status": 401, "body": {}},
+        {"status": 200, "body": {"approvalActions": true}},
+        {"status": 200, "body": {"approvalActions": 1}},
+        {"status": 409, "body": {"error": "stale"}},
+        {"status": 200, "body": {"approvalActions": 1}},
+        {"status": 202, "body": {"status": "queued"}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let http = fixture_http(dir.path(), port);
+    let stateless = stateless_client(http.clone());
+    let client = client_with("https://relay.fixture.test", http);
+    let installation_id = InstallationId::new(&"A".repeat(43)).unwrap();
+    let event_ref = EventRef::new(&"E".repeat(43)).unwrap();
+    let expiry = unix_ms() + 60_000;
+    let unversioned =
+        Notification::new(installation_id.clone(), event_ref.clone(), expiry).unwrap();
+    let notification = unversioned
+        .clone()
+        .with_registration_version(3)
+        .unwrap()
+        .with_route(
+            Provider::Fcm,
+            RoutingToken::new("routing-token-fixture").unwrap(),
+            None,
+            Kind::Approval,
+        )
+        .with_approval_actions();
+    let expired = Notification::new(installation_id, event_ref, unix_ms() - 1)
+        .unwrap()
+        .with_registration_version(3)
+        .unwrap();
+    assert_eq!(
+        client.queue_fcm_approval_actions(&unversioned).await,
+        Err(Error::BadRequest)
+    );
+    assert_eq!(
+        client.queue_fcm_approval_actions(&expired).await,
+        Err(Error::Expired)
+    );
+    assert_eq!(
+        stateless.queue_fcm_approval_actions(&notification).await,
+        Err(Error::ApprovalActionsUnavailable)
+    );
+    for expected in [
+        Ok(QueueStatus::Queued),
+        Ok(QueueStatus::Queued),
+        Err(Error::Unauthorized),
+        Err(Error::UnexpectedResponse),
+        Err(Error::StaleOperation),
+        Ok(QueueStatus::Queued),
+    ] {
+        assert_eq!(client.queue(&notification).await, expected);
+    }
+    assert!(server.wait().unwrap().success());
+    let records: Vec<Value> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 10);
+    for index in [0, 2, 4, 5, 6, 8] {
+        assert_eq!(records[index]["method"], "GET");
+        assert_eq!(records[index]["path"], "/v1/capabilities/approval-actions");
+    }
+    for index in [1, 3, 7, 9] {
+        let record = &records[index];
+        assert_eq!(record["method"], "POST");
+        assert_eq!(record["path"], "/v1/notifications");
+        let body = record_body(record);
+        assert_eq!(body["registrationVersion"], 3);
+        assert_eq!(body["expiresAt"], expiry);
+        if index < 4 {
+            assert!(body.get("approvalActions").is_none());
+        } else {
+            assert_eq!(body["approvalActions"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn typed_session_alert_checks_the_capability_and_keeps_legacy_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let scenario = json!([
@@ -1112,6 +1199,38 @@ fn a_configuration_without_a_credential_is_stateless() {
     assert!(!client.is_stateless());
     assert!(client.matches_config(&with_credential));
     assert!(!client.matches_config(&stateless));
+}
+
+#[tokio::test]
+async fn stateless_registration_and_host_provider_selection_agree_on_both_built_in_names() {
+    for (origin, supports_fcm) in [
+        (crate::push_service::DEFAULT_ORIGIN, false),
+        ("https://push.0scar.no", false),
+        ("https://push.example", true),
+    ] {
+        let config = Config::stateless(origin).unwrap();
+        let client = Client::new(config.clone()).unwrap();
+        for (provider, supported) in [(Provider::Apns, true), (Provider::Fcm, supports_fcm)] {
+            #[cfg(feature = "server")]
+            assert_eq!(
+                config.supports(provider),
+                supported,
+                "{origin} {provider:?}"
+            );
+            let mut installation = installation();
+            installation.provider = provider;
+            let result = client.register_versioned(&installation, 1).await;
+            assert_eq!(
+                result,
+                if supported {
+                    Ok(RegistrationStatus::Registered)
+                } else {
+                    Err(Error::ProviderUnavailable)
+                },
+                "{origin} {provider:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -1958,6 +1958,8 @@ mod tests {
         const STATUS: &str = r#"{"action":"native_push_status"}"#;
         const ENABLE: &str = r#"{"action":"native_push_enable","provider":"apns","routing_token":"routing-token-fixture"}"#;
         const DISABLE: &str = r#"{"action":"native_push_disable"}"#;
+        const BUTTONS_ON: &str = r#"{"action":"native_push_fcm_action_mode","enabled":true}"#;
+        const BUTTONS_OFF: &str = r#"{"action":"native_push_fcm_action_mode","enabled":false}"#;
 
         let live = start().await;
         fn post<'a>(cookie: &'a str, body: &'a str) -> Req<'a> {
@@ -1996,6 +1998,13 @@ mod tests {
                 .0,
             403
         );
+        let desktop_body = settings_body(&live, &desktop, BUTTONS_OFF);
+        assert_eq!(
+            send(live.addr, post(&desktop_cookie, &desktop_body), true)
+                .await
+                .0,
+            403
+        );
 
         // While push is turned off the answer is fixed and harmless.
         let off = live.state_dir().join("mobile-push-relay.json");
@@ -2006,6 +2015,12 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body_of(stream).await, json!({"status": "not_configured"}));
         fs::remove_file(&off).unwrap();
+
+        let body = settings_body(&live, &live.id, BUTTONS_ON);
+        assert_eq!(
+            send(live.addr, post(&live.cookie, &body), true).await.0,
+            422
+        );
 
         // The built-in stateless relay leaves FCM action enrollment unchanged.
         let fcm_actions = r#"{"action":"native_push_enable","provider":"fcm","routing_token":"routing-token-fixture","approval_actions":true}"#;
@@ -2051,6 +2066,16 @@ mod tests {
         let (status, stream) = send(live.addr, post(&other_cookie, &body), true).await;
         assert_eq!(status, 200);
         assert_eq!(body_of(stream).await, json!({"status": "disabled"}));
+        let body = settings_body(&live, &other, BUTTONS_OFF);
+        assert_eq!(
+            send(live.addr, post(&other_cookie, &body), true).await.0,
+            409
+        );
+        let body = settings_body(&live, &live.id, BUTTONS_OFF);
+        assert_eq!(
+            send(live.addr, post(&live.cookie, &body), true).await.0,
+            409
+        );
 
         // The action shape has no device field; an extra id is refused.
         let with_id = r#"{"action":"native_push_enable","provider":"apns","routing_token":"routing-token-fixture","id":"other"}"#;

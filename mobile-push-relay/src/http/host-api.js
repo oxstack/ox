@@ -20,11 +20,13 @@ export const MAX_BODY_BYTES_CEILING = 64 * 1024;
 export const DEFAULT_MAX_NOTIFICATION_LIFETIME_MS = 10 * 60_000;
 
 const CAPABILITIES_PATH = '/v1/capabilities';
+const APPROVAL_ACTIONS_PATH = '/v1/capabilities/approval-actions';
 
 const ROUTES = new Map([
   ['/v1/registrations', Object.freeze(['PUT', 'DELETE'])],
   ['/v1/notifications', Object.freeze(['POST'])],
   [CAPABILITIES_PATH, Object.freeze(['GET'])],
+  [APPROVAL_ACTIONS_PATH, Object.freeze(['GET'])],
 ]);
 
 const REGISTRATION_FIELDS = new Set([
@@ -46,6 +48,7 @@ const NOTIFICATION_FIELDS = new Set([
   'expiresAt',
   'kind',
   'registrationVersion',
+  'approvalActions',
 ]);
 const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
 
@@ -153,13 +156,17 @@ export function createHostApi({
         return;
       }
 
-      if (request.url === CAPABILITIES_PATH) {
+      if (request.url === CAPABILITIES_PATH || request.url === APPROVAL_ACTIONS_PATH) {
         // A deployment-wide read of what this relay can deliver, derived from
         // the same provider set that narrows registration. It needs no request
         // body or content type and answers no host-specific data. Drain any
         // unexpected body so the connection can carry another request.
         request.resume();
-        respond(response, 200, capabilitiesBody(supportedProviders));
+        const version = supportedProviders.has(Provider.FCM) ? 1 : 0;
+        const body = request.url === APPROVAL_ACTIONS_PATH
+          ? { approvalActions: version }
+          : { sessionAlerts: version };
+        respond(response, 200, body);
         return;
       }
 
@@ -310,16 +317,6 @@ async function revoke(store, hostId, input) {
   };
 }
 
-/**
- * The fixed capability answer for this deployment. `sessionAlerts` is `1`
- * exactly when an FCM adapter was configured, because a typed session alert is
- * rendered and sent only by the FCM adapter. It is a deployment fact, not a
- * probe of a host, an installation or a credential.
- */
-function capabilitiesBody(providers) {
-  return { sessionAlerts: providers.has(Provider.FCM) ? 1 : 0 };
-}
-
 async function notify(store, hostId, input, now, lifetimeLimit) {
   rejectUnknown(input, NOTIFICATION_FIELDS);
   const installationId = readString(input.installationId);
@@ -341,6 +338,9 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
   const registrationVersion = input.registrationVersion === undefined
     ? {}
     : { registrationVersion: readPositiveInteger(input.registrationVersion, 'registrationVersion') };
+  const approvalActions = input.approvalActions === undefined
+    ? false
+    : readBoolean(input.approvalActions, 'approvalActions');
 
   const current = now();
   if (!Number.isSafeInteger(current)) throw new InvalidInputError('now');
@@ -358,6 +358,7 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
     eventRef,
     expiresAt,
     ...(kind === undefined ? {} : { kind }),
+    ...(approvalActions === true ? { approvalActions } : {}),
     ...registrationVersion,
   });
 

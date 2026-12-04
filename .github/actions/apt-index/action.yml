@@ -1,0 +1,48 @@
+name: Carry the Ubuntu package index between runs
+description: >-
+  On a hosted Linux ARM64 runner, restore the Ubuntu package index main saved
+  today (or yesterday, off main) so app/ci/apt-update.sh installs from it
+  without contacting an archive; with `step: save`, save the index that
+  script downloaded in this job. apt-update.sh refuses an index older than
+  yesterday (UTC), so a job is never more than two days behind the archive.
+  Does nothing on other runners.
+inputs:
+  step:
+    description: restore (before app/ci/apt-update.sh runs) or save (after it)
+    default: restore
+outputs:
+  cache-hit:
+    description: Whether today's index was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      if: runner.os == 'Linux' && runner.arch == 'ARM64'
+      shell: bash
+      env:
+        PREFIX: ox-apt-index-v1-${{ runner.os }}-${{ runner.arch }}-
+        ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+      run: |
+        today=$(date -u +%Y-%m-%d)
+        echo "key=${PREFIX}${today}" >> "$GITHUB_OUTPUT"
+        # main refreshes the index once a day from the archive, so a saved
+        # day never carries an earlier day's index forward.
+        if [ "$ON_MAIN" != true ]; then echo "previous=${PREFIX}$(date -u -d yesterday +%Y-%m-%d)" >> "$GITHUB_OUTPUT"; fi
+        echo "OX_APT_INDEX=${RUNNER_TEMP}/ox-apt-index" >> "$GITHUB_ENV"
+        if [ -f "${RUNNER_TEMP}/ox-apt-index/stamp" ]; then echo "fresh=true" >> "$GITHUB_OUTPUT"; fi
+    - id: restore
+      if: steps.plan.outputs.key != '' && inputs.step == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/ox-apt-index
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.previous }}
+    # Only main saves. main restores nothing but today's index, so what is in
+    # the directory now is either that or one apt-update.sh just downloaded;
+    # saving today's key a second time is a no-op.
+    - if: inputs.step == 'save' && steps.plan.outputs.fresh == 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/ox-apt-index
+        key: ${{ steps.plan.outputs.key }}

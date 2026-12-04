@@ -93,6 +93,10 @@ enum DeviceAction {
     NativeFcmSessionAlerts {
         enabled: Option<bool>,
     },
+    /// Change how the caller's existing FCM enrollment delivers approvals.
+    NativePushFcmActionMode {
+        enabled: bool,
+    },
     /// Read or change the authenticated phone's notification-action opt-in.
     NativePushApprovalActions {
         enabled: Option<bool>,
@@ -127,6 +131,7 @@ enum NativePush {
     SessionAlerts {
         enabled: Option<bool>,
     },
+    FcmActionMode(bool),
 }
 
 impl NativePush {
@@ -149,6 +154,9 @@ impl NativePush {
             DeviceAction::NativePushDisable => Some(Self::Disable),
             DeviceAction::NativeFcmSessionAlerts { enabled } => {
                 Some(Self::SessionAlerts { enabled: *enabled })
+            }
+            DeviceAction::NativePushFcmActionMode { enabled } => {
+                Some(Self::FcmActionMode(*enabled))
             }
             _ => None,
         }
@@ -445,7 +453,8 @@ pub(super) async fn settings(
                 DeviceAction::NativePushStatus { .. }
                 | DeviceAction::NativePushEnable { .. }
                 | DeviceAction::NativePushDisable
-                | DeviceAction::NativeFcmSessionAlerts { .. } => {
+                | DeviceAction::NativeFcmSessionAlerts { .. }
+                | DeviceAction::NativePushFcmActionMode { .. } => {
                     unreachable!("native push after proof")
                 }
             };
@@ -701,10 +710,10 @@ async fn apply_native_push(
     let Some(service) = app.push_relay.clone() else {
         return Ok(Json(json!({"status": "not_configured"})));
     };
-    let (status, hint) = match action {
+    let (status, hint, fcm_actions) = match action {
         NativePush::Status {
             routing_hint_version: None,
-        } => (service.status(id).await, None),
+        } => (service.status(id).await, None, None),
         NativePush::Status {
             routing_hint_version: Some(_),
         } => service.status_with_hint(id).await,
@@ -719,14 +728,7 @@ async fn apply_native_push(
                 if provider != crate::push_relay::Provider::Fcm {
                     return Err(StatusCode::BAD_REQUEST);
                 }
-                let Some(relay) = service.relay().await else {
-                    return Ok(Json(json!({"status": "not_configured"})));
-                };
-                if !relay
-                    .supports_fcm_approval_actions()
-                    .await
-                    .map_err(|_| StatusCode::BAD_GATEWAY)?
-                {
+                if !fcm_actions_supported(&service).await? {
                     return Ok(Json(json!({"status": "not_configured"})));
                 }
                 service
@@ -736,14 +738,30 @@ async fn apply_native_push(
                 service.enable(id, provider, token).await
             }
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            (status, None)
+            (status, None, None)
         }
         NativePush::Disable => {
             let status = service
                 .disable(id)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            (status, None)
+            (status, None, None)
+        }
+        NativePush::FcmActionMode(enabled) => {
+            if enabled && !fcm_actions_supported(&service).await? {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            service
+                .set_fcm_approval_actions(id, enabled)
+                .await
+                .map_err(|error| {
+                    use crate::push_relay::enrollment::Error;
+                    match error {
+                        Error::NotEnrolled | Error::NotAllowed => StatusCode::CONFLICT,
+                        _ => StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                })?;
+            service.status_with_hint(id).await
         }
         NativePush::SessionAlerts { .. } => {
             unreachable!("session alerts have their own settings action")
@@ -758,10 +776,13 @@ async fn apply_native_push(
             return Err(DENY);
         }
     }
-    let reply = match hint {
+    let mut reply = match hint {
         Some(hint) => json!({"status": status.as_str(), "routing_hint": hint}),
         None => json!({"status": status.as_str()}),
     };
+    if let Some(enabled) = fcm_actions {
+        reply["fcm_approval_actions"] = json!(enabled);
+    }
     Ok(Json(reply))
 }
 
@@ -835,6 +856,18 @@ fn fcm_session_alerts(app: &App, id: &str, enabled: Option<bool>) -> Result<bool
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         })
+}
+
+async fn fcm_actions_supported(
+    service: &crate::push_relay::service::Service,
+) -> Result<bool, ErrCode> {
+    let Some(relay) = service.relay().await else {
+        return Ok(false);
+    };
+    relay
+        .supports_fcm_approval_actions()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
 #[cfg(test)]

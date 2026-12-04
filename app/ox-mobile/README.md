@@ -501,8 +501,8 @@ landed stay due across later pushes until a receipt or verified delivery covers 
 
 The job uploads, commits, and then opens a fresh edit to read the `internal`
 track. It succeeds only when the exact version code and version name are on
-that track. `delivered/android` moves only after that check. Until then, the
-`ox-android-submission` artifact records the commit, version code, version
+that track. The Android delivery position advances only after that check.
+Until then, the `ox-android-submission` artifact records the commit, version code, version
 name and upload time, so a retry verifies the same bundle instead of uploading
 it twice. An hourly recheck confirms a pending upload; a code that is still
 absent after 30 minutes is marked rejected so the next `main` run can submit a
@@ -671,12 +671,21 @@ cannot also carry `approval_ref`, and a session without that hint is refused
 rather than falling back to legacy unpaired routing. Only that valid explicit
 launch reaches the shared signed follow-tap session branch.
 
-On Android 12 or later, the Firebase service can display a review notification
-from a data-only message with exactly `ox_format: ox_approval_review_v1`,
+The Firebase service can display a review notification from a data-only
+message with exactly `ox_format: ox_approval_review_v1`,
 `approval_ref` and `pairing_hint`. Both routing values must be canonical.
 The notification uses fixed text and expires with the FCM message. Tapping
 it opens the same signed review. The relay selects the notification format
 using the paired phone's enrollment and the alert kind.
+
+A data-only approval with `ox_format: ox_approval_actions_v1` can show
+**Allow once** and **Deny** on an Android 12 or later device with a secure
+screen lock. Android requires unlock before delivering either immutable
+action to a private activity. The app reads the opt-in again through the
+signed pairing and uses the decision indices from the exact live request.
+The body of the notification opens review. Older Android releases also show
+the review notification when they receive this format. The relay verifies
+that the enrolled client supports actions before selecting the format.
 
 ### Opt-in approval alerts in Android Settings
 
@@ -686,6 +695,12 @@ when the host reports `disabled`, `pending` or `enabled`; a host without the
 action or without `mobile-push-relay.json` never gets a working toggle. The
 card is compiled only with the `android-fcm` Cargo feature, so the normal APK
 has no such control and no Firebase class on its source path.
+
+On Android 12 or later, once alerts are active, **Enable approval buttons**
+opts this host pairing into lock-screen actions. The host confirms the mode
+through the Firebase relay before sending buttons. **Turn off approval
+buttons** keeps ordinary tap-through alerts. A button from an older
+notification opens review if the pairing no longer has confirmed button delivery.
 
 Turning on is the only path that asks Android 13+ for
 `POST_NOTIFICATIONS`. Registration starts only after the opt-in and an allowed
