@@ -300,6 +300,15 @@ impl FinaleState {
     }
 }
 
+/// Older hosts may send only the transcript error or interruption flag.
+#[allow(dead_code)]
+pub(crate) fn turn_ended(last_result: Option<&SessionResult>, transcript_ended: bool) -> bool {
+    match last_result {
+        Some(result) => result.outcome != SessionOutcome::Completed,
+        None => transcript_ended,
+    }
+}
+
 /// The one-word state shown in the compressed conversation header.
 #[allow(dead_code)]
 pub(crate) fn status_label(has_ask: bool, active: bool, ended: bool) -> &'static str {
@@ -801,5 +810,22 @@ mod tests {
         assert_eq!(status_label(false, true, false), "LIVE");
         assert_eq!(status_label(false, false, true), "ENDED");
         assert_eq!(status_label(false, false, false), "IDLE");
+    }
+
+    #[test]
+    fn header_recovers_after_a_successful_turn_with_a_retained_error() {
+        let failed = result("first", SessionOutcome::Failed);
+        let recovered = result("second", SessionOutcome::Completed);
+        assert!(turn_ended(Some(&failed), true));
+        assert_eq!(
+            status_label(false, false, turn_ended(Some(&recovered), true)),
+            "IDLE"
+        );
+        assert!(turn_ended(
+            Some(&result("third", SessionOutcome::Stopped)),
+            false
+        ));
+        assert!(turn_ended(None, true));
+        assert!(!turn_ended(None, false));
     }
 }

@@ -9295,14 +9295,16 @@ impl Mobile {
             .map(|scope| compact_project_path(std::path::Path::new(&scope.project)));
         let has_ask = self.ask().is_some();
         let active_turn = transcript.and_then(Transcript::active_turn).is_some();
-        let ended = transcript
-            .is_some_and(|transcript| transcript.error().is_some() || transcript.interrupted())
-            || store.is_some_and(|store| {
-                matches!(
-                    store.state(),
-                    Connection::Closed(_) | Connection::SignInRequired
-                )
-            });
+        let last_result = owner.and_then(|id| store?.last_result(id));
+        let ended = scene::turn_ended(
+            last_result,
+            transcript.is_some_and(|t| t.error().is_some() || t.interrupted()),
+        ) || store.is_some_and(|store| {
+            matches!(
+                store.state(),
+                Connection::Closed(_) | Connection::SignInRequired
+            )
+        });
         let status = scene::status_label(has_ask, active_turn, ended);
         let status_tone = match status {
             "NEEDS YOU" => Tone::Warning,
