@@ -234,6 +234,7 @@ pub struct PairingWindow {
 /// operator on this host to accept or decline it. The window is only the
 /// advertisement; this is the decision.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(from = "PendingPairWire")]
 pub struct PendingPair {
     pub id: String,
     pub label: String,
@@ -248,6 +249,40 @@ pub struct PendingPair {
     /// poll collects the credential.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approved: bool,
+}
+
+/// [`PendingPair`] as read. A host of the previous release sends no `role`;
+/// its `class` names it, `host` being a worker link.
+#[derive(Deserialize)]
+struct PendingPairWire {
+    id: String,
+    label: String,
+    #[serde(default)]
+    login: String,
+    class: DeviceClass,
+    #[serde(default)]
+    role: Option<Role>,
+    expires_at: i64,
+    #[serde(default)]
+    approved: bool,
+}
+impl From<PendingPairWire> for PendingPair {
+    fn from(w: PendingPairWire) -> Self {
+        let role = w.role.unwrap_or(if w.class == DeviceClass::Host {
+            Role::Worker
+        } else {
+            Role::Device
+        });
+        Self {
+            id: w.id,
+            label: w.label,
+            login: w.login,
+            class: w.class,
+            role,
+            expires_at: w.expires_at,
+            approved: w.approved,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -486,5 +521,25 @@ mod previous_release_tests {
             grants(read(json!({"type":"worker_invitation"}))),
             WORKER_HOST
         );
+    }
+
+    #[test]
+    fn a_waiting_request_from_a_host_of_the_previous_release_still_reads() {
+        // The previous release sends no `role`; `class` "host" is a worker link.
+        let reply: Reply = serde_json::from_value(json!({
+            "enabled": true, "origin": null, "port": 0, "devices": [], "pairing": null,
+            "pending": [
+                {"id": "a", "label": "Phone", "login": "ox-iroh", "class": "phone", "expires_at": 1},
+                {"id": "b", "label": "Studio", "login": "ox-iroh", "class": "host", "expires_at": 1},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(reply.pending[0].role, Role::Device);
+        assert_eq!(reply.pending[1].role, Role::Worker);
+        // And this release's own reply round-trips with its role.
+        let sent = serde_json::to_value(&reply.pending[1]).unwrap();
+        assert_eq!(sent["role"], "worker");
+        let back: PendingPair = serde_json::from_value(sent).unwrap();
+        assert_eq!(back.role, Role::Worker);
     }
 }
