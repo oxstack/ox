@@ -523,8 +523,8 @@ receive it.
 It runs on `main` in `android-release` when `OX_ANDROID_PLAY_RELEASE` is `1`
 and the repository variable `OX_ANDROID_PLAY_TESTER_TRACK` names the tester
 track (`alpha` for Play's default closed test, or the name of a custom closed
-track). Run it by hand with **dry run** to list the app's tracks and see what
-it would promote:
+track). Run it by hand with **dry run** to list the app's tracks. Once the
+closed track is configured, a dry run also shows what it would promote:
 
 ```sh
 gh workflow run android-testers.yml -f dry_run=true
