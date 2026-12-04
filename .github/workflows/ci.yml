@@ -584,6 +584,9 @@ jobs:
       # build and test steps share one compilation.
       OX_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - name: PROOF ONLY force the Intel leg to fail
+        if: matrix.runner == 'macos-26-intel'
+        run: exit 1
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -847,6 +850,9 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/target
     steps:
+      - name: PROOF ONLY force the Intel leg to fail
+        if: matrix.runner == 'macos-26-intel'
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
