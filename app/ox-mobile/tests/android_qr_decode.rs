@@ -32,7 +32,7 @@ fn render(text: &str, scale: usize, quiet: usize) -> (Vec<u8>, usize, usize) {
 
 #[test]
 fn decodes_the_pairing_invitation_the_host_prints() {
-    let link = format!("https://build.tail.ts.net:8443/#pair={}", "a".repeat(43));
+    let link = format!("iroh://{}/#pair={}", "c".repeat(64), "a".repeat(43));
     let (pixels, width, height) = render(&link, 4, 4);
     match decode_pairing_invitation(&pixels, width, height) {
         Decoded::Pairing(text) => assert_eq!(text, link),

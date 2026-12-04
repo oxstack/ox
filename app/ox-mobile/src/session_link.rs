@@ -1,6 +1,6 @@
 //! A session link pasted into an already paired host.
 //!
-//! The desktop's "Copy session link" prints one canonical HTTPS `.ts.net`
+//! The desktop's "Copy session link" prints one canonical `iroh://<host key>`
 //! origin and exactly one `#thread=<target>` fragment. This parser accepts
 //! nothing else: no pairing code, no other or duplicate fragment key, no
 //! query or path, and no credentials. Keeping the check here lets the phone
@@ -66,7 +66,7 @@ mod tests {
     use ox_desk_core::{host_protocol::Scope, runtime::Route};
     use ox_host_web::phone_link::{session_target, session_url};
 
-    const ORIGIN: &str = "https://studio.fixture.ts.net";
+    const ORIGIN: &str = "iroh://5555555555555555555555555555555555555555555555555555555555555555";
 
     fn target() -> String {
         session_target(
@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn a_link_for_another_host_is_named_and_the_current_host_is_kept() {
-        let other = "https://other.fixture.ts.net";
+        let other = "iroh://6666666666666666666666666666666666666666666666666666666666666666";
         assert_eq!(
             classify(&link(other, &target()), ORIGIN),
             Paste::OtherHost(other.into())
@@ -119,18 +119,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_anything_but_a_canonical_https_ts_net_thread_fragment() {
+    fn rejects_anything_but_a_canonical_host_key_thread_fragment() {
         let target = target();
         let encoded = fragment(&target);
         let texts = [
             String::new(),
-            link(ORIGIN, &target).replace("https://", "http://"),
-            link(ORIGIN, &target).replace("studio.fixture.ts.net", "studio.example.test"),
-            link("https://user:pass@studio.fixture.ts.net", &target),
-            link("https://user@studio.fixture.ts.net", &target),
-            format!("https://studio.fixture.ts.net:443/#{encoded}"),
-            link(&format!("{ORIGIN}/project"), &target),
-            link(&format!("{ORIGIN}/?view=1"), &target),
+            // A Tailscale link from before OX reached hosts by their key.
+            format!("https://studio.fixture.ts.net/#{encoded}"),
+            link(ORIGIN, &target).replace("iroh://", "https://"),
+            link(ORIGIN, &target).to_uppercase(),
+            format!("iroh://user@{}/#{encoded}", &ORIGIN[7..]),
+            format!("{ORIGIN}:443/#{encoded}"),
+            format!("{}/#{encoded}", &ORIGIN[..ORIGIN.len() - 1]),
+            format!("{ORIGIN}/project#{encoded}"),
+            format!("{ORIGIN}/?view=1#{encoded}"),
             format!("{ORIGIN}/#pair=0123456789AB&{encoded}"),
             format!("{ORIGIN}/#thread=thread-1"),
             format!("{ORIGIN}/#{encoded}&{encoded}"),

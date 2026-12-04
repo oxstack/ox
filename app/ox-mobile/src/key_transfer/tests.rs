@@ -16,7 +16,7 @@ fn pairs_from_the_full_destination_invitation() {
 
 #[test]
 fn destination_pairing_requires_a_host_invitation() {
-    let host = "https://studio.example.ts.net:8443";
+    let host = "iroh://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let scoped = format!(
         "{host}/#pair={}&thread=session~{}",
         "b".repeat(43),
@@ -40,7 +40,7 @@ fn review_reply() -> serde_json::Value {
         "host": {
             "id": "host-1",
             "name": "Studio",
-            "origin": "https://studio.example.ts.net",
+            "origin": "iroh://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         },
         "pairing": "pairing-7",
         "rows": [
@@ -122,7 +122,7 @@ fn destinations_show_the_origin_and_drop_credentials() {
         "hosts": [{
             "id": "host-1",
             "name": "Studio",
-            "origin": "https://studio.example.ts.net",
+            "origin": "iroh://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "credentials": "never",
         }],
         "unexpected": true,
@@ -132,11 +132,11 @@ fn destinations_show_the_origin_and_drop_credentials() {
     assert_eq!(destinations.hosts[0].id, "host-1");
     assert_eq!(
         destinations.hosts[0].label(),
-        "Studio · https://studio.example.ts.net"
+        "Studio · iroh://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     );
     assert_eq!(
         serde_json::to_value(&destinations.hosts[0]).unwrap(),
-        json!({"id": "host-1", "name": "Studio", "origin": "https://studio.example.ts.net"})
+        json!({"id": "host-1", "name": "Studio", "origin": "iroh://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
     );
 }
 
@@ -184,7 +184,11 @@ fn the_review_keeps_the_exact_revisions_and_no_secret() {
         })
     );
     let text = projected.to_string();
-    for hidden in ["Studio", "studio.example.ts.net", "sk-never-shown"] {
+    for hidden in [
+        "Studio",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sk-never-shown",
+    ] {
         assert!(
             !text.contains(hidden),
             "{hidden} leaked into the projection"

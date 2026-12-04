@@ -184,7 +184,7 @@ mod tests {
 
     const SOURCE: &str = "0e3f6846-5d26-4e7f-800e-907f757fef16";
     const DESTINATION: &str = "edd36de1-6a9e-4a51-8d43-f1e307e5cb07";
-    const ORIGIN: &str = "https://worker.example.ts.net:8443";
+    const ORIGIN: &str = "iroh://7777777777777777777777777777777777777777777777777777777777777777";
 
     fn parent() -> Parent {
         Parent {
@@ -296,7 +296,7 @@ mod tests {
         assert!(!target.matches_host(None));
         for response in [
             json!({"hosts": [], "available": [link]}),
-            json!({"hosts": [link, {"id": DESTINATION, "origin": "https://other.example.ts.net"}]}),
+            json!({"hosts": [link, {"id": DESTINATION, "origin": "iroh://8888888888888888888888888888888888888888888888888888888888888888"}]}),
             json!({"hosts": [link, {"id": SOURCE, "origin": ORIGIN}]}),
             json!({"hosts": [{"id": DESTINATION, "origin": format!("{ORIGIN}/")}]}),
             json!({"hosts": [{"id": DESTINATION, "origin": "https://outside.example"}]}),
