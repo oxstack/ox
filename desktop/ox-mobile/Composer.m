@@ -39,6 +39,25 @@ enum {
           suggestions:(NSArray<NSArray *> *)suggestions;
 @end
 
+// The actions stack can change the editor width after the composer's layout
+// pass. Measure again once UIKit has wrapped the text at its actual width.
+@interface OXComposerEditor : UITextView
+@property(nonatomic, weak) UIView *composerView;
+@end
+
+@implementation OXComposerEditor {
+    CGFloat _measuredWidth;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat width = CGRectGetWidth(self.bounds);
+    if (_measuredWidth != width) {
+        _measuredWidth = width;
+        [self.composerView setNeedsLayout];
+    }
+}
+@end
+
 static UIColor *OXComposerDynamicColor(uint32_t darkHex, uint32_t lightHex, CGFloat alpha) {
     return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
         uint32_t hex = traits.userInterfaceStyle == UIUserInterfaceStyleDark ? darkHex : lightHex;
@@ -120,7 +139,9 @@ static __weak OXComposer *composer;
     _topHairline.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:_topHairline];
 
-    _editor = [[UITextView alloc] init];
+    OXComposerEditor *editor = [[OXComposerEditor alloc] init];
+    editor.composerView = self;
+    _editor = editor;
     _editor.delegate = self;
     _editor.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     _editor.adjustsFontForContentSizeCategory = YES;
@@ -132,7 +153,7 @@ static __weak OXComposer *composer;
     _editor.textContainerInset = UIEdgeInsetsMake(12, 4, 12, 4);
     _editor.textContainer.lineFragmentPadding = 0;
     _editorHeight = [_editor.heightAnchor constraintEqualToConstant:48];
-    _editorHeight.priority = UILayoutPriorityDefaultHigh;
+    _editorHeight.priority = UILayoutPriorityRequired - 1;
 
     // A Done bar above the keyboard hides it and keeps the draft; it never sends.
     UIToolbar *keyboardBar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
@@ -355,7 +376,9 @@ static __weak OXComposer *composer;
         CGRect stop = [_stop convertRect:_stop.bounds toView:_footer];
         CGRect steer = [_send convertRect:_send.bounds toView:_footer];
         CGRect editor = [_editor convertRect:_editor.bounds toView:_footer];
-        if (fabs(CGRectGetMaxY(attach) - CGRectGetMaxY(stop)) <= 1 &&
+        CGRect lastLine = [_editor caretRectForPosition:_editor.endOfDocument];
+        if (!CGRectIsEmpty(lastLine) && CGRectGetMaxY(lastLine) <= CGRectGetHeight(_editor.bounds) + 1 &&
+            fabs(CGRectGetMaxY(attach) - CGRectGetMaxY(stop)) <= 1 &&
             fabs(CGRectGetMaxY(stop) - CGRectGetMaxY(steer)) <= 1 &&
             fabs(attach.size.height - steer.size.height) <= 1 &&
             CGRectGetWidth(editor) >= 120 && _attach.menu.children.count == 2) {
@@ -401,6 +424,12 @@ static __weak OXComposer *composer;
     CGFloat ideal = ceil([_editor sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)].height);
     CGFloat minHeight = MAX(48.0, ceil(line + padding));
     CGFloat maxHeight = ceil(5 * line + padding);
+    // TextKit can initially fit using the pre-Steer width. For short drafts
+    // include the last wrapped line as laid out at the actual editor width.
+    if (ideal < maxHeight && _editor.text.length) {
+        CGRect lastLine = [_editor caretRectForPosition:_editor.endOfDocument];
+        ideal = MAX(ideal, ceil(CGRectGetMaxY(lastLine) + inset.bottom));
+    }
     CGFloat height = MIN(maxHeight, MAX(ideal, minHeight));
     if (_editorHeight.constant != height) {
         _editorHeight.constant = height;
