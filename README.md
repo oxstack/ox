@@ -8,6 +8,8 @@ OX starts the official CLIs on a per-user host so you can close the window, foll
 
 **iPhone (beta).** Install [TestFlight from the App Store](https://apps.apple.com/app/testflight/id899247664) on your iPhone. Open the [OX Mobile beta invitation](https://testflight.apple.com/join/rFUxRdY8) on the same phone, then tap **Accept** and **Install** in TestFlight. Once OX Mobile opens, scan a pairing QR code from your OX host or enter the invitation under **Add host**.
 
+**Android (beta).** Open the [OX Mobile internal test](https://play.google.com/apps/internaltest/4701681098376500831) on your Android phone, signed in with the Google account the maintainers added as a tester, then tap **Accept invite** and install OX Mobile from Google Play. The link works only for accounts on the tester list; to join, ask in the [OX issue tracker](https://github.com/oxstack/ox/issues). Once OX Mobile opens, pair it the same way as on iPhone.
+
 **macOS 11 or later.** Download the DMG for [Apple Silicon](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-arm64.dmg) or [Intel](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-x86_64.dmg). Open it, drag **OX Desktop** onto **Applications**, then launch OX Desktop from Applications. While it’s open, OX Desktop downloads signed updates and restarts when local agents are idle. If you installed from an older DMG, install the latest one once to enable automatic updates.
 
 **Linux (glibc 2.39 or later, x86-64 or ARM64) and macOS terminal installs.** Use the installer for CLI commands and background updates:
@@ -56,7 +58,7 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 
 ### Pair a phone
 
-1. Install OX Mobile on your phone. Use the [iPhone TestFlight beta](#install-and-first-run) or the [Android build guide](app/ox-mobile/README.md#run-on-android).
+1. Install OX Mobile on your phone. Use the [iPhone TestFlight beta or the Android Google Play beta](#install-and-first-run), or the [Android build guide](app/ox-mobile/README.md#run-on-android).
 2. Connect the host and phone to the same Tailscale network with MagicDNS and HTTPS enabled. On the host, open **Settings → Remote access → Enable Tailscale Serve**, then **Pair a device**.
 3. Open OX Mobile and choose **Scan pairing QR code**. Scan the QR shown on the host. You can also paste the invitation or enter the host address and code under **Add host**.
 4. On iPhone, open **Host settings → Notifications** to turn alerts on and choose which events send them.
