@@ -576,6 +576,38 @@ test('an endpoint id pairs five times in 24 hours', async () => {
   assert.equal((await pair()).status, 429);
 });
 
+test('only 200 hosts are admitted by a pairing alone at one time', async () => {
+  const { post, admits, clock } = world();
+  const pair = async (machine) => post('/v1/pairing', await machine.request({ issuedAt: clock.now }));
+  const first = await host();
+  assert.equal((await pair(first)).status, 200);
+  for (let count = 1; count < 200; count += 1) {
+    assert.equal((await pair(await host())).status, 200, `host ${count + 1}`);
+  }
+  const late = await host();
+  assert.deepEqual(await pair(late), { status: 503, body: { status: 'busy' } });
+  assert.deepEqual(await admits(late.endpointId), FALSE);
+  // A host that already holds a place may renew it.
+  clock.now = NOW + MINUTE;
+  assert.equal((await pair(first)).status, 200);
+  // A refusal for lack of room does not use up one of the host's five.
+  // Places come back as pairings end.
+  clock.now = NOW + 15 * MINUTE + 1;
+  for (let count = 0; count < 5; count += 1) assert.equal((await pair(late)).status, count < 5 ? 200 : 429);
+  assert.equal((await admits(late.endpointId)).text, 'true');
+});
+
+test('pairing asks its own, tighter limiter when there is one', async () => {
+  const asked = [];
+  const { post } = world({
+    RATE_LIMIT: { limit: async () => (asked.push('general'), { success: true }) },
+    PAIRING_LIMIT: { limit: async ({ key }) => (asked.push(`pairing ${key}`), { success: false }) },
+  });
+  const result = await post('/v1/pairing', await (await host()).request(), { 'cf-connecting-ip': '203.0.113.9' });
+  assert.deepEqual(result, { status: 429, body: { status: 'rate_limited' } });
+  assert.deepEqual(asked, ['pairing 203.0.113.9']);
+});
+
 test('a refused pairing request does not count against the host', async () => {
   const { post } = world();
   const machine = await host();
@@ -1210,11 +1242,12 @@ test('the alarm deletes what has expired and keeps the rest', async () => {
     `chal:${unused}`,
     `key:${idle.keyId}`,
     `key:${phone.keyId}`,
+    'open',
     `pair:${machine.endpointId}`,
   ].sort());
   assert.equal(storage.state.alarm, NOW + 15 * MINUTE);
 
-  // The challenge and the pairing admission go; the day's count stays.
+  // The challenge, the pairing admission and its place go; the day's count stays.
   clock.now = NOW + 15 * MINUTE;
   await gate.alarm();
   assert.deepEqual(keys(), [`admit:${OTHER_ID}`, `key:${idle.keyId}`, `key:${phone.keyId}`, `pair:${machine.endpointId}`].sort());

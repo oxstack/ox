@@ -23,6 +23,9 @@ const CHALLENGE_MS = 5 * 60_000;
 /** A pairing request is signed over its own time, which may be this far off. */
 const PAIRING_SKEW_MS = 5 * 60_000;
 const PAIRINGS_PER_DAY = 5;
+// Hosts admitted by a pairing alone, at one time. Anyone can make a key and
+// sign with it, so this bounds what the relay carries for unvouched keys.
+const MAX_OPEN_PAIRINGS = 200;
 const VOUCHES_PER_DAY = 30;
 const MAX_ENDPOINT_IDS = 8;
 /** An attested key nobody has used for this long is forgotten. */
@@ -146,7 +149,7 @@ async function admit(request, env, { gate }) {
 
 /** A host admits itself for a short time by signing with its endpoint key. */
 async function pairing(request, env, { now, gate }) {
-  if (!(await withinRateLimit(request, env))) return reply(429, 'rate_limited');
+  if (!(await withinRateLimit(request, env, env.PAIRING_LIMIT ?? env.RATE_LIMIT))) return reply(429, 'rate_limited');
   const input = await readBody(request);
   if (!hasOnly(input, PAIRING_FIELDS)) return reply(400, 'invalid_request');
   const { endpointId, issuedAt, signature } = input;
@@ -169,6 +172,7 @@ async function pairing(request, env, { now, gate }) {
   // nobody else can use up a host's pairings.
   const result = await gate('pair', { endpointId });
   if (result.status === 'rate_limited') return reply(429, 'rate_limited');
+  if (result.status === 'busy') return reply(503, 'busy');
   return reply(200, 'admitted', { admittedUntil: result.admittedUntil });
 }
 
@@ -767,6 +771,13 @@ export class RelayGate {
     const now = this.now();
     const recent = ((await this.storage.get(`pair:${endpointId}`)) ?? []).filter((at) => at > now - DAY_MS);
     if (recent.length >= PAIRINGS_PER_DAY) return { status: 'rate_limited' };
+    // `open` maps each host admitted by a pairing to the end of that pairing.
+    const open = Object.fromEntries(
+      Object.entries((await this.storage.get('open')) ?? {}).filter(([, until]) => until > now),
+    );
+    if (!(endpointId in open) && Object.keys(open).length >= MAX_OPEN_PAIRINGS) return { status: 'busy' };
+    open[endpointId] = now + ADMIT_PAIRING_MS;
+    await this.storage.put('open', open);
     await this.storage.put(`pair:${endpointId}`, [...recent, now]);
     const admittedUntil = await this.extend(endpointId, now + ADMIT_PAIRING_MS);
     await this.scheduleSweep(now);
@@ -868,6 +879,7 @@ function hasExpired(key, value, now) {
   if (key.startsWith('admit:') || key.startsWith('chal:')) return !(typeof value === 'number' && value > now);
   if (key.startsWith('pair:')) return !(Array.isArray(value) && value.some((at) => at > now - DAY_MS));
   if (key.startsWith('key:')) return !(typeof value?.usedAt === 'number' && value.usedAt + KEY_IDLE_MS > now);
+  if (key === 'open') return !Object.values(value ?? {}).some((until) => until > now);
   return true;
 }
 
@@ -877,10 +889,10 @@ function hasExpired(key, value, now) {
  * Best effort: Cloudflare counts per location and loosely. The hostname's
  * rate limiting rule is the firm limit.
  */
-async function withinRateLimit(request, env) {
-  if (!env.RATE_LIMIT) return true;
+async function withinRateLimit(request, env, limiter = env.RATE_LIMIT) {
+  if (!limiter) return true;
   const key = request.headers.get('cf-connecting-ip') ?? 'unknown';
-  const { success } = await env.RATE_LIMIT.limit({ key });
+  const { success } = await limiter.limit({ key });
   return success;
 }
 

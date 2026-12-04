@@ -103,6 +103,7 @@ is then admitted until 30 days from now. The answer is
 | `422 expired` | The pairing time is too far from now, or the challenge is unknown, used or older than five minutes. |
 | `429 rate_limited` | Too many requests from this address, pairings for this id or vouches from this key. |
 | `501 not_supported` | `"platform": "android"`. Play Integrity comes later. |
+| `503 busy` | 200 hosts are already admitted by a pairing alone; a place frees within 15 minutes. |
 | `503 not_configured`, `unavailable` | Nothing was changed; a later request may succeed. |
 
 `reason` is one fixed word: `format`, `chain`, `validity`, `nonce`, `key_id`,
@@ -120,6 +121,7 @@ to the relay's next question from any location:
   days is forgotten.
 - Challenges, for five minutes.
 - The times of each endpoint id's pairing admissions in the last day.
+- Which endpoint ids are admitted by a pairing alone right now.
 
 An expired entry never counts, and an alarm deletes expired entries every 15
 minutes while anything is stored. The hook token is a Worker secret. The gate
@@ -130,6 +132,11 @@ keep Apple's attestation receipt.
 ## Limits
 
 - Five pairing admissions per endpoint id in any 24 hours.
+- 200 hosts admitted by a pairing alone at one time. Anyone can make a key
+  and sign with it, so this bounds what the relay carries for keys no phone
+  has vouched for. When it is full a new host gets `503 busy`.
+- Five pairing requests a minute per address, through a second rate limit
+  binding.
 - 30 vouches per attested key in any 24 hours, of up to eight ids each.
 - 60 requests a minute per address on every route but the hook, through a
   Workers rate limit binding. Cloudflare counts that per location and loosely.

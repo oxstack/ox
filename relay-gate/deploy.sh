@@ -35,6 +35,7 @@ migration_tag="$(cf "${api}/workers/scripts" |
   bindings: [
     {type: "durable_object_namespace", name: "GATE", class_name: "RelayGate"},
     {type: "ratelimit", name: "RATE_LIMIT", namespace_id: "1002", simple: {limit: 60, period: 60}},
+    {type: "ratelimit", name: "PAIRING_LIMIT", namespace_id: "1003", simple: {limit: 5, period: 60}},
     {type: "plain_text", name: "APPLE_APP_IDS", text: env.APPLE_APP_IDS},
     {type: "plain_text", name: "ALLOW_DEVELOPMENT_ATTEST", text: env.ALLOW_DEVELOPMENT_ATTEST},
     {type: "secret_text", name: "RELAY_HOOK_TOKEN", text: env.RELAY_HOOK_TOKEN}
