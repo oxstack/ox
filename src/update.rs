@@ -154,6 +154,15 @@ impl Installation {
     }
 }
 
+impl Drop for Installation {
+    fn drop(&mut self) {
+        // A concurrently forked child can still hold a copy of this file
+        // descriptor before exec. The update owns the lock until this guard
+        // drops, even if the file description outlives it in that child.
+        let _ = self.file.unlock();
+    }
+}
+
 fn parse_args(args: &[OsString]) -> Result<Command, RelayError> {
     let mut check_only = false;
     let mut json = false;
@@ -1184,6 +1193,22 @@ mod tests {
         });
         result.unwrap();
         assert_eq!(fs::read(executable).unwrap(), DOWNLOAD);
+    }
+
+    #[test]
+    fn dropping_installation_releases_lock_while_an_inherited_descriptor_is_open() {
+        let home = TempHome::new();
+        let executable = home.0.join("ox");
+        fs::write(&executable, b"installed").unwrap();
+        let installation = Installation::lock(&executable).unwrap();
+        // A forked sibling initially shares the same open file description.
+        let inherited = installation.file.try_clone().unwrap();
+        assert!(Installation::lock(&executable).is_err());
+        drop(installation);
+        let next = Installation::lock(&executable).unwrap();
+        drop(inherited);
+        assert!(Installation::lock(&executable).is_err());
+        drop(next);
     }
 
     #[tokio::test]

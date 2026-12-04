@@ -2,6 +2,7 @@
 use super::*;
 use ox_desk_core::host_protocol::{Client as Frame, Server, VERSION};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{BufRead, Write},
     os::unix::fs::OpenOptionsExt as _,
@@ -222,6 +223,159 @@ fn native_desktop() {
     credential.discard_key().unwrap();
 }
 
+/// Copy one reviewed key from a real source host to an already verified
+/// destination through the same signed settings calls the phone uses. The
+/// source host reaches the destination through the disposable TLS forwarder,
+/// so this covers the peer-to-peer certificate path without Chromium.
+#[test]
+#[ignore = "launched by the isolated native key transfer fixture"]
+fn native_key_copy() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let fixture: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("keys.json")).unwrap()).unwrap();
+    let destination: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("destination.json")).unwrap()).unwrap();
+    let invite =
+        Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap()).unwrap();
+    let rt = runtime().unwrap();
+    let credential = rt.block_on(register(invite, "Native key copy")).unwrap();
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let settings = |action| rt.block_on(client.settings(action));
+    let transfer = &fixture["transfer"];
+    let unrelated = &fixture["unrelated"];
+    let name = transfer["name"].as_str().unwrap();
+    let scope = transfer["scope"].as_str().unwrap();
+    let value = transfer["value"].as_str().unwrap();
+
+    assert!(
+        settings(json!({"action":"key_destinations"})).unwrap()["hosts"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "the source starts without a key destination"
+    );
+
+    // A foreign-owned peer is refused before it is saved, with the same
+    // destination control the web controls use.
+    let refused = settings(json!({
+        "action":"pair_key_destination",
+        "address":destination["foreign_url"],
+        "code":""
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("owned by your Tailscale login"),
+        "{refused}"
+    );
+    assert!(
+        settings(json!({"action":"key_destinations"})).unwrap()["hosts"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a refused destination is not saved"
+    );
+
+    // Pair the real destination. This is the already verified destination the
+    // review and send below use; the host identity is the receiver's own.
+    let paired = settings(json!({
+        "action":"pair_key_destination",
+        "address":destination["address"],
+        "code":""
+    }))
+    .unwrap();
+    assert_eq!(paired["id"], destination["id"], "{paired}");
+    assert_eq!(paired["origin"], destination["origin"], "{paired}");
+    let host = paired["id"].as_str().unwrap().to_owned();
+    let destinations = settings(json!({"action":"key_destinations"})).unwrap();
+    let saved = destinations["hosts"].as_array().unwrap();
+    assert_eq!(saved.len(), 1, "{destinations}");
+    assert_eq!(saved[0]["id"], destination["id"]);
+
+    let review = settings(json!({"action":"review_key_transfer","host":host})).unwrap();
+    assert!(
+        !review.to_string().contains(value),
+        "the review reply must not expose the credential value"
+    );
+    let row = review["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"]["name"] == name && row["key"]["scope"] == scope)
+        .expect("the selected credential is reviewable");
+    assert_eq!(row["available"], true);
+    assert_eq!(row["selected"], true);
+    let pairing = review["pairing"].as_str().unwrap().to_owned();
+    let source = review["source"].as_str().unwrap().to_owned();
+    let target = review["target"].as_str().unwrap().to_owned();
+    assert!(!pairing.is_empty() && !source.is_empty() && !target.is_empty());
+
+    // A source revision change between review and send is refused rather than
+    // copying an unreviewed set. The unrelated key is rotated through the same
+    // signed settings path.
+    let snapshot = settings(json!({"action":"read_rows"})).unwrap();
+    let edit = settings(json!({
+        "action":"edit_key",
+        "name":unrelated["name"],
+        "scope":unrelated["scope"],
+        "value":"fixture-native-source-rotated",
+        "revision":snapshot["revisions"]["keys"]
+    }))
+    .unwrap();
+    assert_eq!(edit["status"], "applied", "{edit}");
+    let selected = json!([{"name":name,"scope":scope}]);
+    let stale = settings(json!({
+        "action":"send_key_transfer",
+        "host":host,
+        "pairing":pairing,
+        "source":source,
+        "target":target,
+        "selected":selected
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(stale.contains("Review the transfer again"), "{stale}");
+    assert!(
+        !stale.contains(value),
+        "a refused send must not expose the credential value"
+    );
+
+    // Review the new source revision and send the same single key.
+    let review = settings(json!({"action":"review_key_transfer","host":host})).unwrap();
+    let sent = settings(json!({
+        "action":"send_key_transfer",
+        "host":host,
+        "pairing":review["pairing"],
+        "source":review["source"],
+        "target":review["target"],
+        "selected":[{"name":name,"scope":scope}]
+    }))
+    .unwrap();
+    assert_eq!(sent["sent"], 1, "{sent}");
+    let message = sent["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("Sent 1 key to "),
+        "unexpected receipt: {sent}"
+    );
+    assert!(
+        !sent.to_string().contains(value),
+        "the send receipt must not expose the credential value"
+    );
+    // The exact replies survive the harness so the Python fixture can check
+    // them beside the persisted source and receiver state.
+    fs::write(
+        root.join("review.json"),
+        serde_json::to_vec(&review).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("sent.json"), serde_json::to_vec(&sent).unwrap()).unwrap();
+
+    rt.block_on(client.revoke_self()).unwrap();
+    assert!(rt.block_on(client.session()).is_err());
+    credential.discard_key().unwrap();
+}
+
 #[test]
 #[ignore = "launched on either side of a restart by the native client fixture"]
 fn native_pairing_restart() {
@@ -423,6 +577,225 @@ fn native_continuity_approval() {
     rt.block_on(client.revoke_self()).unwrap();
     assert!(rt.block_on(client.session()).is_err());
     credential.discard_key().unwrap();
+}
+
+#[test]
+#[ignore = "launched by the isolated native continuity stream fixture"]
+fn native_continuity_stream() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let supplied: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("stream.json")).unwrap()).unwrap();
+    assert_eq!(
+        supplied.as_object().map(|scope| scope.len()),
+        Some(2),
+        "the fixture supplies exactly the project and route"
+    );
+    let project = PathBuf::from(
+        supplied["project"]
+            .as_str()
+            .expect("the fixture supplies the project"),
+    );
+    assert!(
+        supplied["route"].is_object(),
+        "the fixture supplies the route"
+    );
+    let scope = json!({"project": project, "route": supplied["route"].clone()});
+    let invite =
+        Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap()).unwrap();
+    let rt = runtime().unwrap();
+    let credential = rt
+        .block_on(register(invite, "Native continuity stream"))
+        .unwrap();
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let host_id = fs::read_to_string(root.join("host-id")).unwrap();
+    let host_id = host_id.trim();
+    let socket = rt.block_on(client.session()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(75)))
+        .unwrap();
+    let mut stream = std::io::BufReader::new(socket);
+    writeln!(
+        stream.get_mut(),
+        "{}",
+        serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
+    )
+    .unwrap();
+    let Server::Hello {
+        host: Some(host), ..
+    } = read(&mut stream)
+    else {
+        panic!("expected compatible host");
+    };
+    assert_eq!(host.id.as_deref(), Some(host_id));
+    let send = |stream: &mut std::io::BufReader<UnixStream>, frame: Value| {
+        writeln!(stream.get_mut(), "{frame}").unwrap()
+    };
+    send(
+        &mut stream,
+        json!({"type":"subscribe","scope":scope,"terminal":false,"after":null}),
+    );
+    loop {
+        let frame = serde_json::to_value(read(&mut stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        if frame["scopes"].as_array().is_some_and(|scopes| {
+            scopes.iter().any(|state| {
+                state["scope"] == scope
+                    && state["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.contains(&json!("start")))
+            })
+        }) {
+            break;
+        }
+    }
+    send(
+        &mut stream,
+        json!({"type":"act","id":"stream-start","scope":scope,"approval":null,
+               "action":{"send_text":[null,"Marigold APPROVAL shared"]}}),
+    );
+    let witness = |event: &str| {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("witness"))
+            .unwrap();
+        writeln!(file, "{event}").unwrap();
+    };
+    let mut thread: Option<String> = None;
+    let mut asked = false;
+    let mut approved = false;
+    let mut first = false;
+    let mut texts: BTreeMap<(String, String), String> = BTreeMap::new();
+    loop {
+        let frame = serde_json::to_value(read(&mut stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        if frame["type"] == "opened" && frame["id"] == "stream-start" {
+            assert_eq!(frame["scope"], scope);
+            let opened = frame["thread"]
+                .as_str()
+                .filter(|thread| !thread.is_empty())
+                .expect("the host opened the new thread");
+            if let Some(thread) = &thread {
+                assert_eq!(thread, opened);
+            } else {
+                fs::write(root.join("thread"), format!("{opened}\n")).unwrap();
+                thread = Some(opened.to_owned());
+            }
+        }
+        for change in frame["changes"].as_array().into_iter().flatten() {
+            if change["kind"] == "asks" {
+                for ask in change["asks"].as_array().into_iter().flatten() {
+                    let Some(id) = ask["thread"].as_str() else {
+                        continue;
+                    };
+                    if thread.is_none() {
+                        fs::write(root.join("thread"), format!("{id}\n")).unwrap();
+                        thread = Some(id.to_owned());
+                    }
+                    assert_eq!(thread.as_deref(), Some(id));
+                    let _ = stock_allow(ask);
+                    if !asked {
+                        witness("ask");
+                        asked = true;
+                    }
+                }
+            }
+            if let Some(thread) = &thread {
+                if !approved
+                    && change["kind"] == "notification"
+                    && change["event"] == "finished"
+                    && change["thread"].as_str() == Some(thread.as_str())
+                {
+                    assert!(
+                        asked,
+                        "the tool approval must precede the first completed turn"
+                    );
+                    assert_eq!(
+                        fs::read_to_string(project.join("approved.txt"))
+                            .unwrap()
+                            .trim(),
+                        "accepted",
+                        "the desktop-approved tool wrote its marker"
+                    );
+                    approved = true;
+                    witness("approved");
+                }
+                collect_stream_text(change, thread, &mut texts);
+            }
+        }
+        if thread.is_some() {
+            let text = texts.values().map(String::as_str).collect::<String>();
+            if !first && text.contains("Copperstream") {
+                assert!(
+                    !text.contains("Sunbeam"),
+                    "the first chunk arrived with the final chunk"
+                );
+                first = true;
+                witness("first");
+            }
+            if first && text.contains("Copperstream Sunbeam") {
+                witness("final");
+                break;
+            }
+        }
+    }
+    assert!(
+        asked,
+        "the native client witnessed the pending stock approval"
+    );
+    assert!(
+        approved,
+        "the native client witnessed the approved tool finish"
+    );
+    assert!(first, "the native client witnessed the split turn");
+    rt.block_on(client.revoke_self()).unwrap();
+    assert!(rt.block_on(client.session()).is_err());
+    credential.discard_key().unwrap();
+}
+
+fn collect_stream_text(
+    change: &Value,
+    thread: &str,
+    texts: &mut BTreeMap<(String, String), String>,
+) {
+    if change["thread"].as_str() != Some(thread) {
+        return;
+    }
+    let insert = |items: &mut BTreeMap<(String, String), String>, item: &Value| {
+        if let (Some(turn), Some(id)) = (item["turn"].as_str(), item["id"].as_str()) {
+            items.insert(
+                (turn.to_owned(), id.to_owned()),
+                item["text"].as_str().unwrap_or_default().to_owned(),
+            );
+        }
+    };
+    match change["kind"].as_str() {
+        Some("transcript") => {
+            texts.clear();
+            for item in change["timeline"]["items"].as_array().into_iter().flatten() {
+                insert(texts, item);
+            }
+        }
+        Some("items") => {
+            for item in change["items"].as_array().into_iter().flatten() {
+                insert(texts, item);
+            }
+        }
+        Some("append") => {
+            if let (Some(turn), Some(id), Some(text)) = (
+                change["turn"].as_str(),
+                change["id"].as_str(),
+                change["text"].as_str(),
+            ) {
+                texts
+                    .entry((turn.to_owned(), id.to_owned()))
+                    .or_default()
+                    .push_str(text);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Read the stock Claude tool prompt's own decisions and choose Allow once.

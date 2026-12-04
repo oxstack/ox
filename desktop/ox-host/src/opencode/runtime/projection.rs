@@ -193,6 +193,7 @@ pub(super) fn timeline(page: &HistoryPage) -> Timeline {
     Timeline {
         items,
         detail: json!({"ready":true, "loading":false, "older":page.before.is_some()}),
+        ..Default::default()
     }
 }
 
@@ -233,6 +234,7 @@ pub(super) fn asks(
                 choices: Vec::new(),
                 choice_details: Vec::new(),
                 questions: Vec::new(),
+                held_for_parent: false,
                 lock_screen: None,
             };
             match ask {

@@ -1110,6 +1110,7 @@ mod tests {
                 ),
             ],
             detail: Value::Null,
+            ..Default::default()
         };
         let got = items(&timeline);
         let texts: Vec<_> = got.iter().map(|i| (i.kind, i.text.as_str())).collect();
@@ -1163,6 +1164,7 @@ mod tests {
                 },
             ],
             detail: json!({"reviews":reviews}),
+            ..Default::default()
         };
         assert_eq!(items(&timeline).len(), 2);
         let carried = handoff_items(&timeline);

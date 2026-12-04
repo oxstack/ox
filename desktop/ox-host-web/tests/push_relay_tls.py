@@ -84,6 +84,9 @@ class Receiver(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        self.answer()
+
     def do_PUT(self):
         self.answer()
 
@@ -110,7 +113,12 @@ class Receiver(http.server.BaseHTTPRequestHandler):
         index = self.server.count
         self.server.count += 1
         step = self.server.scenario[index] if index < len(self.server.scenario) else {}
-        payload = b"x" * 4096 if step.get("oversized") else json.dumps(step.get("body", {})).encode()
+        if "raw" in step:
+            payload = step["raw"].encode()
+        elif step.get("oversized"):
+            payload = b"x" * 4096
+        else:
+            payload = json.dumps(step.get("body", {})).encode()
         self.send_response(step.get("status", 500))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")

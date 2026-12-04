@@ -9,7 +9,9 @@ use super::*;
 use crate::{
     actions::{Action, Effect},
     asks::Decision,
-    host_protocol::{Change, ScopeState, Server, SessionResult, SessionView, TimelineItem},
+    host_protocol::{
+        AppendTarget, Change, ScopeState, Server, SessionResult, SessionView, TimelineItem,
+    },
     runtime::{Access, RequestId, Route},
     slash::Capabilities,
     transcript::{DeltaTarget, item::Item},
@@ -924,14 +926,20 @@ impl Store {
                 id,
                 text,
                 revision,
+                target,
             } => {
                 let t = self.transcripts.entry(thread.clone()).or_default();
                 let key = crate::transcript::ItemKey {
                     turn: turn.clone(),
                     item: id.clone(),
                 };
-                t.observe_delta(turn, id, DeltaTarget::Agent, text);
+                t.observe_delta(turn, id, delta_target(target), text);
                 t.host_revision(&key, revision);
+                self.changed.transcript(&thread);
+            }
+            Change::Earlier { thread, items } => {
+                let t = self.transcripts.entry(thread.clone()).or_default();
+                prepend_items(t, items)?;
                 self.changed.transcript(&thread);
             }
             Change::Retired { thread } => {
@@ -1079,23 +1087,104 @@ pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
     t.tier = bits(&d["tier"]);
     t.unread = d["unread"] == true;
 }
-pub(super) fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> {
+fn delta_target(target: AppendTarget) -> DeltaTarget {
+    match target {
+        AppendTarget::Reply => DeltaTarget::Agent,
+        AppendTarget::Output => DeltaTarget::Command,
+    }
+}
+/// Put a page of earlier items, oldest first, in front of what the thread holds.
+fn prepend_items(t: &mut Transcript, items: Vec<TimelineItem>) -> io::Result<()> {
+    // Newest first, so each lands in front of the one after it.
+    for item in items.into_iter().rev() {
+        let (key, item, output, revision) = timeline_item(item)?;
+        t.prepend_host_item(key, item, output, revision);
+    }
+    Ok(())
+}
+/// A host timeline item as the transcript holds it: its key, the item, the
+/// output kept beside a tool's item, and the host's revision.
+fn timeline_item(
+    mut i: TimelineItem,
+) -> io::Result<(crate::transcript::ItemKey, Item, Option<String>, u64)> {
+    // The item is owned: move its parts out. A long history carries every tool
+    // output here, and copying each tree before reading it doubles that work.
+    // Only a tool row keeps its output beside the item. Elsewhere the detail is
+    // the item, and a field of that name has to stay in it.
+    let output = match i.detail.get_mut("output") {
+        Some(output) if i.role == "tool" => output.take(),
+        Some(output) => output.clone(),
+        None => Value::Null,
+    };
+    let output = match output {
+        Value::String(output) => Some(output),
+        _ => None,
+    };
     let item = match i.role.as_str() {
         "assistant" => Item::AgentMessage {
             text: i.text,
             is_update: i.detail["update"] == true,
         },
         "plan" => Item::Plan { text: i.text },
-        "tool" => serde_json::from_value(i.detail["item"].clone())?,
-        _ => serde_json::from_value(i.detail.clone())?,
+        "tool" => serde_json::from_value(i.detail["item"].take())?,
+        _ => serde_json::from_value(i.detail)?,
     };
     let key = crate::transcript::ItemKey {
-        turn: i.turn.clone(),
-        item: i.id.clone(),
+        turn: i.turn,
+        item: i.id,
     };
-    t.observe_item(i.turn, i.id, item, true, bits(&i.detail["output"]));
-    t.host_revision(&key, i.revision);
+    Ok((key, item, output, i.revision))
+}
+pub(super) fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> {
+    let (key, item, output, revision) = timeline_item(i)?;
+    t.observe_item(key.turn.clone(), key.item.clone(), item, true, output);
+    t.host_revision(&key, revision);
     Ok(())
+}
+
+/// A client's view of one thread, for tests of what the host sends.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+    pub(crate) fn client(state: &ScopeState, thread: &str) -> Transcript {
+        let mut t = Transcript::default();
+        let timeline = state.transcripts[thread].clone();
+        for item in timeline.items {
+            apply_item(&mut t, item).unwrap();
+        }
+        apply_meta(&mut t, timeline.detail);
+        t
+    }
+    /// Apply timeline changes as `Replica` does.
+    pub(crate) fn apply(t: &mut Transcript, changes: Vec<Change>) {
+        for change in changes {
+            match change {
+                Change::Items { items, .. } => {
+                    for item in items {
+                        apply_item(t, item).unwrap();
+                    }
+                }
+                Change::Append {
+                    turn,
+                    id,
+                    text,
+                    revision,
+                    target,
+                    ..
+                } => {
+                    let key = crate::transcript::ItemKey {
+                        turn: turn.clone(),
+                        item: id.clone(),
+                    };
+                    t.observe_delta(turn, id, delta_target(target), text);
+                    t.host_revision(&key, revision);
+                }
+                Change::Earlier { items, .. } => prepend_items(t, items).unwrap(),
+                Change::TimelineState { detail, .. } => apply_meta(t, detail),
+                other => panic!("not a timeline change: {other:?}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1187,6 +1276,7 @@ mod local_command_tests {
                     title: "Start a Codex worker in YOLO?".into(),
                     detail: String::new(),
                     questions: vec![],
+                    held_for_parent: false,
                     lock_screen: None,
                 }],
             })
@@ -1238,6 +1328,7 @@ mod local_command_tests {
             title: "Run command".into(),
             detail: String::new(),
             questions: vec![],
+            held_for_parent: false,
             lock_screen: None,
         };
         store
@@ -1288,6 +1379,7 @@ mod local_command_tests {
             detail: String::new(),
             choices: vec!["Allow once".into(), "Deny".into()],
             questions: vec![],
+            held_for_parent: false,
             lock_screen: Some(pair),
         };
         store
@@ -1841,6 +1933,7 @@ mod local_command_tests {
                         .unwrap(),
                     }],
                     detail: serde_json::json!({"ready": true}),
+                    ..Default::default()
                 },
             );
             Server::Snapshot {
@@ -1895,6 +1988,7 @@ mod local_command_tests {
                         .unwrap(),
                     }],
                     detail: serde_json::json!({"ready": true}),
+                    ..Default::default()
                 },
             );
             Server::Snapshot {

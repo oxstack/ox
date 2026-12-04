@@ -2,9 +2,9 @@
 //!
 //! The relay handler is documented in `mobile-push-relay/README.md`. This
 //! module is the OX host's only caller: it registers a paired installation,
-//! revokes it and enqueues an approval notification. It talks to exactly three
-//! paths, over HTTPS, with one bearer credential that the trusted host
-//! configuration supplies separately from the origin.
+//! revokes it and enqueues an approval or a typed session notification. It
+//! talks to the relay's host paths over HTTPS, with one bearer credential that
+//! the trusted host configuration supplies separately from the origin.
 //!
 //! Deliberate limits of this slice:
 //!
@@ -56,7 +56,9 @@ const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 const REGISTRATIONS: &str = "/v1/registrations";
 const NOTIFICATIONS: &str = "/v1/notifications";
+const CAPABILITIES: &str = "/v1/capabilities";
 const PUSH: &str = "/v2/push";
+const SESSION_REF_PREFIX: &str = "s1_";
 
 /// Trusted host configuration: one canonical HTTPS origin and, for a
 /// self-operated relay, one bearer credential, supplied explicitly by the
@@ -148,6 +150,8 @@ pub enum Invalid {
     InstallationId,
     RoutingToken,
     EventRef,
+    SessionInstallationId,
+    SessionRef,
     ExpiresAt,
     RegistrationVersion,
 }
@@ -158,6 +162,10 @@ impl fmt::Display for Invalid {
             Self::InstallationId => "the installation identifier is out of range",
             Self::RoutingToken => "the provider routing token is out of range",
             Self::EventRef => "the event reference is out of range",
+            Self::SessionInstallationId => {
+                "the session installation identifier is not the canonical 32-byte value"
+            }
+            Self::SessionRef => "the session reference is not canonical s1_ plus 32 bytes",
             Self::ExpiresAt => "the expiry is not a positive safe integer",
             Self::RegistrationVersion => "the registration version is not a positive safe integer",
         })
@@ -199,6 +207,10 @@ pub enum Error {
     UnsupportedMediaType,
     /// This relay has no adapter for the requested push provider.
     ProviderUnavailable,
+    /// The relay does not advertise the typed session alert capability.
+    SessionAlertsUnavailable,
+    /// The registration cannot receive a typed session alert.
+    KindUnavailable,
     /// The host enqueue window is full. `retry_after` is the relay's whole
     /// seconds when present and within the bound; this client does not retry.
     RateLimited { retry_after: Option<Duration> },
@@ -219,6 +231,8 @@ pub enum Error {
     UnexpectedStatus(u16),
     /// A known status whose body was not its fixed shape.
     UnexpectedResponse,
+    /// The relay does not advertise support for versioned FCM approval actions.
+    ApprovalActionsUnavailable,
     /// The request ran past the client's deadline.
     Timeout,
     /// DNS, TLS or connection failure. The URL is deliberately not carried.
@@ -242,6 +256,10 @@ impl fmt::Display for Error {
             Self::PayloadTooLarge => "the approval relay rejected the request size",
             Self::UnsupportedMediaType => "the approval relay rejected the content type",
             Self::ProviderUnavailable => "the approval relay does not support this push provider",
+            Self::SessionAlertsUnavailable => {
+                "the approval relay does not advertise session alerts"
+            }
+            Self::KindUnavailable => "the approval relay cannot deliver this session alert",
             Self::RateLimited { .. } => "the approval relay is rate limiting this host",
             Self::InvalidToken => "the push provider no longer knows this phone",
             Self::NotDelivered => "the approval relay could not deliver the alert",
@@ -252,6 +270,9 @@ impl fmt::Display for Error {
             Self::StoreUnavailable => "the approval relay store is unavailable",
             Self::UnexpectedStatus(_) => "the approval relay returned an unexpected status",
             Self::UnexpectedResponse => "the approval relay returned an unexpected body",
+            Self::ApprovalActionsUnavailable => {
+                "the approval relay does not support FCM approval actions"
+            }
             Self::Timeout => "the approval relay request timed out",
             Self::Transport => "the approval relay could not be reached",
         })
@@ -340,6 +361,31 @@ impl fmt::Debug for EventRef {
     }
 }
 
+/// The canonical reference for one typed session alert: `s1_` followed by the
+/// unpadded base64url encoding of exactly 32 bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionRef(String);
+
+impl SessionRef {
+    pub fn new(value: &str) -> Result<Self, Invalid> {
+        value
+            .strip_prefix(SESSION_REF_PREFIX)
+            .is_some_and(crate::approval_ref::is_ref)
+            .then(|| Self(value.to_owned()))
+            .ok_or(Invalid::SessionRef)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SessionRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionRef(<redacted>)")
+    }
+}
+
 /// A registration request for one paired installation.
 #[derive(Clone)]
 pub struct Installation {
@@ -422,6 +468,15 @@ pub enum Kind {
     Finished,
     GoalReached,
     Failed,
+}
+
+/// The only session alert kinds the durable FCM relay renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    Finished,
+    Failed,
+    GoalReached,
 }
 
 impl Notification {
@@ -537,6 +592,59 @@ impl fmt::Debug for Notification {
     }
 }
 
+/// One explicit typed session alert for a durable FCM installation.
+#[derive(Clone)]
+pub struct SessionNotification {
+    installation_id: InstallationId,
+    event_ref: SessionRef,
+    expires_at: i64,
+    kind: SessionKind,
+    registration_version: u64,
+}
+
+impl SessionNotification {
+    /// Build a typed notification that a relay can render as finished, failed
+    /// or goal reached copy. The installation id and reference must be the
+    /// canonical values the durable FCM path hashes and resolves, and the
+    /// confirmed registration version is required rather than optional.
+    pub fn new(
+        installation_id: InstallationId,
+        event_ref: SessionRef,
+        expires_at: i64,
+        kind: SessionKind,
+        registration_version: u64,
+    ) -> Result<Self, Invalid> {
+        if !crate::approval_ref::is_ref(&installation_id.0) {
+            return Err(Invalid::SessionInstallationId);
+        }
+        if !(1..=MAX_SAFE_INTEGER).contains(&expires_at) {
+            return Err(Invalid::ExpiresAt);
+        }
+        if !(1..=MAX_SAFE_INTEGER as u64).contains(&registration_version) {
+            return Err(Invalid::RegistrationVersion);
+        }
+        Ok(Self {
+            installation_id,
+            event_ref,
+            expires_at,
+            kind,
+            registration_version,
+        })
+    }
+}
+
+impl fmt::Debug for SessionNotification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionNotification")
+            .field("installation_id", &self.installation_id)
+            .field("event_ref", &self.event_ref)
+            .field("expires_at", &self.expires_at)
+            .field("kind", &self.kind)
+            .field("registration_version", &self.registration_version)
+            .finish()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistrationStatus {
     Registered,
@@ -634,7 +742,7 @@ impl Client {
 
     /// `PUT /v1/registrations`.
     pub async fn register(&self, installation: &Installation) -> Result<RegistrationStatus, Error> {
-        self.register_inner(installation, None).await
+        self.register_inner(installation, None, None).await
     }
 
     /// Register or rotate with the installation's durable host generation.
@@ -643,7 +751,61 @@ impl Client {
         installation: &Installation,
         version: u64,
     ) -> Result<RegistrationStatus, Error> {
-        self.register_inner(installation, Some(MutationOrder::new(version)?))
+        self.register_inner(installation, Some(MutationOrder::new(version)?), None)
+            .await
+    }
+
+    /// Check whether the credentialed relay supports versioned FCM approval
+    /// actions. An older deployment omits this endpoint.
+    pub async fn supports_fcm_approval_actions(&self) -> Result<bool, Error> {
+        if self.is_stateless() {
+            return Ok(false);
+        }
+        let response = self
+            .send(Method::GET, "/v1/capabilities/approval-actions", Vec::new())
+            .await?;
+        match response.status().as_u16() {
+            200 => {}
+            401 => return Err(Error::Unauthorized),
+            404 => return Ok(false),
+            code => return Err(Error::UnexpectedStatus(code)),
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Capabilities {
+            approval_actions: u8,
+        }
+        let body = bounded_body(response).await?;
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::UnexpectedResponse);
+        }
+        match serde_json::from_slice::<Capabilities>(&body) {
+            Ok(Capabilities {
+                approval_actions: 0,
+            }) => Ok(false),
+            Ok(Capabilities {
+                approval_actions: 1,
+            }) => Ok(true),
+            _ => Err(Error::UnexpectedResponse),
+        }
+    }
+
+    /// Register a canonical FCM installation with an explicit action opt-in.
+    pub async fn register_fcm_approval_actions_versioned(
+        &self,
+        installation: &Installation,
+        version: u64,
+    ) -> Result<RegistrationStatus, Error> {
+        let order = MutationOrder::new(version)?;
+        if installation.provider != Provider::Fcm
+            || !crate::approval_ref::is_ref(&installation.installation_id.0)
+        {
+            return Err(Error::BadRequest);
+        }
+        if !self.supports_fcm_approval_actions().await? {
+            return Err(Error::ApprovalActionsUnavailable);
+        }
+        self.register_inner(installation, Some(order), Some(true))
             .await
     }
 
@@ -651,6 +813,7 @@ impl Client {
         &self,
         installation: &Installation,
         order: Option<MutationOrder>,
+        approval_actions: Option<bool>,
     ) -> Result<RegistrationStatus, Error> {
         // A stateless worker keeps no registration: the host's own record is
         // the whole enrollment.
@@ -669,6 +832,8 @@ impl Client {
             installation_id: &'a str,
             provider: Provider,
             routing_token: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            approval_actions: Option<bool>,
             #[serde(flatten)]
             order: Option<MutationOrder>,
         }
@@ -676,6 +841,7 @@ impl Client {
             installation_id: &installation.installation_id.0,
             provider: installation.provider,
             routing_token: &installation.routing_token.0,
+            approval_actions,
             order,
         })
         .map_err(|_| Error::UnexpectedResponse)?;
@@ -753,17 +919,7 @@ impl Client {
     /// `POST /v1/notifications`. The expiry is checked here first, so an
     /// expired or too-distant alert never reaches the network.
     pub async fn queue(&self, notification: &Notification) -> Result<QueueStatus, Error> {
-        let now = unix_ms();
-        if notification.expires_at <= now {
-            return Err(Error::Expired);
-        }
-        let lifetime = self
-            .max_notification_lifetime
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
-        if notification.expires_at.saturating_sub(now) > lifetime {
-            return Err(Error::ExpiryTooFar);
-        }
+        self.check_expiry(notification.expires_at)?;
         if self.is_stateless() {
             return self.push(notification).await;
         }
@@ -783,6 +939,43 @@ impl Client {
             registration_version: notification.registration_version,
         })
         .map_err(|_| Error::UnexpectedResponse)?;
+        self.enqueue(body).await
+    }
+
+    /// `GET /v1/capabilities`, then `POST /v1/notifications` with a typed
+    /// session kind. A capability that is not the exact
+    /// `200 {"sessionAlerts":1}` answer fails closed. This path never falls
+    /// back to the ordinary approval body, and a stateless worker is refused.
+    pub async fn queue_session(
+        &self,
+        notification: &SessionNotification,
+    ) -> Result<QueueStatus, Error> {
+        if self.is_stateless() {
+            return Err(Error::SessionAlertsUnavailable);
+        }
+        self.check_expiry(notification.expires_at)?;
+        self.require_session_alerts().await?;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            installation_id: &'a str,
+            event_ref: &'a str,
+            expires_at: i64,
+            kind: SessionKind,
+            registration_version: u64,
+        }
+        let body = serde_json::to_vec(&Body {
+            installation_id: &notification.installation_id.0,
+            event_ref: notification.event_ref.as_str(),
+            expires_at: notification.expires_at,
+            kind: notification.kind,
+            registration_version: notification.registration_version,
+        })
+        .map_err(|_| Error::UnexpectedResponse)?;
+        self.enqueue(body).await
+    }
+
+    async fn enqueue(&self, body: Vec<u8>) -> Result<QueueStatus, Error> {
         match self
             .exchange(
                 Method::POST,
@@ -796,6 +989,49 @@ impl Client {
             Status::Queued => Ok(QueueStatus::Queued),
             Status::Duplicate => Ok(QueueStatus::Duplicate),
             _ => Err(Error::UnexpectedResponse),
+        }
+    }
+
+    fn check_expiry(&self, expires_at: i64) -> Result<(), Error> {
+        let now = unix_ms();
+        if expires_at <= now {
+            return Err(Error::Expired);
+        }
+        let lifetime = self
+            .max_notification_lifetime
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        if expires_at.saturating_sub(now) > lifetime {
+            return Err(Error::ExpiryTooFar);
+        }
+        Ok(())
+    }
+
+    async fn require_session_alerts(&self) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Capabilities {
+            session_alerts: u8,
+        }
+
+        let response = self.send(Method::GET, CAPABILITIES, Vec::new()).await?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(match status {
+                401 => Error::Unauthorized,
+                404 => Error::SessionAlertsUnavailable,
+                code => Error::UnexpectedStatus(code),
+            });
+        }
+        let body = bounded_body(response).await?;
+        // Serde structs can also decode sequences. This capability requires
+        // an object before its fields and version can be checked.
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::SessionAlertsUnavailable);
+        }
+        match serde_json::from_slice::<Capabilities>(&body) {
+            Ok(Capabilities { session_alerts: 1 }) => Ok(()),
+            _ => Err(Error::SessionAlertsUnavailable),
         }
     }
 
@@ -1054,6 +1290,7 @@ fn failure(status: u16, retry_after: Option<Duration>, body: &[u8]) -> Error {
         413 => Error::PayloadTooLarge,
         415 => Error::UnsupportedMediaType,
         422 if code == Some("provider_unavailable") => Error::ProviderUnavailable,
+        422 if code == Some("kind_unavailable") => Error::KindUnavailable,
         429 => Error::RateLimited { retry_after },
         500 => Error::Internal,
         503 => Error::StoreUnavailable,

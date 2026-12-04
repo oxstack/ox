@@ -100,10 +100,16 @@ class Provider(BaseHTTPRequestHandler):
                 for item in message["content"]
             ):
                 data = messages_stream({"type": "text", "text": "Read tool worked"}, "end_turn")
-            elif "OX CASE READ" in body and any(tool["name"] == "read" for tool in payload.get("tools", [])):
+            elif "OX CASE READ" in body and (read := next(
+                (tool for tool in payload.get("tools", []) if tool["name"] == "read"), None
+            )):
+                # The stock read tool names its path argument itself: `filePath`
+                # in OpenCode 1 and `path` in OpenCode 2.
+                declared = read["input_schema"]["properties"]
+                argument = next(name for name in ("filePath", "path") if name in declared)
                 data = messages_stream({
                     "type": "tool_use", "id": "toolu_fixture", "name": "read",
-                    "input": {"filePath": str(self.server.project / "fixture.txt")},
+                    "input": {argument: str(self.server.project / "fixture.txt")},
                 }, "tool_use")
             else:
                 data = messages_stream({"type": "text", "text": "Messages fixture"}, "end_turn")
@@ -124,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix="ox-stock-opencode-") as name, Threading
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = Path(name)
     for directory in ("bin", "home", "native-config", "native-data", "native-cache",
-                      "native-state", "project", "ox"):
+                      "native-state", "project", "ox", "probe", "probe-project"):
         (root / directory).mkdir(mode=0o700)
     (root / "bin/opencode").symlink_to(cli)
     (root / "native-data/keep").write_text("stock profile untouched")
@@ -187,11 +193,54 @@ context_window = 65536
             raise AssertionError(f"{result.returncode}: {result.stdout}\n{result.stderr}")
         return result.stdout
 
+    def stock(*args):
+        """Ask the stock client directly, away from the launch under test."""
+        probe = {**env, **{f"XDG_{kind}_HOME": str(root / "probe")
+                           for kind in ("CONFIG", "DATA", "CACHE", "STATE")}}
+        del probe["OPENCODE_DB"]
+        result = subprocess.run([str(cli), *args], cwd=root / "probe-project", env=probe,
+                                text=True, capture_output=True, timeout=25)
+        if result.returncode:
+            raise AssertionError(f"{result.returncode}: {result.stdout}\n{result.stderr}")
+        return result.stdout + result.stderr
+
+    def offered(option, usage):
+        return any(line.split()[:1] == [option] for line in usage.splitlines())
+
+    # What the supplied client offers decides what the launch is held to.
+    # OpenCode 1 filters `models` by a provider argument and honors a provider
+    # whitelist. OpenCode 2 has a private-server option, takes no provider
+    # argument and ignores the whitelist with a warning.
+    models_usage = stock("models", "--help")
+    private_server = offered("--standalone", models_usage)
+    provider_argument = "[provider]" in models_usage
+    (root / "probe-project/opencode.json").write_text(json.dumps({"provider": {"probe": {
+        "npm": "@ai-sdk/openai-compatible", "whitelist": ["kept"],
+        "options": {"baseURL": "http://127.0.0.1:1/v1", "apiKey": "probe"},
+        "models": {"kept": {}, "dropped": {}},
+    }}}))
+    listed = stock(*["--standalone"] * private_server, "models").split()
+    assert "probe/kept" in listed, listed
+    honors_whitelist = "probe/dropped" not in listed
+    assert not (root / "probe/opencode/service.json").exists()
+
     models = run("models")
     assert sorted(models.split()) == ["ox/chat/chat-fixture", "ox/messages/messages-fixture",
                                       "ox/responses/responses-fixture"], models
-    stock_models = run("models", "ox")
-    assert sorted(stock_models.split()) == sorted(models.split()), stock_models
+    # Any option sends the listing through the stock client under the launch.
+    stock_models = run("models", "--print-logs")
+    project_models = [] if honors_whitelist else ["ox/foreign/model"]
+    assert sorted(stock_models.split()) == sorted(models.split() + project_models), stock_models
+    if provider_argument:
+        assert run("models", "ox") == stock_models
+    # A project model the stock client still lists never reaches a provider.
+    for listed_model in project_models:
+        before = len(hits)
+        foreign = subprocess.run(
+            [str(ox), "opencode", "run", "--format", "json", "--model", listed_model, "Go"],
+            cwd=project, env=env, text=True, capture_output=True, timeout=25)
+        assert foreign.returncode and "unknown model" in foreign.stdout, foreign
+        assert len(hits) == before, hits[before:]
     default = run("run", "--format", "json", "Show the OX default")
     assert "Chat Completions fixture" in default, default
     ran = run("run", prompt="OX CASE READ read fixture.txt")
@@ -231,8 +280,15 @@ context_window = 65536
     assert sorted({(path, route) for path, route, _ in hits}) == [
         ("/v1/chat/completions", "chat"), ("/v1/messages", "messages"), ("/v1/responses", "responses")
     ], hits
+    # No launch left the shared background service of OpenCode 2 behind. It
+    # would keep this run's relay address for the next launch.
+    state = root / "ox/ox-clients/opencode/state/opencode"
+    assert not (state / "service.json").exists(), list(state.iterdir())
     assert not (root / "native-data/native.db").exists()
     assert not list((root / "native-config").iterdir())
     assert (root / "ox/ox-clients/opencode/data/opencode/opencode.db").exists()
     assert not list((root / "ox/ox-clients/opencode/config").glob(".ox-open-*"))
     print("OpenCode: three wires, authoritative model list, read tool, resume, SIGINT, wrapper-only SIGTERM")
+    print(f"Stock client: private server option {'offered' if private_server else 'absent'}, "
+          f"provider whitelist {'honored' if honors_whitelist else 'ignored'}, "
+          f"models provider argument {'accepted' if provider_argument else 'absent'}")

@@ -21,6 +21,14 @@ static INSETS: Mutex<Insets> = Mutex::new(Insets {
     listener: None,
 });
 
+pub(crate) fn visible() -> bool {
+    INSETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .bottom
+        > 0
+}
+
 /// Subscribe and read the current height together, including after recreation.
 pub(crate) fn watch() -> (i32, flume::Receiver<i32>) {
     let (sender, receiver) = flume::unbounded();
