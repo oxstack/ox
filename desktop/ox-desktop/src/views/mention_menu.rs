@@ -56,6 +56,7 @@ fn image_size_label(img: &ImageInput) -> String {
             .ok()
             .map(|m| format_bytes(m.len()))
             .unwrap_or_default(),
+        ImageInput::Document { data, .. } => format_bytes(data.len() as u64 * 3 / 4),
         ImageInput::Clipboard(_, data) => {
             let b64_len = data.split_once(',').map_or(data.len(), |(_, b)| b.len());
             format_bytes((b64_len as u64 * 3) / 4)
@@ -636,7 +637,7 @@ pub(super) fn composer_input(
     for (i, img) in store.draft_images(owner.as_deref()).iter().enumerate() {
         let target = owner.clone();
         let name = match img {
-            ImageInput::File(_) => img.label(),
+            ImageInput::File(_) | ImageInput::Document { .. } => img.label(),
             ImageInput::Clipboard(mime, _) => {
                 format!(
                     "{} image",
@@ -656,7 +657,9 @@ pub(super) fn composer_input(
                 .rounded(px(2.))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
-            ImageInput::Clipboard(..) => image_thumb_icon(p).into_any_element(),
+            ImageInput::Clipboard(..) | ImageInput::Document { .. } => {
+                image_thumb_icon(p).into_any_element()
+            }
         };
         let id = ElementId::from(("attached-image", i));
         let probe_label = SharedString::from(probe_label);

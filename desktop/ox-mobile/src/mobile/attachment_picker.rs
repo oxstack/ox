@@ -16,7 +16,19 @@ use std::sync::{
 
 pub(super) struct Event {
     request: u64,
-    result: Result<Option<Vec<u8>>, &'static str>,
+    result: Result<Option<Picked>, &'static str>,
+}
+
+struct Picked {
+    bytes: Vec<u8>,
+    name: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    Files,
+    #[cfg(target_os = "ios")]
+    Photos,
 }
 
 static EVENTS: Mutex<Option<flume::Sender<Event>>> = Mutex::new(None);
@@ -33,27 +45,56 @@ unsafe extern "C" {
     fn ox_mobile_pick_image(
         request: u64,
         budget: usize,
-        callback: unsafe extern "C" fn(u64, i32, *const u8, usize),
+        photos: bool,
+        all_files: bool,
+        callback: unsafe extern "C" fn(u64, i32, *const u8, usize, *const std::ffi::c_char),
     );
 }
 
 #[cfg(target_os = "ios")]
-unsafe extern "C" fn receive(request: u64, status: i32, bytes: *const u8, len: usize) {
-    let bytes = (!bytes.is_null() && len <= image_attachments::MAX_BYTES).then(|| {
-        // UIKit keeps the coordinated read alive for this callback.
-        unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
-    });
+unsafe extern "C" fn receive(
+    request: u64,
+    status: i32,
+    bytes: *const u8,
+    len: usize,
+    name: *const std::ffi::c_char,
+) {
+    let bytes =
+        (status == 0 && (len == 0 || !bytes.is_null()) && len <= image_attachments::MAX_BYTES)
+            .then(|| {
+                // UIKit keeps the coordinated read alive for this callback.
+                Picked {
+                    bytes: if len == 0 {
+                        Vec::new()
+                    } else {
+                        unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+                    },
+                    name: (!name.is_null()).then(|| {
+                        unsafe { std::ffi::CStr::from_ptr(name) }
+                            .to_string_lossy()
+                            .into_owned()
+                    }),
+                }
+            });
     report(request, status, bytes);
 }
 
 #[cfg(target_os = "ios")]
-fn open_picker(request: u64, budget: usize) {
+fn open_picker(request: u64, budget: usize, source: Source, all_files: bool) {
     // Presentation and callback are both dispatched to the UIKit main thread.
-    unsafe { ox_mobile_pick_image(request, budget, receive) }
+    unsafe {
+        ox_mobile_pick_image(
+            request,
+            budget,
+            source == Source::Photos,
+            all_files,
+            receive,
+        )
+    }
 }
 
 #[cfg(target_os = "android")]
-fn open_picker(request: u64, budget: usize) {
+fn open_picker(request: u64, budget: usize, _source: Source, all_files: bool) {
     use jni::objects::JValue;
     let result = gpui_mobile::android::jni::with_env(|env| {
         let activity = gpui_mobile::android::jni::activity(env)?;
@@ -62,11 +103,12 @@ fn open_picker(request: u64, budget: usize) {
         env.call_static_method(
             &class,
             jni::jni_str!("open"),
-            jni::jni_sig!("(Landroid/app/Activity;JI)V"),
+            jni::jni_sig!("(Landroid/app/Activity;JIZ)V"),
             &[
                 JValue::Object(&activity),
                 JValue::Long(request as i64),
                 JValue::Int(budget as i32),
+                JValue::Bool(all_files),
             ],
         )
         .map_err(|error| {
@@ -88,13 +130,22 @@ pub extern "system" fn Java_dev_ox_mobile_OXImagePickerActivity_nativeResult<'lo
     request: i64,
     status: i32,
     data: jni::objects::JByteArray<'local>,
+    name: jni::objects::JString<'local>,
 ) {
     let result = if status == 0 {
-        env.with_env(|env| -> jni::errors::Result<Option<Vec<u8>>> {
+        env.with_env(|env| -> jni::errors::Result<Option<Picked>> {
             if data.is_null() || data.len(env)? > image_attachments::MAX_BYTES {
                 return Ok(None);
             }
-            env.convert_byte_array(data).map(Some)
+            let name = if name.is_null() {
+                None
+            } else {
+                Some(name.try_to_string(env)?)
+            };
+            Ok(Some(Picked {
+                bytes: env.convert_byte_array(data)?,
+                name,
+            }))
         })
         .resolve::<jni::errors::LogErrorAndDefault>()
     } else {
@@ -103,12 +154,12 @@ pub extern "system" fn Java_dev_ox_mobile_OXImagePickerActivity_nativeResult<'lo
     report(request as u64, status, result);
 }
 
-fn report(request: u64, status: i32, bytes: Option<Vec<u8>>) {
-    let failed = "Could not read this image. Choose a locally available image and try again.";
+fn report(request: u64, status: i32, bytes: Option<Picked>) {
+    let failed = "Could not read this attachment. Try choosing it again.";
     let result = match status {
         0 => bytes.map(Some).ok_or(failed),
         1 => Ok(None),
-        2 => Err("Choose up to four images totaling 6 MiB or less."),
+        2 => Err("Choose up to four attachments totaling 6 MiB or less."),
         _ => Err(failed),
     };
     if let Some(sender) = EVENTS
@@ -170,8 +221,9 @@ impl Mobile {
         }
         let store = self.store()?;
         let owner = self.owner();
-        (store.state() == &Connection::Ready && store.replica_can_attach_image(owner))
-            .then(|| image_attachments::remaining(store.draft_images(owner)))
+        (store.state() == &Connection::Ready
+            && (store.replica_can_attach_image(owner) || store.replica_can_attach_file(owner)))
+        .then(|| image_attachments::remaining(store.draft_images(owner)))
     }
 
     pub(super) fn can_attach_from_composer(&self) -> bool {
@@ -180,7 +232,12 @@ impl Mobile {
             && self.attachment_budget().is_some_and(|budget| budget > 0)
     }
 
-    pub(super) fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_image(
+        &mut self,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(binding) = self.attachment_binding() else {
             return;
         };
@@ -190,6 +247,8 @@ impl Mobile {
         if self.image_picker.pending.is_some() {
             return;
         }
+        let store = self.store().expect("attachment budget requires a store");
+        let all_files = store.replica_can_attach_file(self.owner());
         let request = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.image_picker.pending = Some(Pending {
             request,
@@ -197,7 +256,7 @@ impl Mobile {
         });
         self.clear_error();
         window.blur(cx);
-        open_picker(request, budget);
+        open_picker(request, budget, source, all_files);
         cx.notify();
     }
 
@@ -216,9 +275,19 @@ impl Mobile {
         let Some(budget) = self.attachment_budget() else {
             return;
         };
+        let store = self.store().expect("attachment budget requires a store");
+        let inline_images = store.replica_can_attach_image(self.owner());
+        let all_files = store.replica_can_attach_file(self.owner());
         match event.result.and_then(|bytes| {
             bytes
-                .map(|bytes| image_attachments::encode(&bytes, budget))
+                .map(|pick| {
+                    image_attachments::encode(
+                        &pick.bytes,
+                        budget,
+                        pick.name.as_deref().filter(|_| all_files),
+                        inline_images,
+                    )
+                })
                 .transpose()
         }) {
             Ok(Some(image)) => {
@@ -266,8 +335,10 @@ impl Mobile {
                                         mime.trim_start_matches("image/").to_uppercase()
                                     }
                                     ImageInput::File(_) => "IMAGE".to_owned(),
+                                    ImageInput::Document { .. } => "FILE".to_owned(),
                                 };
                                 div()
+                                    .max_w_full()
                                     .flex()
                                     .items_center()
                                     .gap_1()
@@ -281,16 +352,21 @@ impl Mobile {
                                     .child(arcade::status_pill(p, Tone::Accent, kind, cx))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(p.fg))
-                                            .child(format!("#{}", index + 1)),
+                                            .truncate()
+                                            .child(match image {
+                                                ImageInput::Document { name, .. } => name.clone(),
+                                                _ => format!("#{}", index + 1),
+                                            }),
                                     )
                                     .child(
                                         button(("remove-attached-image", index), "×")
                                             .ghost()
                                             .accessibility_label(format!(
-                                                "Remove image {}",
+                                                "Remove attachment {}",
                                                 index + 1
                                             ))
                                             .on_click(cx.listener(move |app, _, _, cx| {
@@ -324,8 +400,8 @@ impl Mobile {
                     view.child(arcade::banner(
                         p,
                         Tone::Accent,
-                        "PHOTO PICKER",
-                        "Choosing image…",
+                        "ATTACHMENT",
+                        "Choosing attachment…",
                         cx,
                     ))
                 })
@@ -348,6 +424,9 @@ fn same_image(current: &ImageInput, expected: &ImageInput) -> bool {
             Arc::ptr_eq(current, expected)
         }
         (ImageInput::File(current), ImageInput::File(expected)) => current == expected,
+        (ImageInput::Document { data: a, .. }, ImageInput::Document { data: b, .. }) => {
+            Arc::ptr_eq(a, b)
+        }
         _ => false,
     }
 }

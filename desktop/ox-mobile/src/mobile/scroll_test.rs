@@ -189,7 +189,7 @@ impl Mobile {
                         parent: None,
                         status: "idle".into(),
                         updated_at: index as i64,
-                        capabilities: vec!["open".into(), "model_options".into()],
+                        capabilities: vec!["open".into(), "model_options".into(), "steer".into(), "attach_image".into(), "attach_file".into()],
                         detail: serde_json::json!({
                             "command_caps": (if index == 0 { Some(find::fixture_models()) } else { None }),
                             "row": {
@@ -242,6 +242,10 @@ impl Mobile {
 
     pub(super) fn run_session_scroll_test(&mut self, window: &Window, cx: &Context<Self>) {
         self.prepare_scroll_fixture();
+        self.store_mut().unwrap().edit(
+            Some(THREAD),
+            "Please review the screenshots.\nStart with the active conversation.".into(),
+        );
         self.screen = Screen::Sessions;
         BUILT.with(|built| built.set(Some((0, 0))));
 

@@ -157,7 +157,7 @@ pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<Button> {
     let schema = store.command_caps(Some(thread));
     let options = store.options(Some(thread));
     let current = conversation_options::current_model(&options, &schema);
-    let display = (!current.is_empty()).then(|| schema.model_display(current));
+    let display = (!current.is_empty()).then(|| schema.model_name(current));
     let label = route_picker::conversation_model_label(&scope.route, display.as_deref());
     Some(
         button("conversation-model", label)

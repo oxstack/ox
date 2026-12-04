@@ -7,6 +7,7 @@ use crate::{
     changed::Changed,
     codex::activity::{Activity, Change},
     links::{Link, LinkEvent, antigravity as pipe},
+    mentions::ImageInput,
     runtime::{Access, RequestId},
     slash::Capabilities,
     transcript::{
@@ -31,6 +32,8 @@ pub const PROVIDER: &str = "antigravity";
 const PREFIX: &str = "antigravity:";
 const TURN_CONTEXT_URI: &str = "ox://turn-context";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(90);
+const IMAGE_UNSUPPORTED: &str =
+    "This Antigravity CLI does not accept images. Update agy or remove the attachment.";
 
 pub struct Project {
     path: OsString,
@@ -38,6 +41,8 @@ pub struct Project {
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     sessions: HashMap<i64, Session>,
     permissions: HashMap<RequestId, (i64, RequestId)>,
+    image_capability: Option<bool>,
+    image_results: HashMap<String, (String, bool)>,
 }
 
 #[derive(Debug)]
@@ -55,9 +60,11 @@ impl Event {
 struct Session {
     link: pipe::Link,
     owner: Option<String>,
-    first_prompt: Option<String>,
+    first_prompt: Option<PromptInput>,
     start_mode: Option<Access>,
     embedded_context: bool,
+    image_input: bool,
+    image_request: Option<String>,
     first_context: Option<String>,
     first_attachment: Option<crate::memory::Attachment>,
     handoff: bool,
@@ -72,7 +79,39 @@ enum Pending {
     StartMode(Access),
     Mode(Access),
     Model(String),
-    Prompt(String, Option<crate::memory::Attachment>),
+    Prompt(PromptInput, Option<crate::memory::Attachment>),
+}
+
+#[derive(Clone)]
+struct PromptInput {
+    text: String,
+    images: Vec<ImageInput>,
+}
+
+impl PromptInput {
+    fn append_to(&self, prompt: &mut Vec<Value>) -> io::Result<()> {
+        if !self.text.is_empty() {
+            prompt.push(json!({"type":"text", "text": self.text}));
+        }
+        for image in &self.images {
+            let ImageInput::Clipboard(mime, url) = image else {
+                return Err(io::Error::other(
+                    "Choose an image from the device to send it to Antigravity.",
+                ));
+            };
+            let data = url
+                .strip_prefix(&format!("data:{mime};base64,"))
+                .filter(|data| !data.is_empty() && mime.starts_with("image/"))
+                .ok_or_else(|| io::Error::other("Could not read the attached image."))?;
+            prompt.push(json!({"type": "image", "mimeType": mime, "data": data}));
+        }
+        Ok(())
+    }
+
+    fn restore(self, store: &mut Store, owner: Option<&str>) {
+        let draft = store.drafts.entry(owner.map(str::to_owned)).or_default();
+        super::compose::Draft::with_input(self.text, self.images).restore_before(draft);
+    }
 }
 
 #[derive(Default)]
@@ -82,6 +121,7 @@ struct Stream {
     serial: u64,
     chunk: Option<(Chunk, String)>,
     user: String,
+    user_images: usize,
     tools: HashMap<String, ToolUpdate>,
 }
 
@@ -166,6 +206,8 @@ impl Store {
                 deliver: Arc::new(deliver),
                 sessions: HashMap::new(),
                 permissions: HashMap::new(),
+                image_capability: None,
+                image_results: HashMap::new(),
             })),
         );
         store.state = Connection::Ready;
@@ -296,7 +338,7 @@ impl Store {
     fn antigravity_spawn(
         &mut self,
         saved: Option<SavedSession>,
-        first_prompt: Option<String>,
+        first_prompt: Option<PromptInput>,
         start_mode: Option<Access>,
         handoff: bool,
     ) -> io::Result<()> {
@@ -323,6 +365,8 @@ impl Store {
             start_mode,
             handoff,
             embedded_context: false,
+            image_input: false,
+            image_request: None,
             first_context,
             first_attachment,
             pending: None,
@@ -360,7 +404,15 @@ impl Store {
         if !self.can_send(None) {
             return Err(io::Error::other("Wait for Antigravity to be ready."));
         }
-        self.antigravity_spawn(None, Some(text), self.next_access(), true)?;
+        self.antigravity_spawn(
+            None,
+            Some(PromptInput {
+                text,
+                images: vec![],
+            }),
+            self.next_access(),
+            true,
+        )?;
         self.next_preset = None;
         Ok(())
     }
@@ -371,31 +423,30 @@ impl Store {
                 "Wait for the Antigravity session to be ready.",
             ));
         }
-        if !self.draft_images(owner).is_empty() {
-            return Err(io::Error::other(
-                "Remove the attachment before submitting to Antigravity.",
-            ));
-        }
-        let text = self.draft(owner).to_owned();
-        if text.trim().is_empty() {
-            return Err(io::Error::other("Enter a message"));
+        let input = PromptInput {
+            text: self.draft(owner).to_owned(),
+            images: self.draft_images(owner).to_vec(),
+        };
+        if input.text.trim().is_empty() && input.images.is_empty() {
+            return Err(io::Error::other("Enter a message or attach an image."));
         }
         if let Some(id) = owner {
             let generation = self.agy_generation(id).expect("ready session");
-            self.antigravity_prompt(generation, text, self.sender_context(), None)?;
+            self.antigravity_prompt(generation, input, self.sender_context(), None)?;
             self.restored_drafts.remove(id);
         } else {
-            self.antigravity_spawn(None, Some(text), self.next_access(), false)?;
+            self.antigravity_spawn(None, Some(input), self.next_access(), false)?;
             self.next_preset = None;
         }
-        self.edit(owner, String::new());
+        self.drafts
+            .insert(owner.map(str::to_owned), Default::default());
         Ok(())
     }
 
     fn antigravity_prompt(
         &mut self,
         generation: i64,
-        text: String,
+        input: PromptInput,
         context: Option<String>,
         attachment: Option<crate::memory::Attachment>,
     ) -> io::Result<()> {
@@ -419,7 +470,11 @@ impl Store {
             }));
             sent_attachment = attachment;
         }
-        prompt.push(json!({"type":"text","text":&text}));
+        if !session.image_input && !input.images.is_empty() {
+            return Err(io::Error::other(IMAGE_UNSUPPORTED));
+        }
+        input.append_to(&mut prompt)?;
+        let item = user_item(input.text.clone(), input.images.len());
         let params = json!({"sessionId": native_id(&id), "prompt":prompt});
         let number = session
             .stream
@@ -429,7 +484,7 @@ impl Store {
             .ok_or_else(|| io::Error::other("Antigravity session turn numbers are exhausted."))?;
         session.request(
             seq,
-            Pending::Prompt(text.clone(), sent_attachment),
+            Pending::Prompt(input, sent_attachment),
             "session/prompt",
             params,
         )?;
@@ -444,7 +499,7 @@ impl Store {
             turn: turn.clone(),
             change: Change::TurnStarted,
         });
-        transcript.observe_item(turn, "user".into(), user_item(text), true, None);
+        transcript.observe_item(turn, "user".into(), item, true, None);
         if let Some(row) = self.catalog.get_mut(&id) {
             row.updated_at = now_secs();
             if let Err(e) = save_row(
@@ -491,7 +546,14 @@ impl Store {
         {
             let _ = self.antigravity_stop(id);
         }
-        self.antigravity_remove(generation);
+        if let Some(request) = self
+            .antigravity_remove(generation)
+            .and_then(|s| s.image_request)
+        {
+            self.agy_mut()
+                .image_results
+                .insert(id.into(), (request, true));
+        }
         self.ended_threads.insert(id.into());
         self.changed.mark(Changed::THREADS);
         self.changed.transcript(id);
@@ -510,6 +572,35 @@ impl Store {
             t.interrupted |= t.active_turn.take().is_some();
         }
         Some(session)
+    }
+
+    /// Associate the accepted host action with its ACP result. ACP can reject
+    /// an attachment after the host has acknowledged queueing the action.
+    pub fn track_antigravity_image_request(&mut self, owner: Option<&str>, request: &str) {
+        let session = self
+            .agy_mut()
+            .sessions
+            .values_mut()
+            .find(|session| match owner {
+                Some(id) => session.owner.as_deref() == Some(id),
+                None => session.first_prompt.is_some(),
+            });
+        if let Some(session) = session {
+            session.image_request = Some(request.to_owned());
+        }
+    }
+
+    pub(super) fn antigravity_image_result(&self, id: &str) -> Option<&(String, bool)> {
+        self.agy().image_results.get(id)
+    }
+
+    pub(super) fn antigravity_accepts_images(&self, id: Option<&str>) -> bool {
+        // A new or recovered draft has no subprocess yet. Negotiate its actual
+        // capabilities at initialize, before sending any attachment.
+        id.and_then(|id| self.agy_generation(id))
+            .map(|generation| self.agy().sessions[&generation].image_input)
+            .or(self.agy().image_capability)
+            .unwrap_or(true)
     }
 
     pub(super) fn antigravity_caps(&self, id: Option<&str>) -> Capabilities {
@@ -644,7 +735,12 @@ impl Store {
             self.ended_threads.insert(id.clone());
             let t = self.transcripts.entry(id.clone()).or_default();
             t.error = Some(why.clone());
-            if self.resume_sends.remove(id) {
+            let resumed = self.resume_sends.remove(id);
+            if let Some(request) = &session.image_request {
+                self.agy_mut()
+                    .image_results
+                    .insert(id.clone(), (request.clone(), false));
+            } else if resumed {
                 let text = self.draft(Some(id)).to_owned();
                 if !text.is_empty() {
                     self.restored_drafts.insert(
@@ -656,19 +752,13 @@ impl Store {
             self.resume_senders.remove(id);
             self.changed.transcript(id);
         }
-        if let Some(text) = session.first_prompt
+        if let Some(input) = session.first_prompt
             && !session.handoff
         {
             if self.next_preset.is_none() {
                 self.next_preset = session.start_mode;
             }
-            let newer = self.draft(None);
-            let restored = if newer.is_empty() {
-                text
-            } else {
-                format!("{text}\n\n{newer}")
-            };
-            self.edit(None, restored);
+            input.restore(self, None);
         }
         if why.starts_with("Antigravity ACP error -32000: Authentication required") {
             self.state = Connection::SignInRequired;
@@ -721,14 +811,14 @@ impl Store {
     ) -> io::Result<()> {
         let get_owner = |store: &Self| store.agy().sessions[&generation].owner.clone();
         let response = match (pending, result) {
-            (Pending::Prompt(text, attachment), result) => {
+            (Pending::Prompt(input, attachment), result) => {
                 let id = get_owner(self).expect("prompt session");
                 if result.is_ok()
                     && let Some(attachment) = attachment
                 {
                     self.remember_memory_attachment(&id, attachment);
                 }
-                self.antigravity_finish(generation, &id, text, result);
+                self.antigravity_finish(generation, &id, input, result);
                 return Ok(());
             }
             (Pending::Mode(_) | Pending::Model(_), Err(error)) => {
@@ -746,12 +836,29 @@ impl Store {
                         "Antigravity did not negotiate ACP protocol version 1.",
                     ));
                 }
-                self.agy_mut()
+                let caps = &value["agentCapabilities"]["promptCapabilities"];
+                let images = caps["image"] == true;
+                let owner = get_owner(self);
+                let resumed_images = owner.as_ref().is_some_and(|id| {
+                    self.resume_sends.contains(id) && !self.draft_images(Some(id)).is_empty()
+                });
+                let project = self.agy_mut();
+                project.image_capability = Some(images);
+                let session = project
                     .sessions
                     .get_mut(&generation)
-                    .expect("active session")
-                    .embedded_context =
-                    value["agentCapabilities"]["promptCapabilities"]["embeddedContext"] == true;
+                    .expect("active session");
+                session.embedded_context = caps["embeddedContext"] == true;
+                session.image_input = images;
+                if !images
+                    && (resumed_images
+                        || session
+                            .first_prompt
+                            .as_ref()
+                            .is_some_and(|input| !input.images.is_empty()))
+                {
+                    return Err(io::Error::other(IMAGE_UNSUPPORTED));
+                }
                 let id = get_owner(self);
                 let mut params = json!({"cwd": self.profile.project, "mcpServers":[]});
                 let method = if let Some(id) = id.as_deref() {
@@ -868,9 +975,9 @@ impl Store {
         t.verified = true;
         t.error = None;
         self.ended_threads.remove(&id);
-        if let Some(text) = first {
-            let request = crate::handoff::split_claude_turn(&text)
-                .map_or(text.as_str(), |(_, request)| request);
+        if let Some(input) = first {
+            let request = crate::handoff::split_claude_turn(&input.text)
+                .map_or(input.text.as_str(), |(_, request)| request);
             let row: ThreadRow = serde_json::from_value(json!({
                 "id":id, "cwd":self.profile.project, "modelProvider":PROVIDER,
                 "preview":request.lines().find(|s| !s.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>(),
@@ -879,7 +986,7 @@ impl Store {
             self.catalog.insert(row);
             self.catalog_revision += 1;
             if let Err(err) =
-                self.antigravity_prompt(generation, text, first_context, first_attachment)
+                self.antigravity_prompt(generation, input, first_context, first_attachment)
             {
                 self.catalog.remove(&id);
                 return Err(err);
@@ -913,7 +1020,7 @@ impl Store {
         &mut self,
         generation: i64,
         id: &str,
-        text: String,
+        input: PromptInput,
         result: Result<Value, String>,
     ) {
         self.antigravity_clear_asks(generation, true);
@@ -923,6 +1030,13 @@ impl Store {
             .get_mut(&generation)
             .expect("active session");
         let turn = session.stream.turn.to_string();
+        let request = session.image_request.take();
+        let tracked = request.is_some();
+        if let Some(request) = request {
+            self.agy_mut()
+                .image_results
+                .insert(id.into(), (request, result.is_ok()));
+        }
         let (interrupted, error) = match result {
             Ok(value) => match value["stopReason"].as_str() {
                 Some("cancelled") => (true, None),
@@ -934,17 +1048,16 @@ impl Store {
                 ),
             },
             Err(error) => {
-                let restored = self.draft(Some(id));
-                let draft = if restored.is_empty() {
-                    text.clone()
-                } else {
-                    format!("{text}\n{restored}")
-                };
-                self.edit(Some(id), draft);
-                self.restored_drafts.insert(
-                    id.into(),
-                    (format!("antigravity-{generation}-{turn}"), text),
-                );
+                if !tracked {
+                    self.restored_drafts.insert(
+                        id.into(),
+                        (
+                            format!("antigravity-{generation}-{turn}"),
+                            input.text.clone(),
+                        ),
+                    );
+                }
+                input.restore(self, Some(id));
                 (false, Some(error))
             }
         };
@@ -1076,6 +1189,7 @@ impl Store {
             })
             .collect();
         self.asks.push(Ask {
+            reply_as_message: false,
             id: ask_id.clone(),
             thread: Some(owner),
             turn: Some(turn),
@@ -1126,13 +1240,22 @@ impl Store {
     }
 }
 
-fn user_item(text: String) -> Item {
-    Item::UserMessage {
-        content: vec![Content {
+fn user_item(text: String, images: usize) -> Item {
+    let mut content = Vec::with_capacity(images + 1);
+    if !text.is_empty() {
+        content.push(Content {
             text: Some(text),
             path: None,
-        }],
+        });
     }
+    content.resize(
+        content.len() + images,
+        Content {
+            text: None,
+            path: None,
+        },
+    );
+    Item::UserMessage { content }
 }
 
 fn cancelled() -> Value {
@@ -1143,16 +1266,27 @@ impl Stream {
     fn observe(&mut self, t: &mut Transcript, update: wire::Update, replay: bool) {
         use wire::Update;
         match update {
-            Update::UserText { message_id, text } if replay => {
+            Update::UserContent { message_id, text } if replay => {
                 if !matches!(&self.chunk, Some((Chunk::User, id)) if message_id.as_ref().is_none_or(|message| *id == format!("User:{message}")))
                 {
                     self.turn += 1;
                     self.user.clear();
+                    self.user_images = 0;
                     self.tools.clear();
                 }
                 let (turn, item) = self.chunk(Chunk::User, message_id);
-                self.user.push_str(&text);
-                t.observe_item(turn, item, user_item(self.user.clone()), true, None);
+                if let Some(text) = text {
+                    self.user.push_str(&text);
+                } else {
+                    self.user_images += 1;
+                }
+                t.observe_item(
+                    turn,
+                    item,
+                    user_item(self.user.clone(), self.user_images),
+                    true,
+                    None,
+                );
             }
             Update::AgentText { message_id, text } => {
                 let (turn, item) = self.chunk(Chunk::Agent, message_id);

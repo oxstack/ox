@@ -1,7 +1,6 @@
 //! File search is scoped to the selected worktree. Clipboard images own their bytes
 //! until the same thread’s turn or steer has been accepted.
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -61,6 +60,11 @@ impl FileMatch {
 pub enum ImageInput {
     File(PathBuf),
     Clipboard(String, Arc<str>),
+    /// A file picked on a paired device. Only the host assigns its storage path.
+    Document {
+        name: String,
+        data: Arc<str>,
+    },
 }
 impl std::fmt::Debug for ImageInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,6 +74,7 @@ impl std::fmt::Debug for ImageInput {
 impl ImageInput {
     pub fn label(&self) -> String {
         match self {
+            Self::Document { name, .. } => name.clone(),
             Self::File(p) => p
                 .file_name()
                 .unwrap_or_default()
@@ -81,22 +86,64 @@ impl ImageInput {
             ),
         }
     }
-    pub fn wire(&self) -> Value {
-        match self {
-            Self::File(p) => json!({"type":"localImage","path":p}),
-            Self::Clipboard(_, data) => {
-                json!({"type":"image","url":data.as_ref()})
-            }
-        }
-    }
 }
-pub fn turn_input(text: String, images: Vec<ImageInput>) -> Vec<Value> {
+
+// Keep uploaded bytes shared with the draft until the Codex pipe writer serializes them.
+#[derive(serde::Serialize)]
+#[serde(tag = "type")]
+pub enum TurnInput {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "localImage")]
+    LocalImage { path: PathBuf },
+    #[serde(rename = "image")]
+    Image { url: Arc<str> },
+}
+
+/// The basename comes from a picker on another device and must stay a single file.
+pub fn valid_upload_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+pub const MAX_UPLOAD_BYTES: usize = 6 * 1024 * 1024;
+pub const MAX_UPLOAD_FILES: usize = 4;
+
+/// Size of canonical padded base64. The host decodes the document before publishing it.
+pub fn upload_bytes(data: &str) -> Option<usize> {
+    if data.len() > MAX_UPLOAD_BYTES.div_ceil(3) * 4 || !data.len().is_multiple_of(4) {
+        return None;
+    }
+    let content = data.trim_end_matches('=');
+    let padding = data.len() - content.len();
+    (padding <= 2
+        && content
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
+    .then(|| data.len() / 4 * 3 - padding)
+}
+
+pub fn turn_input(text: String, images: &[ImageInput]) -> std::io::Result<Vec<TurnInput>> {
     let mut input = Vec::with_capacity(images.len() + 1);
     if !text.is_empty() {
-        input.push(json!({"type":"text","text":text}));
+        input.push(TurnInput::Text { text });
     }
-    input.extend(images.iter().map(ImageInput::wire));
-    input
+    for image in images {
+        input.push(match image {
+            ImageInput::File(path) => TurnInput::LocalImage { path: path.clone() },
+            ImageInput::Clipboard(_, url) => TurnInput::Image { url: url.clone() },
+            ImageInput::Document { .. } => {
+                return Err(std::io::Error::other(
+                    "Upload files through the OX session host.",
+                ));
+            }
+        });
+    }
+    Ok(input)
 }
 #[cfg(test)]
 mod tests {
@@ -115,11 +162,13 @@ mod tests {
     fn mixed_input_retains_native_image_types() {
         let v = turn_input(
             "look".into(),
-            vec![
+            &[
                 ImageInput::File("/a/b.png".into()),
                 ImageInput::Clipboard("image/png".into(), Arc::from("data:image/png;base64,AQID")),
             ],
-        );
+        )
+        .unwrap();
+        let v = serde_json::to_value(v).unwrap();
         assert_eq!(v[0]["text"], "look");
         assert_eq!(v[1]["type"], "localImage");
         assert_eq!(v[2]["url"], "data:image/png;base64,AQID");

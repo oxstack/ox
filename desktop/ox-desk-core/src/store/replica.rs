@@ -214,9 +214,17 @@ impl Store {
     }
     /// Whether this host advertised image input for the selected draft.
     pub fn replica_can_attach_image(&self, id: Option<&str>) -> bool {
+        self.replica_composer_capability(id, "attach_image")
+    }
+
+    pub fn replica_can_attach_file(&self, id: Option<&str>) -> bool {
+        self.replica_composer_capability(id, "attach_file")
+    }
+
+    fn replica_composer_capability(&self, id: Option<&str>, capability: &str) -> bool {
         self.remote().is_some_and(|remote| match id {
-            Some(id) => remote.can(id, "attach_image"),
-            None => remote.scope_caps.iter().any(|cap| cap == "attach_image"),
+            Some(id) => remote.can(id, capability),
+            None => remote.scope_caps.iter().any(|cap| cap == capability),
         })
     }
 
@@ -432,6 +440,15 @@ impl Store {
 
                 let text = self.draft(owner.as_deref()).to_string();
                 let images = self.draft_images(owner.as_deref());
+                if images
+                    .iter()
+                    .any(|input| matches!(input, crate::mentions::ImageInput::Document { .. }))
+                    && !self.replica_can_attach_file(owner.as_deref())
+                {
+                    return Err(io::Error::other(
+                        "This host cannot receive file uploads for this conversation.",
+                    ));
+                }
                 let request = if images.is_empty() {
                     Action::SendText(owner.clone(), text)
                 } else {
@@ -502,6 +519,13 @@ impl Store {
                 if scope.project == self.profile.project && scope.route == self.profile.route =>
             {
                 if self.remote().unwrap().await_new.as_deref() == Some(id.as_str()) {
+                    if self.profile.route.runtime == crate::runtime::Runtime::Antigravity
+                        && let Some((owner, Some(draft), _)) =
+                            self.remote_mut().pending.get_mut(&id)
+                        && draft.has_inline_image()
+                    {
+                        *owner = Some(thread.clone());
+                    }
                     self.select_replica(&thread);
                     self.remote_mut().await_new = None;
                     self.changed.mark(Changed::THREADS);
@@ -591,7 +615,16 @@ impl Store {
                 if let Some(thread) = self.remote_mut().unconfirmed_options.remove(&id) {
                     self.changed.transcript(&thread);
                 }
-                if self.remote_mut().pending.remove(&id).is_some() {
+                // Antigravity acknowledges queueing before ACP checks the image.
+                // Keep the sending device's draft until the scoped runtime result.
+                let awaiting_image = self.profile.route.runtime
+                    == crate::runtime::Runtime::Antigravity
+                    && self
+                        .remote()
+                        .and_then(|r| r.pending.get(&id))
+                        .and_then(|(_, d, _)| d.as_ref())
+                        .is_some_and(compose::Draft::has_inline_image);
+                if !awaiting_image && self.remote_mut().pending.remove(&id).is_some() {
                     self.changed.mark(Changed::NOTICE);
                 }
             }
@@ -889,6 +922,7 @@ impl Store {
                             .lock_screen
                             .and_then(|pair| pair.validate(decisions.len(), questions.len()));
                         Ask {
+                            reply_as_message: false,
                             command: v.command,
                             id: v.id,
                             thread: v.thread,
@@ -964,6 +998,25 @@ impl Store {
         let result = s.last_result();
         let id = s.id;
         let data = &s.detail;
+        if self.profile.route.runtime == crate::runtime::Runtime::Antigravity
+            && let (Some(request), Some(accepted)) = (
+                data["image_result"]["request"].as_str(),
+                data["image_result"]["accepted"].as_bool(),
+            )
+            && self
+                .remote()
+                .and_then(|r| r.pending.get(request))
+                .is_some_and(|(owner, draft, _)| {
+                    owner.as_ref().is_none_or(|thread| thread == &id)
+                        && draft.as_ref().is_some_and(compose::Draft::has_inline_image)
+                })
+            && let Some((_, Some(draft), _)) = self.remote_mut().pending.remove(request)
+        {
+            if !accepted {
+                draft.restore_before(self.drafts.entry(Some(id.clone())).or_default());
+            }
+            self.changed.mark(Changed::DRAFT | Changed::THREADS);
+        }
         if let Some(mut row) = bits::<ThreadRow>(&data["row"]) {
             row.worker = data["worker"] == true;
             row.unread = data["unread"] == true;
@@ -1633,6 +1686,35 @@ mod local_command_tests {
     }
 
     #[test]
+    fn a_document_stays_in_the_draft_when_the_host_only_accepts_images() {
+        let (mut store, _) = counting_replica();
+        store
+            .apply_change(Change::State {
+                connection: "ready".into(),
+                capabilities: vec!["start".into(), "attach_image".into()],
+                detail: serde_json::json!({}),
+            })
+            .unwrap();
+        assert!(store.replica_can_attach_image(None));
+        assert!(!store.replica_can_attach_file(None));
+        store.attach_image(
+            None,
+            crate::mentions::ImageInput::Document {
+                name: "Plan.pdf".into(),
+                data: "YQ==".into(),
+            },
+        );
+        assert!(
+            store
+                .submit(None)
+                .unwrap_err()
+                .to_string()
+                .contains("file uploads")
+        );
+        assert_eq!(store.draft_images(None)[0].label(), "Plan.pdf");
+    }
+
+    #[test]
     fn only_a_scope_that_advertises_access_offers_the_next_mode() {
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         let state = |capabilities: Vec<String>| Change::State {
@@ -1772,6 +1854,53 @@ mod local_command_tests {
             Some(Access::Yolo),
             "an old host's published next mode is not clamped by its Hello bound"
         );
+    }
+
+    #[test]
+    fn antigravity_image_ack_waits_for_the_matching_acp_result() {
+        let mut profile = profile();
+        profile.route.runtime = crate::runtime::Runtime::Antigravity;
+        for accepted in [false, true] {
+            let mut store = Store::remote_client(profile.clone(), |_, _| Ok("from-phone".into()));
+            let mut row = page(0, 1).pop().unwrap();
+            row.capabilities = vec!["send".into(), "attach_image".into()];
+            let owner = Some(row.id.as_str());
+            store.apply_session(row.clone());
+            store.edit(owner, "Review screenshot".into());
+            store.attach_image(
+                owner,
+                crate::mentions::ImageInput::Clipboard(
+                    "image/png".into(),
+                    "data:image/png;base64,Zm9v".into(),
+                ),
+            );
+            store.submit(owner).unwrap();
+            store
+                .apply_host(Server::Ack {
+                    id: "from-phone".into(),
+                })
+                .unwrap();
+            store.edit(owner, "Next edit".into());
+            let mut result = row.clone();
+            result.detail["image_result"] =
+                serde_json::json!({"request":"another-phone", "accepted":false});
+            store.apply_session(result.clone());
+            assert!(store.draft_images(owner).is_empty());
+            result.detail["image_result"] =
+                serde_json::json!({"request":"from-phone", "accepted":accepted});
+            store.apply_session(result.clone());
+            store.apply_session(result);
+            assert!(!store.pending_input(owner));
+            assert_eq!(store.draft_images(owner).len(), usize::from(!accepted));
+            assert_eq!(
+                store.draft(owner),
+                if accepted {
+                    "Next edit"
+                } else {
+                    "Review screenshot\nNext edit"
+                }
+            );
+        }
     }
 
     #[test]

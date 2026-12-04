@@ -8,7 +8,8 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerEdit,
     OXComposerSubmit,
     OXComposerStop,
-    OXComposerAttach,
+    OXComposerFiles,
+    OXComposerPhotos,
 };
 
 // One suggestion row is an array of these fields. A command row has an empty
@@ -56,7 +57,6 @@ static UIColor *OXCLineStrong(void) { return OXComposerDynamicColor(0x494c6c, 0x
 static UIColor *OXCFg(void) { return OXComposerDynamicColor(0xf0eff8, 0x191d32, 1.0); }
 static UIColor *OXCMuted(void) { return OXComposerDynamicColor(0xb4b7ce, 0x47516d, 1.0); }
 static UIColor *OXCAccent(void) { return OXComposerDynamicColor(0xa6b9ff, 0x465d9c, 1.0); }
-static UIColor *OXCAccentDim(void) { return OXComposerDynamicColor(0x6b81c8, 0x2f4274, 1.0); }
 static UIColor *OXCOnAccent(void) { return OXComposerDynamicColor(0x12131f, 0xffffff, 1.0); }
 static UIColor *OXCError(void) { return OXComposerDynamicColor(0xf3a598, 0xa82f35, 1.0); }
 static UIColor *OXCErrorFill(void) { return OXComposerDynamicColor(0xf3a598, 0xa82f35, 0.16); }
@@ -96,6 +96,9 @@ static __weak OXComposer *composer;
     BOOL _mentionRows;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
+#if TARGET_OS_SIMULATOR
+    BOOL _verifyActiveLayout;
+#endif
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -103,6 +106,9 @@ static __weak OXComposer *composer;
         return nil;
     }
     composer = self;
+#if TARGET_OS_SIMULATOR
+    _verifyActiveLayout = [NSProcessInfo.processInfo.arguments containsObject:@"--sessions-scroll-test"];
+#endif
     _deliveredText = @"";
     _suggestionsCaret = NSNotFound;
     self.hidden = YES;
@@ -120,14 +126,12 @@ static __weak OXComposer *composer;
     _editor.adjustsFontForContentSizeCategory = YES;
     _editor.autocorrectionType = UITextAutocorrectionTypeDefault;
     _editor.accessibilityLabel = @"Message";
-    _editor.backgroundColor = OXCPanel();
+    _editor.backgroundColor = UIColor.clearColor;
     _editor.textColor = OXCFg();
     _editor.tintColor = OXCAccent();
-    _editor.layer.cornerRadius = 8;
-    _editor.layer.borderWidth = 1;
-    _editor.textContainerInset = UIEdgeInsetsMake(10, 12, 10, 12);
+    _editor.textContainerInset = UIEdgeInsetsMake(12, 4, 12, 4);
     _editor.textContainer.lineFragmentPadding = 0;
-    _editorHeight = [_editor.heightAnchor constraintEqualToConstant:44];
+    _editorHeight = [_editor.heightAnchor constraintEqualToConstant:48];
     _editorHeight.priority = UILayoutPriorityDefaultHigh;
 
     // A Done bar above the keyboard hides it and keeps the draft; it never sends.
@@ -165,8 +169,8 @@ static __weak OXComposer *composer;
 
     UIButtonConfiguration *sendConfig = [UIButtonConfiguration filledButtonConfiguration];
     sendConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    sendConfig.background.cornerRadius = 6;
-    sendConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 16, 10, 16);
+    sendConfig.background.cornerRadius = 12;
+    sendConfig.contentInsets = NSDirectionalEdgeInsetsMake(8, 12, 8, 12);
     sendConfig.baseBackgroundColor = OXCAccent();
     sendConfig.baseForegroundColor = OXCOnAccent();
     sendConfig.titleTextAttributesTransformer =
@@ -176,45 +180,31 @@ static __weak OXComposer *composer;
             updated[NSFontAttributeName] = [UIFont systemFontOfSize:base.pointSize weight:UIFontWeightBold];
             return updated;
         };
+    sendConfig.image = [UIImage systemImageNamed:@"arrow.up"];
     _send = [UIButton buttonWithConfiguration:sendConfig primaryAction:nil];
     _send.layer.masksToBounds = NO;
-    _send.layer.shadowRadius = 0;
+    _send.accessibilityLabel = @"Send";
     __weak OXComposer *weakSelf = self;
     _send.configurationUpdateHandler = ^(UIButton *button) {
-        OXComposer *strongSelf = weakSelf;
         UIButtonConfiguration *updated = [button.configuration copy];
         if (!updated) {
             return;
         }
-        UITraitCollection *traits = strongSelf ? strongSelf.traitCollection : button.traitCollection;
-        if (button.isEnabled) {
-            updated.baseBackgroundColor = OXCAccent();
-            updated.baseForegroundColor = OXCOnAccent();
-            button.layer.shadowColor = [OXCAccentDim() resolvedColorWithTraitCollection:traits].CGColor;
-            button.layer.shadowOpacity = 1.0f;
-            BOOL pressed = button.isHighlighted && !UIAccessibilityIsReduceMotionEnabled();
-            button.layer.shadowOffset = CGSizeMake(0, pressed ? 1 : 3);
-            button.transform = pressed ? CGAffineTransformMakeTranslation(0, 2) : CGAffineTransformIdentity;
-        } else {
-            updated.baseBackgroundColor = OXCRaised();
-            updated.baseForegroundColor = OXCMuted();
-            button.layer.shadowOpacity = 0.0f;
-            button.layer.shadowOffset = CGSizeZero;
-            button.transform = CGAffineTransformIdentity;
-        }
+        updated.baseBackgroundColor = button.isEnabled ? OXCAccent() : OXCRaised();
+        updated.baseForegroundColor = button.isEnabled ? OXCOnAccent() : OXCMuted();
+        BOOL pressed = button.isHighlighted && !UIAccessibilityIsReduceMotionEnabled();
+        button.transform = pressed ? CGAffineTransformMakeScale(0.94, 0.94) : CGAffineTransformIdentity;
         button.configuration = updated;
     };
     [_send addTarget:self action:@selector(send) forControlEvents:UIControlEventTouchUpInside];
 
     UIButtonConfiguration *stopConfig = [UIButtonConfiguration filledButtonConfiguration];
-    stopConfig.title = @"Stop";
+    stopConfig.image = [UIImage systemImageNamed:@"stop.fill"];
     stopConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    stopConfig.background.cornerRadius = 6;
-    stopConfig.background.strokeWidth = 1;
-    stopConfig.background.strokeColor = OXCError();
+    stopConfig.background.cornerRadius = 12;
     stopConfig.baseBackgroundColor = OXCErrorFill();
     stopConfig.baseForegroundColor = OXCError();
-    stopConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
+    stopConfig.contentInsets = NSDirectionalEdgeInsetsMake(8, 8, 8, 8);
     stopConfig.titleTextAttributesTransformer =
         ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
             NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
@@ -226,34 +216,35 @@ static __weak OXComposer *composer;
     _stop.accessibilityLabel = @"Stop turn";
     [_stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside];
 
-    UIButtonConfiguration *attachConfig = [UIButtonConfiguration filledButtonConfiguration];
-    attachConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    attachConfig.background.cornerRadius = 6;
-    attachConfig.background.strokeWidth = 1;
-    attachConfig.background.strokeColor = OXCLineStrong();
-    attachConfig.baseBackgroundColor = OXCRaised();
+    UIButtonConfiguration *attachConfig = [UIButtonConfiguration plainButtonConfiguration];
     attachConfig.baseForegroundColor = OXCAccent();
-    attachConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 10, 10, 10);
+    attachConfig.contentInsets = NSDirectionalEdgeInsetsMake(8, 8, 8, 8);
     UIImageSymbolConfiguration *symbolConfig =
         [UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleBody
                                                          scale:UIImageSymbolScaleMedium];
     UIImage *attachImage =
-        [UIImage systemImageNamed:@"photo.badge.plus" withConfiguration:symbolConfig]
+        [UIImage systemImageNamed:@"paperclip" withConfiguration:symbolConfig]
         ?: [UIImage systemImageNamed:@"plus" withConfiguration:symbolConfig];
     attachConfig.image = attachImage;
     _attach = [UIButton buttonWithConfiguration:attachConfig primaryAction:nil];
-    _attach.accessibilityLabel = @"Attach photo";
+    _attach.accessibilityLabel = @"Add attachment";
     _attach.hidden = YES;
     [_attach setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [_attach setContentCompressionResistancePriority:UILayoutPriorityRequired
                                              forAxis:UILayoutConstraintAxisHorizontal];
-    [_attach addTarget:self action:@selector(attach) forControlEvents:UIControlEventTouchUpInside];
+    _attach.showsMenuAsPrimaryAction = YES;
 
     _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_stop, _send]];
-    _actions.spacing = 8;
+    _actions.spacing = 4;
     [_actions setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _actions]];
-    _footer.spacing = 8;
+    _footer.spacing = 4;
+    _footer.backgroundColor = OXCPanel();
+    _footer.layer.cornerRadius = 16;
+    _footer.layer.cornerCurve = kCACornerCurveContinuous;
+    _footer.layer.borderWidth = 1;
+    _footer.layoutMargins = UIEdgeInsetsMake(4, 4, 4, 4);
+    _footer.layoutMarginsRelativeArrangement = YES;
     _footer.alignment = UIStackViewAlignmentBottom;
     _footer.translatesAutoresizingMaskIntoConstraints = NO;
 
@@ -284,10 +275,13 @@ static __weak OXComposer *composer;
     // When a stack hides the composer or its buttons, UIKit gives them a
     // zero-size constraint. Let those views collapse without breaking layout.
     NSLayoutConstraint *footerBottom = [_content.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor];
-    NSLayoutConstraint *attachHeight = [_attach.heightAnchor constraintGreaterThanOrEqualToConstant:44];
-    NSLayoutConstraint *attachWidth = [_attach.widthAnchor constraintGreaterThanOrEqualToConstant:44];
+    NSLayoutConstraint *attachHeight = [_attach.heightAnchor constraintGreaterThanOrEqualToConstant:48];
+    NSLayoutConstraint *attachWidth = [_attach.widthAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *sendHeight = [_send.heightAnchor constraintGreaterThanOrEqualToConstant:48];
-    NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:48];
+    NSLayoutConstraint *stopWidth = [_stop.widthAnchor constraintGreaterThanOrEqualToConstant:48];
+    NSLayoutConstraint *sendWidth = [_send.widthAnchor constraintGreaterThanOrEqualToConstant:48];
+    sendWidth.priority = stopWidth.priority = UILayoutPriorityRequired - 1;
     footerBottom.priority = UILayoutPriorityRequired - 1;
     attachHeight.priority = UILayoutPriorityRequired - 1;
     attachWidth.priority = UILayoutPriorityRequired - 1;
@@ -302,13 +296,15 @@ static __weak OXComposer *composer;
         footerBottom,
         [_content.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
         [_content.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
-        [_placeholder.topAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.topAnchor constant:10],
-        [_placeholder.leadingAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.leadingAnchor constant:12],
+        [_placeholder.topAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.topAnchor constant:12],
+        [_placeholder.leadingAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.leadingAnchor constant:4],
         [_placeholder.trailingAnchor constraintLessThanOrEqualToAnchor:_editor.frameLayoutGuide.trailingAnchor constant:-12],
         attachHeight,
         attachWidth,
         sendHeight,
         stopHeight,
+        stopWidth,
+        sendWidth,
         _editorHeight,
         _suggestionsHeight,
         [_suggestionsStack.topAnchor constraintEqualToAnchor:_suggestionsScroll.contentLayoutGuide.topAnchor],
@@ -330,7 +326,7 @@ static __weak OXComposer *composer;
 
 - (void)updateArcadeLayerColors {
     UIColor *border = _editor.isFirstResponder ? OXCAccent() : OXCLineStrong();
-    _editor.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+    _footer.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
     [_send setNeedsUpdateConfiguration];
 }
 
@@ -351,6 +347,23 @@ static __weak OXComposer *composer;
         }
     }
     [self updateEditorHeight];
+#if TARGET_OS_SIMULATOR
+    if (_verifyActiveLayout && !self.hidden && !_stop.hidden && !_send.hidden && !_attach.hidden &&
+        _editorHeight.constant > 48 && CGRectGetWidth(_editor.bounds) > 0) {
+        // Verify in footer coordinates: Stop and Steer are nested in the actions stack.
+        CGRect attach = [_attach convertRect:_attach.bounds toView:_footer];
+        CGRect stop = [_stop convertRect:_stop.bounds toView:_footer];
+        CGRect steer = [_send convertRect:_send.bounds toView:_footer];
+        CGRect editor = [_editor convertRect:_editor.bounds toView:_footer];
+        if (fabs(CGRectGetMaxY(attach) - CGRectGetMaxY(stop)) <= 1 &&
+            fabs(CGRectGetMaxY(stop) - CGRectGetMaxY(steer)) <= 1 &&
+            fabs(attach.size.height - steer.size.height) <= 1 &&
+            CGRectGetWidth(editor) >= 120 && _attach.menu.children.count == 2) {
+            _verifyActiveLayout = NO;
+            fputs("OX Mobile multiline composer aligned with Photos and Files\n", stderr);
+        }
+    }
+#endif
     if (_showingInputTest && !_reportedInputTest && !self.hidden && self.window
         && CGRectGetHeight(self.bounds) > 0 && CGRectGetWidth(_editor.bounds) > 0
         && CGRectGetHeight(_editor.bounds) > 0) {
@@ -366,7 +379,7 @@ static __weak OXComposer *composer;
     UIKeyCommand *send = [UIKeyCommand keyCommandWithInput:@"\r"
                                             modifierFlags:UIKeyModifierCommand
                                                    action:@selector(send)];
-    send.discoverabilityTitle = _send.configuration.title ?: @"Send";
+    send.discoverabilityTitle = _send.accessibilityLabel;
     if (!_enterSends) {
         return @[send];
     }
@@ -386,7 +399,7 @@ static __weak OXComposer *composer;
     CGFloat line = _editor.font.lineHeight;
     CGFloat padding = inset.top + inset.bottom;
     CGFloat ideal = ceil([_editor sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)].height);
-    CGFloat minHeight = MAX(44.0, ceil(line + padding));
+    CGFloat minHeight = MAX(48.0, ceil(line + padding));
     CGFloat maxHeight = ceil(5 * line + padding);
     CGFloat height = MIN(maxHeight, MAX(ideal, minHeight));
     if (_editorHeight.constant != height) {
@@ -397,9 +410,10 @@ static __weak OXComposer *composer;
 - (void)updateActions {
     _placeholder.hidden = _editor.text.length != 0;
     _attach.enabled = _canAttach && _pendingSubmit == 0;
-    _send.enabled = _canSubmit && _pendingSubmit == 0 && _editor.markedTextRange == nil &&
-        (_hasAttachments ||
-         [_editor.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length != 0);
+    BOOL hasInput = _hasAttachments ||
+        [_editor.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length != 0;
+    _send.enabled = _canSubmit && _pendingSubmit == 0 && !_editor.markedTextRange && hasInput;
+    _send.hidden = !_stop.hidden && !hasInput;
     [self updateSuggestions];
 }
 
@@ -553,6 +567,7 @@ static __weak OXComposer *composer;
            canAttach:(BOOL)canAttach
                 text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions {
+    BOOL menuChanged = epoch != _epoch || !_attach.menu;
     if (_epoch != epoch) {
         if (!visible) {
             [_editor resignFirstResponder];
@@ -582,16 +597,26 @@ static __weak OXComposer *composer;
     _enterSends = enterSends;
     _hasAttachments = attachments;
     _canAttach = canAttach;
+    if (menuChanged) {
+        __weak OXComposer *weakSelf = self;
+        UIAction *photos = [UIAction actionWithTitle:@"Photos" image:[UIImage systemImageNamed:@"photo.on.rectangle"]
+            identifier:nil handler:^(UIAction *action) { [weakSelf attach:OXComposerPhotos epoch:epoch]; }];
+        UIAction *files = [UIAction actionWithTitle:@"Files" image:[UIImage systemImageNamed:@"folder"]
+            identifier:nil handler:^(UIAction *action) { [weakSelf attach:OXComposerFiles epoch:epoch]; }];
+        _attach.menu = [UIMenu menuWithChildren:@[photos, files]];
+    }
     _attach.hidden = !conversation || !canAttach;
     _stop.hidden = !running;
     _actions.hidden = !conversation;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
     NSString *expectedTitle = running ? @"Steer" : @"Send";
-    if (![_send.configuration.title isEqualToString:expectedTitle]) {
+    if (![_send.accessibilityLabel isEqualToString:expectedTitle]) {
         UIButtonConfiguration *sendConfig = [_send.configuration copy];
         if (sendConfig) {
-            sendConfig.title = expectedTitle;
+            sendConfig.title = running ? expectedTitle : nil;
+            sendConfig.image = running ? nil : [UIImage systemImageNamed:@"arrow.up"];
+            _send.accessibilityLabel = expectedTitle;
             _send.configuration = sendConfig;
         }
     }
@@ -677,13 +702,13 @@ static __weak OXComposer *composer;
     [self emit:OXComposerStop text:nil];
 }
 
-- (void)attach {
-    if (!_attach.enabled) {
+- (void)attach:(OXComposerAction)source epoch:(uint64_t)epoch {
+    if (!_attach.enabled || self.hidden || _epoch != epoch) {
         return;
     }
     ox_ios_haptic(0);
     [_editor resignFirstResponder];
-    [self emit:OXComposerAttach text:nil];
+    [self emit:source text:nil];
 }
 
 // The editor's colours are dynamic OX Arcade colours, so the view's interface
@@ -711,7 +736,7 @@ static __weak OXComposer *composer;
 }
 
 - (void)emit:(OXComposerAction)action text:(NSString *)text {
-    if (action != OXComposerStop && action != OXComposerAttach) {
+    if (action == OXComposerEdit || action == OXComposerSubmit) {
         // A new edit invalidates suggestions for the previous draft until Rust
         // renders this revision.
         ++_revision;

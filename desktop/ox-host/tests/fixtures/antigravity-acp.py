@@ -79,7 +79,7 @@ for line in sys.stdin:
         assert params["clientInfo"]["name"] == "ox", params
         reply(key, protocolVersion=1, agentInfo={"name": "Antigravity ACP Server", "version": "1.5.19"},
               agentCapabilities={"loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}},
-                                 "promptCapabilities": {"embeddedContext": True}},
+                                 "promptCapabilities": {"embeddedContext": True, "image": not (root / "text-only").exists()}},
               authMethods=[{"id": "oauth-personal", "name": "Log in with Google"}])
     elif method == "session/new":
         assert params == {"cwd": os.getcwd(), "mcpServers": []}, params
@@ -106,8 +106,11 @@ for line in sys.stdin:
     elif method == "session/prompt":
         assert params["sessionId"] == SESSION, params
         prompt = params["prompt"]
-        assert prompt[-1]["type"] == "text" and all(p["type"] == "resource" for p in prompt[:-1]), params
-        text = prompt[-1]["text"]
+        assert all(p["type"] in ("resource", "text", "image") for p in prompt), params
+        text = next((p["text"] for p in prompt if p["type"] == "text"), "")
+        if any(p["type"] == "image" for p in prompt):
+            assert not (root / "text-only").exists()
+
         if text.startswith("<ox-handoff>"):
             assert mode == "plan", "the plan must be applied before the first prompt"
             saved_prompt.write_text(text)
@@ -116,6 +119,13 @@ for line in sys.stdin:
             chunk("agent", "ready for review.", "agent-original")
             prompt_id, permission_id = key, "approve-first"
             ask(permission_id)
+        elif text.startswith("Attached files on this host:\n"):
+            uploaded = Path(json.loads(text.splitlines()[1]))
+            assert uploaded.name == "Review notes.pdf"
+            assert uploaded.read_bytes() == b"%PDF-1.7\nfixture"
+            assert not uploaded.is_relative_to(Path.cwd())
+            chunk("agent", "Read Review notes.pdf", "document-read")
+            reply(key, stopReason="end_turn")
         elif text == "Cancel this turn":
             assert model == "fixture-gemini-b", model
             prompt_id, permission_id = key, "approve-second"
@@ -124,7 +134,7 @@ for line in sys.stdin:
             assert mode == "plan", "the fixed host policy must be applied before the resumed prompt"
             chunk("agent", REOPEN_REPLY, "agent-continuation")
             reply(key, stopReason="end_turn")
-        elif text in ("Start in explicit YOLO", "Follow up in explicit YOLO"):
+        elif text in ("Start in explicit YOLO", ""):
             assert expect_yolo, expected_args
             chunk("agent", "YOLO fixture response", str(key))
             reply(key, stopReason="end_turn")

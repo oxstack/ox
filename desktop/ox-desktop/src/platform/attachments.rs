@@ -97,7 +97,9 @@ mod tests {
         let path = dir.path().join("selection.PNG");
         std::fs::write(&path, b"abcd").unwrap();
         let images = read_images(&[path]).unwrap();
-        assert_eq!(images[0].wire()["url"], "data:image/png;base64,YWJjZA==");
+        assert!(
+            matches!(images.as_slice(), [ImageInput::Clipboard(mime, url)] if mime == "image/png" && url.as_ref() == "data:image/png;base64,YWJjZA==")
+        );
         assert!(check_draft(&images, &[encode("image/png", &vec![0; MAX_BYTES - 4])]).is_ok());
         assert!(check_draft(&images, &[encode("image/png", &vec![0; MAX_BYTES - 3])]).is_err());
         assert!(check_draft(&vec![images[0].clone(); 4], &images).is_err());

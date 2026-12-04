@@ -49,6 +49,8 @@ pub struct Transcript {
     // A summary-part notification can arrive before any visible text. Keep its
     // place in the summary without creating a transcript row or splitting tools.
     pending_summaries: HashMap<ItemKey, Vec<String>>,
+    /// A repeated live completion must not reopen a question someone already answered.
+    pub(crate) async_question_items: HashSet<ItemKey>,
     front: i64,
     remeasure: HashSet<i64>,
     cursors: HashSet<String>,
