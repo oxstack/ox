@@ -3141,7 +3141,7 @@
       "enum": [
         "branch",
         "ref",
-        "direct"
+        "tailnet"
       ],
       "type": "string"
     },

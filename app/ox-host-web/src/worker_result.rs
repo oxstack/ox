@@ -251,3 +251,20 @@ pub struct Local {
     pub reference: String,
     pub checkout: PathBuf,
 }
+
+#[cfg(test)]
+mod destination_wire_tests {
+    use super::Destination;
+
+    #[test]
+    fn direct_delivery_keeps_the_name_an_older_worker_host_reads() {
+        assert_eq!(
+            serde_json::to_value(Destination::Direct).unwrap(),
+            serde_json::json!("tailnet")
+        );
+        for name in ["tailnet", "direct"] {
+            let read: Destination = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(read, Destination::Direct);
+        }
+    }
+}

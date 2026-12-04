@@ -513,7 +513,9 @@ pub struct ProjectPlacement {
 pub enum ProjectResults {
     Branch,
     Ref,
-    #[serde(alias = "tailnet")]
+    // Sent as "tailnet" so clients and hosts of the previous release still
+    // read it; "direct" is read too. Change the wire name with a protocol version.
+    #[serde(rename = "tailnet", alias = "direct")]
     Direct,
 }
 impl ProjectResults {
@@ -1359,7 +1361,7 @@ mod project_discovery_tests {
         );
         let full = serde_json::json!({
             "placement": {"default": "big", "os": "linux", "named": {"gpu": "label:gpu"}},
-            "results": "direct",
+            "results": "tailnet",
             "result_max_age_days": 3,
             "default_route": {"runtime": "codex", "billing": "subscription"},
             "default_max_minutes": 60,
@@ -1375,6 +1377,20 @@ mod project_discovery_tests {
         assert_eq!(parsed.max_permission, Some(crate::modes::Level::Classifier));
         assert_eq!(serde_json::to_value(&parsed).unwrap(), full);
         assert!(crate::projects::validate_workers(&parsed).is_ok());
+    }
+
+    #[test]
+    fn direct_results_keep_the_wire_name_the_previous_release_reads() {
+        // Clients and hosts of the previous release only know "tailnet".
+        assert_eq!(
+            serde_json::to_value(ProjectResults::Direct).unwrap(),
+            serde_json::json!("tailnet")
+        );
+        for name in ["tailnet", "direct"] {
+            let read: ProjectResults = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(read, ProjectResults::Direct);
+        }
+        assert_eq!(ProjectResults::Direct.name(), "direct");
     }
 
     #[test]

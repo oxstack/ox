@@ -86,7 +86,8 @@ pub enum Destination {
     Branch,
     Ref,
     /// Sent directly between the hosts. Stored jobs may still say `tailnet`.
-    #[serde(alias = "tailnet")]
+    // Sent as "tailnet" so a worker host of the previous release accepts it.
+    #[serde(rename = "tailnet", alias = "direct")]
     Direct,
 }
 impl Destination {
