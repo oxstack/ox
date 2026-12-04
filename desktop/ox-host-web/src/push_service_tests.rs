@@ -30,6 +30,33 @@ fn a_host_without_a_file_uses_the_built_in_service() {
 }
 
 #[test]
+fn only_the_enabled_built_in_service_supports_approval_actions() {
+    assert!(PushService::default().supports_approval_actions());
+    assert!(
+        !PushService {
+            enabled: false,
+            ..PushService::default()
+        }
+        .supports_approval_actions()
+    );
+    assert!(
+        !PushService {
+            origin: "https://push.example".into(),
+            ..PushService::default()
+        }
+        .supports_approval_actions()
+    );
+    // A host credential belongs to a relay that uses its own alert path.
+    assert!(
+        !PushService {
+            credential: true,
+            ..PushService::default()
+        }
+        .supports_approval_actions()
+    );
+}
+
+#[test]
 fn turning_push_off_and_on_keeps_a_chosen_origin() {
     let dir = dir();
     let custom = edit(dir.path(), |s| s.origin = "https://push.example".into()).unwrap();

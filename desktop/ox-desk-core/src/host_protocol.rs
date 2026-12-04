@@ -778,6 +778,11 @@ pub struct AskView {
     pub detail: String,
     pub choices: Vec<String>,
     pub questions: Vec<Question>,
+    /// True while the host is giving the parent agent time to answer this
+    /// worker request before alerting the operator. Clients list the request
+    /// and may answer it, but do not alert for it yet. Absent on older hosts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_for_parent: bool,
     /// The exact allow-once and deny decision indices a lock-screen action may
     /// send, when the host proved that pair. Absent on older hosts and for
     /// every approval that is not the stock two-decision form.
@@ -961,6 +966,36 @@ fn approval_is_additive_to_the_notification_change() {
             ..
         }
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn held_for_parent_is_additive_to_the_v1_ask() {
+    #[derive(Deserialize)]
+    struct LegacyAsk {
+        token: String,
+    }
+    let legacy = serde_json::json!({
+        "id": 1,
+        "token": "0a",
+        "thread": "t",
+        "turn": null,
+        "item": null,
+        "choice_details": [null, null],
+        "title": "Run command",
+        "detail": "cargo test",
+        "choices": ["Allow", "Decline"],
+        "questions": [],
+    });
+    let parsed: AskView = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!parsed.held_for_parent);
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+    let mut held = parsed.clone();
+    held.held_for_parent = true;
+    let next = serde_json::to_value(&held).unwrap();
+    assert_eq!(next["held_for_parent"], true);
+    let LegacyAsk { token } = serde_json::from_value(next).unwrap();
+    assert_eq!(token, "0a");
 }
 
 #[cfg(test)]
@@ -1328,6 +1363,7 @@ mod project_discovery_tests {
             choices: vec!["Allow once".into(), "Deny".into()],
             questions: Vec::new(),
             lock_screen: None,
+            held_for_parent: false,
         };
         let old = serde_json::to_value(&view).unwrap();
         assert!(

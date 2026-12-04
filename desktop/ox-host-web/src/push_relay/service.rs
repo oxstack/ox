@@ -95,6 +95,7 @@ pub(crate) trait Relay: Send + Sync {
         &'a self,
         installation: &'a Installation,
         version: u64,
+        approval_actions: bool,
     ) -> Pin<Box<dyn Future<Output = Result<RegistrationStatus, RelayError>> + Send + 'a>>;
     fn revoke<'a>(
         &'a self,
@@ -108,8 +109,16 @@ impl Relay for Client {
         &'a self,
         installation: &'a Installation,
         version: u64,
+        approval_actions: bool,
     ) -> Pin<Box<dyn Future<Output = Result<RegistrationStatus, RelayError>> + Send + 'a>> {
-        Box::pin(Client::register_versioned(self, installation, version))
+        Box::pin(async move {
+            if approval_actions {
+                self.register_fcm_approval_actions_versioned(installation, version)
+                    .await
+            } else {
+                self.register_versioned(installation, version).await
+            }
+        })
     }
 
     fn revoke<'a>(
@@ -216,6 +225,17 @@ impl Service {
         provider: Provider,
         routing_token: RoutingToken,
     ) -> Result<Status, StateError> {
+        self.enable_with_approval_actions(device, provider, routing_token, false)
+            .await
+    }
+
+    pub(crate) async fn enable_with_approval_actions(
+        &self,
+        device: &str,
+        provider: Provider,
+        routing_token: RoutingToken,
+        approval_actions: bool,
+    ) -> Result<Status, StateError> {
         let Some(device) = device_id(device) else {
             return Err(StateError::InvalidDeviceId);
         };
@@ -223,7 +243,13 @@ impl Service {
             return Ok(Status::NotConfigured);
         }
         let enrollment = self
-            .file(move |store| store.enroll(&device, provider, &routing_token))
+            .file(move |store| {
+                if approval_actions {
+                    store.enroll_with_approval_actions(&device, provider, &routing_token, true)
+                } else {
+                    store.enroll(&device, provider, &routing_token)
+                }
+            })
             .await;
         // Even an unsettled write is worth retrying in the background, but it
         // is never reported as success to the phone.
@@ -413,7 +439,14 @@ impl Service {
                     pending.provider(),
                     pending.routing_token().clone(),
                 );
-                match relay.register(&installation, pending.generation()).await {
+                match relay
+                    .register(
+                        &installation,
+                        pending.generation(),
+                        pending.approval_actions(),
+                    )
+                    .await
+                {
                     Ok(RegistrationStatus::Registered) => {
                         if !member(device.as_str()) {
                             // The pairing went away while the request was in
