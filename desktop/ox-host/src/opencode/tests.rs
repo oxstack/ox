@@ -445,6 +445,9 @@ fn speaks_the_api_contract_when_the_server_offers_it() {
     std::fs::create_dir(&project).unwrap();
     let first = owner(&project, "host", "provider/model");
     let profile = Profile::prepare(tmp.path(), first.clone()).unwrap();
+    // The owner holds the canonical path, which on macOS is not the one the
+    // temporary directory was created under.
+    let project = first.project().to_owned();
     let mut script = api_startup(&profile);
     let mut create = json_reply(
         "POST",
