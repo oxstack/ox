@@ -103,6 +103,7 @@ mod memory_view;
 mod projects_view;
 mod route_selector;
 pub(crate) mod scroll_rows;
+mod tool_group;
 use scroll_rows::mobile_list;
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
 mod alignment_test;
@@ -563,6 +564,7 @@ pub(crate) struct Mobile {
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
     open_command: Option<ItemKey>,
+    tool_page: Option<ItemKey>,
     /// The turn-level review the person opened, bound to the exact host,
     /// scope, thread and turn it was opened for.
     turn_review: Option<turn_review::State>,
@@ -1046,6 +1048,7 @@ impl Mobile {
             drafts: HashMap::new(),
             file_patch: None,
             open_command: None,
+            tool_page: None,
             turn_review: None,
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
@@ -2831,6 +2834,7 @@ impl Mobile {
         self.handoff = None;
         self.file_patch = None;
         self.open_command = None;
+        self.tool_page = None;
         self.project = None;
         self.folders = None;
         self.browsing_unavailable = false;
@@ -4010,6 +4014,7 @@ impl Mobile {
         if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
             self.file_patch = None;
             self.open_command = None;
+            self.tool_page = None;
             self.list.reset(len);
             self.list.scroll_to_end();
         } else if len > self.list_len {
@@ -11336,6 +11341,7 @@ impl Mobile {
             let index = transcript.row_index(&all[next]);
             (all, next, index)
         };
+        self.reveal_tool_match(&all[next]);
         if let Some(jump) = self.find_jump.as_mut() {
             jump.matches = all;
             jump.at = next;
@@ -11493,6 +11499,7 @@ impl Mobile {
         let Some((index, all, at)) = jump else { return };
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         self.navigate(Screen::Conversation, window, cx);
+        self.reveal_tool_match(key);
         self.find_jump = Some(FindJump {
             binding: binding.clone(),
             needle,
@@ -11587,26 +11594,31 @@ impl Mobile {
         };
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         scroll_test::record_row(index);
-        let element = match transcript.row(index) {
-            Some(Row::Message(key)) => transcript
-                .entry(key)
-                .map(|entry| self.message(index, key, entry, transcript, entity, window, cx))
-                .unwrap_or_else(|| div().into_any_element()),
-            Some(Row::Tools(keys)) => column()
-                .children(keys.iter().filter_map(|key| {
-                    transcript.entry(key).map(|entry| {
-                        self.message(index, key, entry, transcript, entity, window, cx)
-                    })
-                }))
-                .into_any_element(),
-            None => div().into_any_element(),
+        let key = match transcript.row(index) {
+            Some(Row::Message(key)) => key,
+            Some(Row::Tools(keys)) if keys.len() == 1 => &keys[0],
+            Some(Row::Tools(keys)) => {
+                return self.tool_group(index, keys, transcript, entity, window, cx);
+            }
+            None => return div().into_any_element(),
         };
-        let matched = match transcript.row(index) {
-            Some(Row::Message(key)) => self.find_highlight(key),
-            Some(Row::Tools(keys)) => keys.iter().any(|key| self.find_highlight(key)),
-            None => false,
+        self.transcript_item(index, key, transcript, entity, window, cx)
+    }
+
+    fn transcript_item(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        transcript: &Transcript,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(entry) = transcript.entry(key) else {
+            return div().into_any_element();
         };
-        if matched {
+        let element = self.message(index, key, entry, transcript, entity, window, cx);
+        if self.find_highlight(key) {
             let palette = Palette::get(cx);
             let highlight = div()
                 .rounded(px(arcade::CARD_RADIUS))

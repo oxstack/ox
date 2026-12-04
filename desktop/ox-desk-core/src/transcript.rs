@@ -22,10 +22,6 @@ pub struct ItemKey {
     pub item: String,
 }
 
-// Desktop presents collapsible tool groups. Mobile displays each tool inline,
-// so each needs its own virtual row to bound layout during long tool runs.
-const GROUP_TOOLS: bool = !cfg!(any(target_os = "ios", target_os = "android"));
-
 pub enum Row {
     Message(ItemKey),
     Tools(VecDeque<ItemKey>),
@@ -295,8 +291,7 @@ impl Transcript {
                     self.entries.entry(key.clone())
                 {
                     let tool = is_tool(&row.item);
-                    let join = GROUP_TOOLS
-                        && tool
+                    let join = tool
                         && matches!(self.order.front(), Some(Row::Tools(group))
                         if group.front().is_some_and(|other| other.turn == key.turn));
                     if join {
@@ -430,8 +425,7 @@ impl Transcript {
         let entry = self.entries.entry(key.clone()).or_insert_with(|| {
             let item = make();
             if is_tool(&item) {
-                if GROUP_TOOLS
-                    && let Some(Row::Tools(group)) = self.order.back_mut()
+                if let Some(Row::Tools(group)) = self.order.back_mut()
                     && group.back().is_some_and(|k| k.turn == key.turn)
                 {
                     group.push_back(key);
@@ -651,8 +645,7 @@ impl Transcript {
         }
         self.item_log().reshape();
         let tool = is_tool(&item);
-        if GROUP_TOOLS
-            && tool
+        if tool
             && let Some(Row::Tools(group)) = self.order.front_mut()
             && group.front().is_some_and(|other| other.turn == key.turn)
         {
