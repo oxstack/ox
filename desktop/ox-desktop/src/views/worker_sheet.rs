@@ -7,7 +7,7 @@ use super::model_picker::{ModelPicker, ModelPickerEvent};
 use super::workbench::Workbench;
 use crate::appearance::Palette;
 use crate::appearance::Step;
-use crate::kit::{button, col, icon_button, row, small, toolbar_button};
+use crate::kit::{button, choice_button, col, icon_button, row, small, toolbar_button};
 use gpui::*;
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
@@ -521,7 +521,7 @@ impl Workbench {
             if !runtime.supports_workers() && !matches!(&self.launch, Some(Launch::Handoff(_))) {
                 continue;
             }
-            chips = chips.child(button(
+            chips = chips.child(choice_button(
                 p,
                 id,
                 runtime.name(),
@@ -555,7 +555,7 @@ impl Workbench {
                 let id = caps.default_model()?.to_owned();
                 Some(caps.model_display(&id))
             });
-        let mut chips = row().gap_2().flex_wrap().child(button(
+        let mut chips = row().gap_2().flex_wrap().child(choice_button(
             p,
             "launch-subscription",
             subscription_label(choice.runtime, default),
@@ -564,7 +564,7 @@ impl Workbench {
             cx.listener(|s, _, _, cx| s.choose_launch_model(None, cx)),
         ));
         if choice.runtime.supports_api() {
-            chips = chips.child(button(
+            chips = chips.child(choice_button(
                 p,
                 "launch-model",
                 model_label,
@@ -580,7 +580,7 @@ impl Workbench {
         let runtime = choice.runtime;
         // A handoff with no mode chosen follows the saved start mode before the source's.
         let handoff = matches!(&self.launch, Some(Launch::Handoff(_)));
-        let mut chips = row().gap_2().flex_wrap().child(button(
+        let mut chips = row().gap_2().flex_wrap().child(choice_button(
             p,
             "launch-permission-inherit",
             if handoff {
@@ -597,7 +597,7 @@ impl Workbench {
                 continue;
             }
             let request = ModeRequest::Level(level);
-            chips = chips.child(button(
+            chips = chips.child(choice_button(
                 p,
                 ("launch-permission", i),
                 permission_label(request, runtime),
@@ -633,7 +633,7 @@ impl Workbench {
             .into_iter()
             .enumerate()
         {
-            chips = chips.child(button(
+            chips = chips.child(choice_button(
                 p,
                 ("launch-mode", i),
                 mode_label(mode),
@@ -730,7 +730,7 @@ impl Workbench {
                     .child(self.runtime_row(p, &choice, cx));
                 let targets = self.handoff_destinations(cx);
                 if !targets.is_empty() || draft.destination.is_some() {
-                    let mut chips = row().flex_wrap().gap_1().child(button(
+                    let mut chips = row().flex_wrap().gap_1().child(choice_button(
                         p,
                         "handoff-same-host",
                         "This host",
@@ -753,7 +753,7 @@ impl Workbench {
                             .as_ref()
                             .is_some_and(|d| d.id == target.id && d.project == target.project);
                         let label = format!("{} · {}", target.name, target.project.display());
-                        chips = chips.child(button(
+                        chips = chips.child(choice_button(
                             p,
                             ("handoff-host", index),
                             label,

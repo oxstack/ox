@@ -4,7 +4,7 @@ use crate::appearance::Step;
 use crate::{
     appearance::Palette,
     col,
-    kit::{button, copy_message},
+    kit::{button, choice_button, copy_message},
     row, small,
 };
 use gpui::{prelude::FluentBuilder, *};
@@ -384,7 +384,7 @@ impl Workbench {
                     let request = structured.then(|| id.clone());
                     body = body.child(
                         col()
-                            .child(button(
+                            .child(choice_button(
                                 p,
                                 SharedString::from(format!("question-{i}-{j}")),
                                 label.clone(),

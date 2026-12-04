@@ -6,11 +6,16 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, px, rgb,
 };
 use gpui_component::{
-    Disableable,
+    Disableable, Selectable as _,
     button::{Button, ButtonVariant, ButtonVariants},
     menu::{ContextMenuExt, PopupMenu},
 };
-use std::rc::Rc;
+use std::{
+    collections::HashMap,
+    rc::Rc,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 /// Three control heights on the 4 px grid: inline pills 24, secondary and icon
 /// controls 28, primary buttons and inputs 32. List rows share the primary height.
@@ -18,6 +23,11 @@ pub const CHIP_HEIGHT: f32 = 24.;
 pub const ICON_SIZE: f32 = 28.;
 pub const CONTROL_HEIGHT: f32 = 32.;
 pub const ROW_HEIGHT: f32 = 32.;
+/// A choice toggle is always this tall, so selecting one never changes the
+/// height of the row it sits in or competes with the screen's primary CTA.
+pub const CHOICE_HEIGHT: f32 = ICON_SIZE;
+/// The signature OX Arcade key-cap bevel under a primary CTA.
+pub const KEYCAP_BEVEL: f32 = 2.;
 /// The sidebar keyline: every sidebar control box starts and ends this far from its edge,
 /// and its text sits `SPACE_S` further in.
 pub const GUTTER: f32 = 12.;
@@ -30,10 +40,11 @@ pub const SPACE_S: f32 = 8.;
 pub const SPACE_M: f32 = 12.;
 pub const SPACE_L: f32 = 16.;
 
-/// The two text buttons: `primary` (accent fill, 32 px, at most one per screen) or quiet
-/// (a calm raised surface, 28 px, no border).
+/// The two text buttons: `primary` (accent fill, 32 px, a 2 px `accent_dim`
+/// key-cap bevel, at most one per screen) or quiet (a calm raised surface,
+/// 28 px, no border).
 pub fn button(
-    _palette: Palette,
+    palette: Palette,
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     primary: bool,
@@ -52,6 +63,80 @@ pub fn button(
         .h(px(if primary { CONTROL_HEIGHT } else { ICON_SIZE }))
         .px(px(if primary { SPACE_M } else { SPACE_S + 2. }))
         .rounded(px(CONTROL_RADIUS))
+        .disabled(!enabled)
+        .tab_stop(enabled)
+        .on_click(click);
+    // A disabled primary dims with the rest of the control: the bright key-cap
+    // bevel would otherwise read as an enabled CTA.
+    let button = if primary && enabled {
+        button
+            .border_b(px(KEYCAP_BEVEL))
+            .border_color(rgb(palette.accent_dim))
+    } else {
+        button
+    };
+    crate::platform::layout_probe::mark(button, &id, &label, enabled)
+}
+
+/// How a choice toggle paints. Selected wears the raised fill and accent
+/// border; unselected stays a quiet ghost. Both are the same height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChoiceStyle {
+    pub background: Option<u32>,
+    pub border: Option<u32>,
+    pub foreground: u32,
+}
+
+pub fn choice_style(palette: Palette, selected: bool) -> ChoiceStyle {
+    if selected {
+        ChoiceStyle {
+            background: Some(palette.raised),
+            border: Some(palette.accent),
+            foreground: palette.fg,
+        }
+    } else {
+        ChoiceStyle {
+            background: None,
+            border: None,
+            foreground: palette.muted,
+        }
+    }
+}
+
+/// A uniform 28 px choice toggle for non-primary selected controls. Selection
+/// changes the fill and border, never the height, so rows stay put and only
+/// the one primary CTA carries the key-cap.
+pub fn choice_button(
+    palette: Palette,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    enabled: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let (id, label) = (id.into(), label.into());
+    let style = (enabled).then(|| choice_style(palette, selected));
+    let button = Button::new(id.clone())
+        .with_variant(if selected {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Ghost
+        })
+        .label(label.clone())
+        .h(px(CHOICE_HEIGHT))
+        .px(px(SPACE_S + 2.))
+        .rounded(px(CONTROL_RADIUS))
+        .selected(selected)
+        .when_some(style, |button, style| {
+            button.text_color(rgb(style.foreground))
+        })
+        .when_some(
+            style.and_then(|style| style.background),
+            |button, background| button.bg(rgb(background)),
+        )
+        .when_some(style.and_then(|style| style.border), |button, border| {
+            button.border_1().border_color(rgb(border))
+        })
         .disabled(!enabled)
         .tab_stop(enabled)
         .on_click(click);
@@ -210,6 +295,42 @@ pub fn small(p: Palette, label: impl Into<SharedString>) -> gpui::Div {
         .text_color(rgb(p.muted))
         .child(label.into())
 }
+/// A banner in a caller-chosen semantic colour, with no dismiss control. Use
+/// it for a condition the view cannot clear (a closed connection); use
+/// [`banner`] when the user can dismiss the notice.
+pub fn banner_tone(
+    p: Palette,
+    id: &'static str,
+    color: u32,
+    message: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    row()
+        .id(id)
+        .gap(px(SPACE_S))
+        .p(px(SPACE_S))
+        .border_1()
+        .border_color(rgb(color))
+        .bg(rgb(p.panel))
+        .child(
+            gpui::div()
+                .flex_1()
+                .min_w_0()
+                .text_size(p.text(Step::Meta))
+                .text_color(rgb(color))
+                .child(message.into()),
+        )
+}
+/// A banner in a caller-chosen semantic colour with a close control.
+pub fn banner_tone_dismiss(
+    p: Palette,
+    id: &'static str,
+    dismiss_id: &'static str,
+    color: u32,
+    message: impl Into<SharedString>,
+    dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    banner_tone(p, id, color, message).child(icon_button(p, dismiss_id, "×", "Dismiss", dismiss))
+}
 /// A dismissable error notice: error-coloured text, a 1 px error rule and a close control.
 pub fn banner(
     p: Palette,
@@ -218,22 +339,7 @@ pub fn banner(
     message: impl Into<SharedString>,
     dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    row()
-        .id(id)
-        .gap(px(SPACE_S))
-        .p(px(SPACE_S))
-        .border_1()
-        .border_color(rgb(p.error))
-        .bg(rgb(p.panel))
-        .child(
-            gpui::div()
-                .flex_1()
-                .min_w_0()
-                .text_size(p.text(Step::Meta))
-                .text_color(rgb(p.error))
-                .child(message.into()),
-        )
-        .child(icon_button(p, dismiss_id, "×", "Dismiss", dismiss))
+    banner_tone_dismiss(p, id, dismiss_id, p.error, message, dismiss)
 }
 
 /// Fixed-width leading column for starred rows, so names line up whether or not they are starred.
@@ -247,11 +353,69 @@ pub fn star_column(p: Palette, starred: bool) -> gpui::Div {
 
 pub fn copy_message(p: Palette, id: &'static str, message: &str) -> Button {
     let text = message.to_owned();
-    toolbar_button(p, id, "Copy", true, move |_, _, cx| {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-    })
+    let copied = copied_recently(id);
+    toolbar_button(
+        p,
+        id,
+        if copied { "Copied ✓" } else { "Copy" },
+        true,
+        move |_, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+            mark_copied(id, cx);
+        },
+    )
     .accessibility_label("Copy message")
     .tooltip("Copy message")
+}
+
+/// How long an inline copy confirmation stays up.
+pub const COPIED_FOR: Duration = Duration::from_millis(1_500);
+
+fn copy_feedback() -> &'static Mutex<HashMap<String, Instant>> {
+    static FEEDBACK: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    FEEDBACK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether `key` was copied recently enough to still show "Copied ✓".
+pub fn copied_recently(key: &str) -> bool {
+    copied_recently_at(key, Instant::now())
+}
+
+fn copied_recently_at(key: &str, now: Instant) -> bool {
+    copy_feedback()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .is_some_and(|at| now.saturating_duration_since(*at) < COPIED_FOR)
+}
+
+/// Show "Copied ✓" on the control with this key and clear it after
+/// [`COPIED_FOR`]. The timer refreshes every window so the label reverts even
+/// when nothing else redrew.
+pub fn mark_copied(key: impl Into<String>, cx: &mut App) {
+    let key = key.into();
+    let now = Instant::now();
+    copy_feedback()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key.clone(), now);
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(COPIED_FOR).await;
+        cx.update(|cx| {
+            {
+                let mut feedback = copy_feedback()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                // A second copy during the first timer keeps its newer timestamp.
+                if feedback.get(&key).is_some_and(|at| *at <= now) {
+                    feedback.remove(&key);
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 /// A 28 px square ghost control showing a text glyph. `label` is its tooltip, its
 /// accessible name and its layout-probe label.
@@ -647,5 +811,50 @@ mod test {
             text_tree(&row),
             "list row\n  button Refactor\n  text OX API · fixture/demo · Needs you · 3m"
         );
+    }
+
+    #[test]
+    fn choice_toggle_keeps_one_height_and_paints_selection_without_a_cta() {
+        let p = Palette::default();
+        assert_eq!(CHOICE_HEIGHT, ICON_SIZE);
+        assert_eq!(CHOICE_HEIGHT, 28.);
+
+        let idle = choice_style(p, false);
+        assert_eq!(idle.background, None);
+        assert_eq!(idle.border, None);
+        assert_eq!(idle.foreground, p.muted);
+
+        let selected = choice_style(p, true);
+        assert_eq!(selected.background, Some(p.raised));
+        assert_eq!(selected.border, Some(p.accent));
+        assert_eq!(selected.foreground, p.fg);
+    }
+
+    #[test]
+    fn primary_keycap_bevel_is_two_pixels_and_choices_do_not_wear_it() {
+        assert_eq!(KEYCAP_BEVEL, 2.);
+        assert_ne!(CHOICE_HEIGHT, CONTROL_HEIGHT);
+    }
+
+    #[test]
+    fn copied_confirmation_is_scoped_to_one_control_and_expires() {
+        let key = "kit-test-copied";
+        let other = "kit-test-other";
+        copy_feedback()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let now = Instant::now();
+        copy_feedback()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.to_owned(), now);
+        assert!(copied_recently_at(key, now));
+        assert!(!copied_recently_at(other, now));
+        assert!(copied_recently_at(
+            key,
+            now + COPIED_FOR - Duration::from_millis(1)
+        ));
+        assert!(!copied_recently_at(key, now + COPIED_FOR));
     }
 }

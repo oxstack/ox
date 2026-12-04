@@ -300,6 +300,22 @@ pub(crate) fn changed_files<'a>(
     reviews.get(turn).map(|review| review.file_groups())
 }
 
+/// Added and removed line counts over every diff of one file card.
+#[allow(dead_code)]
+pub(crate) fn diff_stats<'a>(diffs: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
+    let (mut added, mut removed) = (0, 0);
+    for line in diffs.into_iter().flat_map(str::lines) {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// The compact `+N −M` label shown on a turn-review file card.
+#[allow(dead_code)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +609,12 @@ mod tests {
         );
         assert!(files[1].1.iter().all(|patch| patch.diff.is_empty()));
         assert!(changed_files(&late, "turn-2").is_none());
+    }
+
+    #[test]
+    fn turn_review_file_cards_count_added_and_removed_lines() {
+        let diff = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n-old\n+new\n+more\n context";
+        assert_eq!(diff_stats([diff]), (2, 1));
+        assert_eq!(diff_stats(["", "+x", "-y", "-z"]), (1, 2));
     }
 }

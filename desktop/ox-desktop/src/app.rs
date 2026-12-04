@@ -463,7 +463,7 @@ impl Render for Workspace {
             let saved = &cx.global::<crate::preferences::HostDirectory>().0;
             let mut items = kit::row().flex_wrap().flex_1().min_w_0().gap_1();
             if self.local.is_some() {
-                items = items.child(kit::button(
+                items = items.child(kit::choice_button(
                     p,
                     "choose-local",
                     "This computer",
@@ -479,7 +479,7 @@ impl Render for Workspace {
             }
             for host in saved {
                 let host = host.clone();
-                items = items.child(kit::button(
+                items = items.child(kit::choice_button(
                     p,
                     format!("select-host-{}", host.id),
                     self.inventory
@@ -500,7 +500,7 @@ impl Render for Workspace {
                     (fleet::Page::Sessions, "All sessions".to_owned()),
                     (fleet::Page::Inbox, format!("Inbox ({waiting})")),
                 ] {
-                    items = items.child(kit::button(
+                    items = items.child(kit::choice_button(
                         p,
                         label.clone(),
                         label,
@@ -531,7 +531,7 @@ impl Render for Workspace {
                     ));
                 }
             }
-            items = items.child(kit::button(
+            items = items.child(kit::choice_button(
                 p,
                 "manage-hosts",
                 "Manage hosts",

@@ -965,7 +965,7 @@ impl Render for ModelPicker {
             let antigravity = Runtime::Antigravity;
             let current = self.source_runtime == Some(antigravity);
             view = view.child(kit::row().gap_1().child(small(p, "Google account")).child(
-                kit::button(
+                kit::choice_button(
                     p,
                     "model-open-antigravity",
                     antigravity.name(),
@@ -987,7 +987,7 @@ impl Render for ModelPicker {
                 if opencode && !available && runtime != Runtime::OpenCode {
                     continue;
                 }
-                control = control.child(kit::button(
+                control = control.child(kit::choice_button(
                     p,
                     id,
                     choice.name(),

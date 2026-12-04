@@ -61,7 +61,7 @@ impl Host {
                             editor.read(cx).focus_handle(cx).focus(window, cx);
                         }
                     }
-                    Command::Changes => pane.toggle_review(cx),
+                    Command::Changes => pane.toggle_review(window, cx),
                     Command::Stop => {
                         if let Some(id) = owner
                             && store

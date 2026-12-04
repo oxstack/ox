@@ -1,10 +1,9 @@
-use super::{Message, Providers, button, column, field, hint, keyboard, section};
+use super::{Message, Providers, button, field, hint, keyboard};
+use crate::arcade::{self, Palette};
 use gpui::{
     AppContext as _, Context, Entity, ParentElement as _, Styled as _, Subscription, Window,
 };
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, button::ButtonVariants as _, input::InputState,
-};
+use gpui_component::{Disableable as _, input::InputState};
 use ox_desk_core::settings_protocol::{
     Request,
     model::{Cell, Changes, Edit, Key, Legacy},
@@ -150,11 +149,9 @@ impl Providers {
     pub(super) fn legacy_form(&self, editor: &Editor, cx: &mut Context<Self>) -> gpui::Div {
         let current = self.legacy_is_current(editor);
         let disabled = self.busy || !current;
-        let mut view = column()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
-            .child(section("Legacy Codex settings", cx))
+        let palette = Palette::get(cx);
+        let mut view = arcade::card(palette)
+            .child(arcade::section_rule(palette, "LEGACY CODEX SETTINGS", cx))
             .child(hint(format!("Provider · {}", editor.id), cx));
         for row in &editor.fields {
             view = view.child(field(row.label, &row.input, disabled, cx));
@@ -169,20 +166,24 @@ impl Providers {
             ));
         }
         view.child(
-            button(
-                "save-legacy",
-                if self.busy {
-                    "Saving…"
-                } else {
-                    "Save changes"
-                },
+            arcade::primary_keycap(
+                button(
+                    "save-legacy",
+                    if self.busy {
+                        "Saving…"
+                    } else {
+                        "Save changes"
+                    },
+                )
+                .w_full(),
+                palette,
             )
-            .primary()
             .disabled(disabled || editor.changes(cx).is_empty())
             .on_click(cx.listener(|this, _, window, cx| this.save_legacy(window, cx))),
         )
         .child(
             button("close-legacy", "Close")
+                .w_full()
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.legacy_editor = None;

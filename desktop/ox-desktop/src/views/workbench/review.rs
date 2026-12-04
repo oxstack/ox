@@ -16,6 +16,55 @@ use patch::{Cursor, Excerpt, Selection};
 
 type FileKey = (String, String, String);
 
+/// One review diff line's ink and row tint, matching the transcript's diff.
+fn diff_line_style(line: &str, p: Palette) -> (Option<u32>, Option<u32>) {
+    if line.starts_with("+++") || line.starts_with("---") {
+        (None, None)
+    } else if line.starts_with('+') {
+        (
+            Some(p.success),
+            Some(crate::appearance::mix(p.panel, p.success, 12)),
+        )
+    } else if line.starts_with('-') {
+        (
+            Some(p.error),
+            Some(crate::appearance::mix(p.panel, p.error, 12)),
+        )
+    } else if line.starts_with("@@") {
+        (Some(p.muted), None)
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Palette, diff_line_style};
+
+    #[test]
+    fn review_diff_uses_the_transcript_semantic_inks_and_tints() {
+        let p = Palette::default();
+        assert_eq!(
+            diff_line_style("+added", p),
+            (
+                Some(p.success),
+                Some(crate::appearance::mix(p.panel, p.success, 12))
+            )
+        );
+        assert_eq!(
+            diff_line_style("-removed", p),
+            (
+                Some(p.error),
+                Some(crate::appearance::mix(p.panel, p.error, 12))
+            )
+        );
+        assert_eq!(diff_line_style("@@ -1 +1 @@", p), (Some(p.muted), None));
+        assert_eq!(diff_line_style("+++ b/file", p), (None, None));
+        assert_eq!(diff_line_style("--- a/file", p), (None, None));
+        assert_eq!(diff_line_style(" context", p), (None, None));
+    }
+}
+
 struct FileSelection {
     key: FileKey,
     range: Option<Selection>,
@@ -24,6 +73,8 @@ struct FileSelection {
 #[derive(Default)]
 pub(super) struct ReviewPane {
     pub(super) open: bool,
+    close_button: Option<FocusHandle>,
+    previous_focus: Option<FocusHandle>,
     pinned: HashMap<String, String>,
     expanded: HashMap<FileKey, Vec<Cursor>>,
     selection: Option<FileSelection>,
@@ -41,13 +92,23 @@ impl Workbench {
     pub(super) fn review_layout_changed(&self, cx: &mut Context<Self>) {
         cx.emit(super::CatalogChanged);
     }
-    pub(in crate::views) fn toggle_review(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::views) fn toggle_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .store
             .as_ref()
             .is_some_and(|s| s.selected().and_then(|id| s.transcript(id)).is_some())
         {
             self.review.open = !self.review.open;
+            if self.review.open {
+                self.review.previous_focus = window.focused(cx);
+                let close = self
+                    .review
+                    .close_button
+                    .get_or_insert_with(|| cx.focus_handle());
+                close.focus(window, cx);
+            } else if let Some(previous) = self.review.previous_focus.take() {
+                previous.focus(window, cx);
+            }
             self.review.selection = None;
             self.review_layout_changed(cx);
             cx.notify();
@@ -70,8 +131,8 @@ impl Workbench {
                 },
                 "Changes & plan",
                 true,
-                cx.listener(|s, _, _, cx| {
-                    s.toggle_review(cx);
+                cx.listener(|s, _, window, cx| {
+                    s.toggle_review(window, cx);
                 }),
             )
             .when(open, |b| b.bg(rgb(p.hover)).text_color(rgb(p.fg)))
@@ -174,6 +235,28 @@ impl Workbench {
     }
 
     pub(super) fn review_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let body = self.review_body(cx)?;
+        Some(
+            div()
+                .size_full()
+                .tab_group()
+                .on_key_down(|event, window, cx| {
+                    if event.keystroke.key == "tab" {
+                        match event.keystroke.modifiers {
+                            mods if mods == Modifiers::default() => window.focus_next(cx),
+                            mods if mods == Modifiers::shift() => window.focus_prev(cx),
+                            _ => return,
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                })
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    fn review_body(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.review.open {
             return None;
         }
@@ -181,32 +264,31 @@ impl Workbench {
         let owner = store.selected()?;
         let transcript = store.transcript(owner)?;
         let p = Palette::get(cx);
-        let mut pane =
-            col()
-                .id(SharedString::from(format!("turn-review-{owner}")))
-                .overflow_y_scroll()
-                .h_full()
-                .min_w_0()
-                .gap_3()
-                .p_3()
-                .bg(rgb(p.panel))
-                .text_color(rgb(p.fg))
-                .border_l_1()
-                .border_color(rgb(p.line))
-                .child(row().justify_between().child("Changes & plan").child(
+        let mut pane = col()
+            .id(SharedString::from(format!("turn-review-{owner}")))
+            .overflow_y_scroll()
+            .h_full()
+            .min_w_0()
+            .gap_3()
+            .p_3()
+            .bg(rgb(p.panel))
+            .text_color(rgb(p.fg))
+            .border_l_1()
+            .border_color(rgb(p.line))
+            .child(
+                row().justify_between().child("Changes & plan").child(
                     crate::kit::icon_button(
                         p,
                         "close-review",
                         "×",
                         "Close changes and plan",
-                        cx.listener(|s, _, _, cx| {
-                            s.review.open = false;
-                            s.review.selection = None;
-                            s.review_layout_changed(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ));
+                        cx.listener(|s, _, window, cx| s.toggle_review(window, cx)),
+                    )
+                    .when_some(self.review.close_button.as_ref(), |button, focus| {
+                        button.track_focus(focus)
+                    }),
+                ),
+            );
         let workers = self.review_workers(store, owner, p, cx);
         if transcript.has_older() {
             let id = owner.to_owned();
@@ -306,6 +388,9 @@ impl Workbench {
         if !files.is_empty() {
             let thread = owner.to_owned();
             let turn = turn.to_owned();
+            let copy_key = format!("copy-turn-patch:{thread}:{turn}");
+            let copied = crate::kit::copied_recently(&copy_key);
+            let mark_key = copy_key.clone();
             pane = pane.child(
                 row()
                     .justify_between()
@@ -317,7 +402,11 @@ impl Workbench {
                     .child(button(
                         p,
                         "copy-turn-patch",
-                        "Copy turn patch",
+                        if copied {
+                            "Copied ✓"
+                        } else {
+                            "Copy turn patch"
+                        },
                         false,
                         true,
                         cx.listener(move |s, _, _, cx| {
@@ -328,6 +417,7 @@ impl Workbench {
                                 .and_then(|t| t.reviews.get(&turn))
                             {
                                 cx.write_to_clipboard(ClipboardItem::new_string(review.patch()));
+                                crate::kit::mark_copied(mark_key.clone(), cx);
                             }
                         }),
                     )),
@@ -345,6 +435,11 @@ impl Workbench {
                 .and_then(|p| p.to_str())
                 .unwrap_or(path);
             let bodies = patches.iter().map(|p| p.diff.clone()).collect::<Vec<_>>();
+            let file_copy_key = format!("copy-file-patch:{owner}:{turn}:{index}");
+            let file_copied = crate::kit::copied_recently(&file_copy_key);
+            let file_mark_key = file_copy_key.clone();
+            let (added, removed) =
+                super::super::transcript::cards::diff_stats(bodies.iter().map(|body| &**body));
             let mut file = col()
                 .gap_1()
                 .border_t_1()
@@ -379,10 +474,29 @@ impl Workbench {
                             .min_w_0()
                             .tooltip(path.to_owned()),
                         )
+                        .when(added > 0 || removed > 0, |row| {
+                            row.child(
+                                crate::kit::row()
+                                    .flex_shrink_0()
+                                    .gap(px(4.))
+                                    .font_family("monospace")
+                                    .text_size(p.text(Step::Meta))
+                                    .child(
+                                        div().text_color(rgb(p.success)).child(format!("+{added}")),
+                                    )
+                                    .child(
+                                        div().text_color(rgb(p.error)).child(format!("−{removed}")),
+                                    ),
+                            )
+                        })
                         .child(button(
                             p,
                             ("copy-file-patch", index),
-                            "Copy patch",
+                            if file_copied {
+                                "Copied ✓"
+                            } else {
+                                "Copy patch"
+                            },
                             false,
                             bodies.iter().any(|s| !s.is_empty()),
                             move |_, _, cx| {
@@ -394,6 +508,7 @@ impl Workbench {
                                     text.push_str(body);
                                 }
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                crate::kit::mark_copied(file_mark_key.clone(), cx);
                             },
                         )),
                 );
@@ -455,12 +570,8 @@ impl Workbench {
                     );
                 }
                 for (line_index, line) in page.lines.into_iter().enumerate() {
-                    let color = match line.text.as_bytes().first() {
-                        Some(b'+') => p.accent,
-                        Some(b'-') => p.error,
-                        Some(b'@') => p.warning,
-                        _ => p.fg,
-                    };
+                    let (ink, tint) = diff_line_style(&line.text, p);
+                    let color = ink.unwrap_or(p.fg);
                     let content = div()
                         .w_full()
                         .min_w_0()
@@ -468,49 +579,60 @@ impl Workbench {
                         .text_size(p.text(Step::Meta))
                         .text_color(rgb(color))
                         .child(line.text);
-                    let Some(selecting) = selecting else {
-                        file = file.child(content);
-                        continue;
-                    };
-                    let selected = selecting
-                        .range
-                        .as_ref()
-                        .zip(line.location.as_ref())
-                        .is_some_and(|(range, line)| range.includes(&patches, line));
+                    let selected = selecting.is_some_and(|selecting| {
+                        selecting
+                            .range
+                            .as_ref()
+                            .zip(line.location.as_ref())
+                            .is_some_and(|(range, line)| range.includes(&patches, line))
+                    });
                     let gutter = if let Some(location) = line.location {
-                        let description = location.description();
-                        let source = location.source(&patches).clone();
-                        let selection_key = key.clone();
-                        crate::kit::toolbar_button(
-                            p,
-                            SharedString::from(format!("review-line-{index}-{line_index}")),
-                            location.label(),
-                            true,
-                            cx.listener(move |s, _, _, cx| {
-                                if let Some(selection) = s
-                                    .review
-                                    .selection
-                                    .as_mut()
-                                    .filter(|selection| selection.key == selection_key)
-                                {
-                                    selection.range = Some(Selection::select(
-                                        selection.range.take(),
-                                        source.clone(),
-                                        location.clone(),
-                                    ));
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .accessibility_label(description)
-                        .font_family("monospace")
-                        .text_size(p.text(Step::Meta))
-                        .w(px(46.))
-                        .flex_shrink_0()
-                        .h(px(21.))
-                        .px_1()
-                        .text_color(rgb(color))
-                        .into_any_element()
+                        let number = location.label();
+                        if selecting.is_some() {
+                            let description = location.description();
+                            let source = location.source(&patches).clone();
+                            let selection_key = key.clone();
+                            crate::kit::toolbar_button(
+                                p,
+                                SharedString::from(format!("review-line-{index}-{line_index}")),
+                                number,
+                                true,
+                                cx.listener(move |s, _, _, cx| {
+                                    if let Some(selection) = s
+                                        .review
+                                        .selection
+                                        .as_mut()
+                                        .filter(|selection| selection.key == selection_key)
+                                    {
+                                        selection.range = Some(Selection::select(
+                                            selection.range.take(),
+                                            source.clone(),
+                                            location.clone(),
+                                        ));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .w(px(46.))
+                            .h(px(21.))
+                            .px_1()
+                            .flex_shrink_0()
+                            .font_family("monospace")
+                            .text_size(p.text(Step::Meta))
+                            .accessibility_label(description)
+                            .into_any_element()
+                        } else {
+                            div()
+                                .w(px(46.))
+                                .h(px(21.))
+                                .px_1()
+                                .flex_shrink_0()
+                                .font_family("monospace")
+                                .text_size(p.text(Step::Meta))
+                                .text_color(rgb(p.muted))
+                                .child(number)
+                                .into_any_element()
+                        }
                     } else {
                         div().w(px(46.)).flex_shrink_0().into_any_element()
                     };
@@ -518,6 +640,9 @@ impl Workbench {
                         row()
                             .items_start()
                             .when(selected, |line| line.bg(rgb(p.hover)).rounded_sm())
+                            .when(!selected, |line| {
+                                line.when_some(tint, |line, tint| line.bg(rgb(tint)))
+                            })
                             .child(gutter)
                             .child(content),
                     );
@@ -563,16 +688,14 @@ impl Workbench {
             pane = pane.child(file);
         }
         let pane = pane.children(workers);
-        Some(if let Some(bar) = selection_bar {
+        Some(
             col()
                 .size_full()
                 .min_h_0()
                 .child(pane.flex_1().min_h_0())
-                .child(bar)
-                .into_any_element()
-        } else {
-            pane.into_any_element()
-        })
+                .children(selection_bar)
+                .into_any_element(),
+        )
     }
 
     fn review_selection_bar(

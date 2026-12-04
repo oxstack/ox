@@ -1,7 +1,13 @@
 //! First-run actions are scoped to the project and route of the visible pane.
 use super::workbench::Workbench;
 use crate::appearance::Step;
-use crate::{activity, appearance::Palette, col, kit::button, platform, row, small};
+use crate::{
+    activity,
+    appearance::Palette,
+    col,
+    kit::{button, choice_button},
+    platform, row, small,
+};
 use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::runtime::Runtime;
 use ox_desk_core::store::Route;
@@ -187,7 +193,7 @@ impl Workbench {
         let extras = extras(&issue, other.is_some());
         let api_active = self.route.is_api();
         let segment = |id: &'static str, label: &'static str, active: bool, to: Option<Route>| {
-            button(
+            choice_button(
                 p,
                 id,
                 label,
