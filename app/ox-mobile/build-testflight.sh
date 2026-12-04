@@ -33,14 +33,12 @@ if [[ ! "$sdk_major" =~ ^[0-9]+$ ]] || (( sdk_major < 27 )); then
   exit 1
 fi
 
-# Use OX's existing icon. Passing through JPEG flattens its alpha channel
-# before actool compiles the 1024px iPhone icon.
+# Use OX's full-bleed opaque mobile icon so actool compiles a crisp 1024px iPhone
+# AppIcon with no transparent corner artifacts.
 catalog="$work/OX.xcassets"
 icons="$catalog/AppIcon.appiconset"
 mkdir -p "$icons"
-sips -s format jpeg -s formatOptions best "$probe_dir/../packaging/ox-desktop.png" \
-  --out "$work/icon.jpg" >/dev/null
-sips -s format png "$work/icon.jpg" --out "$icons/icon.png" >/dev/null
+cp "$probe_dir/../packaging/ox-mobile-icon.png" "$icons/icon.png"
 printf '%s\n' '{"info":{"author":"xcode","version":1}}' > "$catalog/Contents.json"
 printf '%s\n' '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' \
   > "$icons/Contents.json"

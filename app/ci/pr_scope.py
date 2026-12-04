@@ -59,7 +59,8 @@ def lanes(paths, full_ci):
     # The phone settings tests launch the ox CLI against a temporary configuration.
     browser = (*shared, "app/ox-host/*", "app/ox-host-web/*", "src/*", "app/ci/browser-runtime.sh")
     mobile = (*shared, "app/ox-host-web/src/*", "app/ox-host-protocol/*",
-              "app/ox-mobile/*", "app/packaging/ox-desktop.png", ".github/workflows/mobile.yml")
+              "app/ox-mobile/*", "app/packaging/ox-desktop.png", "app/packaging/ox-mobile-icon.png",
+              ".github/workflows/mobile.yml")
     native_tests = (
         *build_inputs, "src/*.rs", "tests/*.rs", "app/ox-*/*.rs",
         "app/ox-*/tests/*", "app/tests/*",
