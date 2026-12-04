@@ -138,9 +138,11 @@ C bridge receives only `running`/`needs_approval` and a start timestamp; the
 host, project, route, thread, turn and request identifiers stay in the Rust
 process.
 
-Fresh host updates can renew a confirmed phase once per minute. After two
-minutes without renewal, the widget shows `Status unavailable`. Reconnecting
-resumes updates when a host frame confirms the phase. Leaving the conversation,
+Fresh host updates can renew a confirmed phase once per minute. While the app
+is active and showing an activity, a quiet conversation also gets a signed
+read of its current phase. This read uses the host’s existing session state
+and returns only the phase and an optional turn for the elapsed timer. After
+two minutes without confirmation, the widget shows `Status unavailable`. Leaving the conversation,
 switching host or scope, or a confirmed idle thread ends the activity.
 
 Turning Live Activities off for OX Mobile in iOS Settings adds nothing and

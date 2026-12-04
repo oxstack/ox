@@ -611,6 +611,8 @@ pub(crate) struct Mobile {
     recovery: Recovery,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    preview_refresh: Option<Task<()>>,
     qr_scanning: bool,
     _qr_events: Task<()>,
     /// The screen itself takes focus when a tap lands outside every field, which
@@ -1082,6 +1084,8 @@ impl Mobile {
             recovery: Recovery::default(),
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
             preview: None,
+            #[cfg(all(target_os = "ios", feature = "live-activity"))]
+            preview_refresh: None,
             qr_scanning: false,
             _qr_events: qr_events,
             root_focus: cx.focus_handle(),
@@ -1179,8 +1183,14 @@ impl Mobile {
                 app.refresh_motion(cx);
                 app.sync_platform_appearance(cx);
                 app.recovery.activated();
+                #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                app.start_live_activity_refresh(window, cx, true);
                 cx.notify();
             } else {
+                #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                {
+                    app.preview_refresh = None;
+                }
                 #[cfg(target_os = "android")]
                 app.flush_drafts();
             }
@@ -1616,7 +1626,7 @@ impl Mobile {
     ///
     /// The tracker refreshes a confirmed phase after a new host update.
     /// Leaving the conversation, changing host or scope, and confirmed idle
-    /// each end the activity. A quiet link lets the last phase expire.
+    /// each end the activity. A quiet link is checked by a separate signed read.
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     fn sync_live_activity(&mut self) {
         let Some(preview) = self.preview.as_ref() else {
@@ -1632,6 +1642,14 @@ impl Mobile {
             return;
         }
         let observation = self.live_activity_observation();
+        if let Some(preview) = self.preview.as_mut() {
+            preview.mark_replica(Instant::now());
+        }
+        self.apply_live_activity_observation(observation);
+    }
+
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn apply_live_activity_observation(&mut self, observation: crate::live_activity::Observation) {
         let command = self.preview.as_mut().and_then(|preview| {
             preview.observe(observation, crate::live_activity::ObservationTime::now())
         });
@@ -1640,9 +1658,93 @@ impl Mobile {
         }
     }
 
+    /// Refresh quiet turns from the signed host, without treating silence or
+    /// a cached ready connection as proof that the turn is still running.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn start_live_activity_refresh(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        immediately: bool,
+    ) {
+        use crate::live_activity::{Observation, REFRESH_AFTER};
+        use ox_desk_core::host_protocol::LiveActivityStatus;
+
+        let Some((preview, client)) = self.preview.as_ref().zip(self.client.clone()) else {
+            return;
+        };
+        let epoch = self.pairing_epoch;
+        let target = preview.scope().clone();
+        let thread = preview.thread().to_owned();
+        let executor = cx.background_executor().clone();
+        self.preview_refresh = Some(cx.spawn_in(window, async move |app, cx| {
+            if !immediately {
+                executor.timer(REFRESH_AFTER).await;
+            }
+            loop {
+                let shown = app.update_in(cx, |app, window, _| {
+                    if !window.is_window_active() {
+                        return None;
+                    }
+                    app.preview.as_ref().map(|preview| preview.is_shown())
+                });
+                match shown {
+                    Ok(Some(true)) => {}
+                    Ok(Some(false)) => {
+                        executor.timer(REFRESH_AFTER).await;
+                        continue;
+                    }
+                    _ => break,
+                }
+                let began = Instant::now();
+                let request = serde_json::json!({
+                    "action": "read_live_activity", "scope": target.scope, "thread": thread,
+                });
+                let client = client.clone();
+                let status = executor
+                    .spawn(async move { client.settings(request).await })
+                    .await;
+                let observation = match status
+                    .ok()
+                    .and_then(|value| serde_json::from_value(value).ok())
+                {
+                    Some(LiveActivityStatus::Running { turn }) => Observation::Running { turn },
+                    Some(LiveActivityStatus::NeedsApproval { turn }) => {
+                        Observation::NeedsApproval { turn }
+                    }
+                    Some(LiveActivityStatus::Idle) => Observation::Idle,
+                    _ => Observation::Unknown,
+                };
+                let current = app.update_in(cx, |app, window, cx| {
+                    let Some(preview) = app.preview.as_ref() else {
+                        return false;
+                    };
+                    if !window.is_window_active()
+                        || app.pairing_epoch != epoch
+                        || app.screen != Screen::Conversation
+                        || app.owner() != Some(&thread)
+                        || app.preview_key().as_ref() != Some(&target)
+                    {
+                        return false;
+                    }
+                    if preview.can_apply_read(began) {
+                        app.apply_live_activity_observation(observation);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(current, Ok(true)) {
+                    break;
+                }
+                executor.timer(REFRESH_AFTER).await;
+            }
+        }));
+    }
+
     /// End the shown activity (if any) and forget the in-memory opt-in.
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     fn stop_live_activity(&mut self) {
+        self.preview_refresh = None;
         if let Some(mut preview) = self.preview.take()
             && let Some(command) = preview.end()
         {
@@ -1651,7 +1753,7 @@ impl Mobile {
     }
 
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
-    fn toggle_live_activity(&mut self, cx: &mut Context<Self>) {
+    fn toggle_live_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview.is_some() {
             self.stop_live_activity();
         } else {
@@ -1667,6 +1769,7 @@ impl Mobile {
                 thread,
             ));
             self.sync_live_activity();
+            self.start_live_activity_refresh(window, cx, false);
         }
         cx.notify();
     }
@@ -1702,7 +1805,9 @@ impl Mobile {
                         },
                     )
                     .w_full()
-                    .on_click(cx.listener(|app, _, _, cx| app.toggle_live_activity(cx))),
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.toggle_live_activity(window, cx)),
+                    ),
                 )
                 .child(
                     div()

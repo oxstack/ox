@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// How long a confirmed phase may go without a refresh before the next sync
 /// rewrites it. The Swift bridge marks content stale after 120 seconds, so a
 /// one-minute refresh leaves room for a late sync.
-const REFRESH_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const REFRESH_AFTER: Duration = Duration::from_secs(60);
 
 pub(crate) struct ObservationTime {
     monotonic: Instant,
@@ -101,6 +101,7 @@ pub(crate) struct Preview<K> {
     run: Option<String>,
     run_started_at: Option<f64>,
     last_sent_at: Option<Instant>,
+    latest_replica: Option<Instant>,
 }
 
 impl<K: PartialEq> Preview<K> {
@@ -112,6 +113,7 @@ impl<K: PartialEq> Preview<K> {
             run: None,
             run_started_at: None,
             last_sent_at: None,
+            latest_replica: None,
         }
     }
 
@@ -127,6 +129,15 @@ impl<K: PartialEq> Preview<K> {
     /// while the conversation is idle.
     pub(crate) fn is_shown(&self) -> bool {
         self.presentation.is_some()
+    }
+
+    pub(crate) fn mark_replica(&mut self, observed_at: Instant) {
+        self.latest_replica = Some(observed_at);
+    }
+
+    pub(crate) fn can_apply_read(&self, requested_at: Instant) -> bool {
+        self.latest_replica
+            .is_none_or(|observed| observed < requested_at)
     }
 
     /// Turn one authoritative observation into the next C call.
@@ -331,6 +342,16 @@ mod tests {
                 started_at: Some(2_000.0),
             })
         );
+    }
+
+    #[test]
+    fn a_slow_read_cannot_overwrite_a_newer_replica_frame() {
+        let mut preview = preview();
+        let began = Instant::now();
+        assert!(preview.can_apply_read(began));
+        preview.mark_replica(began + Duration::from_millis(1));
+        assert!(!preview.can_apply_read(began));
+        assert!(preview.can_apply_read(began + Duration::from_millis(2)));
     }
 
     #[test]
