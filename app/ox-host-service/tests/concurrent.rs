@@ -25,11 +25,11 @@ fn serve_in_child() {
         return;
     };
     let socket = PathBuf::from(socket);
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let fixture_dir = PathBuf::from(std::env::var_os("OX_TEST_SERVICE_FIXTURE_DIR").unwrap());
     fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(home.join("starts"))
+        .open(fixture_dir.join("starts"))
         .unwrap()
         .write_all(b"start\n")
         .unwrap();
@@ -52,9 +52,10 @@ fn simultaneous_desktops_start_one_daemon_that_survives_their_exit() {
     fs::write(
         &executable,
         r#"#!/bin/sh
+exec >> "$OX_TEST_SERVICE_FIXTURE_DIR/daemon.log" 2>&1
 test "$1" = run && test "$2" = --socket || exit 2
 export OX_TEST_SERVICE_FIXTURE_SOCKET="$3"
-exec "$OX_TEST_SERVICE_EXE" --exact serve_in_child
+exec "$OX_TEST_SERVICE_EXE" --exact serve_in_child --nocapture
 "#,
     )
     .unwrap();
@@ -65,6 +66,7 @@ exec "$OX_TEST_SERVICE_EXE" --exact serve_in_child
                 .args(["--exact", "ensure_in_child"])
                 .env("OX_TEST_SERVICE_CHILD", "1")
                 .env("OX_TEST_SERVICE_EXE", std::env::current_exe().unwrap())
+                .env("OX_TEST_SERVICE_FIXTURE_DIR", dir.path())
                 .env("HOME", dir.path())
                 .env("XDG_CONFIG_HOME", dir.path().join("config"))
                 .env("OX_HOST_SOCKET", &socket)
@@ -84,10 +86,11 @@ exec "$OX_TEST_SERVICE_EXE" --exact serve_in_child
     for output in outputs {
         assert!(
             output.status.success(),
-            "startup child exited with {}\n{}{}",
+            "startup child exited with {}\n{}{}\ndaemon output:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+            fs::read_to_string(dir.path().join("daemon.log")).unwrap_or_default(),
         );
     }
     daemon_result.unwrap();

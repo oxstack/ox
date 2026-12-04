@@ -23,15 +23,24 @@ fn command(project: &Path, script: &str, args: &[&str]) -> State {
     )
     .unwrap()
 }
+#[track_caller]
 fn wait(screen: &Mutex<Screen>, updates: &flume::Receiver<()>, until: impl Fn(&Screen) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if until(&screen.lock().unwrap()) {
             return;
         }
-        updates
-            .recv_deadline(deadline)
-            .expect("PTY did not reach its expected state");
+        if let Err(error) = updates.recv_deadline(deadline) {
+            let screen = screen.lock().unwrap();
+            if until(&screen) {
+                return;
+            }
+            panic!(
+                "PTY did not reach its expected state: {error}; outcome: {:?}; screen: {:?}",
+                screen.outcome,
+                output(&screen),
+            );
+        }
     }
 }
 fn output(s: &Screen) -> String {
@@ -144,7 +153,7 @@ fn copied_preview_and_direct_argv_preserve_literal_bytes() {
 }
 
 #[test]
-fn interrupt_and_eof_go_through_terminal_line_discipline() {
+fn interrupt_goes_through_terminal_line_discipline() {
     let temp = tempfile::tempdir().unwrap();
     let (tty, s, u) = command(
         temp.path(),
@@ -155,6 +164,11 @@ fn interrupt_and_eof_go_through_terminal_line_discipline() {
     assert!(tty.send(vec![3]));
     wait(&s, &u, |s| s.outcome.is_some());
     assert_eq!(code(&s.lock().unwrap()), Some(23));
+}
+
+#[test]
+fn eof_goes_through_terminal_line_discipline() {
+    let temp = tempfile::tempdir().unwrap();
     let (tty, s, u) = command(temp.path(), "printf 'waiting'; exec cat", &[]);
     wait(&s, &u, |s| output(s).contains("waiting"));
     assert!(tty.send(vec![4]));
