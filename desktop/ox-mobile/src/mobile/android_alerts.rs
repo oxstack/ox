@@ -1,4 +1,4 @@
-//! Settings opt-in for native Android approval alerts.
+//! Settings opt-in for native Android approval and session alerts.
 //!
 //! The local preference and the signed host enrollment are separate. A record
 //! is bound to the exact local pairing id and carries a lifecycle generation;
@@ -14,21 +14,25 @@
 //! No Firebase registration, permission prompt or host request runs at
 //! import time. `Turn on` is the only path that asks Android for the
 //! notification permission, and registration follows only after that opt-in.
+//! The session-alert switch changes the host's dedicated per-phone setting and
+//! can be enabled after a signed capability read confirms support. A paused
+//! opt-in stays visible so it can be disabled.
 //! The Android event pump sends only enrollment controls here. A notification
 //! reference is handled by the paired approval navigation in the mobile view.
 
 use super::{Mobile, button};
 use crate::approval_routing::{self, PairingHint};
 use crate::{
+    alert_settings::android::{SessionAlerts, session_alerts},
     android_alerts::{self, Attempt, HostStatus, Intent, Revocation},
     android_fcm::{self, Event, NotificationPermission, RegistrationId},
     arcade::{self, Palette, Tone},
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder, rgb,
+    prelude::FluentBuilder, px, rgb,
 };
-use gpui_component::Disableable as _;
+use gpui_component::{Disableable as _, switch::Switch};
 use ox_host_web::client::{self, PairedClient};
 use serde_json::json;
 use std::{
@@ -51,6 +55,22 @@ fn next_enrollment() -> u64 {
             .wrapping_add(1);
         if enrollment != 0 {
             return enrollment;
+        }
+    }
+}
+
+/// Process-wide owner for the one in-flight session-alert preference request.
+/// Like [`NEXT_ENROLLMENT`], it outlives a replaced settings state, so a late
+/// read or write cannot land in the state that replaced the one that sent it.
+static NEXT_SESSION_ALERTS: AtomicU64 = AtomicU64::new(0);
+
+fn next_session_alerts() -> u64 {
+    loop {
+        let request = NEXT_SESSION_ALERTS
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if request != 0 {
+            return request;
         }
     }
 }
@@ -135,6 +155,16 @@ pub(super) struct Alerts {
     /// Owns the single in-flight host request and its busy flag.
     enrollment: u64,
     busy: bool,
+    /// The host's optional typed session-alert opt-in. `Unknown` and
+    /// `Unsupported` both hide the control; only `Unknown` is retried.
+    session_alerts: SessionAlerts,
+    session_alerts_request: u64,
+    session_alerts_busy: bool,
+    session_alerts_error: Option<&'static str>,
+    session_alerts_task: Option<Task<()>>,
+    /// A manual check asked for a fresh capability read. It is kept until the
+    /// read can start, so a write already in flight is never replaced.
+    session_alerts_refresh: bool,
     error: Option<&'static str>,
     checks_remaining: u8,
     task: Option<Task<()>>,
@@ -250,6 +280,12 @@ impl Mobile {
         let status_text = alerts.status();
         let needs_banner = alerts.error.is_some()
             || (alerts.on && alerts.permission == Some(NotificationPermission::Denied));
+        let show_session_alerts = alerts.on
+            && alerts.host == Some(HostStatus::Enabled)
+            && alerts
+                .permission
+                .is_some_and(NotificationPermission::allows_alerts)
+            && alerts.session_alerts.shows_control();
         arcade::card(p)
             .child(
                 div()
@@ -314,6 +350,52 @@ impl Mobile {
                             })),
                     ),
             )
+            .when(show_session_alerts, |card| {
+                let on = alerts.session_alerts.is_on();
+                let busy = alerts.session_alerts_busy || alerts.busy;
+                card.child(arcade::section_rule(p, "SESSION ALERTS", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(p.fg))
+                                            .child("Session alerts"),
+                                    )
+                                    .child(div().text_xs().text_color(rgb(p.muted)).child(
+                                        if alerts.session_alerts == SessionAlerts::Paused {
+                                            "Paused until this host can deliver alerts."
+                                        } else {
+                                            "Finished, failed and goal alerts."
+                                        },
+                                    )),
+                            )
+                            .child(
+                                Switch::new("android-session-alerts")
+                                    .accessibility_label("Session alerts")
+                                    .checked(on)
+                                    .disabled(busy)
+                                    .on_change(cx.listener(|app, on: &bool, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.set_session_alerts(*on, window, cx);
+                                    })),
+                            ),
+                    )
+            })
+            .when_some(alerts.session_alerts_error, |card, error| {
+                card.child(div().text_xs().text_color(rgb(p.error)).child(error))
+            })
     }
 
     /// Bind the saved preference to the current pairing and ask the host for
@@ -484,6 +566,12 @@ impl Mobile {
         self.alerts.checks_remaining = 0;
         self.alerts.poll = None;
         self.alerts.disable_retry = None;
+        self.alerts.session_alerts = SessionAlerts::default();
+        self.alerts.session_alerts_request = 0;
+        self.alerts.session_alerts_busy = false;
+        self.alerts.session_alerts_error = None;
+        self.alerts.session_alerts_task = None;
+        self.alerts.session_alerts_refresh = false;
         if on {
             // The new opt-in replaces any host revocation that was still
             // owed. An in-flight local unregistration is deliberately kept:
@@ -512,6 +600,10 @@ impl Mobile {
         if self.alerts.binding.as_deref() != Some(client.local_pairing_id()) {
             return;
         }
+        // A manual check refreshes the session-alert capability too. If a
+        // preference write is in flight, the read waits for it instead of
+        // replacing its completion.
+        self.alerts.session_alerts_refresh = true;
         if self.alerts.busy {
             self.refresh_android_permission();
             return;
@@ -519,6 +611,125 @@ impl Mobile {
         self.alerts.error = None;
         self.refresh_android_permission();
         self.enroll_android(EnrollmentCommand::Status, window, cx);
+    }
+
+    /// Read the host's session-alert capability when a check asked for it, or
+    /// when this lifecycle has not read it yet. A read already in flight is
+    /// never replaced, so a manual check cannot discard an in-flight write.
+    fn refresh_session_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.alerts.session_alerts_refresh && !self.alerts.session_alerts.needs_read() {
+            return;
+        }
+        self.read_session_alerts(window, cx);
+    }
+
+    /// Read whether this host can deliver typed session alerts and its stored
+    /// opt-in. A known opt-in can still be turned off after support changes.
+    fn read_session_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        if self.alerts.binding.as_deref() != Some(binding.as_str())
+            || self.alerts.busy
+            || self.alerts.session_alerts_busy
+            || !self.alerts.on
+            || self.alerts.host != Some(HostStatus::Enabled)
+        {
+            return;
+        }
+        self.alerts.session_alerts_refresh = false;
+        let generation = self.alerts.generation;
+        let request = next_session_alerts();
+        self.alerts.session_alerts_request = request;
+        self.alerts.session_alerts_busy = true;
+        self.alerts.session_alerts_error = None;
+        let task = cx.background_spawn(async move { session_alerts(&client, None) });
+        self.alerts.session_alerts_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.alerts.session_alerts_request != request
+                    || app.alerts.generation != generation
+                {
+                    return;
+                }
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                app.alerts.session_alerts_busy = false;
+                app.alerts.session_alerts = match result {
+                    Ok(reply) => SessionAlerts::from_read(reply),
+                    Err(_) => app.alerts.session_alerts.after_failed_read(),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Change only the host's per-phone session-alert opt-in. The local
+    /// enrollment, permission and per-event choices are untouched.
+    fn set_session_alerts(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        if self.alerts.binding.as_deref() != Some(binding.as_str())
+            || self.alerts.busy
+            || self.alerts.session_alerts_busy
+            || !self.alerts.on
+            || self.alerts.host != Some(HostStatus::Enabled)
+            || !self.alerts.session_alerts.can_change_to(on)
+        {
+            return;
+        }
+        let generation = self.alerts.generation;
+        let request = next_session_alerts();
+        self.alerts.session_alerts_request = request;
+        self.alerts.session_alerts_busy = true;
+        self.alerts.session_alerts_error = None;
+        let task = cx.background_spawn(async move { session_alerts(&client, Some(on)) });
+        self.alerts.session_alerts_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.alerts.session_alerts_request != request
+                    || app.alerts.generation != generation
+                {
+                    return;
+                }
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                app.alerts.session_alerts_busy = false;
+                match result {
+                    Ok(reply) => {
+                        app.alerts.session_alerts = SessionAlerts::from_read(reply);
+                        if on && !reply.support {
+                            app.alerts.session_alerts_error =
+                                Some("This host cannot deliver session alerts right now.");
+                        } else if reply.enabled != on {
+                            app.alerts.session_alerts_error =
+                                Some("Could not change session alerts for this host.");
+                        }
+                    }
+                    Err(_) => {
+                        app.alerts.session_alerts_error =
+                            Some("Could not change session alerts for this host.");
+                    }
+                }
+                app.refresh_session_alerts(window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn refresh_android_permission(&mut self) {
@@ -745,6 +956,16 @@ impl Mobile {
                             app.poll_pending_android_alerts(window, cx);
                         }
                         app.sync_android_alerts(window, cx);
+                        if status == HostStatus::Enabled
+                            && !app.alerts.busy
+                            && app.alerts.on
+                            && app
+                                .alerts
+                                .permission
+                                .is_some_and(NotificationPermission::allows_alerts)
+                        {
+                            app.refresh_session_alerts(window, cx);
+                        }
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::PermissionDenied {

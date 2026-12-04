@@ -667,9 +667,8 @@ On Android 12 or later, the Firebase service can display a review notification
 from a data-only message with exactly `ox_format: ox_approval_review_v1`,
 `approval_ref` and `pairing_hint`. Both routing values must be canonical.
 The notification uses fixed text and expires with the FCM message. Tapping
-it opens the same signed review. The relay continues to send the existing
-system tray format. Session alert delivery from the relay and its Android
-settings remain follow-ups.
+it opens the same signed review. The relay selects the notification format
+using the paired phone's enrollment and the alert kind.
 
 ### Opt-in approval alerts in Android Settings
 
@@ -692,6 +691,12 @@ writes the local opt-out first, asks the host to revoke with
 host stops delivery as soon as it records the revocation. A failed host
 revocation is retried a bounded number of times, and the saved opt-out makes
 the next status check revoke again.
+
+Once the phone is enrolled, **Session alerts** enables finished, failed and
+goal alerts when the host confirms that its relay can deliver them. This
+choice is off by default and belongs to the current pairing. If delivery
+support is lost after an opt-in, the switch shows **Paused** and still lets
+the phone turn these alerts off through its paired host.
 
 The local preference is one bounded, owner-only record keyed by the exact
 credential identity plus a lifecycle generation. A record from another pairing
