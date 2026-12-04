@@ -742,6 +742,7 @@ static __weak OXComposer *composer;
     UIViewController *root = self.window.rootViewController;
     if (!root || root.presentedViewController) return;
     UIViewController *reader = OXMakeTranscriptReader(rows, limited);
+    reader.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     _transcriptReader = reader;
     [_editor resignFirstResponder];
     [root presentViewController:reader animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];

@@ -48,8 +48,10 @@
             content.text = message;
         } else {
             content.text = [message substringToIndex:separator.location];
+            content.textProperties.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
             content.secondaryText = [message substringFromIndex:NSMaxRange(separator)];
             content.secondaryTextProperties.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+            content.secondaryTextProperties.color = UIColor.labelColor;
         }
     }
     content.textProperties.adjustsFontForContentSizeCategory = YES;
@@ -86,6 +88,10 @@
         UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:index];
         if (!cell.isAccessibilityElement || cell.accessibilityTraits != UIAccessibilityTraitStaticText
             || ![cell.accessibilityLabel hasPrefix:expected[row]]) return;
+        UIListContentConfiguration *content = (UIListContentConfiguration *)cell.contentConfiguration;
+        UIColor *body = [content.secondaryTextProperties.color resolvedColorWithTraitCollection:cell.traitCollection];
+        UIColor *label = [UIColor.labelColor resolvedColorWithTraitCollection:cell.traitCollection];
+        if (row > 0 && (!body || !CGColorEqualToColor(body.CGColor, label.CGColor))) return;
     }
     [self.tableView setContentOffset:CGPointMake(0, -self.tableView.adjustedContentInset.top) animated:NO];
     fprintf(stderr, "OX Mobile native transcript exposes ordered accessibility labels\n");
