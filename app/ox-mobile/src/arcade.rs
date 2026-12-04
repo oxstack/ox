@@ -847,6 +847,101 @@ mod gpui_impl {
             )
     }
 
+    struct ErrorCopy {
+        key: u64,
+        until: std::time::Instant,
+    }
+    impl Global for ErrorCopy {}
+
+    /// A diagnostic banner with two equally weighted, wrapping touch actions.
+    pub(crate) fn error_banner(
+        p: Palette,
+        (id, label): (&'static str, &'static str),
+        message: &str,
+        (location, project): (&str, Option<std::path::PathBuf>),
+        can_send: bool,
+        cx: &mut gpui::Context<crate::mobile::Mobile>,
+    ) -> Stateful<Div> {
+        use gpui_component::Disableable as _;
+        use std::{
+            hash::{Hash, Hasher},
+            time::{Duration, Instant},
+        };
+
+        let mut digest = std::hash::DefaultHasher::new();
+        (id, message, location, &project).hash(&mut digest);
+        let key = digest.finish();
+        let copy_label = if cx
+            .try_global::<ErrorCopy>()
+            .is_some_and(|copy| copy.key == key && copy.until > Instant::now())
+        {
+            "Copied ✓"
+        } else {
+            "Copy"
+        };
+        let text = message.to_owned();
+        let copy = text.clone();
+        let location = location.to_owned();
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(banner(p, Tone::Error, label, message.to_owned(), cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .child(
+                        crate::mobile::button("copy", copy_label)
+                            .ghost()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if !crate::turn_review::write_clipboard(&copy) {
+                                    app.failure(
+                                        std::io::Error::other("Could not copy the error message."),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                #[cfg(target_os = "android")]
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy.clone(),
+                                ));
+                                haptics::trigger(haptics::Haptic::Light);
+                                let duration = Duration::from_millis(1_500);
+                                cx.set_global(ErrorCopy {
+                                    key,
+                                    until: Instant::now() + duration,
+                                });
+                                cx.notify();
+                                cx.spawn(async move |_, cx| {
+                                    cx.background_executor().timer(duration).await;
+                                    let _ = cx.update(|cx| cx.refresh_windows());
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(
+                        crate::mobile::button("send-to-agent", "Send to agent")
+                            .ghost()
+                            .disabled(!can_send)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                haptics::trigger(haptics::Haptic::Light);
+                                app.send_error_report(
+                                    ox_desk_core::error_report::ErrorReport::new(
+                                        &text,
+                                        &location,
+                                        project.clone(),
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+    }
+
     /// Crisp arcade card surface with `1px` border and 8pt radius.
     #[allow(dead_code)]
     pub(crate) fn card(p: Palette) -> Div {
@@ -935,9 +1030,9 @@ mod gpui_impl {
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
-    apply_font_size, apply_theme, banner, card, cartridge, eyebrow, flame, marquee, mono_well, ox,
-    primary_keycap, refresh_motion, section_rule, selectable_card, status_pill, tab_icon,
-    tappable_card,
+    apply_font_size, apply_theme, banner, card, cartridge, error_banner, eyebrow, flame, marquee,
+    mono_well, ox, primary_keycap, refresh_motion, section_rule, selectable_card, status_pill,
+    tab_icon, tappable_card,
 };
 
 #[cfg(test)]

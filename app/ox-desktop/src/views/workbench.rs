@@ -265,6 +265,7 @@ pub struct Workbench {
     pub(super) front: bool,
     pub(super) query: String,
     pending_new: bool,
+    pending_error_report: Option<String>,
     pending_selection: Option<(ox_desk_core::store::ThreadRow, bool)>,
     pending_row_action: Option<(String, DeferredRowAction)>,
     saved_drafts: Option<drafts::Saved>,
@@ -307,6 +308,7 @@ pub struct Workbench {
 
 pub(super) struct FocusSearch;
 impl EventEmitter<FocusSearch> for Workbench {}
+impl EventEmitter<ox_desk_core::error_report::ErrorReport> for Workbench {}
 pub(super) struct CatalogChanged;
 impl EventEmitter<CatalogChanged> for Workbench {}
 /// Ask the host to open a recorded parent session: the full scope travels with
@@ -474,6 +476,7 @@ impl Workbench {
             front,
             query: String::new(),
             pending_new: false,
+            pending_error_report: None,
             pending_selection: None,
             pending_row_action: None,
             saved_drafts,
@@ -581,6 +584,7 @@ impl Workbench {
                         }
                         Err(error) => {
                             s.pending_new = false;
+                            s.pending_error_report = None;
                             let message = error.to_string();
                             // Retrying cannot repair a folder's permissions.
                             let fixable = ox_host_service::unsafe_folder(&message).is_some();
@@ -739,6 +743,15 @@ impl Workbench {
                 Connection::Closed(_) | Connection::SignInRequired
             ) {
                 self.pending_new = false;
+                self.pending_error_report = None;
+            }
+            if store.state() == &Connection::Ready
+                && let Some(prompt) = self.pending_error_report.take()
+            {
+                self.launch_error = store
+                    .start_error_report(prompt)
+                    .err()
+                    .map(|e| e.to_string());
             }
             if store.state() == &Connection::Ready
                 && std::mem::take(&mut self.pending_new)
@@ -923,7 +936,28 @@ impl Workbench {
         }
     }
 
+    pub(super) fn start_error_report(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.close_launch(cx);
+        self.pending_new = false;
+        self.pending_selection = None;
+        self.focus_editor_for = Some(None);
+        if let Some(store) = self
+            .store
+            .as_mut()
+            .filter(|s| s.state() == &Connection::Ready)
+        {
+            self.launch_error = store
+                .start_error_report(prompt)
+                .err()
+                .map(|e| e.to_string());
+        } else {
+            self.pending_error_report = Some(prompt);
+        }
+        cx.notify();
+    }
+
     pub(super) fn start_project_draft(&mut self, cx: &mut Context<Self>) {
+        self.pending_error_report = None;
         self.pending_selection = None;
         self.focus_editor_for = Some(None);
         if self
@@ -944,6 +978,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.pending_new = false;
+        self.pending_error_report = None;
         if self
             .store
             .as_ref()
@@ -1710,16 +1745,24 @@ impl Workbench {
         let mut notices: Vec<AnyElement> = Vec::new();
         if let Some(error) = self.launch_error.clone() {
             notices.push(
-                crate::kit::banner(
+                crate::kit::error_banner(
                     p,
-                    "workbench-launch-error",
+                    ("workbench-launch-error", "Copy"),
+                    &error,
+                    ("Desktop → Session controls", None),
+                    |_, report, _, cx| cx.emit(report),
+                    cx,
+                )
+                .child(crate::kit::toolbar_button(
+                    p,
                     "workbench-launch-error-dismiss",
-                    error,
+                    "Dismiss",
+                    true,
                     cx.listener(|s, _, _, cx| {
                         s.launch_error = None;
                         cx.notify();
                     }),
-                )
+                ))
                 .into_any_element(),
             );
         }
@@ -1748,11 +1791,13 @@ impl Workbench {
         if let Some(store) = &self.store {
             match store.state() {
                 Connection::Closed(message) => notices.push(
-                    crate::kit::banner_tone(
+                    crate::kit::error_banner(
                         p,
-                        "workbench-connection-error",
-                        p.warning,
-                        plain_status(message),
+                        ("workbench-connection-error", "Copy"),
+                        &plain_status(message),
+                        ("Desktop → Session connection", None),
+                        |_, report, _, cx| cx.emit(report),
+                        cx,
                     )
                     .into_any_element(),
                 ),
@@ -1773,13 +1818,14 @@ impl Workbench {
                 .and_then(|transcript| transcript.error())
             {
                 notices.push(
-                    crate::kit::banner_tone(
+                    crate::kit::error_banner(
                         p,
-                        "workbench-transcript-error",
-                        p.error,
-                        error.to_owned(),
+                        ("workbench-transcript-error", "Copy"),
+                        error,
+                        ("Desktop → Session transcript", Some(self.project.clone())),
+                        |_, report, _, cx| cx.emit(report),
+                        cx,
                     )
-                    .child(crate::kit::copy_message(p, "copy-transcript-error", error))
                     .into_any_element(),
                 );
             }
@@ -1890,10 +1936,13 @@ impl Workbench {
                                         p.accent,
                                         message,
                                     )
-                                    .child(crate::kit::copy_message(
+                                    .child(crate::kit::diagnostic_actions(
                                         p,
-                                        "copy-command-notice",
+                                        ("copy-command-notice", "Copy"),
                                         message,
+                                        ("Desktop → Session notice", None),
+                                        |_, report, _, cx| cx.emit(report),
+                                        cx,
                                     ))
                                     .child(crate::kit::button(
                                         p,

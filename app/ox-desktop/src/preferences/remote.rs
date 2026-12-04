@@ -26,6 +26,7 @@ pub(super) struct Remote {
     confirm_grant: Option<String>,
     port_field: Option<Entity<InputState>>,
 }
+impl EventEmitter<ox_desk_core::error_report::ErrorReport> for Remote {}
 impl Remote {
     pub fn new(project: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
@@ -238,21 +239,14 @@ impl Render for Remote {
             .as_ref()
             .or_else(|| permission.map(|p| &p.error))
         {
-            let text = msg.clone();
-            view = view
-                .child(
-                    div()
-                        .text_color(rgb(p.warning))
-                        .child(msg.chars().take(600).collect::<String>()),
-                )
-                .child(button(
-                    p,
-                    "remote-copy-error",
-                    "Copy error",
-                    false,
-                    true,
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
-                ));
+            view = view.child(crate::kit::error_banner(
+                p,
+                ("remote-access-error", "Copy error"),
+                msg,
+                ("Desktop → Settings → Remote access", None),
+                |_, report, _, cx| cx.emit(report),
+                cx,
+            ));
         }
         if let Some(help) = permission {
             if help.pending_removal() {

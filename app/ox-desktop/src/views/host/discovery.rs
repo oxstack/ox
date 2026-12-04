@@ -164,8 +164,9 @@ pub(super) struct Discovery {
 }
 
 /// A route choice for a new thread in an existing folder or a new scratch folder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct ThreadRouteAsk {
+    pub report: Option<ox_desk_core::error_report::ErrorReport>,
     pub project: Option<PathBuf>,
     pub unavailable: Option<Route>,
 }

@@ -41,6 +41,8 @@ In **Settings → Accounts**, sign in through stock Codex or Claude Code, or cho
 
 Use **Test saved connection** to list coding models at one provider’s endpoint. **Advanced configuration** opens text editors for the provider registry, favorites and the selected legacy connection. Private and unrecognized registry fields stay in the original file. A changed-on-disk notice keeps your unsaved text or native form edits available for review and retry.
 
+For help with an error in Desktop or Mobile, choose **Send to agent** next to **Copy**. OX opens a new thread on the host that reported the error, using its new-thread route and normal starting permissions. Host and Settings errors start in a scratch folder. Project errors can start in the project folder. The first message includes the error, where it appeared, and OX and platform details. OX redacts credential-like text from that message. **Copy** keeps the displayed text verbatim.
+
 ## Keep sessions running and pair a phone
 
 Desktop starts the packaged OX session host on first use. Close and reopen the window to reconnect to an active turn or pending request. Run `ox host status` to see whether the host is running, the local socket and state paths, and whether it starts at login. Run `ox host install` to start it at login through systemd on Linux or launchd on macOS. Use `ox host uninstall` to remove that login service; sessions, pairings and Codex and Claude Code data stay. `ox host uninstall --purge` also deletes OX's host state. `ox host doctor` checks the host, Tailscale Serve, paired devices and the stock clients, and names the fix for anything blocking.
