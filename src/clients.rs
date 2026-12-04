@@ -704,12 +704,13 @@ fn inject_settings(
     Ok((rewritten, settings))
 }
 
-/// Root `claude` subcommands of the compatibility floor, Claude Code 2.1.331,
-/// read from the command table that builds its `claude --help` (hidden ones
-/// included). None of them starts a conversation. This is the only copy:
+/// Root `claude` subcommands from the compatibility floor and newer stock
+/// releases, including hidden commands. None of them starts a conversation.
+/// This is the only copy:
 /// `app/tests/claude_subcommands.py` reads it and fails the Claude protocol
 /// job when a stock release lists a root command or alias missing here.
 const CLAUDE_SUBCOMMANDS: &[&str] = &[
+    "accept-program",
     "agents",
     "attach",
     "auth",
@@ -1486,6 +1487,7 @@ mod tests {
             &["--help"],
             &["-h"],
             &["mcp", "--help"],
+            &["accept-program", "/usr/bin/git"],
             // A background-session command with its argument.
             &["logs", "abc"],
         ];
