@@ -447,6 +447,12 @@ impl Store {
             .decisions()
             .get(index)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Decision unavailable"))?;
+        if self.asks[pos].reply_as_message {
+            // The optional form has a single Dismiss action and no RPC to resolve.
+            self.asks.remove(pos);
+            self.changed.mark(Changed::ASK);
+            return Ok(());
+        }
         let answer = answer.answer.clone();
         if self.is_antigravity() {
             self.antigravity_answer(id, answer.0)?
@@ -471,6 +477,9 @@ impl Store {
             .iter()
             .position(|ask| &ask.id == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Request already resolved"))?;
+        if self.asks[pos].reply_as_message {
+            return self.reply_to_async_question(pos, values);
+        }
         if matches!(self.link, Link::Claude(_)) {
             self.claude_questions(id, values)?
         } else {
@@ -915,7 +924,8 @@ impl Store {
                     (pending, _) => self.failed(pending, "Unexpected Codex response type".into()),
                 }
             }
-            Frame::Activity(activity) => {
+            Frame::Activity(mut activity) => {
+                self.observe_async_questions(&mut activity);
                 if matches!(
                     activity.change,
                     crate::codex::activity::Change::TurnCompleted { error: None, .. }
@@ -985,7 +995,10 @@ impl Store {
                     )?;
                 } else if !self.asks.iter().any(|a| a.id == ask.id) {
                     self.changed.mark(Changed::ASK);
-                    self.asks.push(ask);
+                    // A server request pauses the tool. Keep it ahead of optional
+                    // questions when a client shows one request at a time.
+                    let index = self.asks.partition_point(|ask| !ask.reply_as_message);
+                    self.asks.insert(index, ask);
                 }
             }
             Frame::Notice(notice) => self.notification(notice)?,
@@ -1020,6 +1033,7 @@ impl Store {
 
 mod history;
 
+mod async_questions;
 mod compose;
 pub use compose::WorkerNoticeReceipt;
 

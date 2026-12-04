@@ -5,6 +5,8 @@ import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { PushDispatcher } from '../src/dispatch.js';
+import { FcmPushAdapter } from '../src/fcm/adapter.js';
 import { generateHostCredential } from '../src/http/host-auth.js';
 import {
   createHostApi,
@@ -17,7 +19,7 @@ import {
   MAX_OPERATION_LIFETIME_MS,
   SqliteRelayStore,
 } from '../src/store/sqlite-store.js';
-import { PAIRING_HINT, PAIRING_HINT_INSTALLATION } from './helpers.js';
+import { PAIRING_HINT, PAIRING_HINT_INSTALLATION, scriptedTransport } from './helpers.js';
 
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const HOST_A = 'host-alpha';
@@ -502,6 +504,25 @@ test('reports session alert readiness from the configured provider set', async (
   // An FCM-only deployment reports the same readiness as one with both.
   const fcmOnly = await ws.start({ providers: ['fcm'] });
   assert.deepEqual((await read(fcmOnly)).json, { sessionAlerts: 1 });
+});
+
+test('advertises FCM approval actions separately from session alerts', async (t) => {
+  const ws = workspace(t);
+  const path = '/v1/capabilities/approval-actions';
+  const headers = { authorization: `Bearer ${ws.credentials.a}` };
+  const { call } = await ws.start({ providers: ['fcm'] });
+  const available = await call({ method: 'GET', path, headers });
+  assert.equal(available.status, 200);
+  assert.equal(available.text, '{"approvalActions":1}');
+  assert.equal(available.headers['cache-control'], 'no-store');
+  assert.equal((await call({ method: 'GET', path })).status, 401);
+  assert.equal((await call({ method: 'POST', path, headers })).status, 405);
+  assert.equal((await call({ method: 'GET', path: `${path}/`, headers })).status, 404);
+
+  const apns = await ws.start({ providers: ['apns'] });
+  const unavailable = await apns.call({ method: 'GET', path, headers });
+  assert.equal(unavailable.status, 200);
+  assert.equal(unavailable.text, '{"approvalActions":0}');
 });
 
 test('guards the capability read with auth, the exact path and GET only', async (t) => {
@@ -1326,6 +1347,96 @@ test('records approval actions only for a canonical versioned FCM registration',
   });
   assert.equal(queued.status, 202);
   assert.deepEqual(queued.json, { status: 'queued' });
+});
+
+test('dispatches actions only when an approval and its live registration both opt in', async (t) => {
+  const ws = workspace(t);
+  const api = await ws.start();
+  const credential = ws.credentials.a;
+  const binding = {
+    installationId: PAIRING_HINT_INSTALLATION,
+    provider: Provider.FCM,
+    routingToken: `fcm:${'a'.repeat(40)}`,
+  };
+  const response = { status: 200, headers: {}, bodyText: '{}' };
+  const transport = scriptedTransport([response, response, response, response]);
+  const fcm = new FcmPushAdapter({
+    projectId: 'ox-push-12345',
+    targetField: 'fid',
+    accessTokenProvider: async () => 'fixture-token',
+    transport,
+    now: () => NOW,
+  });
+  let beforeLeaseCheck;
+  const store = {
+    claimDeliveries: (request) => ws.store.claimDeliveries(request),
+    async validateLease(request) {
+      await beforeLeaseCheck?.();
+      return ws.store.validateLease(request);
+    },
+    completeDelivery: (request) => ws.store.completeDelivery(request),
+    failDelivery: (request) => ws.store.failDelivery(request),
+  };
+  const dispatcher = new PushDispatcher({ store, adapters: { fcm } });
+  const notify = (fields) => api.call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({ installationId: binding.installationId, ...fields }),
+  });
+
+  for (const [version, capability] of [[1, false], [2, true]]) {
+    const registered = await register(api, credential, versionedRegisterBody({
+      ...binding, version, approvalActions: capability,
+    }));
+    assert.equal(registered.status, 200);
+    const approvalRef = Buffer.alloc(32, version).toString('base64url');
+    const queued = await notify({ eventRef: approvalRef, registrationVersion: version, approvalActions: true });
+    assert.equal(queued.status, 202);
+    assert.equal((await dispatcher.dispatchBatch({ limit: 1 })).delivered, 1);
+    const message = JSON.parse(transport.calls.at(-1).body).message;
+    assert.deepEqual(message.data, {
+      approval_ref: approvalRef,
+      pairing_hint: PAIRING_HINT,
+      ...(capability ? { ox_format: 'ox_approval_actions_v1' } : {}),
+    });
+    assert.equal(Object.hasOwn(message, 'notification'), !capability);
+  }
+
+  const tray = await notify({ registrationVersion: 2 });
+  assert.equal(tray.status, 202);
+  assert.equal((await dispatcher.dispatchBatch({ limit: 1 })).delivered, 1);
+  assert.ok(JSON.parse(transport.calls.at(-1).body).message.notification);
+  const mixed = await notify({
+    eventRef: sessionRef(4), kind: 'finished', registrationVersion: 2, approvalActions: true,
+  });
+  assert.deepEqual(mixed.json, { error: 'bad_request' });
+
+  const oldRef = Buffer.alloc(32, 3).toString('base64url');
+  assert.equal((await notify({
+    eventRef: oldRef, registrationVersion: 2, approvalActions: true,
+  })).status, 202);
+  beforeLeaseCheck = async () => {
+    const downgraded = await register(api, credential, versionedRegisterBody({
+      ...binding, version: 3, approvalActions: false,
+    }));
+    assert.equal(downgraded.status, 200);
+  };
+  const discarded = await dispatcher.dispatchBatch({ limit: 1 });
+  beforeLeaseCheck = undefined;
+  assert.equal(discarded.claimed, 1);
+  assert.equal(discarded.staleLeases, 1);
+  assert.equal(discarded.sent, 0);
+  assert.equal(transport.calls.length, 3);
+
+  const freshRef = Buffer.alloc(32, 4).toString('base64url');
+  assert.equal((await notify({
+    eventRef: freshRef, registrationVersion: 3, approvalActions: true,
+  })).status, 202);
+  assert.equal((await dispatcher.dispatchBatch({ limit: 1 })).delivered, 1);
+  const freshMessage = JSON.parse(transport.calls.at(-1).body).message;
+  assert.deepEqual(freshMessage.data, { approval_ref: freshRef, pairing_hint: PAIRING_HINT });
+  assert.ok(freshMessage.notification);
 });
 
 test('versioned revoke of a missing installation records a tombstone', async (t) => {

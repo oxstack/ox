@@ -135,6 +135,7 @@ pub(crate) struct View {
     provider: Provider,
     state: State,
     generation: u64,
+    pub(crate) approval_actions: bool,
 }
 
 impl View {
@@ -231,6 +232,7 @@ pub(crate) struct Delivery {
     /// The durable host generation the relay confirmed. A rotation keeps the
     /// installation id and moves this forward.
     generation: u64,
+    pub(crate) approval_actions: bool,
 }
 
 impl Delivery {
@@ -462,6 +464,22 @@ impl Store {
         Ok(Enrollment::Register)
     }
 
+    /// Change the action mode of an existing FCM binding without accepting a
+    /// new routing token from the phone.
+    pub(crate) fn set_fcm_approval_actions(
+        &mut self,
+        device: &DeviceId,
+        enabled: bool,
+    ) -> Result<Enrollment, Error> {
+        self.settle()?;
+        let record = self.records.get(device).ok_or(Error::NotEnrolled)?;
+        if record.provider != Provider::Fcm || record.revoked {
+            return Err(Error::NotAllowed);
+        }
+        let token = record.routing_token.clone().ok_or(Error::NotAllowed)?;
+        self.enroll_with_approval_actions(device, Provider::Fcm, &token, enabled)
+    }
+
     /// Record the relay's confirmation of the pending registration.
     ///
     /// `installation_id` and `generation` are the ones
@@ -610,6 +628,7 @@ impl Store {
             provider: record.provider,
             routing_token: record.routing_token.clone()?,
             generation: record.generation,
+            approval_actions: record.approval_actions,
         })
     }
 
@@ -621,6 +640,7 @@ impl Store {
             provider: record.provider,
             state: record.state(),
             generation: record.generation,
+            approval_actions: record.approval_actions,
         })
     }
 

@@ -1,6 +1,6 @@
 # OX Mobile privacy policy for iOS
 
-Effective December 2, 2026.
+Effective December 4, 2026.
 
 OX Mobile lets you use coding sessions on an OX host that you or your organization operates. This policy explains what the iPhone app, the paired host and the optional OX notification service do with your information.
 
@@ -8,13 +8,13 @@ OX Mobile lets you use coding sessions on an OX host that you or your organizati
 
 When you pair, the app sends a device label and public signing key to the host. The host uses pairing records to recognize authorized devices and check their requests. Your iPhone saves the host address, session credential and private signing key in the iOS Keychain with device-only protection. Remote access uses your Tailscale network. The host can use your Tailscale login to decide who may pair.
 
-The app sends the host the messages, selected image attachments, approval decisions and settings you submit. If you open a host terminal, it sends your commands and displays the output. The host maintains project and session history and returns it to authorized devices. The coding tools, model providers and other services configured on the host may receive messages, files or tool requests needed to carry out your instructions. Their operators' policies apply to the data they receive.
+The app sends the host the messages, attachments you select from Photos or Files, approval decisions and settings you submit. If you open a host terminal, it sends your commands and displays the output. The host maintains project and session history and returns it to authorized devices. The host retains uploaded documents in its private storage so the agent can read them in later turns. The coding tools, model providers and other services configured on the host may receive messages, files or tool requests needed to carry out your instructions. Their operators' policies apply to the data they receive.
 
 If you enter a provider key, the phone sends it to the paired host for storage and use. If you confirm a transfer of selected keys, the destination host receives copies. Removing a phone pairing does not remove those copies or cancel access at the provider.
 
 ## On your iPhone
 
-OX Mobile saves preferences and text drafts on your device so you can resume a conversation. The private draft file is excluded from iOS backup. Image attachments are held separately from saved text drafts. The app uses the camera to read a pairing QR code when you choose to scan one. You can also paste a pairing link. When a protected action requests Face ID or your passcode, iOS performs the check and gives the app the result.
+OX Mobile saves preferences and text drafts on your device so you can resume a conversation. The private draft file is excluded from iOS backup. Selected attachments are held separately from saved text drafts. The app uses the camera to read a pairing QR code when you choose to scan one. You can also paste a pairing link. When a protected action requests Face ID or your passcode, iOS performs the check and gives the app the result.
 
 ## Optional notifications
 

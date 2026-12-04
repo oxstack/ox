@@ -6,10 +6,10 @@
 //! tap has no effect, and a completion from before a pairing change or an
 //! explicit unpair cannot open anything.
 //!
-//! A tap carries no decision, prompt text, token or command. It only says
-//! which address to open. Once the ordinary subscription has the scope, the
-//! caller verifies the exact conversation or matches the reference to a live
-//! request before opening anything.
+//! A tap carries no prompt text, token or command. Once the ordinary
+//! subscription has the scope, the caller verifies the exact conversation
+//! or matches the reference to a live request. An authenticated notification
+//! response also needs the pairing's signed opt-in before it can answer.
 
 use crate::push::{AlertIntent, AlertKind};
 use ox_desk_core::{
@@ -26,6 +26,7 @@ use std::io;
 
 /// Without an affirmative signed setting from a host whose relay can deliver
 /// the actions, even an explicit action opens the request for review.
+#[cfg(any(not(all(target_os = "android", feature = "android-fcm")), test))]
 pub(crate) fn opted_in_intent(intent: AlertIntent, reply: Option<&Value>) -> AlertIntent {
     let opted_in = reply
         .and_then(|reply| crate::alert_settings::parse_approval_actions(reply).ok())
@@ -34,6 +35,16 @@ pub(crate) fn opted_in_intent(intent: AlertIntent, reply: Option<&Value>) -> Ale
         intent
     } else {
         AlertIntent::Default
+    }
+}
+
+#[cfg(any(all(target_os = "android", feature = "android-fcm"), test))]
+pub(crate) fn fcm_opted_in_intent(intent: AlertIntent, reply: Option<&Value>) -> AlertIntent {
+    match reply {
+        Some(reply) if reply["status"] == "enabled" && reply["fcm_approval_actions"] == true => {
+            intent
+        }
+        _ => AlertIntent::Default,
     }
 }
 
@@ -725,6 +736,27 @@ mod tests {
         assert_eq!(
             opted_in_intent(AlertIntent::Default, Some(&enabled)),
             AlertIntent::Default
+        );
+    }
+
+    #[test]
+    fn android_notification_actions_require_confirmed_fcm_mode() {
+        for reply in [
+            None,
+            Some(json!({"enabled": true})),
+            Some(json!({"status": "enabled", "fcm_approval_actions": false})),
+            Some(json!({"status": "enabled", "fcm_approval_actions": "true"})),
+            Some(json!({"status": "pending", "fcm_approval_actions": true})),
+        ] {
+            assert_eq!(
+                fcm_opted_in_intent(AlertIntent::Deny, reply.as_ref()),
+                AlertIntent::Default
+            );
+        }
+        let active = json!({"status": "enabled", "fcm_approval_actions": true});
+        assert_eq!(
+            fcm_opted_in_intent(AlertIntent::Deny, Some(&active)),
+            AlertIntent::Deny
         );
     }
 

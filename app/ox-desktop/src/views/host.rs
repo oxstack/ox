@@ -1228,13 +1228,7 @@ impl Host {
                     cx.notify();
                     return;
                 }
-                if event.0.runtime == Runtime::Antigravity
-                    && owner.read(cx).store.as_ref().is_some_and(|store| {
-                        store.selected().is_none() && !store.draft_images(None).is_empty()
-                    })
-                {
-                    s.message = Some("Remove draft attachments before switching to Antigravity, or start an Antigravity session from the sidebar.".into());
-                    cx.notify();
+                if owner.update(cx, |pane, cx| pane.prepare_route_images(&event.0, cx)) {
                     return;
                 }
                 let (project, same_route, carried) = owner.update(cx, |view, _| {

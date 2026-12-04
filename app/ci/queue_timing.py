@@ -89,6 +89,8 @@ FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
 # continue-on-error outside the nightly run: fast.yml's latest protocol job and
 # ci.yml's latest stock clients report an upstream release and never block a merge.
 OPTIONAL = {"Stock clients (latest)", "Fast lane / Stock-client protocol (latest)"}
+# macOS Intel reports on a pull request and a merge candidate without deciding them.
+ADVISORY = OPTIONAL | {"Native process and host tests (macos-26-intel)"}
 
 
 def scoped_jobs(scope):
@@ -159,7 +161,7 @@ def compare_scope(jobs, scope):
                          if name not in by_name or by_name[name]["conclusion"] in ("skipped", None)):
         return "missing scoped jobs", missing, None
     if not all(by_name[name]["conclusion"] == "success" or
-               (name in OPTIONAL and by_name[name]["conclusion"] == "failure") for name in selected):
+               (name in ADVISORY and by_name[name]["conclusion"] in FAILURES) for name in selected):
         return "scoped not green", [], None
     gate = by_name.get("OX merge check", {})
     omitted = sorted(name for name, job in by_name.items()

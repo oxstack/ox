@@ -59,6 +59,29 @@ class ReleaseAssets(unittest.TestCase):
             self.assertEqual([Path(line).name for line in done.stdout.splitlines()],
                              [Path(name).name for name in expected(True)])
 
+    def test_a_merge_candidate_without_intel_lists_the_other_platforms(self):
+        intel = ("macos-26-intel", "x86_64-apple-darwin")
+        rest = [name for name in expected(False) if not any(part in name for part in intel)]
+        self.assertEqual(len(rest), 26)
+        with tempfile.TemporaryDirectory() as root:
+            download(root, signed=False)
+            for name in set(expected(False)) - set(rest):
+                Path(root, name).unlink()
+            self.assertEqual(run(root, "--unsigned").returncode, 1)
+            done = run(root, "--unsigned", "--without-intel")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stdout.splitlines(), [f"{root}/{name}" for name in rest])
+            # Another platform is still required.
+            Path(root, rest[0]).unlink()
+            self.assertEqual(run(root, "--unsigned", "--without-intel").returncode, 1)
+
+    def test_a_release_cannot_leave_intel_out(self):
+        with tempfile.TemporaryDirectory() as root:
+            download(root, signed=True)
+            for options in (["--without-intel"], ["--without-intel", "--unsigned"]):
+                done = run(root, *options)
+                self.assertEqual((done.returncode, done.stdout), (2, ""), options)
+
     def test_a_release_never_falls_back_to_the_unsigned_macos_builds(self):
         with tempfile.TemporaryDirectory() as root:
             download(root, signed=False)

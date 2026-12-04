@@ -262,12 +262,16 @@ impl Store {
         .into()
     }
     fn composer_caps(&self, id: Option<&str>, caps: &mut Vec<String>) {
+        caps.push("attach_file".into());
         let schema = self.command_caps(id);
         if schema.methods.contains("fuzzyFileSearch") {
             caps.push("mention".into());
         }
-        if !self.is_antigravity()
-            && !self.is_session_scoped()
+        if self.is_antigravity() {
+            if self.antigravity_accepts_images(id) {
+                caps.push("attach_image".into());
+            }
+        } else if !self.is_session_scoped()
             && schema
                 .models
                 .get(&self.options(id).model)
@@ -424,6 +428,9 @@ impl Store {
         let mut detail = detail;
         if self.is_antigravity() {
             detail["access_choices"] = json!(self.antigravity_access_choices(id));
+            if let Some((request, accepted)) = self.antigravity_image_result(id) {
+                detail["image_result"] = json!({"request": request, "accepted": accepted});
+            }
         }
         let mut parent = r.parent_thread_id.clone();
         if let Some((nest, extra)) = self.host_annotations.get(id) {
@@ -1674,6 +1681,7 @@ mod session_change_tests {
             deny: 1,
         };
         store.asks.push(Ask {
+            reply_as_message: false,
             command: None,
             id: RequestId::Number(1),
             thread: Some("thread".into()),
@@ -1742,6 +1750,7 @@ mod session_change_tests {
             store.asks.clear();
             let mut state = store.host_snapshot(&scope);
             store.asks.push(Ask {
+                reply_as_message: false,
                 command: None,
                 id: RequestId::Number(7),
                 thread: Some("thread".into()),

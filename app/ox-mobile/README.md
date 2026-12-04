@@ -49,6 +49,12 @@ the selected decision only when the host supplies the current allow-once and
 deny indices for that request. Otherwise it opens the request for review when
 available. Question and session alerts use the ordinary open action.
 
+Codex can ask a question while it continues working. The conversation pins its
+choices and a custom answer field above the composer. Send an answer to steer
+the running turn, or start a follow-up if the turn has finished. Dismiss
+closes the form. The **Questions** alert preference covers these questions as
+well as requests that pause the agent.
+
 On iPhone, open **Host settings → Notifications** on a paired host. Until the
 phone has said yes or no for a pairing, the home screen offers to turn alerts
 on. The card also chooses which kinds arrive (approvals, questions, finished,
@@ -220,6 +226,8 @@ whole draft, so a mention in the middle of a message works the same as on
 Android; the token is replaced in place and the text after it is kept. A tap
 only changes the draft; it never sends, reads the file or acts on another
 conversation.
+
+On iPhone, open the attachment menu and choose **Photos** for a screenshot or **Files** for a PDF or another file. You can send up to four attachments totaling 6 MiB. On a compatible host, Files accepts any file type. Image-capable sessions receive supported images directly. For other files the host saves a copy under `uploads/` in its private state directory and includes its path in your message, so the agent can open the same file in a later turn. The host operator can remove these copies when they are no longer needed.
 
 ## Sign in to ChatGPT from the phone
 
@@ -663,12 +671,21 @@ cannot also carry `approval_ref`, and a session without that hint is refused
 rather than falling back to legacy unpaired routing. Only that valid explicit
 launch reaches the shared signed follow-tap session branch.
 
-On Android 12 or later, the Firebase service can display a review notification
-from a data-only message with exactly `ox_format: ox_approval_review_v1`,
+The Firebase service can display a review notification from a data-only
+message with exactly `ox_format: ox_approval_review_v1`,
 `approval_ref` and `pairing_hint`. Both routing values must be canonical.
 The notification uses fixed text and expires with the FCM message. Tapping
 it opens the same signed review. The relay selects the notification format
 using the paired phone's enrollment and the alert kind.
+
+A data-only approval with `ox_format: ox_approval_actions_v1` can show
+**Allow once** and **Deny** on an Android 12 or later device with a secure
+screen lock. Android requires unlock before delivering either immutable
+action to a private activity. The app reads the opt-in again through the
+signed pairing and uses the decision indices from the exact live request.
+The body of the notification opens review. Older Android releases also show
+the review notification when they receive this format. The relay verifies
+that the enrolled client supports actions before selecting the format.
 
 ### Opt-in approval alerts in Android Settings
 
@@ -678,6 +695,12 @@ when the host reports `disabled`, `pending` or `enabled`; a host without the
 action or without `mobile-push-relay.json` never gets a working toggle. The
 card is compiled only with the `android-fcm` Cargo feature, so the normal APK
 has no such control and no Firebase class on its source path.
+
+On Android 12 or later, once alerts are active, **Enable approval buttons**
+opts this host pairing into lock-screen actions. The host confirms the mode
+through the Firebase relay before sending buttons. **Turn off approval
+buttons** keeps ordinary tap-through alerts. A button from an older
+notification opens review if the pairing no longer has confirmed button delivery.
 
 Turning on is the only path that asks Android 13+ for
 `POST_NOTIFICATIONS`. Registration starts only after the opt-in and an allowed

@@ -87,7 +87,7 @@ use crate::push;
 use crate::push::{AlertIntent, AlertKind};
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
-mod attachment_picker;
+pub(crate) mod attachment_picker;
 #[cfg(target_os = "ios")]
 mod notifications;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -103,6 +103,7 @@ mod memory_view;
 mod projects_view;
 mod route_selector;
 pub(crate) mod scroll_rows;
+mod tool_group;
 use scroll_rows::mobile_list;
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
 mod alignment_test;
@@ -563,6 +564,7 @@ pub(crate) struct Mobile {
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
     open_command: Option<ItemKey>,
+    tool_page: Option<ItemKey>,
     /// The turn-level review the person opened, bound to the exact host,
     /// scope, thread and turn it was opened for.
     turn_review: Option<turn_review::State>,
@@ -656,6 +658,7 @@ pub(crate) struct Mobile {
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     _alert_events: Task<()>,
     arcade_runner: Entity<Runner>,
+    lobby_ox: Entity<Runner>,
     /// The last turn and the one-shot finale for the open conversation.
     finale: scene::FinaleState,
     conversation_tools_open: bool,
@@ -1045,6 +1048,7 @@ impl Mobile {
             drafts: HashMap::new(),
             file_patch: None,
             open_command: None,
+            tool_page: None,
             turn_review: None,
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
@@ -1120,6 +1124,7 @@ impl Mobile {
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             _alert_events: alert_events,
             arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
+            lobby_ox: cx.new(|_| Runner::lobby()),
             finale: scene::FinaleState::default(),
             conversation_tools_open: false,
             conversation_worker_count: Cell::new(None),
@@ -1980,8 +1985,8 @@ impl Mobile {
                     self.action(Action::Stop(owner), window, cx);
                 }
             }
-            NativeAction::Attach if self.screen == Screen::Conversation => {
-                self.pick_image(window, cx);
+            NativeAction::Attach(source) if self.screen == Screen::Conversation => {
+                self.pick_image(source, window, cx);
             }
             _ => {}
         }
@@ -2829,6 +2834,7 @@ impl Mobile {
         self.handoff = None;
         self.file_patch = None;
         self.open_command = None;
+        self.tool_page = None;
         self.project = None;
         self.folders = None;
         self.browsing_unavailable = false;
@@ -4008,6 +4014,7 @@ impl Mobile {
         if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
             self.file_patch = None;
             self.open_command = None;
+            self.tool_page = None;
             self.list.reset(len);
             self.list.scroll_to_end();
         } else if len > self.list_len {
@@ -4095,7 +4102,15 @@ impl Mobile {
                 .map(|question| {
                     cx.new(|cx| {
                         InputState::new(window, cx)
-                            .placeholder("Answer")
+                            .placeholder(
+                                if question.is_other
+                                    && question.options.as_ref().is_some_and(|q| !q.is_empty())
+                                {
+                                    "Or write your own answer"
+                                } else {
+                                    "Answer"
+                                },
+                            )
                             .masked(question.is_secret)
                     })
                 })
@@ -4904,13 +4919,18 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::android_fcm::AlertTap;
+        use crate::android_fcm::{AlertTap, ApprovalDecision};
 
         match &tap {
-            AlertTap::Approval(reference) => self.follow_tap(
+            AlertTap::Approval(reference) => self.follow_notification(
                 AlertKind::Approval,
                 reference.as_str(),
                 reference.pairing_hint(),
+                match reference.decision() {
+                    Some(ApprovalDecision::AllowOnce) => AlertIntent::AllowOnce,
+                    Some(ApprovalDecision::Deny) => AlertIntent::Deny,
+                    None => AlertIntent::Default,
+                },
                 window,
                 cx,
             ),
@@ -5066,15 +5086,28 @@ impl Mobile {
                         ApprovalLookup::Available { scope, thread } => {
                             // The tap remains review-only unless the same signed
                             // pairing confirms the explicit notification opt-in.
-                            let preference = if intent != AlertIntent::Default {
-                                client
-                                    .settings(crate::alert_settings::approval_actions_request(None))
-                                    .await
-                                    .ok()
+                            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                            let intent = if intent != AlertIntent::Default {
+                                let status =
+                                    crate::approval_routing::read_status(&client).await.ok();
+                                tap::fcm_opted_in_intent(intent, status.as_ref())
                             } else {
-                                None
+                                intent
                             };
-                            let intent = tap::opted_in_intent(intent, preference.as_ref());
+                            #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+                            let intent = {
+                                let preference = if intent != AlertIntent::Default {
+                                    client
+                                        .settings(crate::alert_settings::approval_actions_request(
+                                            None,
+                                        ))
+                                        .await
+                                        .ok()
+                                } else {
+                                    None
+                                };
+                                tap::opted_in_intent(intent, preference.as_ref())
+                            };
                             Some((scope, tap::Thread::Approval(thread, intent)))
                         }
                         ApprovalLookup::Unavailable => None,
@@ -5699,6 +5732,51 @@ impl Render for Mobile {
                 .when(!narrow_large_text, |title| title.truncate());
             (Some(title), None)
         };
+        let conversation_state =
+            (self.screen == Screen::Conversation && !restoring_session).then(|| {
+                let owner = self.owner();
+                let store = self.store();
+                let transcript = owner.and_then(|id| store?.transcript(id));
+                let has_ask = self.ask().is_some();
+                let active_turn = transcript.and_then(Transcript::active_turn).is_some();
+                let last_result = owner.and_then(|id| store?.last_result(id));
+                let ended = scene::turn_ended(
+                    last_result,
+                    transcript.is_some_and(|t| t.error().is_some() || t.interrupted()),
+                ) || store.is_some_and(|store| {
+                    matches!(
+                        store.state(),
+                        Connection::Closed(_) | Connection::SignInRequired
+                    )
+                });
+                let status = scene::status_label(has_ask, active_turn, ended);
+                let status_tone = match status {
+                    "NEEDS YOU" => Tone::Warning,
+                    "LIVE" => Tone::Success,
+                    "ENDED" => Tone::Error,
+                    _ => Tone::Muted,
+                };
+                let label = if has_ask {
+                    status
+                } else {
+                    activity.map_or(status, |(scene, _)| scene.label())
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .max_w(relative(0.40))
+                    .when_some(activity, |row, _| row.child(self.arcade_runner.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(status_tone.color(palette)))
+                            .child(label),
+                    )
+            });
         let back_locked = self.navigation_locked;
         let show_header_settings = self.screen == Screen::Projects && self.client.is_none();
         let header = div()
@@ -5710,6 +5788,7 @@ impl Render for Mobile {
             .when_some(back, |header, back| {
                 header.child(
                     button("back", "Back")
+                        .when(self.screen == Screen::Conversation, |back| back.ghost())
                         // A switch or pairing request is already in flight; its
                         // reply owns this screen, so Back waits for it.
                         .disabled(back_locked)
@@ -5735,6 +5814,7 @@ impl Render for Mobile {
                 header.child(arcade::marquee(palette, false, true))
             })
             .children(inline_title)
+            .children(conversation_state)
             .when(show_header_settings, |header| {
                 let settings =
                     button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
@@ -5865,7 +5945,10 @@ impl Render for Mobile {
             .child(header)
             .children(below_controls);
         let activity_strip = activity
-            .filter(|_| self.screen != Screen::Pair)
+            .filter(|_| {
+                self.screen != Screen::Pair
+                    && (self.screen != Screen::Conversation || restoring_session)
+            })
             .map(|(scene, _)| {
                 let tone = match scene {
                     Scene::Waiting => Tone::Warning,
@@ -6956,6 +7039,7 @@ impl Mobile {
     fn refresh_motion(&mut self, cx: &mut Context<Self>) {
         if arcade::refresh_motion(cx, self.motion_allowed()) {
             self.arcade_runner.update(cx, Runner::motion_changed);
+            self.lobby_ox.update(cx, Runner::motion_changed);
         }
     }
 
@@ -10305,11 +10389,6 @@ impl Mobile {
         });
 
         let palette = Palette::get(cx);
-        let route_cartridge = self
-            .scope
-            .as_ref()
-            .map(|scope| arcade::cartridge_for_route(&scope.route))
-            .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
         let compact = window.viewport_size().width < px(380.)
             && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
         let has_session_actions = self.session_actions_available();
@@ -10327,43 +10406,23 @@ impl Mobile {
         let tools_open = self.conversation_tools_open && has_tools;
         let has_transcript = transcript.is_some_and(|transcript| !transcript.is_empty());
         let route_control = self.route_control(model_btn.is_some(), cx);
-        let project_label = self
-            .scope
-            .as_ref()
-            .map(|scope| compact_project_path(std::path::Path::new(&scope.project)));
-        let header_cartridge = if current_role.is_subordinate() {
-            ox_desk_core::cartridge::Cartridge::Worker
-        } else {
-            route_cartridge
-        };
+        let project_label = self.scope.as_ref().map(|scope| {
+            let path = std::path::Path::new(&scope.project);
+            crate::defined_projects::owner_name(
+                self.directory.defined.as_deref().unwrap_or_default(),
+                path,
+            )
+            .map(str::to_owned)
+            .unwrap_or_else(|| compact_project_path(path))
+        });
         let worker_eyebrow = current_role.eyebrow();
         let back_to_lead_disabled = self.busy || self.catalog.pending().is_some();
-        let has_ask = self.ask().is_some();
-        let active_turn = transcript.and_then(Transcript::active_turn).is_some();
-        let last_result = owner.and_then(|id| store?.last_result(id));
-        let ended = scene::turn_ended(
-            last_result,
-            transcript.is_some_and(|t| t.error().is_some() || t.interrupted()),
-        ) || store.is_some_and(|store| {
-            matches!(
-                store.state(),
-                Connection::Closed(_) | Connection::SignInRequired
-            )
-        });
-        let status = scene::status_label(has_ask, active_turn, ended);
-        let status_tone = match status {
-            "NEEDS YOU" => Tone::Warning,
-            "LIVE" => Tone::Success,
-            "ENDED" => Tone::Error,
-            _ => Tone::Muted,
-        };
-        // Tools stays outside the scrolling middle controls so a 375 pt phone
-        // can never push it off the right edge of the header.
         let tools_button = has_tools.then(|| {
             button(
                 "conversation-tools",
                 if tools_open { "Close" } else { "Tools" },
             )
+            .ghost()
             .selected(tools_open)
             .on_click(cx.listener(|app, _, window, cx| {
                 window.blur(cx);
@@ -10376,43 +10435,8 @@ impl Mobile {
                 cx.notify();
             }))
         });
-        let header_controls = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .when_some(model_btn.or(route_control), |row, model| row.child(model))
-            .when_some(self.access_picker_button(cx), |row, permissions| {
-                row.child(permissions)
-            })
-            .when(worker_count > 0, |row| {
-                row.child(
-                    button("linked-workers", format!("Workers ({worker_count})")).on_click(
-                        cx.listener(|app, _, window, cx| {
-                            if let Some(binding) = app.worker_binding()
-                                && (!app.linked_workers().is_empty()
-                                    || app.local_workers().next().is_some()
-                                    || !app.host_workers().is_empty())
-                            {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.linked_workers_owner = Some(binding);
-                                app.navigate(Screen::LinkedWorkers, window, cx);
-                            }
-                        }),
-                    ),
-                )
-            })
-            // The id comes after the scrollbar wrapper, which otherwise owns
-            // the element id and draws its bar over the 44 pt controls.
-            .overflow_x_scrollbar()
-            .id("conversation-header-controls");
-        let header_card = arcade::card(palette)
-            .flex_shrink_0()
-            .py(px(6.))
-            .when(current_role.is_subordinate(), |card| {
-                card.border_color(rgb(palette.accent))
-            })
+        let header_card = column()
+            .gap(px(4.))
             .when_some(worker_eyebrow, |card, eyebrow| {
                 let caption = parent_dest
                     .as_ref()
@@ -10496,11 +10520,26 @@ impl Mobile {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
                     .min_w_0()
-                    .child(arcade::cartridge(palette, header_cartridge, true))
-                    .child(arcade::status_pill(palette, status_tone, status, cx))
-                    .child(header_controls)
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .when_some(self.scope.as_ref(), |row, scope| {
+                        row.child(arcade::cartridge(
+                            palette,
+                            if current_role.is_subordinate() {
+                                ox_desk_core::cartridge::Cartridge::Worker
+                            } else {
+                                arcade::cartridge_for_route(&scope.route)
+                            },
+                            true,
+                        ))
+                    })
+                    .when_some(model_btn.or(route_control), |row, model| {
+                        row.child(model.ghost().max_w_full())
+                    })
+                    .when_some(self.access_picker_button(cx), |row, permissions| {
+                        row.child(permissions)
+                    })
                     .when_some(tools_button, |row, tools| row.child(tools)),
             );
         let tools_drawer = tools_open.then(|| {
@@ -10575,6 +10614,25 @@ impl Mobile {
                     drawer
                         .child(arcade::section_rule(palette, "WORKERS & TERMINAL", cx))
                         .children(terminal_row)
+                        .when(worker_count > 0, |drawer| {
+                            drawer.child(
+                                button("linked-workers", format!("Workers ({worker_count})"))
+                                    .w_full()
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        if let Some(binding) = app.worker_binding()
+                                            && (!app.linked_workers().is_empty()
+                                                || app.local_workers().next().is_some()
+                                                || !app.host_workers().is_empty())
+                                        {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.linked_workers_owner = Some(binding);
+                                            app.navigate(Screen::LinkedWorkers, window, cx);
+                                        }
+                                    })),
+                            )
+                        })
                         .when(self.can_start_worker(), |drawer| {
                             drawer.child(
                                 button("open-worker-launch", "Start worker")
@@ -10707,15 +10765,20 @@ impl Mobile {
             .when_some(self.access_picker_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
-            .when_some(store.and_then(Store::notice), |view, notice| {
-                view.child(arcade::banner(
-                    palette,
-                    Tone::Accent,
-                    "HOST NOTICE",
-                    notice.to_owned(),
-                    cx,
-                ))
-            })
+            .when_some(
+                store
+                    .and_then(Store::notice)
+                    .filter(|notice| Some(*notice) != transcript.and_then(Transcript::error)),
+                |view, notice| {
+                    view.child(arcade::banner(
+                        palette,
+                        Tone::Accent,
+                        "HOST NOTICE",
+                        notice.to_owned(),
+                        cx,
+                    ))
+                },
+            )
             .when_some(
                 transcript.and_then(|transcript| transcript.error()),
                 |view, error| {
@@ -10729,11 +10792,13 @@ impl Mobile {
                 },
             )
             .when_some(older, |view, thread| {
-                view.child(button("older", "Load older messages").on_click(cx.listener(
-                    move |app, _, window, cx| {
-                        app.action(Action::LoadOlder(thread.clone()), window, cx);
-                    },
-                )))
+                view.child(
+                    button("older", "Load older messages")
+                        .ghost()
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.action(Action::LoadOlder(thread.clone()), window, cx);
+                        })),
+                )
             })
             .when(!has_transcript, |view| {
                 view.child(
@@ -10745,33 +10810,33 @@ impl Mobile {
                         .justify_center()
                         .py(px(16.))
                         .child(
-                            arcade::card(palette)
-                                .w_full()
+                            column()
+                                .max_w_full()
                                 .items_center()
-                                .py(px(20.))
-                                .gap(px(8.))
-                                .child(arcade::ox(palette, 0, 2.5))
+                                .gap(px(6.))
+                                .child(self.lobby_ox.clone())
                                 .child(arcade::eyebrow(
                                     palette,
                                     Tone::Accent,
                                     "READY · PLAYER 1",
                                     cx,
                                 ))
-                                .when_some(project_label.clone(), |card, folder| {
-                                    card.child(
+                                .when_some(project_label, |stage, folder| {
+                                    stage.child(
                                         div()
                                             .max_w_full()
-                                            .min_w_0()
                                             .truncate()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_xs()
+                                            .text_sm()
                                             .text_color(rgb(palette.muted))
                                             .child(folder),
                                     )
                                 })
-                                .child(div().text_sm().text_color(rgb(palette.muted)).child(
-                                    "Type a message, / for commands, or @ to mention files.",
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(palette.muted))
+                                        .child("/ commands   ·   @ files"),
+                                ),
                         ),
                 )
             })
@@ -10824,13 +10889,17 @@ impl Mobile {
                                 .gap_2()
                                 .when(self.can_attach_from_composer(), |row| {
                                     row.child(
-                                        button("attach-image", "+ Photo")
-                                            .accessibility_label("Attach photo")
+                                        button("attach-image", "+ Attach")
+                                            .accessibility_label("Attach a file or image")
                                             .on_click(cx.listener(|app, _, window, cx| {
                                                 arcade::haptics::trigger(
                                                     arcade::haptics::Haptic::Light,
                                                 );
-                                                app.pick_image(window, cx);
+                                                app.pick_image(
+                                                    attachment_picker::Source::Files,
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                 })
@@ -10935,6 +11004,8 @@ impl Mobile {
         let position = index.map_or(1, |index| index + 1);
         let label = if total > 1 {
             format!("NEEDS YOU · {position} OF {total}")
+        } else if !ask.questions.is_empty() {
+            "QUESTION".to_owned()
         } else {
             "NEEDS YOU · INSERT COIN".to_owned()
         };
@@ -11096,7 +11167,15 @@ impl Mobile {
             // Pinned below the scrolling detail so the keyboard never hides it.
             answers_footer = Some(
                 arcade::primary_keycap(
-                    button("answer-questions", "Send answers").w_full(),
+                    button(
+                        "answer-questions",
+                        if fields.len() == 1 {
+                            "Send answer"
+                        } else {
+                            "Send answers"
+                        },
+                    )
+                    .w_full(),
                     palette,
                 )
                 .disabled(!ready)
@@ -11280,6 +11359,7 @@ impl Mobile {
             let index = transcript.row_index(&all[next]);
             (all, next, index)
         };
+        self.reveal_tool_match(&all[next]);
         if let Some(jump) = self.find_jump.as_mut() {
             jump.matches = all;
             jump.at = next;
@@ -11437,6 +11517,7 @@ impl Mobile {
         let Some((index, all, at)) = jump else { return };
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         self.navigate(Screen::Conversation, window, cx);
+        self.reveal_tool_match(key);
         self.find_jump = Some(FindJump {
             binding: binding.clone(),
             needle,
@@ -11531,26 +11612,31 @@ impl Mobile {
         };
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         scroll_test::record_row(index);
-        let element = match transcript.row(index) {
-            Some(Row::Message(key)) => transcript
-                .entry(key)
-                .map(|entry| self.message(index, key, entry, transcript, entity, window, cx))
-                .unwrap_or_else(|| div().into_any_element()),
-            Some(Row::Tools(keys)) => column()
-                .children(keys.iter().filter_map(|key| {
-                    transcript.entry(key).map(|entry| {
-                        self.message(index, key, entry, transcript, entity, window, cx)
-                    })
-                }))
-                .into_any_element(),
-            None => div().into_any_element(),
+        let key = match transcript.row(index) {
+            Some(Row::Message(key)) => key,
+            Some(Row::Tools(keys)) if keys.len() == 1 => &keys[0],
+            Some(Row::Tools(keys)) => {
+                return self.tool_group(index, keys, transcript, entity, window, cx);
+            }
+            None => return div().into_any_element(),
         };
-        let matched = match transcript.row(index) {
-            Some(Row::Message(key)) => self.find_highlight(key),
-            Some(Row::Tools(keys)) => keys.iter().any(|key| self.find_highlight(key)),
-            None => false,
+        self.transcript_item(index, key, transcript, entity, window, cx)
+    }
+
+    fn transcript_item(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        transcript: &Transcript,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(entry) = transcript.entry(key) else {
+            return div().into_any_element();
         };
-        if matched {
+        let element = self.message(index, key, entry, transcript, entity, window, cx);
+        if self.find_highlight(key) {
             let palette = Palette::get(cx);
             let highlight = div()
                 .rounded(px(arcade::CARD_RADIUS))
@@ -11583,7 +11669,12 @@ impl Mobile {
                 Item::UserMessage { content } => {
                     let text = content
                         .iter()
-                        .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
+                        .map(|part| {
+                            part.text
+                                .as_deref()
+                                .or(part.path.as_deref())
+                                .unwrap_or("Attached image")
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     if let Some(message) = ox_desk_core::session_message::received(&text) {
@@ -11694,51 +11785,53 @@ impl Mobile {
                         .py(px(3.))
                         .gap(px(4.))
                         .child(
-                            arcade::tappable_card(
-                                SharedString::from(format!("command-{}", key.item)),
-                                palette,
-                                open,
-                            )
-                            .py(px(8.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(rgb(palette.muted))
-                                            .child(if open { "▾" } else { "▸" }),
-                                    )
-                                    .child(arcade::eyebrow(palette, Tone::Muted, "CMD", cx))
-                                    .when(!preview.is_empty(), |row| {
-                                        row.child(
+                            div()
+                                .id(SharedString::from(format!("command-{}", key.item)))
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .flex()
+                                .items_center()
+                                .px(px(12.))
+                                .border_b_1()
+                                .border_color(rgb(palette.line))
+                                .active(move |row| row.bg(rgb(palette.panel)))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
+                                                .flex_shrink_0()
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_xs()
-                                                .text_color(rgb(palette.fg))
-                                                .child(preview),
+                                                .text_color(rgb(palette.muted))
+                                                .child(if open { "▾" } else { "▸" }),
                                         )
-                                    })
-                                    .when(!state.is_empty(), |row| {
-                                        row.child(arcade::status_pill(palette, tone, state, cx))
-                                    }),
-                            )
-                            .on_click(window.listener_for(
-                                entity,
-                                move |app, _, _, cx| {
+                                        .child(arcade::eyebrow(palette, Tone::Muted, "CMD", cx))
+                                        .when(!preview.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_xs()
+                                                    .text_color(rgb(palette.fg))
+                                                    .child(preview),
+                                            )
+                                        })
+                                        .when(!state.is_empty(), |row| {
+                                            row.child(arcade::eyebrow(palette, tone, state, cx))
+                                        }),
+                                )
+                                .on_click(window.listener_for(entity, move |app, _, _, cx| {
                                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                     app.toggle_command(&key, cx);
-                                },
-                            )),
+                                })),
                         )
                         .when(open, |row| {
                             let output = excerpt(if entry.output.is_empty() {
@@ -11756,38 +11849,13 @@ impl Mobile {
                         .into_any_element()
                 }
                 Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
-                    div()
-                        .py(px(4.))
-                        .child(
-                            arcade::card(palette)
-                                .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
-                                .child(
-                                    div()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_xs()
-                                        .text_color(rgb(palette.fg))
-                                        .child(format!("{tool} · {status}")),
-                                ),
-                        )
-                        .into_any_element()
+                    tool_activity(tool, status, palette, cx).into_any_element()
                 }
                 Item::McpToolCall {
                     tool,
                     server,
                     status,
-                } => div()
-                    .py(px(4.))
-                    .child(
-                        arcade::card(palette)
-                            .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
-                            .child(
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(rgb(palette.fg))
-                                    .child(format!("{server}/{tool} · {status}")),
-                            ),
-                    )
+                } => tool_activity(&format!("{server}/{tool}"), status, palette, cx)
                     .into_any_element(),
                 Item::WebSearch { query } => div()
                     .py(px(4.))
@@ -12611,6 +12679,34 @@ impl Mobile {
         patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
         Some(patch_page(&patches, target.offset))
     }
+}
+
+fn tool_activity(name: &str, status: &str, palette: Palette, cx: &App) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
+        .child(
+            div()
+                .min_w_0()
+                .max_w_full()
+                .text_xs()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(rgb(palette.fg))
+                .child(name.to_owned()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(status.to_owned()),
+        )
 }
 
 fn compact_project_path(path: &std::path::Path) -> String {

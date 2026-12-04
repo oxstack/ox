@@ -154,6 +154,8 @@ impl LockScreenDecisions {
 
 #[derive(Debug)]
 pub struct Ask {
+    /// A reply to an asynchronous Codex message is sent as ordinary user input.
+    pub(crate) reply_as_message: bool,
     pub command: Option<CommandApproval>,
     pub id: RequestId,
     pub thread: Option<String>,
