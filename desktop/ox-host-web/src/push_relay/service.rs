@@ -95,6 +95,7 @@ pub(crate) trait Relay: Send + Sync {
         &'a self,
         installation: &'a Installation,
         version: u64,
+        approval_actions: bool,
     ) -> Pin<Box<dyn Future<Output = Result<RegistrationStatus, RelayError>> + Send + 'a>>;
     fn revoke<'a>(
         &'a self,
@@ -108,8 +109,16 @@ impl Relay for Client {
         &'a self,
         installation: &'a Installation,
         version: u64,
+        approval_actions: bool,
     ) -> Pin<Box<dyn Future<Output = Result<RegistrationStatus, RelayError>> + Send + 'a>> {
-        Box::pin(Client::register_versioned(self, installation, version))
+        Box::pin(async move {
+            if approval_actions {
+                self.register_fcm_approval_actions_versioned(installation, version)
+                    .await
+            } else {
+                self.register_versioned(installation, version).await
+            }
+        })
     }
 
     fn revoke<'a>(
@@ -152,6 +161,7 @@ pub(crate) struct Service {
 pub(crate) struct ActiveDelivery {
     pub(crate) device: String,
     pub(crate) installation_id: InstallationId,
+    pub(crate) provider: Provider,
     pub(crate) generation: u64,
 }
 
@@ -215,6 +225,17 @@ impl Service {
         provider: Provider,
         routing_token: RoutingToken,
     ) -> Result<Status, StateError> {
+        self.enable_with_approval_actions(device, provider, routing_token, false)
+            .await
+    }
+
+    pub(crate) async fn enable_with_approval_actions(
+        &self,
+        device: &str,
+        provider: Provider,
+        routing_token: RoutingToken,
+        approval_actions: bool,
+    ) -> Result<Status, StateError> {
         let Some(device) = device_id(device) else {
             return Err(StateError::InvalidDeviceId);
         };
@@ -222,7 +243,13 @@ impl Service {
             return Ok(Status::NotConfigured);
         }
         let enrollment = self
-            .file(move |store| store.enroll(&device, provider, &routing_token))
+            .file(move |store| {
+                if approval_actions {
+                    store.enroll_with_approval_actions(&device, provider, &routing_token, true)
+                } else {
+                    store.enroll(&device, provider, &routing_token)
+                }
+            })
             .await;
         // Even an unsettled write is worth retrying in the background, but it
         // is never reported as success to the phone.
@@ -310,6 +337,7 @@ impl Service {
                     Some(ActiveDelivery {
                         device: device.as_str().to_owned(),
                         installation_id: delivery.installation_id().clone(),
+                        provider: delivery.provider(),
                         generation: delivery.generation(),
                     })
                 })
@@ -332,6 +360,41 @@ impl Service {
         .await
         .ok()
         .flatten()
+    }
+
+    /// Whether this phone could turn on typed session alerts right now: a
+    /// confirmed, current FCM enrollment on the configured relay, and that
+    /// credentialed relay's exact session-alert capability. The enrollment
+    /// and configuration are read fresh for the question; a stateless worker
+    /// is refused before any request. A failure to reach the relay, or any
+    /// answer other than the exact capability, is `false`.
+    ///
+    /// The capability request is an await. Afterwards the enrollment must
+    /// still be the same confirmed FCM delivery for the same installation and
+    /// generation, and the relay client must still match the current
+    /// configuration, or the answer is `false`. This keeps a phone from
+    /// showing a control the send path would refuse after a rotation,
+    /// revocation or relay change.
+    pub(crate) async fn supports_fcm_session_alerts(&self, device: &str) -> bool {
+        let Some(delivery) = self.current_delivery(device).await else {
+            return false;
+        };
+        if delivery.provider() != Provider::Fcm {
+            return false;
+        }
+        let Some(relay) = self.relay().await else {
+            return false;
+        };
+        if !relay.supports_session_alerts().await {
+            return false;
+        }
+        let Some(current) = self.current_delivery(device).await else {
+            return false;
+        };
+        current.provider() == Provider::Fcm
+            && current.installation_id() == delivery.installation_id()
+            && current.generation() == delivery.generation()
+            && self.still_configured_for(&relay).await
     }
 
     /// Reconcile one device once.
@@ -376,7 +439,14 @@ impl Service {
                     pending.provider(),
                     pending.routing_token().clone(),
                 );
-                match relay.register(&installation, pending.generation()).await {
+                match relay
+                    .register(
+                        &installation,
+                        pending.generation(),
+                        pending.approval_actions(),
+                    )
+                    .await
+                {
                     Ok(RegistrationStatus::Registered) => {
                         if !member(device.as_str()) {
                             // The pairing went away while the request was in

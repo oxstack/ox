@@ -125,7 +125,7 @@ def exercise(js, wait):
         document.querySelector('#settings').innerText.includes('Browser permission')"""))
     assert settings({"action": "push_preferences"})["preferences"] == {
         "enabled": True, "approval": True, "question": True, "finished": True,
-        "goal_reached": False, "failed": True,
+        "goal_reached": False, "failed": True, "fcm_session_alerts": False,
     }
     go("Turn done")
     go("Goal reached")
@@ -134,7 +134,7 @@ def exercise(js, wait):
     wait(lambda: js("return !document.querySelector('#settings [role=switch][aria-disabled=true]')"))
     expected = {
         "enabled": False, "approval": True, "question": True, "finished": False,
-        "goal_reached": True, "failed": True,
+        "goal_reached": True, "failed": True, "fcm_session_alerts": False,
     }
     assert settings({"action": "push_preferences"})["preferences"] == expected
     js("document.querySelector('#home').click()")

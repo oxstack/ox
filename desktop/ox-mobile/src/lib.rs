@@ -19,7 +19,7 @@ mod android_device_prompt;
 pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
-// Its host requests are made from the iOS screen only.
+// iOS uses the notification preferences. The Firebase pilot uses its own settings.
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod alert_settings;
 mod approval_routing;
@@ -29,13 +29,15 @@ mod catalog;
 mod composer_caret;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod composer_mentions;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod conversation_options;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod defined_projects;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod device_invitation;
@@ -264,6 +266,13 @@ fn android_main(app: android_activity::AndroidApp) {
     gpui::Application::with_platform(platform.into_rc())
         .with_assets(gpui_kit_assets::Assets)
         .run(launch);
+    // The Android GPUI platform and its native activity are process-scoped.
+    // Once its event loop has shut down, let Android start a new process for
+    // the next activity, including an activity recreated after a locale change.
+    log::info!("OX Mobile Android activity loop ended; releasing the process");
+    // SAFETY: we own this process and the native event loop has unwound. Skip
+    // C exit handlers while platform-wide renderer and worker threads remain.
+    unsafe { libc::_exit(0) };
 }
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]

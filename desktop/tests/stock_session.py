@@ -281,7 +281,10 @@ class Fixture(BaseHTTPRequestHandler):
                     chunks.append({"content":"I received the remote worker report."})
                 elif has_output:
                     output = str([m["content"] for m in req["messages"] if m["role"]=="tool"])
-                    (self.server.project / "parent-tool-result").write_text(output)
+                    # The parent reads this witness as soon as its name exists.
+                    with tempfile.NamedTemporaryFile(mode="w", dir=self.server.project, delete=False) as pending:
+                        pending.write(output)
+                    os.replace(pending.name, self.server.project / "parent-tool-result")
                     chunks.append({"content":"Waiting for the remote worker."})
                 else:
                     names=[t["function"]["name"] for t in req["tools"]]

@@ -1,0 +1,50 @@
+"""Allocate the shared dev version once per main SHA, before any release work."""
+import os
+import re
+import subprocess
+
+NUMBER = r"(?:0|[1-9][0-9]*)"
+STABLE = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+CONTEXT = "delivery/release-version"
+
+
+def api(repo, path, *args):
+    return subprocess.check_output(["gh", "api", f"repos/{repo}/{path}", *args], text=True).strip()
+
+
+def main_identity(repo, sha, version_base):
+    # Main push and dispatch share a non-cancelling CI concurrency group. A
+    # durable commit status survives artifact expiration and a lost POST reply.
+    records = api(repo, f"commits/{sha}/statuses?per_page=100", "--paginate", "--jq",
+                  f'.[] | select(.context == "{CONTEXT}" and .state == "success" and '
+                  '.creator.login == "github-actions[bot]") | .description')
+    if records:
+        values = set(records.splitlines())
+        if len(values) != 1:
+            raise ValueError(f"Conflicting release identities for {sha}")
+        record = values.pop()
+        match = re.fullmatch(rf"({STABLE}-dev\.[1-9][0-9]*) ([1-9][0-9]*)", record)
+        if not match:
+            raise ValueError(f"Invalid recorded release identity for {sha}")
+        return match[1], int(match[2])
+
+    # A recovery may be the first run to get this far. Order Play codes by the
+    # original push, even if a newer SHA reached the release jobs first.
+    numbers = api(repo, f"actions/workflows/ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=100",
+                  "--paginate", "--jq", ".workflow_runs[].run_number")
+    if not numbers:
+        raise ValueError(f"Cannot find the original main CI push run for {sha}")
+    number = min(int(n) for n in numbers.splitlines())
+    code = number * 1000 + 1
+    if not re.fullmatch(STABLE, version_base):
+        raise ValueError("Expected a stable major.minor.patch version base")
+    version = f"{version_base}-dev.{number}"
+    api(repo, f"statuses/{sha}", "--silent", "-f", "state=success", "-f", f"context={CONTEXT}",
+        "-f", f"description={version} {code}")
+    return version, code
+
+
+if __name__ == "__main__":
+    version, code = main_identity(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"], os.environ["VERSION_BASE"])
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print(f"version={version}\nplay_code={code}", file=out)

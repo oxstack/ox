@@ -22,14 +22,27 @@ def certificate(root, hostname="studio.fixture.ts.net"):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
             "/CN=OX native fixture CA", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
             "-keyout", "ca.key", "-out", "ca.pem")
     openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={hostname}",
             "-keyout", "server.key", "-out", "server.csr")
     (root / "extensions").write_text("basicConstraints=critical,CA:FALSE\n"
                                      f"subjectAltName=DNS:{hostname}\n"
+                                     "authorityKeyIdentifier=keyid,issuer\n"
+                                     "subjectKeyIdentifier=hash\n"
                                      "extendedKeyUsage=serverAuth\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "server.pem")
+
+
+def local_environment(home, package):
+    env = dict(HOME=str(home), CODEX_HOME=str(home / ".codex"), SHELL="/bin/sh",
+               PATH=str(package), CLAUDE_CONFIG_DIR=str(home / ".claude"))
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        env[name] = env[name.lower()] = "http://127.0.0.1:1"
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+    return env
 
 
 def parent_inventory(env, project, host_id):
@@ -53,12 +66,12 @@ def parent_inventory(env, project, host_id):
             assert row["parent_host"] and row["has_project"] and row["status"] == "online"
 
 
-def approve_continuity(host_state, root, env, harness, thread, project, route, stack):
-    """Allow exactly this thread's pending stock prompt from a signed native client."""
+def paired_host(host_state, root, stack):
+    """Enable a disposable TLS endpoint and pair one fresh native device."""
     state_dir = Path(host_state)
     root = Path(root)
-    if not state_dir.is_dir() or not thread:
-        raise AssertionError("Expected a running disposable session host and an exact thread")
+    if not state_dir.is_dir():
+        raise AssertionError("Expected a running disposable session host")
     wait(lambda: (state_dir / "remote-admin.sock").exists())
     if admin(state_dir, {"type": "status"})["devices"]:
         raise AssertionError("Expected a fresh disposable remote state")
@@ -77,15 +90,23 @@ def approve_continuity(host_state, root, env, harness, thread, project, route, s
     invitation = admin(state_dir, {"type": "pair", "login": "phone@example.test"})["pairing"]
     (root / "code").write_text(invitation["short_code"])
     (root / "host-id").write_text((state_dir / "host-id").read_text())
-    (root / "scope.json").write_text(
-        json.dumps({"thread": thread, "project": str(project), "route": route})
-    )
     certificate(root)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.num_tickets = 0
     tls.load_cert_chain(root / "server.pem", root / "server.key")
     public.socket = tls.wrap_socket(public.socket, server_side=True)
     managed_server(stack, public)
+    return state_dir, root, origin, port
+
+
+def approve_continuity(host_state, root, env, harness, thread, project, route, stack):
+    """Allow exactly this thread's pending stock prompt from a signed native client."""
+    if not thread:
+        raise AssertionError("Expected an exact thread")
+    state_dir, root, origin, port = paired_host(host_state, root, stack)
+    (root / "scope.json").write_text(
+        json.dumps({"thread": thread, "project": str(project), "route": route})
+    )
     subprocess.run(
         [harness, "--exact", "client::fixture::native_continuity_approval", "--ignored"],
         check=True,
@@ -100,6 +121,43 @@ def approve_continuity(host_state, root, env, harness, thread, project, route, s
     assert not admin(state_dir, {"type": "status"})["devices"], (
         "native approval fixture did not revoke its device"
     )
+
+
+def stream_continuity(host_state, root, env, harness, project, route, stack):
+    """Create Beta's first session and witness its split turn from a signed client."""
+    state_dir, root, origin, port = paired_host(host_state, root, stack)
+    (root / "stream.json").write_text(
+        json.dumps({"project": str(project), "route": route})
+    )
+    process = subprocess.Popen(
+        [harness, "--exact", "client::fixture::native_continuity_stream", "--ignored"],
+        env=dict(
+            env,
+            OX_TEST_NATIVE_DIR=str(root),
+            OX_TEST_LOOPBACK=f"127.0.0.1:{port}",
+            OX_TEST_ORIGIN=origin,
+        ),
+    )
+
+    def reap(exc_type, _exc_value, _traceback):
+        if exc_type is not None and process.poll() is None:
+            process.terminate()
+        try:
+            code = process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            if exc_type is None:
+                raise
+            return
+        if exc_type is None:
+            assert code == 0, f"native stream fixture exited {code}"
+            assert not admin(state_dir, {"type": "status"})["devices"], (
+                "native stream fixture did not revoke its device"
+            )
+
+    stack.push(reap)
+    return process, root / "thread", root / "witness"
 
 
 def run(host, cli, harness, stock=None):
@@ -126,11 +184,7 @@ def run(host, cli, harness, stock=None):
         else:
             package.mkdir()
             home.mkdir()
-            env = dict(HOME=str(home), CODEX_HOME=str(home / ".codex"), SHELL="/bin/sh",
-                       PATH=str(package), CLAUDE_CONFIG_DIR=str(home / ".claude"))
-            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-                env[name] = env[name.lower()] = "http://127.0.0.1:1"
-            env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+            env = local_environment(home, package)
         # The host locates the settings helper beside its own binary.
         for src, name in [(host, "ox-host"), (cli, "ox")]:
             shutil.copy2(src, package / name)
@@ -177,11 +231,72 @@ def run(host, cli, harness, stock=None):
               "remote PTY review and exit, device revocation", flush=True)
 
 
+def check_pairing_restart(previous_host, host, cli, harness):
+    with tempfile.TemporaryDirectory(prefix="ox-native-restart-") as tmp, ExitStack() as stack:
+        root = Path(tmp)
+        home, package = root / "home", root / "bin"
+        home.mkdir()
+        package.mkdir()
+        executable = package / "ox-host"
+        shutil.copy2(previous_host, executable)
+        shutil.copy2(cli, package / "ox")
+        env = local_environment(home, package)
+        env.update(XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(home / "config"),
+                   XDG_DATA_HOME=str(home / "data"), OX_NO_BACKGROUND_UPDATE="1")
+        certificate(root)
+        public = ThreadedTCP(("127.0.0.1", 0), Forward)
+        port = public.server_address[1]
+        origin = f"https://studio.fixture.ts.net:{port}"
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.num_tickets = 0
+        tls.load_cert_chain(root / "server.pem", root / "server.key")
+        public.socket = tls.wrap_socket(public.socket, server_side=True)
+        managed_server(stack, public)
+
+        def native(phase):
+            subprocess.run(
+                [harness, "--exact", "client::fixture::native_pairing_restart", "--ignored"],
+                check=True, timeout=60,
+                env=dict(env, OX_TEST_NATIVE_DIR=tmp, OX_TEST_ORIGIN=origin,
+                         OX_TEST_LOOPBACK=f"127.0.0.1:{port}", OX_TEST_NATIVE_RESTART_PHASE=phase),
+            )
+
+        with session_host(executable, root, env):
+            state = Path(env["OX_HOST_STATE_DIR"])
+            wait(lambda: admin(state, {"type": "status"}))
+            public.backend = admin(state, {"type": "enable", "origin": origin, "port": 0})["port"]
+            invitation = admin(state, {"type": "pair", "login": "phone@example.test",
+                                       "terminal": True})["pairing"]
+            (root / "code").write_text(invitation["short_code"])
+            (root / "host-id").write_text((state / "host-id").read_text())
+            native("pair")
+            device, = admin(state, {"type": "status"})["devices"]
+        (root / "code").unlink()
+
+        shutil.copy2(host, executable)
+        with session_host(executable, root, env):
+            status = wait(lambda: admin(state, {"type": "status"}))
+            assert status["enabled"] and status["origin"] == origin, status
+            assert [row["id"] for row in status["devices"]] == [device["id"]]
+            public.backend = status["port"]
+            native("reconnect")
+            assert not admin(state, {"type": "status"})["devices"]
+        print("PASS signed native pairing reopened after host restart and could revoke itself", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ["host", "cli", "harness"]:
         parser.add_argument(name, type=Path)
     parser.add_argument("--stock", nargs=2, type=Path, metavar=("CODEX", "CLAUDE"))
+    parser.add_argument("--key-copy-host", type=Path,
+                        help="ox-host test binary that enables the disposable peer transport")
+    parser.add_argument("--previous-host", type=Path,
+                        help="start the restart check with this older host binary")
     args = parser.parse_args()
-    run(args.host.resolve(), args.cli.resolve(), args.harness.resolve(),
-        [path.resolve() for path in args.stock] if args.stock else None)
+    host, cli, harness = (path.resolve() for path in (args.host, args.cli, args.harness))
+    run(host, cli, harness, [path.resolve() for path in args.stock] if args.stock else None)
+    check_pairing_restart((args.previous_host or host).resolve(), host, cli, harness)
+    if args.key_copy_host:
+        from native_key_copy import run as run_key_copy
+        run_key_copy(host, cli, harness, args.key_copy_host.resolve())

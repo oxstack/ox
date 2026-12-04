@@ -7,6 +7,7 @@ use crate::arcade::{
     runner::Runner,
     scene::{self, Scene},
 };
+use crate::device_auth;
 use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
@@ -15,7 +16,7 @@ use crate::ios_qr as qr;
 use crate::key_transfer;
 #[cfg(target_os = "android")]
 use crate::native_transcript;
-use crate::preferences::{self, Appearance, TextSize};
+use crate::preferences::{self, Appearance, ReduceMotion, TextSize};
 use crate::{
     catalog, composer_mentions, destination_review, handoff, host_connection, keyboard_on_tap,
     move_destinations, move_open, move_status,
@@ -42,6 +43,7 @@ use gpui_component::{
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
+    switch::Switch,
     text::TextView,
 };
 use ox_desk_core::{
@@ -67,8 +69,6 @@ use std::{
     rc::Rc,
     time::Instant,
 };
-#[cfg(target_os = "ios")]
-use {crate::device_auth, gpui_component::switch::Switch};
 
 use crate::{
     devices,
@@ -82,7 +82,7 @@ use crate::{
 #[cfg(target_os = "ios")]
 use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-use crate::push::AlertKind;
+use crate::push::{AlertIntent, AlertKind};
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
 mod attachment_picker;
@@ -398,6 +398,11 @@ pub(crate) struct Mobile {
     text_size_back: Screen,
     #[cfg(target_os = "android")]
     _text_scale_events: Task<()>,
+    /// This phone's own motion choice. It can reduce motion, never restore it
+    /// over the phone's accessibility setting.
+    reduce_motion: ReduceMotion,
+    // Read on the event loop. Android must call Java from the native stack.
+    phone_motion_allowed: Option<bool>,
     enter_key: EnterKey,
     enter_key_back: Screen,
     conversation_back: Screen,
@@ -533,7 +538,6 @@ pub(crate) struct Mobile {
     turn_review: Option<turn_review::State>,
     host_terminal: Option<Entity<Terminal>>,
     host_terminal_back: Screen,
-    #[cfg(target_os = "ios")]
     device_protection_request: Option<Task<()>>,
     creating: bool,
     sessions_list: scroll_rows::ScrollRows<String>,
@@ -630,6 +634,8 @@ impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
+        let reduce_motion = preferences::load_reduce_motion();
+        let phone_motion_allowed = arcade::phone_motion_allowed();
         let enter_key = preferences::load_enter_key();
         #[cfg(target_os = "android")]
         let text_scale_events = {
@@ -899,6 +905,8 @@ impl Mobile {
             text_size_back: Screen::Pair,
             #[cfg(target_os = "android")]
             _text_scale_events: text_scale_events,
+            reduce_motion,
+            phone_motion_allowed,
             enter_key,
             enter_key_back: Screen::Pair,
             conversation_back: Screen::Sessions,
@@ -997,7 +1005,6 @@ impl Mobile {
             turn_review: None,
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
-            #[cfg(target_os = "ios")]
             device_protection_request: None,
             creating: false,
             sessions_list: scroll_rows::ScrollRows::new(None),
@@ -1082,6 +1089,9 @@ impl Mobile {
                     if this
                         .update_in(cx, |app, _, cx| {
                             app.keyboard_px = bottom;
+                            if let Some(providers) = &app.providers {
+                                providers.update(cx, |_, cx| cx.notify());
+                            }
                             cx.notify();
                         })
                         .is_err()
@@ -1104,23 +1114,22 @@ impl Mobile {
             cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
-                #[cfg(target_os = "ios")]
-                if arcade::refresh_ios_motion(cx) {
-                    app.arcade_runner.update(cx, Runner::motion_changed);
-                }
                 #[cfg(target_os = "android")]
                 {
                     app.sync_android_text_size(cx);
                     if let Some(entry) = &app.native_transcript_entry {
                         native_transcript::set_entry(entry.ticket);
                     }
-                    if arcade::refresh_android_motion(cx) {
-                        app.arcade_runner.update(cx, Runner::motion_changed);
-                    }
                 }
+                app.phone_motion_allowed =
+                    arcade::phone_motion_allowed().or(app.phone_motion_allowed);
+                app.refresh_motion(cx);
                 app.sync_platform_appearance(cx);
                 app.recovery.activated();
                 cx.notify();
+            } else {
+                #[cfg(target_os = "android")]
+                app.flush_drafts();
             }
         });
         app._subscriptions.push(appearance_changed);
@@ -1432,15 +1441,19 @@ impl Mobile {
         };
         if matches!(event.kind, EventKind::Open) {
             if entry.open(event.request)
-                && let Some(transcript) = self
-                    .owner()
-                    .and_then(|thread| self.store()?.transcript(thread))
+                && let Some(owner) = self.owner()
+                && let Some(store) = self.store()
+                && let Some(transcript) = store.transcript(owner)
             {
+                let sent = store
+                    .session_mark(owner, "session_messages")
+                    .map(ox_desk_core::session_message::recorded)
+                    .unwrap_or_default();
                 window.blur(cx);
                 native_transcript::show(
                     event.ticket,
                     event.request,
-                    native_transcript::snapshot(transcript),
+                    native_transcript::snapshot(transcript, sent),
                 );
                 self.publish_native_transcript();
             }
@@ -2192,7 +2205,6 @@ impl Mobile {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
         }
-        #[cfg(target_os = "ios")]
         if screen != Screen::Settings {
             self.device_protection_request = None;
         }
@@ -3277,7 +3289,7 @@ impl Mobile {
                         return;
                     }
                     let confirmed = match &live {
-                        Some(tap::Verified::Approval(_, ask)) => {
+                        Some(tap::Verified::Approval(_, ask, _)) => {
                             app.tap.confirm(*generation, ask.reference().as_deref()) == Some(true)
                         }
                         Some(tap::Verified::Session(_)) => app.tap.confirm_session(*generation),
@@ -3478,8 +3490,8 @@ impl Mobile {
                 }
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 match exact {
-                    Some(tap::Verified::Approval(thread, ask)) => {
-                        app.show_tapped(thread, ask, window, cx);
+                    Some(tap::Verified::Approval(thread, ask, intent)) => {
+                        app.show_tapped(thread, ask, intent, window, cx);
                     }
                     Some(tap::Verified::Session(thread)) => app.open_thread(thread, window, cx),
                     None => {}
@@ -3634,6 +3646,57 @@ impl Mobile {
         if !self.catalog.is_active() {
             self.catalog.start(client, window, cx);
         }
+    }
+
+    /// Home's "N conversations need you": the Activity tab's ordinary
+    /// navigation, with its existing Needs approval filter chosen and the old
+    /// search cleared. It approves nothing, opens no session and switches no
+    /// host; the sort and the running catalog watch are left alone.
+    fn open_needs_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.client.is_none()
+            || self.busy
+            || self.navigation_locked
+            || self.catalog.pending().is_some()
+            || self.catalog.visible_waiting_count() == 0
+        {
+            return;
+        }
+        self.interrupt_tap();
+        self.catalog.show_needs_approval(window, cx);
+        self.open_catalog(window, cx);
+    }
+
+    /// The compact secondary action Home shows while this paired host's ready
+    /// catalog lists sessions waiting for the user. It is the same waiting and
+    /// per-scope archived row facts as Activity's Needs approval filter.
+    fn needs_you_action(&self, entity: &Entity<Self>, window: &Window) -> Option<impl IntoElement> {
+        if self.client.is_none()
+            || self.busy
+            || self.navigation_locked
+            || self.catalog.pending().is_some()
+        {
+            return None;
+        }
+        let count = self.catalog.visible_waiting_count();
+        if count == 0 {
+            return None;
+        }
+        let label = match count {
+            1 => "1 conversation needs you".to_owned(),
+            count => format!("{count} conversations need you"),
+        };
+        let spoken = format!("{label}. Open Activity showing sessions that need approval.");
+        Some(
+            div().flex().flex_wrap().gap_2().child(
+                button("home-needs-you", label)
+                    .flex_1()
+                    .accessibility_label(spoken)
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_needs_approval(window, cx);
+                    })),
+            ),
+        )
     }
 
     /// Retry reads the catalog again on a fresh link; nothing is polled.
@@ -4602,10 +4665,11 @@ impl Mobile {
         let Some(tap) = push::drain_taps().into_iter().last() else {
             return;
         };
-        self.follow_tap(
+        self.follow_notification(
             tap.kind,
             tap.reference.as_str(),
             &tap.pairing_hint,
+            tap.intent,
             window,
             cx,
         );
@@ -4649,6 +4713,7 @@ impl Mobile {
         }
     }
 
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
     fn follow_tap(
         &mut self,
         kind: AlertKind,
@@ -4657,8 +4722,25 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.follow_notification(kind, reference, hint, AlertIntent::Default, window, cx);
+    }
+
+    fn follow_notification(
+        &mut self,
+        kind: AlertKind,
+        reference: &str,
+        hint: &crate::approval_routing::TapHint,
+        intent: AlertIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::approval_routing::TapHint;
 
+        let intent = if kind == AlertKind::Approval && matches!(hint, TapHint::Routed(_)) {
+            intent
+        } else {
+            AlertIntent::Default
+        };
         if self.screen == Screen::Pair && !self.recovering_tap_startup {
             return;
         }
@@ -4716,7 +4798,7 @@ impl Mobile {
                         Ok(true) if destination.still_eligible() => {
                             app.lookup_tap(
                                 (client, Some(destination)),
-                                (kind, reference),
+                                (kind, reference, intent),
                                 generation,
                                 window,
                                 cx,
@@ -4739,7 +4821,13 @@ impl Mobile {
             }));
             cx.notify();
         } else {
-            self.lookup_tap((client, None), (kind, reference), generation, window, cx);
+            self.lookup_tap(
+                (client, None),
+                (kind, reference, intent),
+                generation,
+                window,
+                cx,
+            );
         }
     }
 
@@ -4754,7 +4842,7 @@ impl Mobile {
     fn lookup_tap(
         &mut self,
         (client, destination): (PairedClient, Option<remote::ApprovalPairing>),
-        (kind, reference): (AlertKind, String),
+        (kind, reference, intent): (AlertKind, String, AlertIntent),
         generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4765,7 +4853,18 @@ impl Mobile {
                 match kind {
                     AlertKind::Approval => Ok(match client.lookup_approval(&reference).await? {
                         ApprovalLookup::Available { scope, thread } => {
-                            Some((scope, tap::Thread::Approval(thread)))
+                            // The tap remains review-only unless the same signed
+                            // pairing confirms the explicit notification opt-in.
+                            let preference = if intent != AlertIntent::Default {
+                                client
+                                    .settings(crate::alert_settings::approval_actions_request(None))
+                                    .await
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            let intent = tap::opted_in_intent(intent, preference.as_ref());
+                            Some((scope, tap::Thread::Approval(thread, intent)))
                         }
                         ApprovalLookup::Unavailable => None,
                     }),
@@ -4927,7 +5026,7 @@ impl Mobile {
     ///
     /// The thread's ask is checked before the selection or the composer moves,
     /// so an expired tap leaves the current screen and draft exactly as they
-    /// were. No decision is sent and no field is filled.
+    /// were. A default tap opens the approval for review.
     fn open_tapped(
         &mut self,
         generation: u64,
@@ -4935,7 +5034,7 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tap::Thread::Approval(thread) = target.thread else {
+        let tap::Thread::Approval(thread, intent) = target.thread else {
             return;
         };
         let Some(reference) = self.tap.reference(generation) else {
@@ -4950,7 +5049,7 @@ impl Mobile {
                 if let Some(destination) = &target.destination {
                     self.bind_tapped_alerts(&destination.identity);
                 }
-                self.show_tapped(thread, ask, window, cx);
+                self.show_tapped(thread, ask, intent, window, cx);
             }
             _ => cx.notify(),
         }
@@ -4961,6 +5060,7 @@ impl Mobile {
         &mut self,
         thread: Option<String>,
         ask: tap::OpenAsk,
+        intent: AlertIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4982,8 +5082,24 @@ impl Mobile {
             // owner, so no thread is selected.
             self.creating = true;
         }
-        self.opened_ask = Some(tap::OpenedAsk::Live(ask));
         self.navigate(Screen::Conversation, window, cx);
+        // The rendered store must still hold the same live token and owner.
+        let decision = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+            .and_then(|store| ask.decision(store, self.owner(), intent));
+        // Local dispatch can succeed before the host sees the decision. Keep
+        // the pinned request until the host removes it, so it can be retried.
+        self.opened_ask = Some(tap::OpenedAsk::Live(ask));
+        if let Some(decision) = decision
+            && self.action(decision, window, cx)
+        {
+            self.notice = Some(match intent {
+                AlertIntent::AllowOnce => "Approval sent.".into(),
+                AlertIntent::Deny => "Denial sent.".into(),
+                AlertIntent::Default => unreachable!("a default tap cannot send a decision"),
+            });
+        }
         self.refresh_conversation(window, cx);
         cx.notify();
     }
@@ -6222,6 +6338,7 @@ impl Mobile {
         let display = arcade::card(palette)
             .child(self.text_size_button(cx))
             .child(self.appearance_button(cx))
+            .child(self.reduce_motion_setting("pair-reduce-motion", cx))
             .child(self.enter_key_button(cx))
             .child(
                 button("pair-input-test", "Input test")
@@ -6362,6 +6479,7 @@ impl Mobile {
             );
         column().pb_2()
             .child(host_bar)
+            .children(self.needs_you_action(entity, window))
             .when(self.browsing_unavailable, |view| {
                 view.child(arcade::banner(
                     palette,
@@ -6500,6 +6618,71 @@ impl Mobile {
         }))
     }
 
+    /// A switch whose on state means motion is reduced, either by this phone
+    /// or by the app's own choice. The phone's setting is authoritative, so
+    /// the switch cannot turn motion back on while it is active.
+    fn reduce_motion_setting(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let phone_reduces = self.phone_motion_allowed == Some(false);
+        let next = if self.reduce_motion.reduces() {
+            ReduceMotion::System
+        } else {
+            ReduceMotion::Reduced
+        };
+        div()
+            .id((id, 0_u32))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .min_h(px(arcade::TOUCH_TARGET))
+            .when(!phone_reduces, |row| {
+                row.on_click(cx.listener(move |app, _, _, cx| app.set_reduce_motion(next, cx)))
+            })
+            .child(
+                Switch::new(id)
+                    .label("Reduce motion")
+                    .checked(self.reduce_motion.reduces() || phone_reduces)
+                    .disabled(phone_reduces)
+                    .on_change(cx.listener(move |app, _: &bool, _, cx| {
+                        app.set_reduce_motion(next, cx);
+                    })),
+            )
+            .when(phone_reduces, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child("Reduced by this phone's accessibility setting."),
+                )
+            })
+    }
+
+    fn set_reduce_motion(&mut self, reduce_motion: ReduceMotion, cx: &mut Context<Self>) {
+        if self.reduce_motion == reduce_motion {
+            return;
+        }
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.reduce_motion = reduce_motion;
+        self.refresh_motion(cx);
+        self.error = preferences::save_reduce_motion(reduce_motion)
+            .err()
+            .map(|_| "Could not save the motion choice for the next launch.".into());
+        cx.notify();
+    }
+
+    fn motion_allowed(&self) -> bool {
+        self.reduce_motion
+            .motion_allowed(self.phone_motion_allowed)
+            .unwrap_or(false)
+    }
+
+    fn refresh_motion(&mut self, cx: &mut Context<Self>) {
+        if arcade::refresh_motion(cx, self.motion_allowed()) {
+            self.arcade_runner.update(cx, Runner::motion_changed);
+        }
+    }
+
     fn appearance_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         scroll("appearance")
@@ -6583,7 +6766,7 @@ impl Mobile {
         let dark = self.appearance.resolves_dark(platform_is_dark());
         #[cfg(target_os = "ios")]
         ios_appearance::apply(self.appearance.ios_style_code());
-        arcade::apply_theme(cx, dark, self.resolved_font_px());
+        arcade::apply_theme(cx, dark, self.resolved_font_px(), self.motion_allowed());
         #[cfg(target_os = "android")]
         set_android_system_chrome(cx, dark);
     }
@@ -7859,7 +8042,6 @@ impl Mobile {
                     })),
             );
 
-        #[cfg(target_os = "ios")]
         let fleet_card = fleet_card
             .child(
                 div()
@@ -7868,8 +8050,8 @@ impl Mobile {
                     .min_h(px(arcade::TOUCH_TARGET))
                     .child(
                         Switch::new("terminal-protection")
-                            .label("Require Face ID or passcode for terminal")
-                            .checked(device_auth::required_for_terminal())
+                            .label(format!("Require {} for terminal", device_auth::METHOD))
+                            .checked(device_auth::Protection::Terminal.required())
                             .disabled(self.device_protection_request.is_some())
                             .on_change(cx.listener(|app, required: &bool, window, cx| {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
@@ -7889,7 +8071,7 @@ impl Mobile {
                     .min_h(px(arcade::TOUCH_TARGET))
                     .child(
                         Switch::new("key-transfer-protection")
-                            .label("Require Face ID or passcode for key transfer")
+                            .label(format!("Require {} for key transfer", device_auth::METHOD))
                             .checked(device_auth::Protection::KeyTransfer.required())
                             .disabled(self.device_protection_request.is_some())
                             .on_change(cx.listener(|app, required: &bool, window, cx| {
@@ -7907,6 +8089,7 @@ impl Mobile {
         let app_card = arcade::card(palette)
             .child(self.text_size_button(cx).w_full())
             .child(self.appearance_button(cx).w_full())
+            .child(self.reduce_motion_setting("settings-reduce-motion", cx))
             .child(self.enter_key_button(cx).w_full())
             .child(
                 button("settings-input-test", "Input test")
@@ -7948,7 +8131,6 @@ impl Mobile {
             .child(danger_card)
     }
 
-    #[cfg(target_os = "ios")]
     fn change_device_protection(
         &mut self,
         protection: device_auth::Protection,
@@ -7964,11 +8146,13 @@ impl Mobile {
         self.device_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
             use device_auth::Outcome;
 
-            let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+            let result = authentication.await;
             let _ = this.update_in(cx, |app, _, cx| {
                 app.device_protection_request = None;
                 if matches!(result, Outcome::Allowed) {
-                    protection.set(required);
+                    if protection.set(required).is_err() {
+                        app.error = Some("Could not save device protection on this phone.".into());
+                    }
                 } else {
                     app.error = result.error().map(str::to_owned);
                 }
@@ -8367,7 +8551,6 @@ impl Mobile {
         self.key_transfer.send_error = None;
         self.key_transfer.receipt = None;
         let destination_id = destination.id;
-        #[cfg(target_os = "ios")]
         if device_auth::Protection::KeyTransfer.required() {
             let epoch = self.pairing_epoch;
             let generation = self.key_transfer.generation;
@@ -8376,7 +8559,7 @@ impl Mobile {
             self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
                 use device_auth::Outcome;
 
-                let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+                let result = authentication.await;
                 let _ = view.update_in(cx, |app, window, cx| {
                     if !app.key_transfer_matches(epoch, generation, &destination_id) {
                         return;
@@ -9041,6 +9224,7 @@ impl Mobile {
         // Only the opened thread's signed detail projection is read, and only the
         // labels it already carries. A missing or malformed entry leaves the rest
         // of the conversation untouched.
+        let session_messages = owner.and_then(|id| store?.session_mark(id, "session_messages"));
         let memory_activity = owner.and_then(|id| {
             let labels = ox_desk_core::memory::recent_activity_labels(
                 store?.session_mark(id, "memory_activity")?,
@@ -9229,6 +9413,32 @@ impl Mobile {
             .min_h_0()
             .child(header_card)
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
+            .when_some(session_messages, |view, messages| {
+                view.child(
+                    column()
+                        .id("sent-session-messages")
+                        .flex_shrink_0()
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .gap(px(4.))
+                        .children(
+                            ox_desk_core::session_message::recorded(messages)
+                                .into_iter()
+                                .map(|message| {
+                                    arcade::card(palette)
+                                        .child(arcade::eyebrow(
+                                            palette,
+                                            Tone::Accent,
+                                            message.to_label(),
+                                            cx,
+                                        ))
+                                        .child(
+                                            div().text_color(rgb(palette.fg)).child(message.text),
+                                        )
+                                }),
+                        ),
+                )
+            })
             .when(!self.recovery.in_progress(), |view| {
                 view.child(self.connection(&cx.entity(), window, cx))
             })
@@ -9952,6 +10162,17 @@ impl Mobile {
                         .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
                         .collect::<Vec<_>>()
                         .join("\n");
+                    if let Some(message) = ox_desk_core::session_message::received(&text) {
+                        return arcade::card(palette)
+                            .child(arcade::eyebrow(
+                                palette,
+                                Tone::Accent,
+                                message.from_label(),
+                                cx,
+                            ))
+                            .child(div().text_color(rgb(palette.fg)).child(message.text))
+                            .into_any_element();
+                    }
                     div()
                         .py(px(6.))
                         .child(

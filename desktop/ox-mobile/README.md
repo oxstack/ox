@@ -41,14 +41,13 @@ started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
 The relay may mark an approval alert with the fixed `OX_APPROVAL_ACTIONS`
-category. If such an alert returns the fixed `AllowOnce` or `Deny` action
-identifiers, the bridge accepts them only as the exact approval envelope: an
-approval reference with no session reference or `kind` field, a canonical
-43-character reference and its canonical pairing hint. Those responses become
-a typed `AlertIntent` on the buffered tap. This slice registers no
-notification actions, so it cannot create the buttons, and it dispatches no
-decision: the existing review path opens as it does for an ordinary tap.
-Question and session alerts never produce an action intent.
+category. iOS brings OX Mobile to the foreground for **Allow once** or **Deny**
+and asks the user to unlock if needed. The app checks the canonical approval
+reference and pairing hint, reads the same phone's signed opt-in from the
+host, and verifies the exact request against the live conversation. It sends
+the selected decision only when the host supplies the current allow-once and
+deny indices for that request. Otherwise it opens the request for review when
+available. Question and session alerts use the ordinary open action.
 
 On iPhone, open **Host settings → Notifications** on a paired host. Until the
 phone has said yes or no for a pairing, the home screen offers to turn alerts
@@ -58,7 +57,12 @@ goal reached, failed), and can turn the host's push service on when it is off.
 The setting shows **On** after the host confirms enrollment. If permission is
 off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
 saves your choice on the phone and updates the current host. Use **Check
-again** after reconnecting if an update could not reach the host.
+again** after reconnecting if an update could not reach the host. Once alerts
+are on, **Approval actions** lets this phone show **Allow once** and **Deny**
+on eligible approval alerts. It is off by default. The switch appears when the
+paired host supports it and sends through the built-in OX relay. This first
+release does not verify approval-action delivery for a self-operated relay or
+a relay with a host credential, so the switch stays hidden there.
 
 ## Home and projects
 
@@ -266,8 +270,14 @@ loopback host. The key environment variable is a name such as
 show a key value. A duplicate provider ID, a validation error from the host and
 a registry that changed on the host are reported before the list is reloaded.
 Adding a provider keeps model discovery off, so OX uses only the static model
-listed. Editing, removing, presets, connection testing and discovery remain in
-the browser settings page.
+listed. A provider with a visible name or endpoint offers **Edit provider**:
+that compact form changes only the visible display name and/or API endpoint,
+shows the current destination, and sends just the changed fields to the paired
+host. A private, malformed or missing value is not shown or edited, and the
+provider ID, protocol, options, static models and credentials stay as saved.
+The host validates the endpoint and refuses a stale revision. A saved key stays
+scoped to its previous endpoint. A key from the host's environment may be used
+for the new endpoint. Saving the change makes no connection test.
 
 ## Session permissions
 
@@ -328,10 +338,14 @@ desktop/ox-mobile/build-android.sh x86_64-linux-android
 For an ARM64 device use `aarch64-linux-android` in the target paths and
 arguments. This is a debug APK for testing the native flow.
 
-The Android 15 x86_64 emulator smoke test covered app launch, touch
-scrolling, emoji rendering, and multiline typing with the software
-keyboard. The composer stayed above the system bars and the keyboard
-reopened on tap after dismissal. Live host testing on a phone is pending.
+The Android 15 x86_64 emulator smoke test runs
+[`check-android-relaunch.sh`](check-android-relaunch.sh): it launches the app,
+presses ordinary Back at the unpaired root, and requires the first process to
+end before relaunching as a different, resumed process with no app crash. The
+smoke test also covered app launch, touch scrolling, emoji rendering, and
+multiline typing with the software keyboard. The composer stayed above the
+system bars and the keyboard reopened on tap after dismissal. Live host
+testing on a phone is pending.
 
 ### Build and sign an Android APK for direct distribution
 
@@ -438,6 +452,61 @@ validates the bundle on upload. The existing APK debug, release and
 Upload the signed bundle to the Play Console internal testing track. To test
 locally, use bundletool to generate installable APKs.
 [Play internal testing](https://support.google.com/googleplay/android-developer/answer/9845334)
+
+### Deliver the bundle to the Google Play internal track from `main`
+
+`main` signs the unsigned ARM64 bundle and publishes it to the `internal`
+track. The same job confirms the result before CI records it as delivered.
+
+The bundle and desktop release use the same visible version. Main CI records
+that version and the Play version code in the commit status
+`delivery/release-version` before building. The Play code is the original
+main push's CI run number times 1,000 plus one. Every retry of that SHA uses
+the recorded pair, including recovery after a lost commit response. The APK
+continues to use its run and attempt number. The Play publisher checks every
+track before uploading and refuses to replace a newer build.
+
+Signing uses the release keystore from the APK path. The upload is the Play
+upload key; Google Play App Signing signs the APKs served to testers. The build
+job holds no key, and the signing job neither creates nor moves one. Both live
+in the `android-release` environment, restricted to `main`.
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `OX_ANDROID_SIGNING_KEYSTORE_BASE64` | secret | existing release keystore, base64 encoded |
+| `OX_ANDROID_SIGNING_STORE_PASSWORD` | secret | existing store password |
+| `OX_ANDROID_SIGNING_KEY_PASSWORD` | secret | existing key password, if separate |
+| `OX_ANDROID_SIGNING_ALIAS` | variable | existing release key alias |
+| `OX_ANDROID_SIGNING_CERT_SHA256` | variable | existing 64-hex certificate fingerprint |
+| `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` | secret | JSON key for a Google Cloud service account invited to the Play Console app with release access |
+
+The service account is a publishing credential, not a signing key. Create it in
+Google Cloud, enable the Google Play Android Developer API, invite its address
+in **Play Console → Users and permissions**, and store its JSON key only in
+`android-release`. Do not generate a second Android signing key or move the
+existing one: the same fingerprint must remain the app's upload certificate.
+Set the repository variable `OX_ANDROID_PLAY_RELEASE` to `1` when those values
+are in place. Until it is set, `main` builds the Android artifacts when their
+inputs change but uploads nothing to Play. Pushes, manual runs and nightly recovery all honor the verified Android
+marker and pending receipts. Before the first marker exists, changes to Android inputs since Play delivery
+landed stay due across later pushes until a receipt or verified delivery covers them.
+
+The job uploads, commits, and then opens a fresh edit to read the `internal`
+track. It succeeds only when the exact version code and version name are on
+that track. `delivered/android` moves only after that check. Until then, the
+`ox-android-submission` artifact records the commit, version code, version
+name and upload time, so a retry verifies the same bundle instead of uploading
+it twice. An hourly recheck confirms a pending upload; a code that is still
+absent after 30 minutes is marked rejected so the next `main` run can submit a
+replacement. A code from a newer build on the track is never replaced.
+
+To check one recorded build by hand, with the service account on this machine
+and outside the checkout:
+
+```sh
+desktop/ox-mobile/play_bundle.py --service-account /secure/play.json \
+  --version-code 1933001 --version-name 0.1.1-dev.1933 verify
+```
 
 ## Opt-in Android Firebase pilot
 
@@ -592,10 +661,14 @@ In a launch intent, a session alert is a `session_ref` with a known `kind`
 (`finished`, `failed` or `goal_reached`) and its exact `pairing_hint`; it
 cannot also carry `approval_ref`, and a session without that hint is refused
 rather than falling back to legacy unpaired routing. Only that valid explicit
-launch reaches the shared signed follow-tap session branch. Received data
-messages and background messages are not read, and no display or tap action
-happens for them. Session alert delivery from the relay and its Android
-settings remain follow-ups.
+launch reaches the shared signed follow-tap session branch.
+
+On Android 12 or later, the Firebase service can display a review notification
+from a data-only message with exactly `ox_format: ox_approval_review_v1`,
+`approval_ref` and `pairing_hint`. Both routing values must be canonical.
+The notification uses fixed text and expires with the FCM message. Tapping
+it opens the same signed review. The relay selects the notification format
+using the paired phone's enrollment and the alert kind.
 
 ### Opt-in approval alerts in Android Settings
 
@@ -618,6 +691,12 @@ writes the local opt-out first, asks the host to revoke with
 host stops delivery as soon as it records the revocation. A failed host
 revocation is retried a bounded number of times, and the saved opt-out makes
 the next status check revoke again.
+
+Once the phone is enrolled, **Session alerts** enables finished, failed and
+goal alerts when the host confirms that its relay can deliver them. This
+choice is off by default and belongs to the current pairing. If delivery
+support is lost after an opt-in, the switch shows **Paused** and still lets
+the phone turn these alerts off through its paired host.
 
 The local preference is one bounded, owner-only record keyed by the exact
 credential identity plus a lifecycle generation. A record from another pairing
@@ -794,10 +873,12 @@ The paired device needs terminal access. Enable it with
 `ox host terminal <device> on` or pair with `ox host pair --terminal`. The
 terminal shows the host's 24×80 screen and wraps long lines on the phone.
 
-On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
-iOS verifies the device owner before each open or reconnect and before
-changing the setting. The host still checks the phone's terminal grant and
-shows its command review. Set up a device passcode in iOS Settings first.
+On iPhone, set a device passcode in iOS Settings and enable **Require Face ID
+or passcode for terminal** in OX.
+On Android, set a screen lock in Android Settings and enable **Require
+device lock for terminal** in OX. Phone protection verifies the device owner
+before each open or reconnect and before changing the setting. The host still
+checks the phone's terminal grant and shows its command review.
 
 ## Send selected keys to another host
 
@@ -808,7 +889,9 @@ key store can use the copies.
 
 On iPhone, transfer requires Face ID or your device passcode by default. Use
 **Require Face ID or passcode for key transfer** in Host settings to change
-this preference after verifying the device owner.
+this preference after verifying the device owner. On Android, enable
+**Require device lock for key transfer** to verify the device owner before
+sending selected keys.
 
 ## Parity and retirement
 

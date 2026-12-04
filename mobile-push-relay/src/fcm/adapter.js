@@ -26,7 +26,30 @@ const KNOWN_WORDS = new Set([
 ]);
 
 /** The alert copy is fixed. Its data carries the opaque reference and optional hint. */
-export function buildFcmMessage({ routingToken, approvalRef, pairingHint, ttlSeconds, targetField = 'token' }) {
+export function buildFcmMessage({
+  routingToken,
+  approvalRef,
+  pairingHint,
+  approvalActions = false,
+  ttlSeconds,
+  targetField = 'token',
+}) {
+  if (approvalActions) {
+    // The opted-in client displays fixed copy and attaches the authenticated
+    // actions locally. Sending an FCM notification here would move display
+    // back to the SDK's system tray path while the app is in the background.
+    return {
+      message: {
+        [targetField === 'fid' ? 'fid' : 'token']: routingToken,
+        data: {
+          ox_format: 'ox_approval_actions_v1',
+          approval_ref: approvalRef,
+          pairing_hint: pairingHint,
+        },
+        android: { priority: 'high', ttl: `${ttlSeconds}s` },
+      },
+    };
+  }
   return {
     message: {
       [targetField === 'fid' ? 'fid' : 'token']: routingToken,
@@ -122,7 +145,9 @@ export class FcmPushAdapter {
 
   async send(request) {
     const session = request !== null && typeof request === 'object' && Object.hasOwn(request, 'kind');
-    const { expiresAtMs, ...fields } = session ? readSessionRequest(request) : readApprovalRequest(request);
+    const { expiresAtMs, ...fields } = session
+      ? readSessionRequest(request)
+      : readApprovalRequest(request, { allowApprovalActions: true });
     const message = { ...fields, targetField: this.#targetField };
     const build = session ? buildFcmSessionMessage : buildFcmMessage;
     if (expiresAtMs <= this.#now()) return expired('fcm');
@@ -144,6 +169,7 @@ export class FcmPushAdapter {
     if (expiresAtMs <= nowMs) return expired('fcm');
 
     const ttlSeconds = Math.min(MAX_TTL_SECONDS, Math.floor((expiresAtMs - nowMs) / 1000));
+    if (fields.approvalActions && ttlSeconds === 0) return expired('fcm');
     const body = JSON.stringify(build({ ...message, ttlSeconds }));
 
     const timeoutMs = Math.min(FCM_REQUEST_TIMEOUT_MS, expiresAtMs - nowMs);

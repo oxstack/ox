@@ -156,7 +156,9 @@ heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
 2. From the checked-out PR branch, use the maintainer account to post a
    single-line command. Automatic admission handles that account's PRs from
    branches in this repository. You can request several independent PRs
-   while their scoped checks run.
+   while their scoped checks run. A Claude Code cloud session's comment
+   carries a signature it cannot omit; the command counts with exactly that
+   signature after it, and with no other text.
 
    ```sh
    head_sha=$(gh pr view --json headRefOid --jq .headRefOid) &&
@@ -175,7 +177,8 @@ heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
    Compare the failure with the PR run to see whether it came from the PR
    itself or its interaction with earlier changes. GitHub rebuilds affected
    candidates on the surviving base. A new push or an explicit queue
-   removal expires the old request. After resolving the cause, post a fresh
+   removal expires the old request. The merge gate's own removal of a
+   pull request it is holding does not: it returns when the hold clears. After resolving the cause, post a fresh
    command for the current head. [Queue timing and verification](docs/verification.md#how-releases-are-published)
 
 ## Stacked pull requests
@@ -217,6 +220,7 @@ you call it done.
 | Publishing | `publish-dev` and `publish` in `ci.yml` | The upload and the swap cannot be rehearsed. Keep changes small and watch the first `main` run. The "is a newer commit already released" test is one API call you can run by hand: `gh api repos/oxstack/ox/compare/<this commit>...<dev tag commit> --jq .status`. |
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
 | Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |
+| Google Play internal-track upload | `desktop/ox-mobile/play_bundle.py`, `publish-android` in `mobile.yml`, the Play recheck in `delivery-watch.yml` | The unit tests and `check-android-play.sh` use fakes and need no credential. A real upload needs the `android-release` service account: watch the first `main` run, then `play_bundle.py verify` with that version code confirms the exact build without uploading it again. |
 | Push worker deployment | `deploy` in `mobile-push-worker.yml`, `mobile-push-worker/deploy.sh` | Pull requests run the unit tests only. Ask the maintainer to admit the branch to the `push-relay` environment and add it to the workflow's push trigger for that run; the script ends by requiring Apple's `BadDeviceToken` from the deployed worker. |
 | Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first requested pull request. |
 
@@ -243,8 +247,18 @@ you call it done.
   into its base at once and reach nobody. See "Stacked pull requests".
 - **A platform a pull request skips is a platform it can break.** Linux ARM
   and macOS Intel run on every integrated code candidate, full PR diagnostic and main release.
+- **An outside download in a merge candidate fails every candidate behind it.**
+  On 2026-12-03 Ubuntu Snapshot and the npm registry failed 11 of 17 red
+  queue runs, none caused by its pull request. Stock clients install through
+  `desktop/ci/npm.sh`, which reads the downloads `main` saved today or
+  yesterday before asking the registry. A job on `main` deletes older days.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
+- **A pinned download is fetched once, not on every run.** A required job
+  failed on 2026-12-03 downloading a pinned Claude Code release; `curl
+  --retry` does not repeat an HTTP/2 stream error. Fetch a file whose SHA-256
+  you know with `desktop/ci/fetch-verified.sh`: it keeps a verified copy and
+  tries each source with `--retry-all-errors`.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
   resolves features for the packages it is asked for, so the narrower build
   compiles the shared crates and the test again. The package job builds every
@@ -260,6 +274,7 @@ you call it done.
   lists an approval until the host has taken the answer. A loop that answers
   "whenever an approval is listed" answers twice if any event arrives in
   between, and the host refuses the second as already resolved.
+- If a fixture treats the appearance of a file as a ready signal, close a temporary file and rename it into place. The linked-worker test caught an empty result between file creation and the first write.
 - **A fake of an outside service proves your reading of it, not the
   service.** The merge gate's tests passed while it required a field that
   Codex leaves empty; every labelled pull request would have been held. Read
@@ -267,10 +282,13 @@ you call it done.
 - **Codex answers `@codex security review` with a review of the head
   commit**, posted as "Codex Review". The security row of its summary can
   stay at an earlier commit, and a finished security review with no findings
-  leaves its findings fields empty, not false.
+  leaves its findings fields empty, not false. Its security review starts
+  when a pull request opens or a draft is marked ready, not on a push, so
+  the merge gate makes a requested pull request a draft and ready again.
 - **Tests that share a binary share a process.** A test that depends on a
   file descriptor being closed can be broken by a sibling test that spawns a
-  child at the same moment.
+  child at the same moment. Explicitly unlock an installer guard on drop. A
+  child between fork and exec can keep the lock alive through its inherited descriptor.
 - **A test that writes a script and runs it can get "Text file busy".** The
   sibling's child holds the script's write descriptor until its exec. Write
   it with `executable::write` from `tests/common/executable.rs`.
@@ -342,15 +360,27 @@ that goes wrong.
   to get the pull request moving.
 - Request admission with `/queue <full-head-sha>` when the change is ready.
 
-## OX Mobile design system
+## OX Arcade design system (Desktop & Mobile)
 
-Every UI change in `desktop/ox-mobile` follows `desktop/ox-mobile/DESIGN.md`
-(`crate::arcade` in `desktop/ox-mobile/src/arcade.rs`): build screens from
-`arcade::card`, `arcade::section_rule`, `arcade::status_pill`, `arcade::banner`,
-`arcade::primary_keycap`, `arcade::mono_well`, `arcade::eyebrow`, and
-`arcade::cartridge`; keep native iOS chrome synced to the OX Arcade Dark/Light
-palette; keep touch targets >= 44pt (`48pt` for primary/approval CTAs); wrap
-button/chip rows for large text sizes; and honor Reduce Motion.
+Every UI change in `desktop/ox-desktop` and `desktop/ox-mobile` follows
+[docs/design-system.md](docs/design-system.md) (and mobile specifics in
+`desktop/ox-mobile/DESIGN.md`):
+
+- **Core principle:** *The cabinet is pixel, the screen is clean.* Build
+  surfaces from `crate::kit` (Desktop) or `crate::arcade` (Mobile) using
+  `Palette::get(cx)` — never raw theme boxes or hex literals.
+- **Buttons:** At most one primary key-cap CTA (`accent_dim` bottom bevel) per
+  view. Tabs, choices, and selectors always use uniform-height segmented/choice
+  controls (never `primary = selected`). Confirmations apply only to
+  irreversible harm and require a user setting to disable them.
+- **Settings:** Place every setting in one of the 4 canonical groups
+  (`HOST & FLEET`, `ACCOUNTS & MODELS`, `WORKSPACE`, `ADVANCED`), with live
+  Mobile disclosure summaries and non-blocking inline Desktop saves.
+- **Mobile-first / headless-host parity:** Keep native iOS/Android and Desktop
+  at full parity so a phone-only user with a headless `ox-host` can perform
+  every workflow cleanly (`>= 44pt` touch targets, `48pt` primary/approval CTAs,
+  wrapping button/chip rows at large text sizes, explicit sheet `Close`
+  controls, and Reduce Motion honored).
 
 ## Local checks before you push
 

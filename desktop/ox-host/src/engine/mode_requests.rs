@@ -220,6 +220,7 @@ impl Engine {
                 None,
             ],
             questions: vec![],
+            held_for_parent: false,
             lock_screen: None,
         };
         self.mode_requests.insert(

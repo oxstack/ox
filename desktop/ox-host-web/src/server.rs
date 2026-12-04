@@ -2007,11 +2007,31 @@ mod tests {
         assert_eq!(body_of(stream).await, json!({"status": "not_configured"}));
         fs::remove_file(&off).unwrap();
 
+        // The built-in stateless relay leaves FCM action enrollment unchanged.
+        let fcm_actions = r#"{"action":"native_push_enable","provider":"fcm","routing_token":"routing-token-fixture","approval_actions":true}"#;
+        let body = settings_body(&live, &live.id, fcm_actions);
+        let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
+        assert_eq!(status, 200);
+        assert_eq!(body_of(stream).await, json!({"status": "not_configured"}));
+        assert!(
+            !live
+                .state_dir()
+                .join("mobile-push-enrollment.json")
+                .exists()
+        );
+
         write_relay_config(&live);
         let body = settings_body(&live, &live.id, STATUS);
         let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
         assert_eq!(status, 200);
         assert_eq!(body_of(stream).await, json!({"status": "disabled"}));
+
+        let apns_actions = r#"{"action":"native_push_enable","provider":"apns","routing_token":"routing-token-fixture","approval_actions":true}"#;
+        let body = settings_body(&live, &live.id, apns_actions);
+        assert_eq!(
+            send(live.addr, post(&live.cookie, &body), true).await.0,
+            400
+        );
 
         // Enabling records a pending registration for this caller only, and
         // the reply never carries the token or an installation id.
@@ -2148,5 +2168,161 @@ mod tests {
         let revoked_request = settings_body(&live, &live.id, HINT);
         live.app.state.lock().unwrap().revoke(&live.id).unwrap();
         assert_eq!(status(&live, &live.cookie, &revoked_request).await.0, 403);
+    }
+
+    #[tokio::test]
+    async fn native_fcm_session_alerts_report_support_and_store_only_a_phone_opt_in() {
+        use crate::admin::DeviceClass;
+        use crate::push_relay::{Provider, RoutingToken, enrollment};
+        use live::{Live, Req, pair_device, send, settings_body, start};
+
+        const READ: &str = r#"{"action":"native_fcm_session_alerts"}"#;
+        const ENABLE: &str = r#"{"action":"native_fcm_session_alerts","enabled":true}"#;
+        const DISABLE: &str = r#"{"action":"native_fcm_session_alerts","enabled":false}"#;
+        const LEGACY_ON: &str =
+            r#"{"action":"push_preferences","change":{"event":"fcm_session_alerts","value":true}}"#;
+        const LEGACY_READ: &str = r#"{"action":"push_preferences"}"#;
+
+        async fn call(live: &Live, cookie: &str, body: &str) -> (u16, serde_json::Value) {
+            let (status, mut stream) = send(
+                live.addr,
+                Req {
+                    method: "POST",
+                    path: "/api/settings",
+                    cookie: Some(cookie),
+                    body,
+                    ..Req::default()
+                },
+                true,
+            )
+            .await;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            let value = serde_json::from_str(&reply)
+                .unwrap_or_else(|_| panic!("settings reply {status}: {reply:?}"));
+            (status, value)
+        }
+        async fn status(live: &Live, cookie: &str, body: &str) -> u16 {
+            send(
+                live.addr,
+                Req {
+                    method: "POST",
+                    path: "/api/settings",
+                    cookie: Some(cookie),
+                    body,
+                    ..Req::default()
+                },
+                true,
+            )
+            .await
+            .0
+        }
+
+        let live = start().await;
+        // The default built-in service is stateless, and this phone has no
+        // confirmed enrollment, so support is false without any relay probe.
+        assert_eq!(
+            call(&live, &live.cookie, &settings_body(&live, &live.id, READ)).await,
+            (200, json!({"support": false, "enabled": false}))
+        );
+        // An explicit disable is stored independently of relay health.
+        assert_eq!(
+            call(
+                &live,
+                &live.cookie,
+                &settings_body(&live, &live.id, DISABLE)
+            )
+            .await,
+            (200, json!({"support": false, "enabled": false}))
+        );
+        // Enabling is refused while unsupported and stores nothing.
+        assert_eq!(
+            call(&live, &live.cookie, &settings_body(&live, &live.id, ENABLE)).await,
+            (200, json!({"support": false, "enabled": false}))
+        );
+
+        // The legacy signed preference keeps its wire shape and storage, so
+        // an older caller is unchanged.
+        let (code, reply) = call(
+            &live,
+            &live.cookie,
+            &settings_body(&live, &live.id, LEGACY_ON),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(reply["preferences"]["fcm_session_alerts"], true);
+        // The dedicated read reports the stored value but not support.
+        assert_eq!(
+            call(&live, &live.cookie, &settings_body(&live, &live.id, READ)).await,
+            (200, json!({"support": false, "enabled": true}))
+        );
+        // A disable clears the stored opt-in even while unsupported.
+        assert_eq!(
+            call(
+                &live,
+                &live.cookie,
+                &settings_body(&live, &live.id, DISABLE)
+            )
+            .await,
+            (200, json!({"support": false, "enabled": false}))
+        );
+        let (code, reply) = call(
+            &live,
+            &live.cookie,
+            &settings_body(&live, &live.id, LEGACY_READ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(reply["preferences"]["fcm_session_alerts"], false);
+
+        // A confirmed FCM enrollment on the stateless built-in worker still
+        // has no typed capability, and the control stays hidden.
+        let device = enrollment::DeviceId::new(&live.id).unwrap();
+        let mut store = enrollment::Store::open(live.state_dir()).unwrap();
+        store
+            .enroll(
+                &device,
+                Provider::Fcm,
+                &RoutingToken::new("routing-token-fixture").unwrap(),
+            )
+            .unwrap();
+        let pending = store.pending_registration(&device).unwrap();
+        let installation = pending.installation_id();
+        store
+            .confirm_registration(&device, installation, pending.generation())
+            .unwrap();
+        assert_eq!(
+            call(&live, &live.cookie, &settings_body(&live, &live.id, READ)).await,
+            (200, json!({"support": false, "enabled": false}))
+        );
+
+        // Only a live paired phone may ask, and the action has no device
+        // field of its own.
+        let (desktop_cookie, desktop) = pair_device(&live, DeviceClass::Desktop);
+        assert_eq!(
+            status(
+                &live,
+                &desktop_cookie,
+                &settings_body(&live, &desktop, READ)
+            )
+            .await,
+            403
+        );
+        assert_eq!(
+            status(
+                &live,
+                &live.cookie,
+                &settings_body(
+                    &live,
+                    &live.id,
+                    r#"{"action":"native_fcm_session_alerts","id":"other"}"#
+                )
+            )
+            .await,
+            400
+        );
+        let revoked = settings_body(&live, &live.id, READ);
+        live.app.state.lock().unwrap().revoke(&live.id).unwrap();
+        assert_eq!(status(&live, &live.cookie, &revoked).await, 403);
     }
 }

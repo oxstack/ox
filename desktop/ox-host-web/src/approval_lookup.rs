@@ -234,6 +234,7 @@ mod tests {
             detail: "Secret prompt detail".into(),
             choices: vec!["Allow".into(), "Deny".into()],
             questions: vec![],
+            held_for_parent: false,
             lock_screen: None,
         }
     }

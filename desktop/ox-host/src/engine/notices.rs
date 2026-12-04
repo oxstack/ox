@@ -222,7 +222,7 @@ impl Engine {
         let pending = self.ledger.data.worker_notices.pending.clone();
         let mut parents = HashSet::new();
         for notice in pending {
-            if !notice.announced {
+            if !notice.peer && !notice.announced {
                 self.ledger.change(|d| {
                     if let Some(n) = d
                         .worker_notices
@@ -261,6 +261,8 @@ impl Engine {
                                 _ => wire::NotificationKind::Failed,
                             },
                             goal_reached: false,
+                            detail: String::new(),
+                            approval: None,
                         }],
                     )?;
                 }
@@ -278,18 +280,21 @@ impl Engine {
                     }
                 }
             }
-            if self
-                .ledger
-                .data
-                .forwarded
-                .get(&notice.job)
-                .is_some_and(|j| j.origin.by_operator)
+            if !notice.peer
+                && self
+                    .ledger
+                    .data
+                    .forwarded
+                    .get(&notice.job)
+                    .is_some_and(|j| j.origin.by_operator)
             {
                 self.ledger
                     .change(|d| d.worker_notices.pending.retain(|n| n.id != notice.id))?;
                 continue;
             }
-            let parent = (notice.scope.clone(), notice.session.clone());
+            // A worker outcome waiting for a person's draft should not hold
+            // peer messages, which preserve that draft when they wake the session.
+            let parent = (notice.scope.clone(), notice.session.clone(), notice.peer);
             if !parents.contains(&parent) && !self.deliver_worker_notice(&notice)? {
                 parents.insert(parent);
             }
@@ -298,7 +303,14 @@ impl Engine {
     }
 
     fn deliver_worker_notice(&mut self, n: &Notice) -> io::Result<bool> {
-        if !self.can_deliver_move_worker_notice(&n.scope, &n.session)? {
+        let allowed = if n.peer {
+            self.source_moves
+                .ledger
+                .can_start_turn(&n.scope, &n.session)
+        } else {
+            self.can_deliver_move_worker_notice(&n.scope, &n.session)?
+        };
+        if !allowed {
             return Ok(false);
         }
         let update_reserved = self.update_reserved();
@@ -320,7 +332,7 @@ impl Engine {
         }
         let verified = store.transcript(&n.session).is_some_and(|t| t.is_ready());
         if matches!(store.state(), Connection::Closed(_))
-            || (store.is_ended(&n.session) && !verified)
+            || (store.is_ended(&n.session) && (n.peer || !verified))
         {
             self.notice_attempts.remove(&n.id);
             self.notice_history.remove(&n.id);
@@ -337,8 +349,9 @@ impl Engine {
             return Ok(false);
         }
         let draft = store.draft(Some(&n.session));
-        if (!draft.is_empty() && draft != n.text)
-            || !store.draft_images(Some(&n.session)).is_empty()
+        if !n.peer
+            && ((!draft.is_empty() && draft != n.text)
+                || !store.draft_images(Some(&n.session)).is_empty())
         {
             return Ok(false);
         }
@@ -377,7 +390,11 @@ impl Engine {
         if store
             .dispatch_as(
                 Action::SendText(Some(n.session.clone()), n.text.clone()),
-                Sender::WorkerNotice { id: n.id },
+                if n.peer {
+                    Sender::PeerNotice { id: n.id }
+                } else {
+                    Sender::WorkerNotice { id: n.id }
+                },
             )
             .is_err()
         {
@@ -387,6 +404,11 @@ impl Engine {
                 }
             })?;
         } else {
+            if n.peer
+                && let Some(entry) = self.workers.get_mut(&n.scope, &n.session)
+            {
+                entry.marks.begin_run();
+            }
             self.process_scope(&n.scope, vec![], true)?;
         }
         Ok(false)

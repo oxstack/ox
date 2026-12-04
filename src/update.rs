@@ -154,6 +154,15 @@ impl Installation {
     }
 }
 
+impl Drop for Installation {
+    fn drop(&mut self) {
+        // A concurrently forked child can still hold a copy of this file
+        // descriptor before exec. The update owns the lock until this guard
+        // drops, even if the file description outlives it in that child.
+        let _ = self.file.unlock();
+    }
+}
+
 fn parse_args(args: &[OsString]) -> Result<Command, RelayError> {
     let mut check_only = false;
     let mut json = false;
@@ -758,9 +767,21 @@ async fn replace_cli(
     file.sync_all()?;
     let mut probe = tokio::process::Command::new(stage);
     probe.arg("--version").kill_on_drop(true);
-    let start = tokio::time::timeout(Duration::from_secs(10), probe.output())
-        .await
-        .map_err(|_| "Downloaded ox timed out during its startup check.")??;
+    let start = tokio::time::timeout(Duration::from_secs(10), async {
+        // A concurrently forked child can briefly retain the closed writer
+        // until its own exec. Retry that launch error without rerunning a probe.
+        for delay_ms in [10, 20, 40, 80] {
+            match probe.output().await {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                result => return result,
+            }
+        }
+        probe.output().await
+    })
+    .await
+    .map_err(|_| "Downloaded ox timed out during its startup check.")??;
     if !start.status.success() || start.stdout != format!("ox {version}\n").as_bytes() {
         return Err(
             format!("Downloaded ox failed its startup check for version {version}.").into(),
@@ -1140,6 +1161,54 @@ mod tests {
                 .to_string()
                 .contains("no ox binary")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn retries_startup_while_a_staged_executable_writer_is_closing() {
+        use std::io::{ErrorKind, Write};
+
+        let home = TempHome::new();
+        let executable = home.0.join("ox");
+        fs::write(&executable, "original").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o710)).unwrap();
+        let installation = Installation::lock(&executable).unwrap();
+
+        let stage = home.0.join("staged");
+        let mut writer = File::create(&stage).unwrap();
+        writer.write_all(DOWNLOAD).unwrap();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o710)).unwrap();
+        assert_eq!(
+            std::process::Command::new(&stage)
+                .arg("--version")
+                .output()
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ExecutableFileBusy
+        );
+
+        let (result, ()) = tokio::join!(replace_cli(&stage, &installation, "0.2.0"), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(writer);
+        });
+        result.unwrap();
+        assert_eq!(fs::read(executable).unwrap(), DOWNLOAD);
+    }
+
+    #[test]
+    fn dropping_installation_releases_lock_while_an_inherited_descriptor_is_open() {
+        let home = TempHome::new();
+        let executable = home.0.join("ox");
+        fs::write(&executable, b"installed").unwrap();
+        let installation = Installation::lock(&executable).unwrap();
+        // A forked sibling initially shares the same open file description.
+        let inherited = installation.file.try_clone().unwrap();
+        assert!(Installation::lock(&executable).is_err());
+        drop(installation);
+        let next = Installation::lock(&executable).unwrap();
+        drop(inherited);
+        assert!(Installation::lock(&executable).is_err());
+        drop(next);
     }
 
     #[tokio::test]

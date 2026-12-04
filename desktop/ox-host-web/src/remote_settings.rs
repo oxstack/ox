@@ -83,12 +83,23 @@ enum DeviceAction {
     NativePushEnable {
         provider: crate::push_relay::Provider,
         routing_token: String,
+        #[serde(default)]
+        approval_actions: bool,
     },
     /// Disable this caller's own paired phone and revoke it at the relay.
     NativePushDisable,
+    /// Read or change the authenticated phone's typed session-alert opt-in.
+    /// The reply is the capability the host can promise and the stored value.
+    NativeFcmSessionAlerts {
+        enabled: Option<bool>,
+    },
     /// Read or change the authenticated phone's notification-action opt-in.
     NativePushApprovalActions {
         enabled: Option<bool>,
+        /// Ask the reply to state whether the configured relay can deliver
+        /// the fixed approval-action category. Absent keeps the reply's
+        /// original `{"enabled": bool}` shape for older callers.
+        include_support: Option<bool>,
     },
 }
 
@@ -110,8 +121,12 @@ enum NativePush {
     Enable {
         provider: crate::push_relay::Provider,
         routing_token: String,
+        approval_actions: bool,
     },
     Disable,
+    SessionAlerts {
+        enabled: Option<bool>,
+    },
 }
 
 impl NativePush {
@@ -125,11 +140,16 @@ impl NativePush {
             DeviceAction::NativePushEnable {
                 provider,
                 routing_token,
+                approval_actions,
             } => Some(Self::Enable {
                 provider: *provider,
                 routing_token: routing_token.clone(),
+                approval_actions: *approval_actions,
             }),
             DeviceAction::NativePushDisable => Some(Self::Disable),
+            DeviceAction::NativeFcmSessionAlerts { enabled } => {
+                Some(Self::SessionAlerts { enabled: *enabled })
+            }
             _ => None,
         }
     }
@@ -247,16 +267,44 @@ pub(super) async fn settings(
             let data = match op {
                 DeviceAction::HostUpdate { .. } => None,
                 DeviceAction::PushPreferences { change } => Some(json!(
-                    state
-                        .push_preferences(&id, *change)
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    state.push_preferences(&id, *change).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            DENY
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    })?
                 )),
-                DeviceAction::NativePushApprovalActions { enabled } => {
+                DeviceAction::NativePushApprovalActions {
+                    enabled,
+                    include_support,
+                } => {
+                    let support = if include_support.unwrap_or(false) {
+                        Some(
+                            state
+                                .push_service(None)
+                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                                .supports_approval_actions(),
+                        )
+                    } else {
+                        None
+                    };
+                    // A phone that asked for the capability may not persist
+                    // an enable the configured relay cannot honor. Disable
+                    // stays available, and a legacy caller keeps its old
+                    // behavior.
+                    if support == Some(false) && *enabled == Some(true) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
                     let enabled = state
                         .approval_actions(&id, *enabled)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                         .ok_or(DENY)?;
-                    Some(json!({ "enabled": enabled }))
+                    let mut reply = json!({ "enabled": enabled });
+                    if let Some(support) = support {
+                        reply["support"] = support.into();
+                    }
+                    Some(reply)
                 }
                 DeviceAction::HostModePolicy { set, before } => {
                     let policy = match (set, before) {
@@ -396,7 +444,10 @@ pub(super) async fn settings(
                 // Handled after this lock is released.
                 DeviceAction::NativePushStatus { .. }
                 | DeviceAction::NativePushEnable { .. }
-                | DeviceAction::NativePushDisable => unreachable!("native push after proof"),
+                | DeviceAction::NativePushDisable
+                | DeviceAction::NativeFcmSessionAlerts { .. } => {
+                    unreachable!("native push after proof")
+                }
             };
             if let Some(data) = data {
                 return Ok(Json(data));
@@ -404,7 +455,12 @@ pub(super) async fn settings(
         }
     }
     if let Some(action) = native_push {
-        return apply_native_push(&app, &id, action).await;
+        return match action {
+            NativePush::SessionAlerts { enabled } => {
+                apply_native_fcm_session_alerts(&app, &id, enabled).await
+            }
+            action => apply_native_push(&app, &id, action).await,
+        };
     }
     if let Some(DeviceAction::LookupApproval { reference }) = &device_action {
         // Bound the global-snapshot work before opening the host socket. The
@@ -655,13 +711,31 @@ async fn apply_native_push(
         NativePush::Enable {
             provider,
             routing_token,
+            approval_actions,
         } => {
             let token = crate::push_relay::RoutingToken::new(&routing_token)
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
-            let status = service
-                .enable(id, provider, token)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let status = if approval_actions {
+                if provider != crate::push_relay::Provider::Fcm {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let Some(relay) = service.relay().await else {
+                    return Ok(Json(json!({"status": "not_configured"})));
+                };
+                if !relay
+                    .supports_fcm_approval_actions()
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?
+                {
+                    return Ok(Json(json!({"status": "not_configured"})));
+                }
+                service
+                    .enable_with_approval_actions(id, provider, token, true)
+                    .await
+            } else {
+                service.enable(id, provider, token).await
+            }
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             (status, None)
         }
         NativePush::Disable => {
@@ -670,6 +744,9 @@ async fn apply_native_push(
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             (status, None)
+        }
+        NativePush::SessionAlerts { .. } => {
+            unreachable!("session alerts have their own settings action")
         }
     };
     // The pairing may have expired or been removed while the file work or
@@ -686,6 +763,78 @@ async fn apply_native_push(
         None => json!({"status": status.as_str()}),
     };
     Ok(Json(reply))
+}
+
+/// Read or change one authenticated phone's typed session-alert opt-in.
+///
+/// The stored `enabled` value is the only thing saved. The `support` value is
+/// whether this phone could enable it right now: a confirmed, current FCM
+/// enrollment and the configured credentialed relay's exact session-alert
+/// capability, read with the same request and parser as a real send. No reply
+/// ever carries a provider identifier, relay origin or error text, and a
+/// stateless worker is never probed.
+///
+/// An explicit disable is a local opt-out and is saved before any relay
+/// question, so it stands even when the relay is unreachable. The reply still
+/// carries the freshly checked capability, so a healthy relay keeps the
+/// control visible and off. An enable is refused while unsupported. Every
+/// reply reads the stored value after the asynchronous capability read and
+/// the live-pairing check, and every write rechecks the pairing under its own
+/// lock.
+async fn apply_native_fcm_session_alerts(
+    app: &App,
+    id: &str,
+    enabled: Option<bool>,
+) -> Result<Json<Value>, ErrCode> {
+    // The dispatch above has already refused a caller that is not a live
+    // paired phone.
+    let service = app.push_relay.clone();
+    // Persist an explicit opt-out before asking the relay, so the local
+    // opt-out stands however the probe turns out.
+    if enabled == Some(false) {
+        fcm_session_alerts(app, id, Some(false))?;
+    }
+    let support = match service {
+        Some(service) => service.supports_fcm_session_alerts(id).await,
+        None => false,
+    };
+    // Read the stored value after the probe and the pairing check, so the
+    // reply cannot carry a snapshot from before either. This helper rechecks
+    // that the caller is still a live paired phone under its own lock, so a
+    // pairing removed during the await is never written or answered.
+    let stored = fcm_session_alerts(app, id, None)?;
+    if enabled == Some(true) {
+        if !support {
+            return Ok(Json(json!({"support": false, "enabled": stored})));
+        }
+        let stored = fcm_session_alerts(app, id, Some(true))?;
+        return Ok(Json(json!({"support": true, "enabled": stored})));
+    }
+    Ok(Json(json!({"support": support, "enabled": stored})))
+}
+
+/// Read or change one live phone's stored session-alert opt-in under one
+/// lock. `None` reads, and `Some` edits and returns the stored value. The
+/// pairing is checked under the same lock as the read or write.
+fn fcm_session_alerts(app: &App, id: &str, enabled: Option<bool>) -> Result<bool, ErrCode> {
+    let mut state = app.state.lock().unwrap();
+    if !state.alive(id) || state.device_class(id) != Some(crate::admin::DeviceClass::Phone) {
+        return Err(DENY);
+    }
+    let change = enabled.map(|value| crate::push::PreferenceEdit {
+        event: crate::push::Preference::FcmSessionAlerts,
+        value,
+    });
+    state
+        .push_preferences(id, change)
+        .map(|state| state.preferences.stored_fcm_session_alerts())
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                DENY
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })
 }
 
 #[cfg(test)]
@@ -1054,6 +1203,119 @@ mod lookup_tests {
             .unwrap();
             assert_eq!(reply.0, json!({ "enabled": enabled }));
         }
+    }
+
+    #[tokio::test]
+    async fn approval_action_support_follows_the_configured_relay() {
+        use crate::admin::DeviceClass;
+        use crate::push_service::{DEFAULT_ORIGIN, Edit, PushService};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let (phone, cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &key,
+            "Phone",
+            DeviceClass::Phone,
+        );
+        let ask = |request: &str| signed(&app, &phone, &key, request);
+        let read = r#"{"action":"native_push_approval_actions","include_support":true}"#;
+        let enable =
+            r#"{"action":"native_push_approval_actions","enabled":true,"include_support":true}"#;
+        let disable =
+            r#"{"action":"native_push_approval_actions","enabled":false,"include_support":true}"#;
+        let set_push = |change: &dyn Fn(&mut PushService)| {
+            let state = app.state.lock().unwrap();
+            let before = state.push_service(None).unwrap();
+            let mut after = before.clone();
+            change(&mut after);
+            state.push_service(Some(Edit { before, after })).unwrap();
+        };
+
+        // The built-in service is the verified path: it advertises support and
+        // stores an enable.
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": false, "support": true})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap().0,
+            json!({"enabled": true, "support": true})
+        );
+
+        // A disabled service advertises nothing, but stays changeable.
+        set_push(&|service| service.enabled = false);
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": true, "support": false})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(disable)).await.unwrap().0,
+            json!({"enabled": false, "support": false})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // A custom stateless relay is not verified; an enable is refused
+        // before it reaches the device record.
+        set_push(&|service| {
+            service.enabled = true;
+            service.origin = "https://push.example".into();
+        });
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": false, "support": false})
+        );
+
+        // A relay with a host credential is another alert path.
+        let path = dir.path().join(crate::push_relay::host_config::FILE_NAME);
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"origin":"https://relay.example","credential":"{}"}}"#,
+                "A".repeat(43)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": false, "support": false})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Back on the built-in service, support and the opt-in return.
+        set_push(&|service| service.origin = DEFAULT_ORIGIN.into());
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": false, "support": true})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap().0,
+            json!({"enabled": true, "support": true})
+        );
+
+        // A malformed capability field is refused by the request shape.
+        assert_eq!(
+            call(
+                app.clone(),
+                &cookie,
+                ask(r#"{"action":"native_push_approval_actions","include_support":"yes"}"#)
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

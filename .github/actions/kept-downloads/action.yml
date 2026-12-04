@@ -1,0 +1,34 @@
+name: Restore kept downloads
+description: >-
+  Restore the files desktop/ci/fetch-verified.sh kept on main for this job, so
+  a pinned download needs its host only the first time. Every file is checked
+  against its SHA-256 again when it is used.
+inputs:
+  name:
+    description: Which job's set of downloads, for example stock-baseline.
+    required: true
+outputs:
+  path:
+    description: The directory of kept downloads.
+    value: ${{ steps.plan.outputs.path }}
+  key:
+    description: The key a new set is saved under.
+    value: ${{ steps.plan.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      env:
+        PREFIX: ox-downloads-v1-${{ inputs.name }}-${{ runner.os }}-${{ runner.arch }}-
+      run: |
+        echo "path=${RUNNER_TEMP}/ox-downloads" >> "$GITHUB_OUTPUT"
+        echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
+        echo "OX_DOWNLOAD_CACHE=${RUNNER_TEMP}/ox-downloads" >> "$GITHUB_ENV"
+    # A set is saved under a new key only when it gained a file, so the
+    # newest key with this prefix is the current set.
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.path }}
+        key: ${{ steps.plan.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.plan.outputs.prefix }}

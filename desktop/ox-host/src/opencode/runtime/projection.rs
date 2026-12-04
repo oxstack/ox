@@ -233,6 +233,7 @@ pub(super) fn asks(
                 choices: Vec::new(),
                 choice_details: Vec::new(),
                 questions: Vec::new(),
+                held_for_parent: false,
                 lock_screen: None,
             };
             match ask {

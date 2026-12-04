@@ -64,10 +64,19 @@ fn app(dir: &Path, state: State, service: Arc<Service>) -> App {
 }
 
 fn enroll_active(dir: &Path, device: &str, token: &str) -> InstallationId {
+    enroll_active_provider(dir, device, token, Provider::Apns)
+}
+
+fn enroll_active_provider(
+    dir: &Path,
+    device: &str,
+    token: &str,
+    provider: Provider,
+) -> InstallationId {
     let mut store = Store::open(dir).unwrap();
     let device = DeviceId::new(device).unwrap();
     store
-        .enroll(&device, Provider::Apns, &RoutingToken::new(token).unwrap())
+        .enroll(&device, provider, &RoutingToken::new(token).unwrap())
         .unwrap();
     let pending = store.pending_registration(&device).unwrap();
     store
@@ -91,7 +100,9 @@ type Callback = Box<dyn Fn(&Notification) + Send>;
 
 struct Queue {
     calls: Mutex<Vec<Notification>>,
+    session_calls: Mutex<Vec<SessionNotification>>,
     results: Mutex<VecDeque<Result<QueueStatus, push_relay::Error>>>,
+    session_results: Mutex<VecDeque<Result<QueueStatus, push_relay::Error>>>,
     on_call: Mutex<Option<Callback>>,
     lifetime: Duration,
     /// A stateless worker, which has copy for session events.
@@ -105,7 +116,9 @@ impl Queue {
     fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            session_calls: Mutex::new(Vec::new()),
             results: Mutex::new(VecDeque::new()),
+            session_results: Mutex::new(VecDeque::new()),
             on_call: Mutex::new(None),
             lifetime: Duration::from_secs(600),
             sessions: false,
@@ -127,12 +140,28 @@ impl Queue {
         queue
     }
 
+    /// A credentialed relay from before typed session alerts: the capability
+    /// read refuses the typed send.
+    fn durable_without_session_alerts() -> Self {
+        let queue = Self::new();
+        queue
+            .session_results
+            .lock()
+            .unwrap()
+            .push_back(Err(push_relay::Error::SessionAlertsUnavailable));
+        queue
+    }
+
     fn on_call(&self, callback: impl Fn(&Notification) + Send + 'static) {
         *self.on_call.lock().unwrap() = Some(Box::new(callback));
     }
 
     fn calls(&self) -> Vec<Notification> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn session_calls(&self) -> Vec<SessionNotification> {
+        self.session_calls.lock().unwrap().clone()
     }
 }
 
@@ -160,6 +189,23 @@ impl QueueRelay for Queue {
         }
         let result = self
             .results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(QueueStatus::Queued));
+        Box::pin(async move { result })
+    }
+
+    fn queue_session<'a>(
+        &'a self,
+        notification: &'a SessionNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>> {
+        self.session_calls
+            .lock()
+            .unwrap()
+            .push(notification.clone());
+        let result = self
+            .session_results
             .lock()
             .unwrap()
             .pop_front()
@@ -477,6 +523,134 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
     assert!(native.is_empty());
 }
 
+#[test]
+fn a_request_held_for_the_parent_is_announced_when_the_hold_lifts() {
+    let token = "0a".repeat(16);
+    let scope = json!({"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}});
+    let mut asks = ActiveAsks::default();
+    let frame = |seq: u64, asks: serde_json::Value| {
+        serde_json::to_vec(&json!({
+            "type": "delta",
+            "cursor": {"epoch": "e", "seq": seq},
+            "scope": scope.clone(),
+            "changes": [{"kind": "asks", "asks": asks}],
+        }))
+        .unwrap()
+    };
+    // The host lists the request but holds its alert for the parent agent.
+    let (Notices::Delta(_, payloads), native) = notices_native(
+        &frame(
+            1,
+            json!([{"thread": "t", "token": token, "questions": [], "held_for_parent": true}]),
+        ),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap() else {
+        panic!("expected a delta")
+    };
+    assert!(payloads.is_empty(), "a listed request is not a web push");
+    assert!(native.is_empty(), "a held request is not an alert");
+
+    // The grace ended and the host re-lists the request unheld.
+    let (Notices::Delta(_, payloads), native) = notices_native(
+        &frame(
+            2,
+            json!([{
+                "thread": "t", "token": token, "questions": [], "held_for_parent": false,
+                "choices": ["Allow once", "Deny"], "lock_screen": {"allow_once": 0, "deny": 1}
+            }]),
+        ),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap() else {
+        panic!("expected a delta")
+    };
+    assert!(payloads.is_empty(), "the lifted hold is not a web push");
+    assert_eq!(native.len(), 1, "the lifted hold alerts once");
+    assert_eq!(
+        native[0].reference,
+        crate::approval_ref::ask_ref(&token).unwrap()
+    );
+    assert_eq!(
+        native[0].lock_screen,
+        Some(LockScreenDecisions {
+            allow_once: 0,
+            deny: 1
+        })
+    );
+    assert!(native[0].live());
+
+    // A later listing of the same unheld token does not alert again.
+    let (_, native) = notices_native(
+        &frame(
+            3,
+            json!([{"thread": "t", "token": token, "questions": [], "held_for_parent": false}]),
+        ),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap();
+    assert!(native.is_empty());
+}
+
+#[test]
+fn a_request_held_for_the_parent_that_disappears_raises_no_alert() {
+    let token = "0a".repeat(16);
+    let scope = json!({"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}});
+    let mut asks = ActiveAsks::default();
+    let frame = |seq: u64, asks: serde_json::Value| {
+        serde_json::to_vec(&json!({
+            "type": "delta",
+            "cursor": {"epoch": "e", "seq": seq},
+            "scope": scope.clone(),
+            "changes": [{"kind": "asks", "asks": asks}],
+        }))
+        .unwrap()
+    };
+    let (_, native) = notices_native(
+        &frame(
+            1,
+            json!([{"thread": "t", "token": token, "questions": [], "held_for_parent": true}]),
+        ),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap();
+    assert!(native.is_empty());
+    // The parent answered before the grace ended, so the listing is empty.
+    let (_, native) = notices_native(&frame(2, json!([])), None, &mut asks, |_| true).unwrap();
+    assert!(native.is_empty());
+}
+
+#[test]
+fn an_unheld_request_alerts_when_listed() {
+    let token = "0a".repeat(16);
+    let frame = json!({
+        "type": "delta",
+        "cursor": {"epoch": "e", "seq": 1},
+        "scope": {"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}},
+        "changes": [{"kind": "asks", "asks": [{
+            "thread": "t", "token": token, "questions": [], "held_for_parent": false
+        }]}]
+    });
+    let mut asks = ActiveAsks::default();
+    let (_, native) = notices_native(
+        &serde_json::to_vec(&frame).unwrap(),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap();
+    assert_eq!(native.len(), 1);
+    assert!(native[0].live());
+}
+
 #[tokio::test]
 async fn native_sender_queues_one_generic_alert_for_each_live_phone_only() {
     let dir = state_dir();
@@ -507,6 +681,7 @@ async fn native_sender_queues_one_generic_alert_for_each_live_phone_only() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference.clone(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -611,6 +786,7 @@ async fn native_sender_rechecks_the_pairing_immediately_before_each_send() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -653,6 +829,7 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -679,6 +856,7 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -739,6 +917,7 @@ async fn an_answered_ask_cancels_an_in_flight_enqueue() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -824,10 +1003,11 @@ fn a_finished_or_failed_session_is_a_native_event_that_nothing_answers() {
     for event in &native {
         assert!(event.done.is_none());
         assert!(event.live());
+        assert_eq!(event.session.as_deref(), Some("t"));
         assert!(EventRef::new(&event.reference).is_ok());
-        // The reference is random, never the thread or the title.
+        // Validate the canonical opaque format. Short substrings of a title
+        // can occur by chance in a random base64url reference.
         assert!(session_alert::reference_suffix(&event.reference).is_some());
-        assert!(!event.reference.contains("Fix"));
     }
     // The same thread at another feed position is another event.
     assert_ne!(native[0].reference, native[2].reference);
@@ -900,6 +1080,7 @@ async fn a_sent_session_alert_resolves_for_its_recipient_on_the_exact_live_route
     tx.send(NativeAsk {
         scope: scope.clone(),
         reference,
+        lock_screen: None,
         session: Some("thread-with-exact-route".into()),
         event: Event::Session(NotificationKind::Finished),
         goal: false,
@@ -976,6 +1157,7 @@ async fn kinds_sent(
         tx.send(NativeAsk {
             scope: fixture_scope(),
             reference: format!("session-event-reference-{index}"),
+            lock_screen: None,
             session: None,
             event,
             goal,
@@ -1090,6 +1272,295 @@ async fn a_relay_with_a_credential_is_sent_asks_only() {
 }
 
 #[tokio::test]
+async fn durable_fcm_session_alerts_need_the_opt_in_and_send_exact_typed_routes() {
+    use push_relay::{Kind, SessionKind};
+
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let first = paired_phone(&mut state, "First");
+    let second = paired_phone(&mut state, "Second");
+    let off = paired_phone(&mut state, "Off");
+    let apple = paired_phone(&mut state, "Apple");
+    let first_installation =
+        enroll_active_provider(dir.path(), &first, "routing-token-first", Provider::Fcm);
+    let second_installation =
+        enroll_active_provider(dir.path(), &second, "routing-token-second", Provider::Fcm);
+    let off_installation =
+        enroll_active_provider(dir.path(), &off, "routing-token-off", Provider::Fcm);
+    let apple_installation =
+        enroll_active_provider(dir.path(), &apple, "routing-token-apple", Provider::Apns);
+    // The new opt-in is explicit and per phone. The APNs phone sets it too, to
+    // show that a durable APNs session path sends nothing.
+    for device in [&first, &second, &apple] {
+        state
+            .push_preferences(
+                device,
+                Some(PreferenceEdit {
+                    event: Preference::FcmSessionAlerts,
+                    value: true,
+                }),
+            )
+            .unwrap();
+    }
+    // Only the second phone asked for goal alerts.
+    state
+        .push_preferences(
+            &second,
+            Some(PreferenceEdit {
+                event: Preference::GoalReached,
+                value: true,
+            }),
+        )
+        .unwrap();
+
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let app = app(dir.path(), state, service.clone());
+    // No credential session events: this fake is a durable relay.
+    let queue = Arc::new(Queue::new());
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(native_notifications(
+        app,
+        service,
+        queue.clone() as Arc<dyn QueueRelay>,
+        rx,
+        |_, _| std::future::ready(true),
+    ));
+
+    let goal_reference = session_alert::new_reference().unwrap();
+    let failed_reference = session_alert::new_reference().unwrap();
+    let finished_reference = session_alert::new_reference().unwrap();
+    tx.send(NativeAsk {
+        scope: fixture_scope(),
+        reference: goal_reference.clone(),
+        lock_screen: None,
+        session: Some("goal-thread".into()),
+        event: Event::Session(NotificationKind::Finished),
+        goal: true,
+        done: None,
+    })
+    .await
+    .unwrap();
+    tx.send(NativeAsk {
+        scope: fixture_scope(),
+        reference: failed_reference.clone(),
+        lock_screen: None,
+        session: Some("failed-thread".into()),
+        event: Event::Session(NotificationKind::Failed),
+        goal: false,
+        done: None,
+    })
+    .await
+    .unwrap();
+    tx.send(NativeAsk {
+        scope: fixture_scope(),
+        reference: finished_reference.clone(),
+        lock_screen: None,
+        session: Some("finished-thread".into()),
+        event: Event::Session(NotificationKind::Finished),
+        goal: false,
+        done: None,
+    })
+    .await
+    .unwrap();
+    // An approval on the same feed keeps the ordinary wire.
+    let approval_reference = reference();
+    let (keep, done) = watch::channel(());
+    tx.send(NativeAsk {
+        scope: fixture_scope(),
+        reference: approval_reference,
+        lock_screen: None,
+        session: None,
+        event: Event::Session(NotificationKind::Approval),
+        goal: false,
+        done: Some(done),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    task.await.unwrap();
+
+    let sessions = queue.session_calls();
+    assert_eq!(sessions.len(), 6, "two opted-in FCM phones, three events");
+    let find = |installation: &InstallationId, reference: &str| {
+        sessions
+            .iter()
+            .find(|session| {
+                session.installation_id() == installation
+                    && session.event_ref() == &SessionRef::new(reference).unwrap()
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        find(&first_installation, &goal_reference).kind(),
+        SessionKind::Finished
+    );
+    assert_eq!(
+        find(&second_installation, &goal_reference).kind(),
+        SessionKind::GoalReached
+    );
+    assert_eq!(
+        find(&first_installation, &failed_reference).kind(),
+        SessionKind::Failed
+    );
+    assert_eq!(
+        find(&second_installation, &failed_reference).kind(),
+        SessionKind::Failed
+    );
+    assert_eq!(
+        find(&first_installation, &finished_reference).kind(),
+        SessionKind::Finished
+    );
+    assert_eq!(
+        find(&second_installation, &finished_reference).kind(),
+        SessionKind::Finished
+    );
+    for session in &sessions {
+        assert_eq!(session.registration_version(), 1);
+        assert!(session.expires_at() > epoch_ms());
+        assert!(
+            session.expires_at() <= epoch_ms() + NATIVE_SESSION_TTL.as_millis() as i64,
+            "a session alert stays inside its local lifetime"
+        );
+    }
+    assert!(
+        !sessions
+            .iter()
+            .any(|session| session.installation_id() == &off_installation),
+        "a phone without the opt-in gets no durable session alert"
+    );
+    assert!(
+        !sessions
+            .iter()
+            .any(|session| session.installation_id() == &apple_installation),
+        "a durable APNs enrollment gets no session alert"
+    );
+
+    // The approval went out on the existing queue path to every active
+    // enrollment, including the phone without the new opt-in.
+    let approvals = queue.calls();
+    assert_eq!(approvals.len(), 4);
+    for installation in [
+        &first_installation,
+        &second_installation,
+        &off_installation,
+        &apple_installation,
+    ] {
+        assert!(
+            approvals.iter().any(
+                |notification| notification.installation_id() == installation
+                    && notification.kind() == Some(Kind::Approval)
+            ),
+            "the approval keeps the ordinary wire for every active enrollment"
+        );
+    }
+    drop(keep);
+}
+
+#[tokio::test]
+async fn durable_fcm_session_alerts_send_nothing_when_off_or_unsupported() {
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let off = paired_phone(&mut state, "Off");
+    let apple = paired_phone(&mut state, "Apple");
+    enroll_active_provider(dir.path(), &off, "routing-token-off", Provider::Fcm);
+    enroll_active_provider(dir.path(), &apple, "routing-token-apple", Provider::Apns);
+    // Only the APNs phone opts in; the FCM phone keeps the default of false.
+    state
+        .push_preferences(
+            &apple,
+            Some(PreferenceEdit {
+                event: Preference::FcmSessionAlerts,
+                value: true,
+            }),
+        )
+        .unwrap();
+
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let feed_app = app(dir.path(), state, service.clone());
+    let queue = Arc::new(Queue::new());
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(native_notifications(
+        feed_app,
+        service,
+        queue.clone() as Arc<dyn QueueRelay>,
+        rx,
+        |_, _| std::future::ready(true),
+    ));
+    tx.send(NativeAsk {
+        scope: fixture_scope(),
+        reference: session_alert::new_reference().unwrap(),
+        lock_screen: None,
+        session: Some("thread".into()),
+        event: Event::Session(NotificationKind::Finished),
+        goal: false,
+        done: None,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    task.await.unwrap();
+    assert!(queue.session_calls().is_empty());
+    assert!(
+        queue.calls().is_empty(),
+        "a session event never uses the approval wire"
+    );
+
+    // A relay that does not advertise session alerts refuses the typed send.
+    // The host drops it instead of falling back to the approval body.
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let phone = paired_phone(&mut state, "Phone");
+    enroll_active_provider(dir.path(), &phone, "routing-token-phone", Provider::Fcm);
+    state
+        .push_preferences(
+            &phone,
+            Some(PreferenceEdit {
+                event: Preference::FcmSessionAlerts,
+                value: true,
+            }),
+        )
+        .unwrap();
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let feed_app = app(dir.path(), state, service.clone());
+    let queue = Arc::new(Queue::durable_without_session_alerts());
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(native_notifications(
+        feed_app,
+        service,
+        queue.clone() as Arc<dyn QueueRelay>,
+        rx,
+        |_, _| std::future::ready(true),
+    ));
+    tx.send(NativeAsk {
+        scope: fixture_scope(),
+        reference: session_alert::new_reference().unwrap(),
+        lock_screen: None,
+        session: Some("thread".into()),
+        event: Event::Session(NotificationKind::Finished),
+        goal: false,
+        done: None,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    task.await.unwrap();
+    assert_eq!(queue.session_calls().len(), 1);
+    assert!(
+        queue.calls().is_empty(),
+        "an unsupported relay is never sent the approval body"
+    );
+}
+
+#[tokio::test]
 async fn a_service_changed_while_the_feed_is_open_decides_the_next_session_event() {
     use push_relay::Kind;
     // The feed opened on a relay with a credential; the operator then chose
@@ -1105,4 +1576,321 @@ async fn a_service_changed_while_the_feed_is_open_decides_the_next_session_event
     )
     .await;
     assert_eq!(kinds, [Some(Kind::Finished)]);
+}
+
+/// Run one native alert through the sender and report, per enqueue, whether
+/// it asked the worker for the fixed lock-screen approval actions.
+async fn approval_action_requests(
+    lock_screen: Option<LockScreenDecisions>,
+    event: Event,
+    opt_in: bool,
+    provider: Provider,
+    queue: Queue,
+) -> Vec<bool> {
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let phone = paired_phone(&mut state, "Phone");
+    assert_eq!(
+        state.approval_actions(&phone, Some(opt_in)).unwrap(),
+        Some(opt_in)
+    );
+    enroll_active_provider(dir.path(), &phone, "routing-token-phone", provider);
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let app = app(dir.path(), state, service.clone());
+    let queue = Arc::new(queue);
+    let (tx, rx) = mpsc::channel(8);
+    // Keeping the sender alive means nothing answers the ask.
+    let (keep, done) = watch::channel(());
+    let task = tokio::spawn(native_notifications(
+        app,
+        service,
+        queue.clone() as Arc<dyn QueueRelay>,
+        rx,
+        |_, _| std::future::ready(true),
+    ));
+    tx.send(NativeAsk {
+        scope: fixture_scope(),
+        reference: reference(),
+        lock_screen,
+        session: None,
+        event,
+        goal: false,
+        done: Some(done),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    task.await.unwrap();
+    drop(keep);
+    queue
+        .calls()
+        .iter()
+        .map(Notification::requests_approval_actions)
+        .collect()
+}
+
+#[tokio::test]
+async fn only_an_opted_in_apns_approval_on_a_stateless_worker_asks_for_lock_screen_actions() {
+    let pair = LockScreenDecisions {
+        allow_once: 0,
+        deny: 1,
+    };
+    let approval = Event::Session(NotificationKind::Approval);
+    let question = Event::Session(NotificationKind::Question);
+    // The one eligible case.
+    assert_eq!(
+        approval_action_requests(
+            Some(pair),
+            approval,
+            true,
+            Provider::Apns,
+            Queue::stateless()
+        )
+        .await,
+        [true]
+    );
+    // No opt-in, no metadata, not an approval, not APNs and not stateless all
+    // keep the ordinary alert.
+    for (lock_screen, event, opt_in, provider, queue) in [
+        (
+            Some(pair),
+            approval,
+            false,
+            Provider::Apns,
+            Queue::stateless(),
+        ),
+        (None, approval, true, Provider::Apns, Queue::stateless()),
+        (
+            Some(pair),
+            question,
+            true,
+            Provider::Apns,
+            Queue::stateless(),
+        ),
+        (
+            Some(pair),
+            approval,
+            true,
+            Provider::Fcm,
+            Queue::stateless(),
+        ),
+        (Some(pair), approval, true, Provider::Apns, Queue::new()),
+    ] {
+        assert_eq!(
+            approval_action_requests(lock_screen, event, opt_in, provider, queue).await,
+            [false]
+        );
+    }
+}
+
+#[test]
+fn only_the_frames_own_two_decision_questionless_pair_reaches_the_native_ask() {
+    let token = "0a".repeat(16);
+    let ask = |choices: serde_json::Value, questions: serde_json::Value, lock_screen| {
+        let frame = json!({
+            "type": "delta",
+            "cursor": {"epoch": "e", "seq": 1},
+            "scope": {"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}},
+            "changes": [{"kind": "asks", "asks": [{
+                "thread": "t",
+                "token": token,
+                "choices": choices,
+                "questions": questions,
+                "lock_screen": lock_screen,
+            }]}]
+        });
+        let (_, native) = notices_native(
+            &serde_json::to_vec(&frame).unwrap(),
+            None,
+            &mut ActiveAsks::default(),
+            |_| true,
+        )
+        .unwrap();
+        native.into_iter().next().and_then(|ask| ask.lock_screen)
+    };
+    let pair = json!({"allow_once": 0, "deny": 1});
+    let two = json!(["Allow once", "Deny"]);
+    assert_eq!(
+        ask(two.clone(), json!([]), pair.clone()),
+        Some(LockScreenDecisions {
+            allow_once: 0,
+            deny: 1
+        })
+    );
+    // A third choice, a question or a repeated decision cannot inherit it.
+    assert_eq!(
+        ask(
+            json!(["Allow once", "Deny", "Cancel"]),
+            json!([]),
+            pair.clone()
+        ),
+        None
+    );
+    assert_eq!(
+        ask(two.clone(), json!([{"question": "private"}]), pair.clone()),
+        None
+    );
+    assert_eq!(
+        ask(two, json!([]), json!({"allow_once": 0, "deny": 0})),
+        None
+    );
+}
+
+struct ActionableSender {
+    app: App,
+    phone: String,
+    #[allow(dead_code)]
+    dir: tempfile::TempDir,
+}
+
+/// A paired, opted-in phone with one active APNs enrollment.
+async fn actionable_parts() -> ActionableSender {
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let phone = paired_phone(&mut state, "Phone");
+    assert_eq!(
+        state.approval_actions(&phone, Some(true)).unwrap(),
+        Some(true)
+    );
+    enroll_active(dir.path(), &phone, "routing-token-phone");
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let app = app(dir.path(), state, service);
+    ActionableSender { app, phone, dir }
+}
+
+/// Send one live, lock-screen eligible approval and return the sender task.
+fn start_actionable(
+    app: App,
+    queue: Arc<Queue>,
+) -> (tokio::task::JoinHandle<()>, watch::Sender<()>) {
+    let service = app.push_relay.clone().unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    let (keep, done) = watch::channel(());
+    let task = tokio::spawn(native_notifications(
+        app,
+        service,
+        queue.clone() as Arc<dyn QueueRelay>,
+        rx,
+        |_, _| std::future::ready(true),
+    ));
+    tx.try_send(NativeAsk {
+        scope: fixture_scope(),
+        reference: reference(),
+        lock_screen: Some(LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        }),
+        session: None,
+        event: Event::Session(NotificationKind::Approval),
+        goal: false,
+        done: Some(done),
+    })
+    .unwrap();
+    (task, keep)
+}
+
+#[tokio::test]
+async fn an_explicit_invalid_request_falls_back_once_to_the_ordinary_alert() {
+    let parts = actionable_parts().await;
+    let queue = Queue::stateless();
+    queue
+        .results
+        .lock()
+        .unwrap()
+        .push_back(Err(push_relay::Error::ApprovalActionsUnsupported));
+    let queue = Arc::new(queue);
+    let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+    let calls = wait_for_calls(&queue, 2).await;
+    task.await.unwrap();
+    drop(keep);
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].requests_approval_actions());
+    assert!(!calls[1].requests_approval_actions());
+    // The same alert, reference and kind; only the opt-in field is gone.
+    assert_eq!(calls[0].event_ref(), calls[1].event_ref());
+    assert_eq!(calls[0].kind(), calls[1].kind());
+}
+
+#[tokio::test]
+async fn a_legacy_worker_can_fall_back_after_two_rate_limits() {
+    let parts = actionable_parts().await;
+    let queue = Arc::new(Queue::stateless());
+    queue.results.lock().unwrap().extend([
+        Err(push_relay::Error::RateLimited {
+            retry_after: Some(Duration::ZERO),
+        }),
+        Err(push_relay::Error::RateLimited {
+            retry_after: Some(Duration::ZERO),
+        }),
+        Err(push_relay::Error::ApprovalActionsUnsupported),
+    ]);
+    let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+    let calls = wait_for_calls(&queue, 4).await;
+    task.await.unwrap();
+    drop(keep);
+    assert!(
+        calls[..3]
+            .iter()
+            .all(Notification::requests_approval_actions)
+    );
+    assert!(!calls[3].requests_approval_actions());
+    assert_eq!(calls[0].event_ref(), calls[3].event_ref());
+}
+
+#[tokio::test]
+async fn an_ambiguous_or_hard_failure_never_retries_without_the_approval_actions() {
+    for error in [
+        push_relay::Error::Timeout,
+        push_relay::Error::Transport,
+        push_relay::Error::NotDelivered,
+    ] {
+        let parts = actionable_parts().await;
+        let queue = Queue::stateless();
+        queue.results.lock().unwrap().push_back(Err(error.clone()));
+        let queue = Arc::new(queue);
+        let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+        let calls = wait_for_calls(&queue, 1).await;
+        task.await.unwrap();
+        drop(keep);
+        assert_eq!(calls.len(), 1, "{error:?}");
+        assert!(calls[0].requests_approval_actions(), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_opt_in_turned_off_between_attempts_sends_the_ordinary_alert() {
+    let parts = actionable_parts().await;
+    // The first attempt fails in a way the sender retries; the phone turns its
+    // own action opt-in off before the second attempt.
+    let queue = Queue::stateless();
+    queue
+        .results
+        .lock()
+        .unwrap()
+        .push_back(Err(push_relay::Error::StoreUnavailable));
+    let queue = Arc::new(queue);
+    queue.on_call({
+        let app = parts.app.clone();
+        let phone = parts.phone.clone();
+        move |_| {
+            app.state
+                .lock()
+                .unwrap()
+                .approval_actions(&phone, Some(false))
+                .unwrap();
+        }
+    });
+    let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+    let calls = wait_for_calls(&queue, 2).await;
+    task.await.unwrap();
+    drop(keep);
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].requests_approval_actions());
+    assert!(!calls[1].requests_approval_actions());
 }

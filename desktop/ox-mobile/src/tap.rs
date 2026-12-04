@@ -11,8 +11,9 @@
 //! caller verifies the exact conversation or matches the reference to a live
 //! request before opening anything.
 
-use crate::push::AlertKind;
+use crate::push::{AlertIntent, AlertKind};
 use ox_desk_core::{
+    actions::Action,
     asks::Ask,
     host_protocol::{Scope, ScopeState, Server},
     links::LinkEvent,
@@ -22,6 +23,19 @@ use ox_desk_core::{
 use ox_host_web::approval_ref;
 use serde_json::Value;
 use std::io;
+
+/// Without an affirmative signed setting from a host whose relay can deliver
+/// the actions, even an explicit action opens the request for review.
+pub(crate) fn opted_in_intent(intent: AlertIntent, reply: Option<&Value>) -> AlertIntent {
+    let opted_in = reply
+        .and_then(|reply| crate::alert_settings::parse_approval_actions(reply).ok())
+        .is_some_and(|reply| reply.enabled && reply.supported);
+    if opted_in {
+        intent
+    } else {
+        AlertIntent::Default
+    }
+}
 
 /// An exact request in the open conversation, pinned while reviewing a tap.
 pub(crate) struct OpenAsk {
@@ -44,6 +58,21 @@ impl OpenAsk {
         let mut matches = store.asks().iter().filter(|ask| ask.id == self.id);
         let ask = matches.next()?;
         (ask.thread.as_deref() == owner && matches.next().is_none()).then_some(ask)
+    }
+
+    pub(crate) fn decision(
+        &self,
+        store: &Store,
+        owner: Option<&str>,
+        intent: AlertIntent,
+    ) -> Option<Action> {
+        let choice = self.visible(store, owner)?.lock_screen()?;
+        let index = match intent {
+            AlertIntent::Default => return None,
+            AlertIntent::AllowOnce => choice.allow_once,
+            AlertIntent::Deny => choice.deny,
+        };
+        Some(Action::AnswerAsk(self.id.clone(), index))
     }
 }
 
@@ -152,12 +181,12 @@ pub(crate) fn snapshot_ask(
 
 #[derive(Clone)]
 pub(crate) enum Thread {
-    Approval(Option<String>),
+    Approval(Option<String>, AlertIntent),
     Session(String),
 }
 
 pub(crate) enum Verified {
-    Approval(Option<String>, OpenAsk),
+    Approval(Option<String>, OpenAsk, AlertIntent),
     Session(String),
 }
 
@@ -170,9 +199,9 @@ impl Thread {
         cross_host: bool,
     ) -> Result<Option<Verified>, Notice> {
         match self {
-            Self::Approval(thread) => {
+            Self::Approval(thread, intent) => {
                 snapshot_ask(event, scope, thread.as_deref(), reference, cross_host)
-                    .map(|ask| ask.map(|ask| Verified::Approval(thread.clone(), ask)))
+                    .map(|ask| ask.map(|ask| Verified::Approval(thread.clone(), ask, *intent)))
             }
             Self::Session(thread) => verify_session(event, scope, thread),
         }
@@ -581,6 +610,7 @@ mod tests {
             detail: String::new(),
             choices: vec![],
             questions: vec![],
+            held_for_parent: false,
             lock_screen: None,
         };
         ScopeState {
@@ -671,6 +701,104 @@ mod tests {
     }
 
     #[test]
+    fn notification_intent_requires_a_signed_affirmative_setting() {
+        for reply in [
+            None,
+            Some(json!({})),
+            Some(json!({"enabled": false, "support": true})),
+            Some(json!({"enabled": "true", "support": true})),
+            Some(json!({"enabled": true})),
+            Some(json!({"enabled": true, "support": false})),
+            Some(json!({"enabled": true, "support": "true"})),
+            Some(json!({"enabled": true, "support": true, "unexpected": true})),
+        ] {
+            assert_eq!(
+                opted_in_intent(AlertIntent::Deny, reply.as_ref()),
+                AlertIntent::Default
+            );
+        }
+        let enabled = json!({"enabled": true, "support": true});
+        assert_eq!(
+            opted_in_intent(AlertIntent::Deny, Some(&enabled)),
+            AlertIntent::Deny
+        );
+        assert_eq!(
+            opted_in_intent(AlertIntent::Default, Some(&enabled)),
+            AlertIntent::Default
+        );
+    }
+
+    #[test]
+    fn notification_decision_uses_the_exact_live_token_and_host_indices() {
+        let mut state = approved_thread_snapshot();
+        state.asks[1].choices = vec!["First".into(), "Second".into()];
+        state.asks[1].lock_screen = Some(ox_desk_core::asks::LockScreenDecisions {
+            allow_once: 1,
+            deny: 0,
+        });
+        let first = snapshot(state.clone());
+        let owner = Some("thread");
+        let reference = approval_ref::ask_ref(TOKEN).unwrap();
+        let Some(Verified::Approval(_, ask, AlertIntent::AllowOnce)) =
+            Thread::Approval(owner.map(str::to_owned), AlertIntent::AllowOnce)
+                .verify(&first, &state.scope, &reference, true)
+                .unwrap()
+        else {
+            panic!("expected the exact approval with its verified intent");
+        };
+        let forwarded = Arc::new(Mutex::new(Vec::new()));
+        let out = forwarded.clone();
+        let mut store = Store::remote_client(
+            Profile {
+                project: state.scope.project.clone(),
+                route: state.scope.route.clone(),
+                provider: "openai".into(),
+            },
+            move |action, token| {
+                out.lock().unwrap().push((action, token));
+                Ok("request-fixture".into())
+            },
+        );
+        store.drain(vec![first], Instant::now());
+        assert!(ask.decision(&store, owner, AlertIntent::Default).is_none());
+        assert!(
+            ask.decision(&store, Some("other-thread"), AlertIntent::Deny)
+                .is_none()
+        );
+        assert!(matches!(
+            ask.decision(&store, owner, AlertIntent::Deny),
+            Some(Action::AnswerAsk(_, 0))
+        ));
+        let mut opened = OpenedAsk::Live(replica_ask(&store, owner, &reference).unwrap());
+        store
+            .dispatch(ask.decision(&store, owner, AlertIntent::AllowOnce).unwrap())
+            .unwrap();
+        assert!(matches!(
+            forwarded.lock().unwrap().as_slice(),
+            [(Action::AnswerAsk(id, 1), Some(token))] if id == &state.asks[1].id && token == TOKEN
+        ));
+        assert!(!opened.reconcile(&store, owner));
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Error {
+                id: Some("request-fixture".into()),
+                message: "Approval not accepted".into(),
+            }))],
+            Instant::now(),
+        );
+        assert!(!opened.reconcile(&store, owner));
+        assert_eq!(opened.visible(&store, owner).unwrap().id, state.asks[1].id);
+
+        let mut without_pair = state.clone();
+        without_pair.asks[1].lock_screen = None;
+        store.drain(vec![snapshot(without_pair)], Instant::now());
+        assert!(ask.decision(&store, owner, AlertIntent::Deny).is_none());
+        state.asks[1].token = "a3".repeat(16);
+        store.drain(vec![snapshot(state)], Instant::now());
+        assert!(ask.decision(&store, owner, AlertIntent::Deny).is_none());
+        assert!(opened.reconcile(&store, owner));
+    }
+
+    #[test]
     fn notification_opens_the_exact_later_question() {
         let mut state = approved_thread_snapshot();
         state.asks[1].choices = vec!["Allow".into(), "Decline".into()];
@@ -688,8 +816,8 @@ mod tests {
         let scope = state.scope.clone();
         let owner = Some("thread");
         let first = snapshot(state.clone());
-        let Some(Verified::Approval(address, verified)) =
-            Thread::Approval(owner.map(str::to_owned))
+        let Some(Verified::Approval(address, verified, AlertIntent::Default)) =
+            Thread::Approval(owner.map(str::to_owned), AlertIntent::Default)
                 .verify(&first, &scope, &expected, true)
                 .unwrap()
         else {

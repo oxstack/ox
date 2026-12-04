@@ -566,6 +566,9 @@ impl Host {
                             if let platform::CatalogEvent::Notice(notice) = &event {
                                 notice.show(&s.link, cx);
                             } else {
+                                if let platform::CatalogEvent::Waiting(scope, ids) = &event {
+                                    crate::app::notifications::resolved(&s.link, scope, ids, cx);
+                                }
                                 changed |= s.discovery.live_event(event);
                             }
                         }

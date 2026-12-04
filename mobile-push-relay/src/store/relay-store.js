@@ -36,6 +36,18 @@ export const DeliveryState = Object.freeze({
   INVALIDATED: 'invalidated',
 });
 
+/**
+ * The fixed alert kind a delivery carries. An approval is the default and the
+ * only kind APNs accepts; the session kinds are FCM-only and the adapter
+ * renders their fixed copy.
+ */
+export const DeliveryKind = Object.freeze({
+  APPROVAL: 'approval',
+  FINISHED: 'finished',
+  FAILED: 'failed',
+  GOAL_REACHED: 'goal_reached',
+});
+
 export const EnqueueStatus = Object.freeze({
   QUEUED: 'queued',
   DUPLICATE: 'duplicate',
@@ -44,6 +56,7 @@ export const EnqueueStatus = Object.freeze({
   NOT_REGISTERED: 'not_registered',
   REVOKED: 'revoked',
   STALE_REGISTRATION: 'stale_registration',
+  KIND_UNAVAILABLE: 'kind_unavailable',
 });
 
 /**
@@ -54,6 +67,9 @@ export const EnqueueStatus = Object.freeze({
  * @property {'apns'|'fcm'} provider
  * @property {number} generation Incremented whenever the token rotates.
  * @property {'active'|'revoked'} state
+ * @property {boolean} approvalActions Whether the installation can render the
+ *   approval's action buttons. Always false for an installation registered by
+ *   a client that omits the capability.
  * @property {number} createdAt Epoch milliseconds.
  * @property {number} updatedAt Epoch milliseconds.
  */
@@ -66,6 +82,7 @@ export const EnqueueStatus = Object.freeze({
  * @property {string} hostId
  * @property {string} registrationId
  * @property {string} eventRef The caller's opaque event reference.
+ * @property {'approval'|'finished'|'failed'|'goal_reached'} kind
  * @property {'queued'|'leased'|'delivered'|'failed'|'expired'|'invalidated'} state
  * @property {number} attempts
  * @property {number} maxAttempts
@@ -89,6 +106,7 @@ export const EnqueueStatus = Object.freeze({
  * @property {'apns'|'fcm'} provider
  * @property {string} routingToken APNs device token or FCM registration token.
  * @property {string} eventRef
+ * @property {'approval'|'finished'|'failed'|'goal_reached'} kind
  * @property {number} expiresAt Epoch milliseconds; the event's deadline.
  * @property {number} attempt 1-based attempt number for this claim.
  * @property {number} maxAttempts
@@ -119,15 +137,21 @@ export class RelayStore {
    * `operationExpiresAt` must be strictly after the store clock inside the
    * write transaction and no more than five minutes ahead.
    *
-   * Throws `StaleOperationError` for an older version, a same-version request
-   * with a different operation, provider or token, an unversioned request on a
-   * binding that has ever been versioned, and a versioned register on a final
-   * revoked binding. Throws `FenceCapacityError` when the host's bounded fence
-   * set is full and no revoke fence is prunable; that error carries
-   * `retryAfterMs` only when a revoke fence will age out. Neither error
-   * carries an identifier or token.
+   * `approvalActions` is optional and defaults to false, which is the legacy
+   * alert. `true` is accepted only with the ordering envelope, the `fcm`
+   * provider and a canonical 32-byte base64url installation id. A changed
+   * capability on a newer version starts a generation like a token change, so
+   * a downgrade cannot deliver a delivery queued for the other format.
    *
-   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string, version?: number, operationExpiresAt?: number }} request
+   * Throws `StaleOperationError` for an older version, a same-version request
+   * with a different operation, provider, token or approval-actions
+   * capability, an unversioned request on a binding that has ever been
+   * versioned, and a versioned register on a final revoked binding. Throws
+   * `FenceCapacityError` when the host's bounded fence set is full and no
+   * revoke fence is prunable; that error carries `retryAfterMs` only when a
+   * revoke fence will age out. Neither error carries an identifier or token.
+   *
+   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string, approvalActions?: boolean, version?: number, operationExpiresAt?: number }} request
    * @returns {Promise<{ created: boolean, rotated: boolean, invalidatedDeliveries: number, registration: Registration, version?: number }>}
    */
   async registerInstallation(_request) {
@@ -169,11 +193,18 @@ export class RelayStore {
    * `registrationVersion`, when supplied, must identify the active ordered
    * registration. Matching uses the host's confirmed operation version.
    *
-   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number, registrationVersion?: number }} request
+   * A session kind (`finished`, `failed` or `goal_reached`) is accepted only
+   * for an FCM registration whose canonical installation id lets the
+   * dispatcher derive the pairing hint the adapter requires. The event
+   * reference must then be the host's canonical `s1_`-prefixed session
+   * reference. An approval (the default) keeps the legacy event reference and
+   * provider rules.
+   *
+   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number, kind?: 'approval'|'finished'|'failed'|'goal_reached', registrationVersion?: number }} request
    * @returns {Promise<
    *   | { status: 'queued', delivery: Delivery }
    *   | { status: 'duplicate', delivery: Delivery }
-   *   | { status: 'expired'|'not_registered'|'revoked'|'stale_registration' }
+   *   | { status: 'expired'|'not_registered'|'revoked'|'stale_registration'|'kind_unavailable' }
    *   | { status: 'rate_limited', retryAfterMs: number }
    * >}
    */

@@ -689,6 +689,27 @@
         }
       ]
     },
+    "ApprovalRef": {
+      "description": "The approval an alert answers: the host's request id and the exact decision\nindices it proved. The approval token is never sent in a notification; a\nclient fetches it from the catalog when the user presses a button.",
+      "properties": {
+        "decisions": {
+          "$ref": "#/$defs/LockScreenDecisions"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "reference": {
+          "default": "",
+          "description": "The opaque reference of the token the host minted for this ask generation\n(`ox_host_web::approval_ref::ask_ref`). It is never the token itself. The\nhost fills it before it sends the notification; the projection that builds\nthe notification does not know tokens and leaves it empty. A client that\nfinds it empty or malformed shows the alert without buttons.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "decisions"
+      ],
+      "type": "object"
+    },
     "AskView": {
       "properties": {
         "choice_details": {
@@ -718,6 +739,10 @@
         },
         "detail": {
           "type": "string"
+        },
+        "held_for_parent": {
+          "description": "True while the host is giving the parent agent time to answer this\nworker request before alerting the operator. Clients list the request\nand may answer it, but do not alert for it yet. Absent on older hosts.",
+          "type": "boolean"
         },
         "id": {
           "$ref": "#/$defs/RequestId"
@@ -829,6 +854,21 @@
       "oneOf": [
         {
           "properties": {
+            "approval": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The approval this alert is about, when the host proved its pair. The\nalert answers exactly this request; it carries no token."
+            },
+            "detail": {
+              "description": "One bounded line saying what the alert is about: the request, the\nquestion, the error, or the end of the reply. Empty when the host has\nnothing to say. Phone push payloads never carry it.",
+              "type": "string"
+            },
             "event": {
               "$ref": "#/$defs/NotificationKind"
             },
@@ -1489,6 +1529,32 @@
             "id",
             "caller",
             "start"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Queue a message from the host owner on the local CLI. Answers WorkerReply.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "thread",
+            "text"
           ],
           "type": "object"
         },
@@ -2282,6 +2348,40 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "list_sessions",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "message_session",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "thread",
+            "text"
           ],
           "type": "object"
         },

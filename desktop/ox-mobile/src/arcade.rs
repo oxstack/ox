@@ -269,6 +269,16 @@ fn android_animators_enabled() -> Option<bool> {
     .ok()
 }
 
+#[cfg(target_os = "ios")]
+pub(crate) fn phone_motion_allowed() -> Option<bool> {
+    Some(!reduce_motion_enabled())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn phone_motion_allowed() -> Option<bool> {
+    android_animators_enabled()
+}
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod gpui_impl {
     use super::*;
@@ -293,24 +303,9 @@ mod gpui_impl {
         }
     }
 
-    #[cfg(target_os = "ios")]
-    pub(crate) fn refresh_ios_motion(cx: &mut App) -> bool {
+    pub(crate) fn refresh_motion(cx: &mut App, motion: bool) -> bool {
         let mut palette = Palette::get(cx);
-        let motion = !reduce_motion_enabled();
-        if palette.motion == motion {
-            return false;
-        }
-        palette.motion = motion;
-        cx.set_global(palette);
-        true
-    }
-
-    #[cfg(target_os = "android")]
-    pub(crate) fn refresh_android_motion(cx: &mut App) -> bool {
-        let mut palette = Palette::get(cx);
-        let Some(motion) = android_animators_enabled() else {
-            return false;
-        };
+        cx.set_reduce_motion(!motion);
         if palette.motion == motion {
             return false;
         }
@@ -322,21 +317,10 @@ mod gpui_impl {
     /// Apply the OX Arcade house palette across every `gpui_component` token so
     /// every screen, button, input, card, list, and switch shares one cohesive
     /// dark or light arcade visual language.
-    pub(crate) fn apply_theme(cx: &mut App, dark: bool, font_size: f32) {
+    pub(crate) fn apply_theme(cx: &mut App, dark: bool, font_size: f32, motion: bool) {
         let mut palette = Palette::house(!dark);
-        #[cfg(target_os = "ios")]
-        {
-            palette.motion = !reduce_motion_enabled();
-        }
-        #[cfg(target_os = "android")]
-        {
-            // Seed motion before the first frame, then retain it across theme changes.
-            palette.motion = cx
-                .try_global::<Palette>()
-                .map(|current| current.motion)
-                .or_else(android_animators_enabled)
-                .unwrap_or(false);
-        }
+        palette.motion = motion;
+        cx.set_reduce_motion(!motion);
         Theme::change(
             if dark {
                 ThemeMode::Dark
@@ -946,15 +930,12 @@ mod gpui_impl {
     }
 }
 
-#[cfg(target_os = "android")]
-pub(crate) use gpui_impl::refresh_android_motion;
-#[cfg(target_os = "ios")]
-pub(crate) use gpui_impl::refresh_ios_motion;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
     apply_font_size, apply_theme, banner, card, cartridge, eyebrow, flame, marquee, mono_well, ox,
-    primary_keycap, section_rule, selectable_card, status_pill, tab_icon, tappable_card,
+    primary_keycap, refresh_motion, section_rule, selectable_card, status_pill, tab_icon,
+    tappable_card,
 };
 
 #[cfg(test)]

@@ -9,6 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;
 
+#[cfg(any(test, all(target_os = "android", feature = "android-fcm")))]
+pub(crate) mod android;
+
 /// One kind of alert a phone can turn on or off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
@@ -116,34 +119,88 @@ fn change_request(event: &'static str, value: bool) -> Value {
     json!({"action": "push_preferences", "change": {"event": event, "value": value}})
 }
 
-/// The host's answer to `native_fcm_session_alerts`: whether this phone can
-/// enable typed session alerts right now, and the stored per-phone opt-in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SessionAlertsReply {
-    pub(crate) support: bool,
-    pub(crate) enabled: bool,
+/// The signed request for this phone's notification-action opt-in. Every read
+/// and write asks for the host's relay capability; a caller that omits the
+/// field keeps the host's original reply shape.
+pub(crate) fn approval_actions_request(enabled: Option<bool>) -> Value {
+    let mut request = match enabled {
+        Some(enabled) => json!({"action": "native_push_approval_actions", "enabled": enabled}),
+        None => json!({"action": "native_push_approval_actions"}),
+    };
+    // Ask every host whether its configured relay can deliver the fixed
+    // approval-action category. A host that predates this request refuses the
+    // signed action and the control stays hidden.
+    request["include_support"] = true.into();
+    request
 }
 
-/// What this phone knows about the host's typed session-alert setting.
+/// The host's answer to [`approval_actions_request`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalActionReply {
+    pub(crate) enabled: bool,
+    /// Only the host's configured relay can answer this, and only the built-in
+    /// service is verified for the fixed approval-action category.
+    pub(crate) supported: bool,
+}
+
+pub(crate) fn parse_approval_actions(reply: &Value) -> io::Result<ApprovalActionReply> {
+    let invalid = || io::Error::other("The host returned an unknown approval action setting.");
+    let object = reply.as_object().ok_or_else(invalid)?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "enabled" | "support"))
+    {
+        return Err(invalid());
+    }
+    let enabled = object
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid)?;
+    // A host that answers the old shape, or that cannot vouch for its relay,
+    // leaves support out or false. Only an explicit `true` advertises it.
+    let supported = match object.get("support") {
+        None => false,
+        Some(support) => support.as_bool().ok_or_else(invalid)?,
+    };
+    Ok(ApprovalActionReply { enabled, supported })
+}
+
+/// The paired host's opt-in for notification actions, as this phone knows it.
 ///
-/// An old host answers with an error, and an unsupported or transient answer
-/// is a definite "hide" until the next manual check. Only a supported answer
-/// shows the control.
+/// A host that predates the setting refuses the signed action; the control is
+/// hidden. A host whose configured relay cannot deliver approval actions does
+/// not advertise support, and the control is hidden. A failed read stays
+/// [`Self::Unknown`] so the next explicit check can try again. An explicit
+/// `false` on a supporting relay is a supported setting shown as off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SessionAlerts {
+pub(crate) enum ApprovalActions {
     #[default]
     Unknown,
+    /// The host has the setting, but its relay is not the verified built-in
+    /// service, so actions cannot be promised. Hidden, and not retried.
+    Unavailable,
     Unsupported,
     Off,
     On,
 }
 
-impl SessionAlerts {
-    pub(crate) fn from_read(reply: SessionAlertsReply) -> Self {
-        match (reply.support, reply.enabled) {
-            (true, false) => Self::Off,
-            (true, true) => Self::On,
-            (false, _) => Self::Unsupported,
+impl ApprovalActions {
+    pub(crate) fn from_read(result: io::Result<ApprovalActionReply>) -> Self {
+        match result {
+            Ok(reply) if !reply.supported => Self::Unavailable,
+            Ok(ApprovalActionReply { enabled: true, .. }) => Self::On,
+            Ok(_) => Self::Off,
+            // An old host answers the unknown action with a bad request, and
+            // a newer host that does not know it answers as unsupported.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Self::Unsupported
+            }
+            Err(_) => Self::Unknown,
         }
     }
 
@@ -157,51 +214,10 @@ impl SessionAlerts {
     }
 
     /// A failed or not-yet-issued read may be tried again; an old host's
-    /// answer and a known setting may not, until a manual check.
+    /// refusal may not be polled.
     pub(crate) fn needs_read(self) -> bool {
         self == Self::Unknown
     }
-}
-
-fn session_alerts_request(enabled: Option<bool>) -> Value {
-    match enabled {
-        Some(enabled) => json!({"action": "native_fcm_session_alerts", "enabled": enabled}),
-        None => json!({"action": "native_fcm_session_alerts"}),
-    }
-}
-
-fn parse_session_alerts(reply: &Value) -> io::Result<SessionAlertsReply> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Reply {
-        support: bool,
-        enabled: bool,
-    }
-
-    // Serde also decodes a struct from a sequence; the contract is one
-    // object with exactly these two booleans.
-    if !reply.is_object() {
-        return Err(io::Error::other(
-            "The host returned an unknown session alert setting.",
-        ));
-    }
-    let reply: Reply = serde_json::from_value(reply.clone())
-        .map_err(|_| io::Error::other("The host returned an unknown session alert setting."))?;
-    Ok(SessionAlertsReply {
-        support: reply.support,
-        enabled: reply.enabled,
-    })
-}
-
-/// Read or change the host's dedicated typed session-alert opt-in. An old
-/// host has no such action and answers with an error.
-pub(crate) fn session_alerts(
-    client: &PairedClient,
-    enabled: Option<bool>,
-) -> io::Result<SessionAlertsReply> {
-    parse_session_alerts(
-        &client::runtime()?.block_on(client.settings(session_alerts_request(enabled)))?,
-    )
 }
 
 fn parse_preferences(reply: &Value) -> io::Result<Preferences> {
@@ -222,6 +238,17 @@ pub(crate) fn preferences(
         None => read_request(),
     };
     parse_preferences(&client::runtime()?.block_on(client.settings(request))?)
+}
+
+/// Read or change this phone's notification-action opt-in. The request carries
+/// no device id: only the signed caller's own pairing can be read or written.
+/// The reply also says whether the host's relay can deliver the actions.
+pub(crate) fn approval_actions(
+    client: &PairedClient,
+    enabled: Option<bool>,
+) -> io::Result<ApprovalActionReply> {
+    let reply = client::runtime()?.block_on(client.settings(approval_actions_request(enabled)))?;
+    parse_approval_actions(&reply)
 }
 
 /// The edit that turns the host's push service on and leaves the rest as it
@@ -299,85 +326,105 @@ mod tests {
     }
 
     #[test]
-    fn the_session_alert_request_is_explicit_and_has_no_device_field() {
+    fn approval_action_requests_read_or_set_only_the_callers_pairing() {
         assert_eq!(
-            session_alerts_request(None),
-            json!({"action": "native_fcm_session_alerts"})
+            approval_actions_request(None),
+            json!({"action": "native_push_approval_actions", "include_support": true})
         );
         assert_eq!(
-            session_alerts_request(Some(true)),
-            json!({"action": "native_fcm_session_alerts", "enabled": true})
+            approval_actions_request(Some(true)),
+            json!({
+                "action": "native_push_approval_actions",
+                "enabled": true,
+                "include_support": true,
+            })
         );
         assert_eq!(
-            session_alerts_request(Some(false)),
-            json!({"action": "native_fcm_session_alerts", "enabled": false})
+            approval_actions_request(Some(false)),
+            json!({
+                "action": "native_push_approval_actions",
+                "enabled": false,
+                "include_support": true,
+            })
         );
     }
 
     #[test]
-    fn the_session_alert_reply_needs_both_exact_booleans() {
-        assert_eq!(
-            parse_session_alerts(&json!({"support": true, "enabled": false})).unwrap(),
-            SessionAlertsReply {
-                support: true,
-                enabled: false,
-            }
-        );
-        assert_eq!(
-            parse_session_alerts(&json!({"support": false, "enabled": true})).unwrap(),
-            SessionAlertsReply {
-                support: false,
-                enabled: true,
-            }
-        );
-        // An old host answers with its old preference shape, and anything
-        // that is not the exact capability object is refused.
+    fn an_approval_action_reply_reports_enabled_and_support() {
+        let supported = parse_approval_actions(&json!({"enabled": true, "support": true})).unwrap();
+        assert!(supported.enabled);
+        assert!(supported.supported);
+        let off = parse_approval_actions(&json!({"enabled": false, "support": true})).unwrap();
+        assert!(!off.enabled);
+        assert!(off.supported);
+
+        // A host that answers the old shape cannot vouch for relay delivery.
+        let legacy = parse_approval_actions(&json!({"enabled": true})).unwrap();
+        assert!(legacy.enabled);
+        assert!(!legacy.supported);
+        let no_relay = parse_approval_actions(&json!({"enabled": true, "support": false})).unwrap();
+        assert!(no_relay.enabled);
+        assert!(!no_relay.supported);
+
         for reply in [
-            json!({"preferences": {"fcm_session_alerts": true}}),
-            json!({"status": "disabled"}),
-            json!({"support": false}),
-            json!({"support": true, "enabled": "true"}),
-            json!({"support": true, "enabled": true, "extra": 1}),
-            json!([true, true]),
-            json!(null),
+            json!({}),
+            json!({"enabled": null}),
+            json!({"enabled": 1}),
+            json!({"enabled": "true"}),
+            json!({"enabled": true, "support": null}),
+            json!({"enabled": true, "support": "true"}),
+            json!({"enabled": true, "support": 1}),
+            json!({"enabled": true, "subscribed": false}),
+            json!({"support": true}),
+            json!({"status": "enabled"}),
+            json!(true),
+            json!([true]),
         ] {
-            assert!(parse_session_alerts(&reply).is_err(), "{reply}");
+            assert!(parse_approval_actions(&reply).is_err(), "{reply}");
         }
     }
 
     #[test]
-    fn an_unsupported_read_hides_the_control_and_an_explicit_disable_keeps_it() {
+    fn approval_actions_hide_until_supported_and_retry_only_an_unknown_read() {
+        let reply = |enabled, supported| ApprovalActionReply { enabled, supported };
         assert_eq!(
-            SessionAlerts::from_read(SessionAlertsReply {
-                support: false,
-                enabled: false,
-            }),
-            SessionAlerts::Unsupported
+            ApprovalActions::from_read(Ok(reply(true, true))),
+            ApprovalActions::On
         );
         assert_eq!(
-            SessionAlerts::from_read(SessionAlertsReply {
-                support: false,
-                enabled: true,
-            }),
-            SessionAlerts::Unsupported
+            ApprovalActions::from_read(Ok(reply(false, true))),
+            ApprovalActions::Off
         );
-        assert_eq!(
-            SessionAlerts::from_read(SessionAlertsReply {
-                support: true,
-                enabled: false,
-            }),
-            SessionAlerts::Off
-        );
-        assert_eq!(
-            SessionAlerts::from_read(SessionAlertsReply {
-                support: true,
-                enabled: true,
-            }),
-            SessionAlerts::On
-        );
+        assert!(ApprovalActions::Off.supported());
+        assert!(!ApprovalActions::Off.is_on());
+        assert!(!ApprovalActions::Off.needs_read());
+        assert!(ApprovalActions::On.supported());
+        assert!(ApprovalActions::On.is_on());
 
-        assert!(SessionAlerts::Unknown.needs_read());
-        assert!(!SessionAlerts::Unsupported.needs_read());
+        // The host has the setting, but its relay cannot deliver actions.
+        for (enabled, supported) in [(true, false), (false, false)] {
+            let unavailable = ApprovalActions::from_read(Ok(reply(enabled, supported)));
+            assert_eq!(unavailable, ApprovalActions::Unavailable);
+            assert!(!unavailable.supported());
+            assert!(!unavailable.is_on());
+            assert!(!unavailable.needs_read());
+        }
+
+        let unsupported =
+            || ApprovalActions::from_read(Err(io::Error::from(io::ErrorKind::InvalidInput)));
+        assert_eq!(unsupported(), ApprovalActions::Unsupported);
+        assert_eq!(
+            ApprovalActions::from_read(Err(io::Error::from(io::ErrorKind::Unsupported))),
+            ApprovalActions::Unsupported
+        );
+        assert!(!unsupported().supported());
+        assert!(!unsupported().needs_read());
+
+        let unknown = ApprovalActions::from_read(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+        assert_eq!(unknown, ApprovalActions::Unknown);
+        assert!(!unknown.supported());
+        assert!(unknown.needs_read());
+        assert_eq!(ApprovalActions::default(), ApprovalActions::Unknown);
     }
 
     #[test]

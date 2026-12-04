@@ -1,8 +1,10 @@
 # OX Mobile Design System (OX Arcade)
 
-Every screen and native surface in `desktop/ox-mobile` follows the **OX Arcade**
-design system shared with OX Desktop (`desktop/ox-desktop/src/appearance.rs`,
-`docs/design/polish-plan.md`).
+Every screen and native surface in `desktop/ox-mobile` follows the shared
+**OX Arcade Design System** ([docs/design-system.md](../../docs/design-system.md)),
+covering unified Desktop + Mobile button grammar, the 4-group Settings
+architecture, and headless-host mobile-only parity. This file documents the
+mobile-specific `crate::arcade` primitives and iOS/Android layout rules.
 
 **Core principle:** *The cabinet is pixel, the screen is clean.*
 Chrome, navigation, status, and identity use the 80s arcade palette and pixel
@@ -27,7 +29,7 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | `arcade::eyebrow(palette, Tone::*, "LABEL", cx)` | Uppercase monospaced role/card eyebrow (`YOU`, `AGENT`, `PLAN`, `COMMAND`, `FILES`, `PROJECT`). |
 | `arcade::cartridge(palette, kind, vivid)` | 7×7 provider/worker icon (`arcade::cartridge_for_route(&route)` or `Cartridge::Worker`). |
 | `arcade::marquee(palette, hot, compact)` | Pixel OX cabinet marquee — root headers (`Home`) and the `Pair` hero only; never duplicate on the same screen. |
-| `arcade::runner::Runner` | Animated 8-fps desktop pixel scenes (Pong, lightbulb, reading, building, testing, `INSERT COIN`, `HIGH SCORE`, UFO tap easter egg). Automatically pauses when inactive or when iOS Reduce Motion is enabled. |
+| `arcade::runner::Runner` | Animated 8-fps desktop pixel scenes (Pong, lightbulb, reading, building, testing, `INSERT COIN`, `HIGH SCORE`, UFO tap easter egg). Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
 
 ## 2. Semantic color roles (Dark & Light)
 
@@ -61,8 +63,10 @@ and always pair color with visible text.
 - **Safe areas & keyboards:** Native iOS chrome (`App.m`, `Composer.m`, `QRScanner.m`)
   must use dynamic `UIColor colorWithDynamicProvider:` with the exact OX Arcade Dark/Light
   hex values and constrain to `safeAreaLayoutGuide` / `keyboardLayoutGuide`.
-- **Reduce Motion:** Any animation in Rust or Objective-C must honor
-  `arcade::reduce_motion_enabled()` / `UIAccessibilityIsReduceMotionEnabled()` and fall
-  back to a crisp still frame or non-animated transition.
+- **Reduce Motion:** Rust animation reads `Palette::motion`, which combines the phone's
+  setting with this app's `preferences::ReduceMotion` choice. The app follows the phone
+  by default and can ask for reduced motion. The same choice sets GPUI's motion flag
+  for component transitions. Objective-C uses `UIAccessibilityIsReduceMotionEnabled()`.
+  Use a crisp still frame or non-animated transition when motion is reduced.
 - **Restraint:** No scanlines, glow, gradients over content, blurred drop shadows, or
   sentence-length pixel labels. Keep uppercase monospaced labels to 1–4 words.
