@@ -754,6 +754,536 @@ fn native_continuity_stream() {
     credential.discard_key().unwrap();
 }
 
+#[test]
+#[ignore = "launched by the isolated native continuity stop fixture"]
+fn native_continuity_stop() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let supplied: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("scope.json")).unwrap()).unwrap();
+    assert_eq!(
+        supplied.as_object().map(|scope| scope.len()),
+        Some(3),
+        "the fixture supplies exactly the canonical thread, project and route"
+    );
+    let thread = supplied["thread"]
+        .as_str()
+        .filter(|thread| !thread.is_empty())
+        .expect("the fixture supplies the exact canonical thread")
+        .to_owned();
+    let project = PathBuf::from(
+        supplied["project"]
+            .as_str()
+            .expect("the fixture supplies the project"),
+    );
+    assert!(
+        supplied["route"].is_object(),
+        "the fixture supplies the route"
+    );
+    let scope = json!({"project": project, "route": supplied["route"].clone()});
+    let invite =
+        Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap()).unwrap();
+    let rt = runtime().unwrap();
+    let credential = rt
+        .block_on(register(invite, "Native continuity stop"))
+        .unwrap();
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let host_id = fs::read_to_string(root.join("host-id")).unwrap();
+    let host_id = host_id.trim();
+    let socket = rt.block_on(client.session()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(75)))
+        .unwrap();
+    let mut stream = std::io::BufReader::new(socket);
+    writeln!(
+        stream.get_mut(),
+        "{}",
+        serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
+    )
+    .unwrap();
+    let Server::Hello {
+        host: Some(host), ..
+    } = read(&mut stream)
+    else {
+        panic!("expected compatible host");
+    };
+    assert_eq!(host.id.as_deref(), Some(host_id));
+    let send = |stream: &mut std::io::BufReader<UnixStream>, frame: Value| {
+        writeln!(stream.get_mut(), "{frame}").unwrap()
+    };
+    let next = |stream: &mut std::io::BufReader<UnixStream>| {
+        let frame = serde_json::to_value(read(stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        frame
+    };
+    let witness = |event: &str| {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("witness"))
+            .unwrap();
+        writeln!(file, "{event}").unwrap();
+    };
+    let confirm = |name: &str| {
+        // Python drives the real desktop at both stages, so the gate keeps the
+        // confirmed YOLO and pending Stop witness order deterministic.
+        let gate = root.join(name);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !gate.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the desktop never confirmed {name}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    send(
+        &mut stream,
+        json!({"type":"subscribe","scope":scope,"terminal":false,"after":null}),
+    );
+    let finished = |frame: &Value| {
+        frame["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|change| {
+                change["kind"] == "notification"
+                    && change["event"] == "finished"
+                    && change["thread"].as_str() == Some(thread.as_str())
+            })
+    };
+    let asks = |frame: &Value| -> Option<Vec<Value>> {
+        if let Some(state) = scope_state(frame, &scope) {
+            return Some(state["asks"].as_array().cloned().unwrap_or_default());
+        }
+        frame["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|change| change["kind"] == "asks")
+            .map(|change| change["asks"].as_array().cloned().unwrap_or_default())
+    };
+    // The stream fixture created this thread; opening it here proves the host
+    // kept it and the signed client can drive its mode and turns.
+    loop {
+        let frame = next(&mut stream);
+        if scope_state(&frame, &scope).is_some_and(|state| {
+            state["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|session| session["id"].as_str() == Some(thread.as_str()))
+        }) {
+            break;
+        }
+    }
+    send(
+        &mut stream,
+        json!({"type":"act","id":"confirm-yolo","scope":scope,"approval":null,
+               "action":{"set_access":[thread,"bypass_permissions"]}}),
+    );
+    loop {
+        let frame = next(&mut stream);
+        if session_access(&frame, &scope, &thread).as_deref() == Some("bypass_permissions") {
+            break;
+        }
+    }
+    witness("yolo");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"yolo-turn","scope":scope,"approval":null,
+               "action":{"send_text":[thread,"APPROVAL verify confirmed full access"]}}),
+    );
+    loop {
+        let frame = next(&mut stream);
+        assert!(
+            asks(&frame)
+                .into_iter()
+                .flatten()
+                .all(|ask| ask["thread"].as_str() != Some(thread.as_str())),
+            "the confirmed YOLO turn asked for approval"
+        );
+        if finished(&frame) {
+            break;
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(project.join("approved.txt"))
+            .unwrap()
+            .trim(),
+        "accepted",
+        "the confirmed YOLO mode ran the stock tool without an approval"
+    );
+    witness("yolo-approved");
+    confirm("default");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"restore-default","scope":scope,"approval":null,
+               "action":{"set_access":[thread,"default"]}}),
+    );
+    loop {
+        let frame = next(&mut stream);
+        if session_access(&frame, &scope, &thread).as_deref() == Some("default") {
+            break;
+        }
+    }
+    witness("default");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"stop-turn","scope":scope,"approval":null,
+               "action":{"send_text":[thread,"APPROVAL manual stop"]}}),
+    );
+    loop {
+        let frame = next(&mut stream);
+        if let Some(ask) = asks(&frame)
+            .into_iter()
+            .flatten()
+            .find(|ask| ask["thread"].as_str() == Some(thread.as_str()))
+        {
+            assert_eq!(ask["title"], "Allow Claude tool call");
+            break;
+        }
+    }
+    witness("ask-stop");
+    confirm("stop");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"stop-now","scope":scope,"approval":null,
+               "action":{"stop":thread}}),
+    );
+    let mut finished_turn = false;
+    let mut stopped = false;
+    let mut cleared = false;
+    loop {
+        let frame = next(&mut stream);
+        finished_turn |= finished(&frame);
+        stopped |= session_outcome(&frame, &scope, &thread).as_deref() == Some("stopped");
+        cleared |= asks(&frame).is_some_and(|asks| {
+            asks.iter()
+                .all(|ask| ask["thread"].as_str() != Some(thread.as_str()))
+        });
+        if finished_turn && stopped && cleared {
+            break;
+        }
+    }
+    assert!(
+        !project.join("approved.txt").exists(),
+        "the stopped tool ran"
+    );
+    witness("stopped");
+    rt.block_on(client.revoke_self()).unwrap();
+    assert!(rt.block_on(client.session()).is_err());
+    credential.discard_key().unwrap();
+}
+
+#[test]
+#[ignore = "launched by the isolated native continuity terminal fixture"]
+fn native_continuity_terminal() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let supplied: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("terminal.json")).unwrap()).unwrap();
+    assert_eq!(
+        supplied.as_object().map(|scope| scope.len()),
+        Some(3),
+        "the fixture supplies exactly the canonical thread, project and route"
+    );
+    let thread = supplied["thread"]
+        .as_str()
+        .filter(|thread| !thread.is_empty())
+        .expect("the fixture supplies the exact canonical thread")
+        .to_owned();
+    let project = PathBuf::from(
+        supplied["project"]
+            .as_str()
+            .expect("the fixture supplies the project"),
+    );
+    assert!(
+        supplied["route"].is_object(),
+        "the fixture supplies the route"
+    );
+    let scope: Scope = serde_json::from_value(json!({
+        "project": &project,
+        "route": supplied["route"].clone(),
+    }))
+    .unwrap();
+    assert_eq!(scope.project, project);
+    assert_eq!(scope.route.runtime, ox_desk_core::runtime::Runtime::Claude);
+    assert_eq!(
+        scope.route.billing,
+        ox_desk_core::runtime::Billing::Api("fixture/demo".into()),
+        "the terminal resumes the stock Claude billing route the fixture named"
+    );
+    let wire_scope = serde_json::to_value(&scope).unwrap();
+    let invite =
+        Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap()).unwrap();
+    let rt = runtime().unwrap();
+    let credential = rt
+        .block_on(register(invite, "Native continuity terminal"))
+        .unwrap();
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let host_id = fs::read_to_string(root.join("host-id")).unwrap();
+    let host_id = host_id.trim();
+    let witness = |event: &str| {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("witness"))
+            .unwrap();
+        writeln!(file, "{event}").unwrap();
+    };
+    // The same signed session stream the phone keeps open. Subscribe and open
+    // the exact thread before the terminal, then read it across the handoff.
+    let socket = rt.block_on(client.session()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(75)))
+        .unwrap();
+    let mut stream = std::io::BufReader::new(socket);
+    writeln!(
+        stream.get_mut(),
+        "{}",
+        serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
+    )
+    .unwrap();
+    let Server::Hello {
+        host: Some(host), ..
+    } = read(&mut stream)
+    else {
+        panic!("expected compatible host");
+    };
+    assert_eq!(host.id.as_deref(), Some(host_id));
+    let send = |stream: &mut std::io::BufReader<UnixStream>, frame: Value| {
+        writeln!(stream.get_mut(), "{frame}").unwrap()
+    };
+    send(
+        &mut stream,
+        json!({"type":"subscribe","scope":wire_scope,"terminal":false,"after":null}),
+    );
+    let mut texts: BTreeMap<(String, String), String> = BTreeMap::new();
+    let sendable = |frame: &Value| {
+        session_rows(frame, &wire_scope).into_iter().any(|row| {
+            row["id"].as_str() == Some(thread.as_str())
+                && row["capabilities"].as_array().is_some_and(|caps| {
+                    caps.iter()
+                        .any(|cap| matches!(cap.as_str(), Some("send" | "steer")))
+                })
+        })
+    };
+    let has_text = |frame: &Value, texts: &BTreeMap<(String, String), String>, expected: &str| {
+        scope_state(frame, &wire_scope)
+            .and_then(|state| state["transcripts"].as_object())
+            .and_then(|transcripts| transcripts.get(&thread))
+            .and_then(|timeline| timeline["items"].as_array())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(expected))
+                })
+            })
+            || texts
+                .values()
+                .map(String::as_str)
+                .collect::<String>()
+                .contains(expected)
+    };
+    let same_scope = |frame: &Value, label: &str| {
+        if frame["scope"]
+            .as_object()
+            .is_some_and(|scope| !scope.is_empty())
+        {
+            assert_eq!(frame["scope"], wire_scope, "{label}");
+        }
+    };
+    let mut original = false;
+    let mut idle = false;
+    while !original || !idle {
+        let frame = serde_json::to_value(read(&mut stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        same_scope(&frame, "the host kept the exact scope");
+        for change in frame["changes"].as_array().into_iter().flatten() {
+            collect_stream_text(change, &thread, &mut texts);
+        }
+        original |= has_text(&frame, &texts, "Copperstream Sunbeam");
+        idle |= sendable(&frame);
+    }
+    send(
+        &mut stream,
+        json!({"type":"act","id":"select-thread","scope":wire_scope,"approval":null,
+               "action":{"select_thread":thread}}),
+    );
+    loop {
+        let frame = serde_json::to_value(read(&mut stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        same_scope(
+            &frame,
+            "the signed client opened the thread on the exact scope",
+        );
+        for change in frame["changes"].as_array().into_iter().flatten() {
+            collect_stream_text(change, &thread, &mut texts);
+        }
+        if frame["type"] == "ack" && frame["id"] == "select-thread" {
+            break;
+        }
+    }
+    let operator = rt
+        .block_on(client.operator(OpenTerminal::NativeSession {
+            scope: scope.clone(),
+            thread: thread.clone(),
+        }))
+        .unwrap();
+    let Some(Event::Review { review, cwd }) = rt.block_on(operator.next()) else {
+        panic!("expected the native session's exact command review");
+    };
+    assert_eq!(cwd, project, "the terminal runs in the scope's project");
+    let native = thread
+        .split(':')
+        .nth(2)
+        .filter(|id| !id.is_empty())
+        .expect("the canonical thread carries its stock Claude session ID");
+    assert!(
+        review.ends_with(&format!("claude --model fixture/demo --resume {native}")),
+        "the preview names the exact stock argv and route: {review}"
+    );
+    assert_eq!(
+        operator.keys("exit 0\r").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput,
+        "no input reaches the terminal before the reviewed Run"
+    );
+    witness("review");
+
+    operator.run().unwrap();
+    assert!(matches!(
+        rt.block_on(operator.next()),
+        Some(Event::Running { running: true })
+    ));
+    witness("running");
+    let mut screen = String::new();
+    while screen.trim().is_empty() {
+        match rt.block_on(operator.next()) {
+            Some(Event::Screen { screen: text, .. }) => screen = text,
+            Some(Event::Error { error }) => panic!("the terminal failed: {error}"),
+            Some(Event::Exit { .. }) => panic!("the terminal exited before drawing its screen"),
+            Some(_) => {}
+            None => panic!("the operator socket ended before drawing a screen"),
+        }
+    }
+    witness("screen");
+    // The phone's Disconnect closes the operator socket: the host kills and
+    // reaps the PTY, then resumes the same thread for the host's own turn.
+    drop(operator);
+    // The host's TerminalText releases the stock process: this same stream
+    // loses the thread's send capability, then regains it only after the
+    // returned lease has resumed the thread and reloaded its history.
+    let mut released = false;
+    loop {
+        let frame = serde_json::to_value(read(&mut stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        same_scope(&frame, "the host kept the exact scope across the handoff");
+        for change in frame["changes"].as_array().into_iter().flatten() {
+            collect_stream_text(change, &thread, &mut texts);
+        }
+        if !released {
+            released = session_rows(&frame, &wire_scope).into_iter().any(|row| {
+                row["id"].as_str() == Some(thread.as_str())
+                    && !row["capabilities"].as_array().is_some_and(|caps| {
+                        caps.iter()
+                            .any(|cap| matches!(cap.as_str(), Some("send" | "steer")))
+                    })
+            });
+        } else if sendable(&frame) && has_text(&frame, &texts, "Copperstream Sunbeam") {
+            break;
+        }
+    }
+    witness("exit");
+    send(
+        &mut stream,
+        json!({"type":"act","id":"terminal-followup","scope":wire_scope,"approval":null,
+               "action":{"send_text":[thread,"Back from native terminal"]}}),
+    );
+    loop {
+        let frame = serde_json::to_value(read(&mut stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        if frame["scope"]
+            .as_object()
+            .is_some_and(|scope| !scope.is_empty())
+        {
+            assert_eq!(
+                frame["scope"], wire_scope,
+                "the follow-up turn stayed on the exact scope"
+            );
+        }
+        if frame["type"] == "opened"
+            && let Some(id) = frame["thread"].as_str()
+        {
+            assert_eq!(id, thread, "the follow-up turn stayed on the same thread");
+        }
+        for change in frame["changes"].as_array().into_iter().flatten() {
+            collect_stream_text(change, &thread, &mut texts);
+        }
+        let text = texts.values().map(String::as_str).collect::<String>();
+        if text.contains("Back from native terminal")
+            && text.contains("Fixture completed.")
+            && frame["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|change| {
+                    change["kind"] == "notification"
+                        && change["event"] == "finished"
+                        && change["thread"].as_str() == Some(thread.as_str())
+                })
+        {
+            break;
+        }
+    }
+    witness("followup");
+    rt.block_on(client.revoke_self()).unwrap();
+    assert!(rt.block_on(client.session()).is_err());
+    credential.discard_key().unwrap();
+}
+
+fn scope_state<'a>(frame: &'a Value, scope: &Value) -> Option<&'a Value> {
+    frame["scopes"]
+        .as_array()?
+        .iter()
+        .find(|state| state["scope"] == *scope)
+}
+
+fn session_rows<'a>(frame: &'a Value, scope: &Value) -> Vec<&'a Value> {
+    let mut rows: Vec<&Value> = scope_state(frame, scope)
+        .and_then(|state| state["sessions"].as_array())
+        .into_iter()
+        .flatten()
+        .collect();
+    for change in frame["changes"].as_array().into_iter().flatten() {
+        match change["kind"].as_str() {
+            Some("session") => rows.push(&change["session"]),
+            Some("sessions") => {
+                rows.extend(change["sessions"].as_array().into_iter().flatten());
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+fn session_access(frame: &Value, scope: &Value, thread: &str) -> Option<String> {
+    session_rows(frame, scope)
+        .into_iter()
+        .find(|session| session["id"].as_str() == Some(thread))
+        .and_then(|session| session["detail"]["access"].as_str())
+        .map(str::to_owned)
+}
+
+fn session_outcome(frame: &Value, scope: &Value, thread: &str) -> Option<String> {
+    session_rows(frame, scope)
+        .into_iter()
+        .find(|session| session["id"].as_str() == Some(thread))
+        .and_then(|session| session["detail"]["last_result"]["outcome"].as_str())
+        .map(str::to_owned)
+}
+
 fn collect_stream_text(
     change: &Value,
     thread: &str,

@@ -18,7 +18,10 @@ pub(crate) fn mobile_list(
             .flex_col()
             .child(render_row(index, window, cx));
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
-        let row = super::alignment_test::observe(index, row);
+        let row = super::scroll_test::observe_active_row(
+            index,
+            super::alignment_test::observe(index, row),
+        );
         row.into_any_element()
     })
     .w_full()

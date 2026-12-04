@@ -15,6 +15,8 @@ pub(crate) enum Source {
     HostDefault,
     /// The route this phone used last, or the newest live session's.
     LastUsed,
+    /// The first standard route the host offers, when nothing else chose one.
+    Offered,
 }
 
 /// What "New thread" does once the host has made the folder.
@@ -34,13 +36,39 @@ pub(crate) fn offered(route: &Route, routes: &[Route]) -> bool {
     routes.contains(route)
 }
 
+/// A route a person can start a normal worker session on: a subscription
+/// harness that supports OX workers. These lead the default list, in the order
+/// the phone prefers when nothing else has chosen.
+fn standard(route: &Route) -> bool {
+    !route.is_api() && route.runtime.supports_workers()
+}
+
+/// The first route a new thread can start on without asking. The standard
+/// harnesses lead in a fixed, familiar order (Codex, Claude Code, Antigravity),
+/// then any other offered worker-capable subscription, then the first offered
+/// route at all, so an API-only host still lands in the composer ready to type.
+pub(crate) fn first_offered(routes: &[Route]) -> Option<Route> {
+    let preferred = [
+        Route::CODEX_SUBSCRIPTION,
+        Runtime::Claude.route(None),
+        Runtime::Antigravity.route(None),
+    ];
+    preferred
+        .into_iter()
+        .find(|route| routes.contains(route))
+        .or_else(|| routes.iter().find(|route| standard(route)).cloned())
+        .or_else(|| routes.first().cloned())
+}
+
 /// The route "New thread" starts on.
 ///
 /// The host default comes first when the host stores one (`supported`). If the
 /// host no longer offers it, the phone asks rather than silently starting on
 /// something else. Without a default, the remembered route is used while the
 /// host still offers it (an API alias is let through, as before: the host's
-/// catalog can list it late), else the phone asks.
+/// catalog can list it late). With nothing remembered, the first standard
+/// route the host offers opens immediately; only a host that offers no route at
+/// all asks.
 pub(crate) fn choose(
     supported: bool,
     host_default: Option<&Route>,
@@ -58,7 +86,9 @@ pub(crate) fn choose(
     }
     match remembered.filter(|route| routes.contains(route) || route.is_api()) {
         Some(route) => Start::Open(route, Source::LastUsed),
-        None => Start::Ask { unavailable: None },
+        None => first_offered(routes).map_or(Start::Ask { unavailable: None }, |route| {
+            Start::Open(route, Source::Offered)
+        }),
     }
 }
 
@@ -241,21 +271,50 @@ mod tests {
             choose(true, None, Some(codex()), &routes),
             Start::Open(codex(), Source::LastUsed)
         );
+        // With nothing remembered, the first standard route opens at once so
+        // the person lands in the composer instead of a Routes detour.
         assert_eq!(
             choose(true, None, None, &routes),
-            Start::Ask { unavailable: None }
+            Start::Open(codex(), Source::Offered)
         );
-        // A remembered subscription the host no longer offers is not used; an
-        // API alias still is, as before the host default existed.
+        // A remembered subscription the host no longer offers is not used, so
+        // the first offered standard route takes over; an API alias still is,
+        // as before the host default existed.
         let antigravity = Runtime::Antigravity.route(None);
         assert_eq!(
             choose(true, None, Some(antigravity), &routes),
-            Start::Ask { unavailable: None }
+            Start::Open(codex(), Source::Offered)
         );
         let other = Route::codex_api("other".into());
         assert_eq!(
             choose(true, None, Some(other.clone()), &routes),
             Start::Open(other, Source::LastUsed)
+        );
+    }
+
+    #[test]
+    fn the_first_offered_route_keeps_a_standard_harness_first() {
+        let claude = Runtime::Claude.route(None);
+        let antigravity = Runtime::Antigravity.route(None);
+        let api = Route::codex_api("fixture/demo".into());
+        // Preference order: Codex, Claude Code, Antigravity, then any offered
+        // worker-capable subscription, then the first offered route.
+        assert_eq!(
+            first_offered(&[antigravity.clone(), api.clone(), claude.clone()]),
+            Some(claude)
+        );
+        assert_eq!(
+            first_offered(&[api.clone(), antigravity.clone()]),
+            Some(antigravity)
+        );
+        // An API-only host has no standard subscription: land in the composer
+        // on the first offered route rather than asking.
+        assert_eq!(first_offered(std::slice::from_ref(&api)), Some(api));
+        assert_eq!(first_offered(&[]), None);
+        assert_eq!(
+            choose(true, None, None, &[]),
+            Start::Ask { unavailable: None },
+            "a host that offers no route still asks"
         );
     }
 

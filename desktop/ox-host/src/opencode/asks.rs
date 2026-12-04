@@ -1,5 +1,6 @@
 use super::{
-    Adapter, Decision, Error, IO_TIMEOUT, Owner, PermissionRequest, Result, Session, check_id,
+    Adapter, Contract, Decision, Error, IO_TIMEOUT, Owner, PermissionRequest, Result, Session,
+    check_id,
 };
 use ox_desk_core::asks::Choice;
 use reqwest::{Method, StatusCode};
@@ -16,6 +17,39 @@ pub(super) struct QuestionRequest {
     #[serde(rename = "sessionID")]
     session_id: String,
     pub(super) questions: Vec<NativeQuestion>,
+    /// The form fields behind the questions, when stock asked through a form.
+    #[serde(skip)]
+    pub(super) fields: Vec<FormField>,
+}
+
+#[derive(Debug)]
+pub(super) struct FormField {
+    pub(super) key: String,
+    pub(super) multiple: bool,
+}
+
+impl QuestionRequest {
+    pub(super) fn form(
+        id: String,
+        session_id: String,
+        questions: Vec<NativeQuestion>,
+        fields: Vec<FormField>,
+    ) -> Self {
+        Self {
+            id,
+            session_id,
+            questions,
+            fields,
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn session_id(&self) -> &str {
+        &self.session_id
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +122,9 @@ impl NativeAsk {
 
 impl Adapter {
     pub(super) fn question_requests(&self) -> Result<Vec<QuestionRequest>> {
+        if self.contract == Contract::Api {
+            return self.api_questions();
+        }
         self.json(
             "list pending questions",
             Method::GET,
@@ -128,7 +165,13 @@ impl Adapter {
             let belongs = match verified.get(session) {
                 Some(&belongs) => belongs,
                 None => {
-                    let belongs = self.child_of_current_task(session, root, tasks, deadline)?;
+                    // OpenCode 2 runs delegated sessions in the background, so
+                    // no running tool of the turn names them.
+                    let belongs = if self.contract == Contract::Api {
+                        self.api_owns(session, root, deadline)?
+                    } else {
+                        self.child_of_current_task(session, root, tasks, deadline)?
+                    };
                     verified.insert(session.to_owned(), belongs);
                     belongs
                 }
@@ -138,6 +181,7 @@ impl Adapter {
                     ask.id(),
                     match ask {
                         NativeAsk::Permission(_) => "per_",
+                        NativeAsk::Question(_) if self.contract == Contract::Api => "frm_",
                         NativeAsk::Question(_) => "que_",
                     },
                 )?;
@@ -184,8 +228,11 @@ impl Adapter {
 
     pub(super) fn answer_native(&self, ask: &NativeAsk, answer: Answer<'_>) -> Result<()> {
         match answer {
-            Answer::Permission(decision) => self.reply(ask.id(), decision),
+            Answer::Permission(decision) => self.reply(ask.session_id(), ask.id(), decision),
             Answer::Question(values) => {
+                if let (Contract::Api, NativeAsk::Question(form)) = (self.contract, ask) {
+                    return self.api_answer_question(form, values);
+                }
                 let (action, body) = match values {
                     Some(values) => ("reply", Some(json!({"answers": values}))),
                     None => ("reject", None),

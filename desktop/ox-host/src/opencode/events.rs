@@ -20,12 +20,14 @@ pub struct Event {
 pub struct Events {
     input: Response,
     session: Option<String>,
+    /// The stream carries OpenCode 2 events, which are translated.
+    api: bool,
     framer: SseFramer,
     queued: VecDeque<SseEvent>,
 }
 
 impl Events {
-    pub(super) fn new(response: Response, session: Option<String>) -> Result<Self> {
+    pub(super) fn new(response: Response, session: Option<String>, api: bool) -> Result<Self> {
         if response
             .headers()
             .get(CONTENT_TYPE)
@@ -40,6 +42,7 @@ impl Events {
         Ok(Self {
             input: response,
             session,
+            api,
             framer: SseFramer::new(MAX_WIRE_BYTES),
             queued: VecDeque::new(),
         })
@@ -51,7 +54,14 @@ impl Events {
         let mut chunk = [0; 8192];
         loop {
             if let Some(raw) = self.queued.pop_front() {
-                let event: Event = serde_json::from_str(&raw.data)?;
+                let event: Event = if self.api {
+                    match super::api::event(&serde_json::from_str(&raw.data)?) {
+                        Some(event) => event,
+                        None => continue,
+                    }
+                } else {
+                    serde_json::from_str(&raw.data)?
+                };
                 if self
                     .session
                     .as_ref()

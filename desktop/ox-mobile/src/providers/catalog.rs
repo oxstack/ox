@@ -56,16 +56,14 @@ fn reported_ids(reply: serde_json::Value) -> Option<Vec<String>> {
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod native {
     use super::{Target, reported_ids};
+    use crate::arcade::{self, Palette};
     use crate::mobile::scroll_rows::mobile_list;
     use crate::providers::{ProviderView, Providers, button, column};
     use gpui::{
         AnyElement, App, AppContext as _, Context, Entity, IntoElement as _, ListAlignment,
-        ListState, ParentElement as _, Styled as _, Task, WeakEntity, Window, div, px,
+        ListState, ParentElement as _, Styled as _, Task, WeakEntity, Window, div, px, rgb,
     };
-    use gpui_component::{
-        ActiveTheme as _, Disableable as _,
-        button::{Button, ButtonVariants as _},
-    };
+    use gpui_component::{ActiveTheme as _, Disableable as _, button::Button};
     use ox_host_web::client::{self, PairedClient};
     use std::io;
 
@@ -200,6 +198,7 @@ mod native {
             }
             let discover = screen.downgrade();
             let loading = self.request.is_some();
+            let palette = Palette::get(cx);
             let status = match &self.result {
                 Some(ResultView::Empty) => Some("No models reported.".to_owned()),
                 Some(ResultView::Ids(ids)) => Some(format!("Model IDs reported: {}", ids.len())),
@@ -213,25 +212,23 @@ mod native {
                 .pb_2()
                 .child(
                     div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("Model catalog"),
-                )
-                .child(
-                    div()
                         .text_sm()
                         .child(format!("Provider: {}", self.target.id)),
                 )
                 .child(wrapped(self.target.endpoint.clone(), cx))
                 .child(
-                    button(
-                        "discover-provider-models",
-                        if loading {
-                            "Discovering…"
-                        } else {
-                            "Discover models"
-                        },
+                    arcade::primary_keycap(
+                        button(
+                            "discover-provider-models",
+                            if loading {
+                                "Discovering…"
+                            } else {
+                                "Discover models"
+                            },
+                        )
+                        .w_full(),
+                        palette,
                     )
-                    .primary()
                     .disabled(loading)
                     .on_click(move |_, window, cx| {
                         let _ = discover.update(cx, |view, cx| view.discover(window, cx));
@@ -242,9 +239,9 @@ mod native {
                         .text_sm()
                         .whitespace_normal()
                         .text_color(if matches!(self.result, Some(ResultView::Failed)) {
-                            cx.theme().danger
+                            rgb(palette.error)
                         } else {
-                            cx.theme().muted_foreground
+                            rgb(palette.muted)
                         })
                         .child(text)
                 }))
@@ -265,12 +262,24 @@ mod native {
     impl gpui::Render for Screen {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
             let screen = cx.weak_entity();
+            let palette = Palette::get(cx);
             column()
                 .min_h_0()
                 .flex_1()
                 .child(
-                    button("back-to-providers", "Back to providers")
-                        .on_click(cx.listener(|view, _, _, cx| view.back(cx))),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(arcade::section_rule(
+                            palette,
+                            "MODEL CATALOG",
+                            cx,
+                        )))
+                        .child(
+                            button("close-model-catalog", "Close")
+                                .on_click(cx.listener(|view, _, _, cx| view.back(cx))),
+                        ),
                 )
                 .child(mobile_list(self.list.clone(), move |index, _, cx| {
                     screen.upgrade().map_or_else(

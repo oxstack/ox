@@ -14,6 +14,44 @@ fn native_command(runtime: Runtime, text: &str) -> bool {
     matches!(runtime, Runtime::Codex | Runtime::Claude) && text.trim_start().starts_with('/')
 }
 
+/// Which controls the submit row shows. The Stop slot is owned by the running
+/// turn, not by the draft: typing a steer message must never take it away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubmitSlots {
+    stop: bool,
+    send: bool,
+}
+
+fn submit_slots(running: bool, selected: bool) -> SubmitSlots {
+    SubmitSlots {
+        stop: running && selected,
+        send: true,
+    }
+}
+
+fn submit_label(
+    discovering: bool,
+    term: bool,
+    is_command: bool,
+    busy: bool,
+    running: bool,
+    antigravity: bool,
+) -> &'static str {
+    if discovering {
+        "Finding commands…"
+    } else if term {
+        "Open in terminal ↗"
+    } else if is_command {
+        "Run command"
+    } else if busy {
+        "Sending…"
+    } else if running && !antigravity {
+        "Steer"
+    } else {
+        "Send"
+    }
+}
+
 pub(super) fn typed_launch(
     owner: &str,
     text: &str,
@@ -223,19 +261,7 @@ impl Workbench {
                 Some(ox_desk_core::slash::Action::Terminal)
             );
         let enabled = enabled && !discovering;
-        let send = if discovering {
-            "Finding commands…"
-        } else if term {
-            "Open in terminal ↗"
-        } else if is_command {
-            "Run command"
-        } else if busy {
-            "Sending…"
-        } else if running && !antigravity {
-            "Steer"
-        } else {
-            "Send"
-        };
+        let send = submit_label(discovering, term, is_command, busy, running, antigravity);
         let effective = store.applied_access(key);
         let mode = if let Some(id) = key {
             effective.or_else(|| {
@@ -397,12 +423,10 @@ impl Workbench {
         } else {
             vec![]
         };
-        // One fixed 28 px submit slot: ↑ sends (or steers, or runs a command); while a
-        // turn runs and nothing is typed it becomes ■ Stop, so nothing ever moves.
-        let stops = running
-            && selected.is_some()
-            && (antigravity || (draft.trim().is_empty() && store.draft_images(key).is_empty()));
-        let submit = if stops {
+        // Separate fixed slots: ■ Stop keeps its own 28 px place for as long as a
+        // turn runs, and ↑ Steer / ↑ Send stays beside it whatever the composer holds.
+        let slots = submit_slots(running, selected.is_some());
+        let stop = slots.stop.then(|| {
             let stop_owner = selected.clone();
             crate::kit::icon_button(
                 p,
@@ -417,21 +441,22 @@ impl Workbench {
             )
             .bg(rgb(p.raised))
             .child(gpui::div().size(px(10.)).bg(rgb(p.fg)))
-        } else {
-            let send_owner = selected.clone();
-            crate::kit::icon(
-                p,
-                "send-message",
-                gpui_component::IconName::ArrowUp,
-                send,
-                enabled,
-                cx.listener(move |s, _, window, cx| {
-                    s.send_input(send_owner.as_deref(), window, cx)
-                }),
-            )
-            .when(enabled, |b| b.primary())
-            .when(!enabled, |b| b.bg(rgb(p.raised)).text_color(rgb(p.quiet())))
-        };
+        });
+        let send_owner = selected.clone();
+        let submit = crate::kit::icon(
+            p,
+            "send-message",
+            gpui_component::IconName::ArrowUp,
+            send,
+            enabled,
+            cx.listener(move |s, _, window, cx| s.send_input(send_owner.as_deref(), window, cx)),
+        )
+        .when(enabled, |b| b.primary())
+        .when(enabled, |b| {
+            b.border_b(px(crate::kit::KEYCAP_BEVEL))
+                .border_color(rgb(p.accent_dim))
+        })
+        .when(!enabled, |b| b.bg(rgb(p.raised)).text_color(rgb(p.quiet())));
         let native = key.filter(|id| store.is_native_live(id)).map(str::to_owned);
         let editor_for_menu = editor.clone();
         let attach_owner = selected.clone();
@@ -575,7 +600,13 @@ impl Workbench {
                                 })
                             }),
                     )
-                    .child(submit),
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .gap(px(crate::kit::SPACE_XS))
+                            .children(stop)
+                            .child(submit),
+                    ),
             )
     }
 }
@@ -615,5 +646,59 @@ fn stop_key() -> &'static str {
         "⌘⇧X"
     } else {
         "Ctrl Shift X"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{submit_label, submit_slots};
+
+    #[test]
+    fn stop_keeps_its_slot_while_a_steer_draft_is_typed() {
+        let running = submit_slots(true, true);
+        assert!(running.stop, "a running turn always owns the stop slot");
+        assert!(running.send, "the steer control stays beside it");
+
+        let idle = submit_slots(false, true);
+        assert!(!idle.stop);
+        assert!(idle.send);
+
+        let no_thread = submit_slots(true, false);
+        assert!(!no_thread.stop, "there is no turn to stop without a thread");
+    }
+
+    #[test]
+    fn send_label_stays_steer_for_every_draft_length() {
+        for _draft in ["", "keep going", "  ", "a long steer instruction"] {
+            assert_eq!(
+                submit_label(false, false, false, false, true, false),
+                "Steer"
+            );
+        }
+        assert_eq!(
+            submit_label(false, false, false, false, true, true),
+            "Send",
+            "Antigravity keeps its stock send label beside Stop"
+        );
+        assert_eq!(
+            submit_label(false, false, false, false, false, false),
+            "Send"
+        );
+        assert_eq!(
+            submit_label(true, false, false, false, true, false),
+            "Finding commands…"
+        );
+        assert_eq!(
+            submit_label(false, true, true, false, true, false),
+            "Open in terminal ↗"
+        );
+        assert_eq!(
+            submit_label(false, false, true, false, false, false),
+            "Run command"
+        );
+        assert_eq!(
+            submit_label(false, false, false, true, false, false),
+            "Sending…"
+        );
     }
 }
