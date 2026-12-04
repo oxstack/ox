@@ -60,6 +60,7 @@ pub(crate) struct Terminal {
     request: OpenTerminal,
     context: String,
     command: Entity<InputState>,
+    initial_command: Option<String>,
     operator: Option<Arc<Operator>>,
     phase: Phase,
     review: Option<Review>,
@@ -78,6 +79,7 @@ impl Terminal {
         client: PairedClient,
         scope: Scope,
         thread: Option<String>,
+        initial_command: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -88,7 +90,7 @@ impl Terminal {
                 project: scope.project,
             },
         };
-        Self::with_request(client, request, context, window, cx)
+        Self::with_request(client, request, context, initial_command, window, cx)
     }
 
     /// The reviewed host shell, with no project or runtime selected.
@@ -102,13 +104,14 @@ impl Terminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_request(client, OpenTerminal::HostShell, host, window, cx)
+        Self::with_request(client, OpenTerminal::HostShell, host, None, window, cx)
     }
 
     fn with_request(
         client: PairedClient,
         request: OpenTerminal,
         context: String,
+        initial_command: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -139,6 +142,7 @@ impl Terminal {
             request,
             context,
             command,
+            initial_command,
             operator: None,
             phase: Phase::Connecting,
             review: None,
@@ -253,6 +257,14 @@ impl Terminal {
             Event::Running { running: true } => {
                 self.review = None;
                 self.phase = Phase::Running;
+                // Reviewing the terminal starts the process. The copied
+                // command stays in the input until the user sends it.
+                if let Some(command) = self.initial_command.take()
+                    && self.command.read(cx).value().is_empty()
+                {
+                    self.command
+                        .update(cx, |input, cx| input.set_value(command, window, cx));
+                }
             }
             Event::Running { running: false } => {}
             Event::Screen { screen, echo, .. } => {
