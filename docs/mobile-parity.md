@@ -195,6 +195,30 @@ Once the device gates above are closed, make the cutover in small releases:
    [signed native integration suite](../desktop/ox-host-web/tests/native_client.py)
    in CI as the browser-only checks are removed.
 
+### Prepared stage 2 cutover
+
+[`desktop/ox-host-web/cutover/`](../desktop/ox-host-web/cutover/) holds the
+stage 2 migration page and replacement worker. Nothing in `server.rs` serves
+them yet, so the current PWA routes, shell revision and checks are unchanged.
+The stage 2 patch serves the migration page at `/`, its same-origin stylesheet
+at `/mobile-migration.css`, and the retiring worker at `/sw.js`. Stage 3 removes
+the legacy assets.
+
+`python3 desktop/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
+loopback-only Chromium profile and also runs in the
+[browser acceptance suite](../desktop/ox-host-web/tests/browser.py).
+It installs the genuine current `assets/sw.js` shell, leaves a tab open, stops
+the listener to prove the offline shell still loads, then serves the candidate
+files at the same URLs. It checks that only `ox-remote-shell-*` CacheStorage
+entries disappear, unrelated caches and pairing storage survive,
+`/api/settings` and `/api/worker-link` still reach the server, the retirement
+worker unregisters, and a reopened tab reaches the migration page.
+
+The page links only to the TestFlight invitation confirmed in
+[README](../README.md#install-and-first-run). Android copy directs the user to
+the host operator's Google Play internal-testing invitation; the Android link
+is validated when the cutover merge runs, not by this rehearsal.
+
 The browser [assets directory](../desktop/ox-host-web/assets/) contains about
 676 KiB of uncompressed assets as of `fdd084e`. The host embeds most of them in
 the executable and serves them on demand. The macOS and Linux desktop packages

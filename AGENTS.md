@@ -220,6 +220,7 @@ you call it done.
 | Publishing | `publish-dev` and `publish` in `ci.yml` | The upload and the swap cannot be rehearsed. Keep changes small and watch the first `main` run. The "is a newer commit already released" test is one API call you can run by hand: `gh api repos/oxstack/ox/compare/<this commit>...<dev tag commit> --jq .status`. |
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
 | Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |
+| Google Play internal-track upload | `desktop/ox-mobile/play_bundle.py`, `publish-android` in `mobile.yml`, the Play recheck in `delivery-watch.yml` | The unit tests and `check-android-play.sh` use fakes and need no credential. A real upload needs the `android-release` service account: watch the first `main` run, then `play_bundle.py verify` with that version code confirms the exact build without uploading it again. |
 | Push worker deployment | `deploy` in `mobile-push-worker.yml`, `mobile-push-worker/deploy.sh` | Pull requests run the unit tests only. Ask the maintainer to admit the branch to the `push-relay` environment and add it to the workflow's push trigger for that run; the script ends by requiring Apple's `BadDeviceToken` from the deployed worker. |
 | Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first requested pull request. |
 
@@ -285,7 +286,8 @@ you call it done.
   the merge gate makes a requested pull request a draft and ready again.
 - **Tests that share a binary share a process.** A test that depends on a
   file descriptor being closed can be broken by a sibling test that spawns a
-  child at the same moment.
+  child at the same moment. Explicitly unlock an installer guard on drop. A
+  child between fork and exec can keep the lock alive through its inherited descriptor.
 - **A test that writes a script and runs it can get "Text file busy".** The
   sibling's child holds the script's write descriptor until its exec. Write
   it with `executable::write` from `tests/common/executable.rs`.
@@ -357,15 +359,27 @@ that goes wrong.
   to get the pull request moving.
 - Request admission with `/queue <full-head-sha>` when the change is ready.
 
-## OX Mobile design system
+## OX Arcade design system (Desktop & Mobile)
 
-Every UI change in `desktop/ox-mobile` follows `desktop/ox-mobile/DESIGN.md`
-(`crate::arcade` in `desktop/ox-mobile/src/arcade.rs`): build screens from
-`arcade::card`, `arcade::section_rule`, `arcade::status_pill`, `arcade::banner`,
-`arcade::primary_keycap`, `arcade::mono_well`, `arcade::eyebrow`, and
-`arcade::cartridge`; keep native iOS chrome synced to the OX Arcade Dark/Light
-palette; keep touch targets >= 44pt (`48pt` for primary/approval CTAs); wrap
-button/chip rows for large text sizes; and honor Reduce Motion.
+Every UI change in `desktop/ox-desktop` and `desktop/ox-mobile` follows
+[docs/design-system.md](docs/design-system.md) (and mobile specifics in
+`desktop/ox-mobile/DESIGN.md`):
+
+- **Core principle:** *The cabinet is pixel, the screen is clean.* Build
+  surfaces from `crate::kit` (Desktop) or `crate::arcade` (Mobile) using
+  `Palette::get(cx)` — never raw theme boxes or hex literals.
+- **Buttons:** At most one primary key-cap CTA (`accent_dim` bottom bevel) per
+  view. Tabs, choices, and selectors always use uniform-height segmented/choice
+  controls (never `primary = selected`). Confirmations apply only to
+  irreversible harm and require a user setting to disable them.
+- **Settings:** Place every setting in one of the 4 canonical groups
+  (`HOST & FLEET`, `ACCOUNTS & MODELS`, `WORKSPACE`, `ADVANCED`), with live
+  Mobile disclosure summaries and non-blocking inline Desktop saves.
+- **Mobile-first / headless-host parity:** Keep native iOS/Android and Desktop
+  at full parity so a phone-only user with a headless `ox-host` can perform
+  every workflow cleanly (`>= 44pt` touch targets, `48pt` primary/approval CTAs,
+  wrapping button/chip rows at large text sizes, explicit sheet `Close`
+  controls, and Reduce Motion honored).
 
 ## Local checks before you push
 

@@ -144,11 +144,13 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_staged_binary_preserves_installation_and_clears_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let installed = dir.path().join("ox");
-        fs::write(&installed, b"old executable").unwrap();
-        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
         for broken in ["#!/bin/sh\nexit 1\n", "#!/bin/sh\necho ox 0.1.0\n"] {
+            // A sibling test can fork while apply holds the installation lock.
+            // Give each rejection case its own installed executable.
+            let dir = tempfile::tempdir().unwrap();
+            let installed = dir.path().join("ox");
+            fs::write(&installed, b"old executable").unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
             let staged = Staged {
                 installed: CURRENT.into(),
                 version: "9.0.0".into(),

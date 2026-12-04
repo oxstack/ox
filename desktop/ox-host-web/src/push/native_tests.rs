@@ -486,6 +486,134 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
     assert!(native.is_empty());
 }
 
+#[test]
+fn a_request_held_for_the_parent_is_announced_when_the_hold_lifts() {
+    let token = "0a".repeat(16);
+    let scope = json!({"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}});
+    let mut asks = ActiveAsks::default();
+    let frame = |seq: u64, asks: serde_json::Value| {
+        serde_json::to_vec(&json!({
+            "type": "delta",
+            "cursor": {"epoch": "e", "seq": seq},
+            "scope": scope.clone(),
+            "changes": [{"kind": "asks", "asks": asks}],
+        }))
+        .unwrap()
+    };
+    // The host lists the request but holds its alert for the parent agent.
+    let (Notices::Delta(_, payloads), native) = notices_native(
+        &frame(
+            1,
+            json!([{"thread": "t", "token": token, "questions": [], "held_for_parent": true}]),
+        ),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap() else {
+        panic!("expected a delta")
+    };
+    assert!(payloads.is_empty(), "a listed request is not a web push");
+    assert!(native.is_empty(), "a held request is not an alert");
+
+    // The grace ended and the host re-lists the request unheld.
+    let (Notices::Delta(_, payloads), native) = notices_native(
+        &frame(
+            2,
+            json!([{
+                "thread": "t", "token": token, "questions": [], "held_for_parent": false,
+                "choices": ["Allow once", "Deny"], "lock_screen": {"allow_once": 0, "deny": 1}
+            }]),
+        ),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap() else {
+        panic!("expected a delta")
+    };
+    assert!(payloads.is_empty(), "the lifted hold is not a web push");
+    assert_eq!(native.len(), 1, "the lifted hold alerts once");
+    assert_eq!(
+        native[0].reference,
+        crate::approval_ref::ask_ref(&token).unwrap()
+    );
+    assert_eq!(
+        native[0].lock_screen,
+        Some(LockScreenDecisions {
+            allow_once: 0,
+            deny: 1
+        })
+    );
+    assert!(native[0].live());
+
+    // A later listing of the same unheld token does not alert again.
+    let (_, native) = notices_native(
+        &frame(
+            3,
+            json!([{"thread": "t", "token": token, "questions": [], "held_for_parent": false}]),
+        ),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap();
+    assert!(native.is_empty());
+}
+
+#[test]
+fn a_request_held_for_the_parent_that_disappears_raises_no_alert() {
+    let token = "0a".repeat(16);
+    let scope = json!({"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}});
+    let mut asks = ActiveAsks::default();
+    let frame = |seq: u64, asks: serde_json::Value| {
+        serde_json::to_vec(&json!({
+            "type": "delta",
+            "cursor": {"epoch": "e", "seq": seq},
+            "scope": scope.clone(),
+            "changes": [{"kind": "asks", "asks": asks}],
+        }))
+        .unwrap()
+    };
+    let (_, native) = notices_native(
+        &frame(
+            1,
+            json!([{"thread": "t", "token": token, "questions": [], "held_for_parent": true}]),
+        ),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap();
+    assert!(native.is_empty());
+    // The parent answered before the grace ended, so the listing is empty.
+    let (_, native) = notices_native(&frame(2, json!([])), None, &mut asks, |_| true).unwrap();
+    assert!(native.is_empty());
+}
+
+#[test]
+fn an_unheld_request_alerts_when_listed() {
+    let token = "0a".repeat(16);
+    let frame = json!({
+        "type": "delta",
+        "cursor": {"epoch": "e", "seq": 1},
+        "scope": {"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}},
+        "changes": [{"kind": "asks", "asks": [{
+            "thread": "t", "token": token, "questions": [], "held_for_parent": false
+        }]}]
+    });
+    let mut asks = ActiveAsks::default();
+    let (_, native) = notices_native(
+        &serde_json::to_vec(&frame).unwrap(),
+        None,
+        &mut asks,
+        |_| true,
+    )
+    .unwrap();
+    assert_eq!(native.len(), 1);
+    assert!(native[0].live());
+}
+
 #[tokio::test]
 async fn native_sender_queues_one_generic_alert_for_each_live_phone_only() {
     let dir = state_dir();

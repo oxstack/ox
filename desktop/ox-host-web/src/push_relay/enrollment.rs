@@ -164,6 +164,7 @@ pub(crate) struct PendingRegistration {
     provider: Provider,
     routing_token: RoutingToken,
     generation: u64,
+    approval_actions: bool,
 }
 
 impl PendingRegistration {
@@ -184,6 +185,10 @@ impl PendingRegistration {
     /// The generation to pass to [`Store::confirm_registration`].
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn approval_actions(&self) -> bool {
+        self.approval_actions
     }
 }
 
@@ -381,6 +386,19 @@ impl Store {
         provider: Provider,
         routing_token: &RoutingToken,
     ) -> Result<Enrollment, Error> {
+        self.enroll_with_approval_actions(device, provider, routing_token, false)
+    }
+
+    pub(crate) fn enroll_with_approval_actions(
+        &mut self,
+        device: &DeviceId,
+        provider: Provider,
+        routing_token: &RoutingToken,
+        approval_actions: bool,
+    ) -> Result<Enrollment, Error> {
+        if approval_actions && provider != Provider::Fcm {
+            return Err(Error::NotAllowed);
+        }
         self.settle()?;
         let mut records = self.records.clone();
         let Some(record) = records.get(device).cloned() else {
@@ -399,6 +417,7 @@ impl Store {
                         generation: 1,
                     }),
                     revoked: false,
+                    approval_actions,
                 },
             );
             self.commit(records)?;
@@ -409,17 +428,18 @@ impl Store {
             return Ok(Enrollment::RevocationPending);
         }
 
-        if record.pending.is_none()
-            && record.provider == provider
+        if record.provider == provider
             && record.routing_token.as_ref() == Some(routing_token)
+            && record.approval_actions == approval_actions
         {
-            return Ok(Enrollment::Registered);
+            return Ok(if record.pending.is_some() {
+                Enrollment::Register
+            } else {
+                Enrollment::Registered
+            });
         }
-        if record.routing_token.as_ref() == Some(routing_token)
-            && record.provider == provider
-            && record.pending.is_some()
-        {
-            return Ok(Enrollment::Register);
+        if approval_actions && !crate::approval_ref::is_ref(&record.installation_id.0) {
+            return Err(Error::NotAllowed);
         }
 
         let generation = next_generation(record.generation)?;
@@ -435,6 +455,7 @@ impl Store {
                     generation,
                 }),
                 revoked: false,
+                approval_actions,
             },
         );
         self.commit(records)?;
@@ -505,6 +526,7 @@ impl Store {
                     generation,
                 }),
                 revoked: true,
+                approval_actions: false,
             },
         );
         self.commit(records)?;
@@ -558,6 +580,7 @@ impl Store {
             provider: record.provider,
             routing_token: record.routing_token.clone()?,
             generation: pending.generation,
+            approval_actions: record.approval_actions,
         })
     }
 
@@ -674,6 +697,7 @@ struct Record {
     generation: u64,
     pending: Option<Pending>,
     revoked: bool,
+    approval_actions: bool,
 }
 
 impl Record {
@@ -751,6 +775,8 @@ struct Stored {
     pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     revoked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    approval_actions: bool,
 }
 
 impl From<&Record> for Stored {
@@ -762,6 +788,7 @@ impl From<&Record> for Stored {
             generation: record.generation,
             pending: record.pending,
             revoked: record.revoked,
+            approval_actions: record.approval_actions,
         }
     }
 }
@@ -774,7 +801,12 @@ impl Stored {
             Some(value) => Some(RoutingToken::new(&value).map_err(|_| Error::InvalidFile)?),
             None => None,
         };
-        if self.generation == 0 {
+        if self.generation == 0
+            || self.approval_actions
+                && (self.revoked
+                    || self.provider != Provider::Fcm
+                    || !crate::approval_ref::is_ref(&installation_id.0))
+        {
             return Err(Error::InvalidFile);
         }
         if let Some(pending) = self.pending {
@@ -798,6 +830,7 @@ impl Stored {
             generation: self.generation,
             pending: self.pending,
             revoked: self.revoked,
+            approval_actions: self.approval_actions,
         })
     }
 }

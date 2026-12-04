@@ -32,6 +32,16 @@ impl Default for PushService {
     }
 }
 
+impl PushService {
+    /// Whether this host's relay can deliver the fixed approval-action
+    /// category. Only the built-in service is verified: a custom origin may
+    /// ignore the category, and a relay with a host credential uses another
+    /// alert path. A disabled service delivers nothing.
+    pub fn supports_approval_actions(&self) -> bool {
+        self.enabled && !self.credential && self.origin == DEFAULT_ORIGIN
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {

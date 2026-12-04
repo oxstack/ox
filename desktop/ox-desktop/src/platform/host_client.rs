@@ -1114,6 +1114,7 @@ mod process_monitor_tests {
             detail: String::new(),
             choices: vec!["Allow once".into(), "Deny".into()],
             questions: vec![],
+            held_for_parent: false,
             lock_screen,
         }
     }
