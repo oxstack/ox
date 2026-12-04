@@ -1,6 +1,8 @@
 """Disposable TLS forwarder and administration helpers for paired-host tests."""
 
 import json
+import os
+from pathlib import Path
 import select
 import socket
 import socketserver
@@ -23,10 +25,22 @@ def wait(fn, seconds=12):
     raise AssertionError(f"Timed out ({type(error).__name__})")
 
 
+def admin_socket(directory):
+    """Follow the host's socket location for this disposable state directory."""
+    path = directory / "remote-admin.sock"
+    if len(os.fsencode(path)) < 100:
+        return path
+    # Match admin::named_socket_path for paths too long to bind directly.
+    state_hash = 0xcbf29ce484222325
+    for byte in os.fsencode(directory):
+        state_hash = ((state_hash ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return Path("/tmp") / f"ox-remote-{os.geteuid()}-{state_hash:016x}" / path.name
+
+
 def admin(directory, action):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(4)
-        client.connect(str(directory / "remote-admin.sock"))
+        client.connect(str(admin_socket(directory)))
         client.sendall(json.dumps(action).encode() + b"\n")
         reply = json.loads(client.makefile("rb").readline())
         assert "Ok" in reply, reply.get("Err")

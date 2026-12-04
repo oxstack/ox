@@ -13,7 +13,9 @@ review decisions and the capabilities in the repository. The original
 table was unavailable in the spike branch, issue threads and prerequisite
 PRs. Map its rows here if the handoff becomes available.
 
-- The browser phone client lives in `app/ox-host-web/assets`.
+- The browser phone client lived in `app/ox-host-web/assets` until the
+  retirement removed the unserved files. Only the previous worker is preserved,
+  as the offline upgrade test fixture.
 - The native client and its shared transport are wired through
   `app/ox-mobile`.
 
@@ -55,12 +57,12 @@ memory, 6 advanced configuration.
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
 | P10 | See live sessions across projects, search, filter and sort. `app.js` `catalog()`, `#find-sessions`, `#catalog-view`, `#filters`. | native · 2 | `present`. The **Activity** tab searches titles or projects and opens each selected session on its exact route (#157). It can show All, Running, or Needs approval and sort by Recent or Title (#193). |
-| P11 | Resume a thread and render the transcript: Markdown, code, grouped tool calls, file-change summaries, older pages. `app.js` `conversation()`, `transcript()`, `older`. | native · 2 | `partial` - Markdown agent replies, grouped tools, planning, commands and older pages are rendered (`mobile.rs` `message_row`, `message`). A file change keeps its path summary and each file's existing patch expands in place (`file_change_message`, `file_change.rs`). |
+| P11 | Resume a thread and render the transcript: Markdown, code, grouped tool calls, file-change summaries, older pages. `app.js` `conversation()`, `transcript()`, `older`. | native · 2 | `present`. Resumed conversations render Markdown replies, code, planning and older pages. Consecutive tool calls collapse behind a count with running and failure indicators. Find can open a matching tool inside a group (#439). File changes retain their path summaries and expand to show the existing patch. Physical screen-reader verification remains open. |
 | P12 | Send a prompt, steer a running turn, stop it. `app.js` composer and `#stop`. | native · 2 | `present` - Send/Steer and Stop dispatch through the shared `Store` (`conversation()`, `submit()`). |
 | P13 | Answer approvals and questions, including secret questions and option lists. `app.js` `askCard()`, `showAsks()`. | native · 2 | `present` - the first ask for the open thread is rendered with decisions, question fields and choices (`approval()`, `question_fields`). When the paired host lists pending conversations, Home offers a shortcut to Activity filtered to sessions that need approval. |
 | P14 | Keep a draft over a reconnect and an app restart. `app.js` draft records in local storage, `restoreHostDrafts()`. | native · 2 | `present`. App-private storage restores unsent drafts after reconnect and relaunch (#127). Switching hosts keeps drafts separate by pairing, credential, project, and route (#170). |
 | P15 | Composer extras: slash-command suggestions, `@` file mentions, image attachments, model picker, Enter behaviour. `index.html` composer, `composer-tools.js`, `app.js` `commandSuggestions()`. | native · 2 | `present`. The iPhone uses a UIKit editor (#100), and Android keeps its editor visible above the keyboard on API 36 (#150). The iPhone attachment menu offers Photos and Files. Android uses its system document picker. Files accepts PDFs and other file types on compatible paired hosts. Codex and image-capable Antigravity sessions receive screenshots as image inputs. A draft can carry up to four attachments totaling 6 MiB. Slash-command suggestions (#125), project-file mentions (#189), compatible model selection (#204), and a stored Hardware Enter key choice (#203) are native. Physical input and picker verification remain open. |
-| P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `partial` - the new-conversation and session permission pickers show the runtime modes the paired host allows (#130). **Usage** shows the open conversation’s available token, context and account-limit data (#190). The Model screen selects the conversation’s route model (#204). In a Codex conversation, it also shows the active model’s host-advertised reasoning effort and speed in the host’s order, with the confirmed choice marked. **Session details** shows the exact session’s reported runtime, model, route, permissions, and available usage details (#282). |
+| P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `partial` - the new-conversation and session permission pickers show the runtime modes the paired host allows (#130). **Usage** shows the open conversation’s available token, context and account-limit data (#190). The Model screen selects the conversation’s route model (#204). The composer shows and runs commands supported by the current session. Commands that need the stock runtime can be entered in the session terminal when that terminal is available. In a Codex conversation, it also shows the active model’s host-advertised reasoning effort and speed in the host’s order, with the confirmed choice marked. **Session details** shows the exact session’s reported runtime, model, route, permissions, and available usage details (#282). |
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `partial` - **Actions** in a conversation shows the host’s rename, fork and archive options with any reason the host cannot perform them (#115). **Find in conversation** searches the loaded transcript and can request earlier pages (#208). **Session details** shows the active conversation’s reported settings and usage (#282). |
 | P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `present`. A signed transcript patch expands inline or opens in read-only turn review. Both show bounded monospace pages and scroll long lines horizontally (#223). **Copy patch page** copies the visible page and preserves split fragments (#197). Turn review can select and copy one line (#283). Physical touch verification remains open. |
 | P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial`. iPhone and opt-in Android Firebase builds support approval alert enrollment and a signed lookup on the selected host when tapped (#143, #147, #194, #206). Alert preferences are stored per pairing (#210). The host and relay can send an optional opaque pairing hint (#231, #233). Both clients bind taps to saved pairings (#236) and can open another saved host that has approval alerts enabled after a fresh signed lookup (#239). A tap opens the exact pending approval or question when several requests share one conversation (#288). The hosted APNs worker also supports finished, failed, and goal alerts using saved device preferences. Those alerts open OX Mobile (#308). A finished, failed, or goal alert can open its conversation on iPhone when the host sends a routable reference. The phone uses the signed lookup from #317 and checks the exact route and thread before opening it. Older alerts open OX Mobile. Verify delivery and cold tap-through on physical devices. See N1–N2 and G6. |
@@ -70,7 +72,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P21 | Host terminal, project terminal and session terminal, with a key bar, masked password input and per-device access. `index.html` `#operator-panel`, `operator.js`, `settings.js` device cards. | native · 3 | `present`. **Host terminal** in Host settings opens a reviewed shell in the host home folder. **Project terminal** on Sessions opens it in the selected project (#261). Both require the phone’s existing terminal grant (#117). The terminal key bar sends Ctrl+D, Tab, Escape and arrow keys without submitting the typed command. Input is masked when the host terminal disables echo. On iPhone, Host settings can require Face ID or passcode before opening a terminal (#119). An idle Codex or Claude conversation offers a reviewed terminal for its exact session (#200). Physical-device terminal checks remain open. |
+| P21 | Host terminal, project terminal and session terminal, with a key bar, masked password input and per-device access. `index.html` `#operator-panel`, `operator.js`, `settings.js` device cards. | native · 3 | `present`. **Host terminal** in Host settings opens a reviewed shell in the host home folder. **Project terminal** on Sessions opens it in the selected project (#261). Both require the phone’s existing terminal grant (#117). The terminal key bar sends Ctrl+D, Tab, Escape and arrow keys without submitting the typed command. Input is masked when the host terminal disables echo. Host settings can require Face ID or passcode on iPhone (#119) and device lock on Android (#379) before opening a terminal. An idle Codex or Claude conversation offers a reviewed terminal for its exact session (#200). Physical-device terminal checks remain open. |
 | P22 | Grant or revoke terminal access for one paired device. `ox host terminal <device> on / off`; browser shows the grant in Remote access. | host-only · 4 | Paired devices shows terminal access. The host CLI changes the grant through the same-user administration socket, keeping shell grants under the host operator's control. |
 
 ### 4. Host care
@@ -88,7 +90,7 @@ memory, 6 advanced configuration.
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
 | P28 | Open another host from the host list, with each host keeping its own device pairing. Browser `#open-hosts`, `settings.js` `hosts()`; adding a host from a phone remains a desktop/CLI step in the browser flow. | native · 5 | `present`. Paired hosts opens, adds and removes individual saved hosts (#170). The app stores independent device credentials and restores the selected host on launch. A locally invalid active credential offers recovery for its own pairing (#230). Physical tests with two paired hosts remain open. |
-| P29 | Copy selected provider keys or the Brave key to another paired host. `settings.js` `keyDestinations()`, `reviewTransfer()`, `ox-host-web/src/key_transfer.rs`. | native · 5 | `present`. Review the eligible destination and selected key records in Host settings (#172). The hosts exchange the key values directly over their authenticated link (#215). iPhone can require Face ID or passcode before the transfer. Physical-device verification remains open. |
+| P29 | Copy selected provider keys or the Brave key to another paired host. `settings.js` `keyDestinations()`, `reviewTransfer()`, `ox-host-web/src/key_transfer.rs`. | native · 5 | `present`. Review the eligible destination and selected key records in Host settings (#172). The hosts exchange the key values directly over their authenticated link (#215). The app can require Face ID or passcode on iPhone and device lock on Android before the transfer (#379). Physical-device verification remains open. |
 | P30 | Start a worker: placement host, hardware needs, task, runtime, model, mode and permission; read worker results. `index.html` `#worker-sheet`, `#worker-results`, `app.js` worker handlers. | native · 5 | `partial`. A conversation shows linked workers for its exact route and session (#168) and can open a same-host worker conversation (#207). Start worker sends a reviewed local launch for the current project (#212). **Check linked hosts** reviews the current signed host and route inventory before an explicit launch with Read access (#237). Linked-only routes can launch on eligible linked hosts (#243). The launch checks the exact host and CPU, memory, GPU and OS requirements (#247, #251). The phone can open a linked worker on its already-paired destination after checking the current signed roster and exact conversation route (#245). Physical-device verification remains open. |
 | P31 | Continue in another runtime or model with a handoff request. `index.html` `#handoff-form`, `app.js` `handoffRoutes()`. | native · 5 | `present` - **Continue in…** offers supported runtime routes and waits for the paired host to confirm the requested handoff (#169). |
 | P32 | Move a session to another host after the current turn. `index.html` `#move-dialog`, `move-controls.js`. | native · 5 | `partial`. Move destinations reads linked destination, route and grant eligibility (#179). Move can run after the current turn (#185) or immediately when idle (#209). The app shows the signed operation state and offers Check, Cancel or Retry when available (#216). A verified receipt can open the moved conversation on an already paired destination (#226). A physical-device move remains open. |
@@ -105,14 +107,14 @@ memory, 6 advanced configuration.
 
 ## What the browser cannot do, and the native client must
 
-Issue #95 requires these native capabilities before PWA retirement.
+Issue #95 tracks these native capabilities and their production verification.
 
 | # | Capability | Native today | Gate |
 | --- | --- | --- | --- |
 | N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. The OCI relay (#145) supplies APNs and FCM transport and ordered enrollment. The signed host sender (#161) emits an opaque approval reference, which the paired host checks against a live request (#133). The iPhone has enrollment controls (#143) and cold-start tap routing (#147). The opt-in Android Firebase adapter receives approval notices (#149) and captures the opaque reference from a notification launch intent (#156). The opt-in build manages the active host’s enrollment (#194). A fresh signed lookup routes taps to the exact live approval or question on an already paired host with alerts enabled (#206, #236, #239, #288). An Android API 36 fixture opened a later question from a cold intent, waited for an explicit answer, and rejected replay without a second action. End-to-end delivery on signed physical devices remains open. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `partial`. The Android integration test used signed enrollment with the loopback relay and the Firebase adapter's rendered action payload. A locked notification required the emulator PIN. A wrong PIN sent no action, the correct PIN sent one exact denial, and an authenticated replay sent no second action. Physical-device delivery and verification remain open. [Paired button rehearsal](https://github.com/oxstack/ox/pull/425#issuecomment-7391891383) | G6 |
 | N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in simulator preview follows the selected conversation, and Xcode CI builds an unsigned iPhone app and widget (#192). The main signing path supports the widget's separate profile (#195) and can opt in to Live Activity packaging for TestFlight (#196). Signed installation and physical-device behavior remain open. | G7 |
-| N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `present` in iPhone settings for terminal access (#119) and reviewed provider-key transfer (#215). Face ID and passcode behavior still need physical iPhone verification. | G7 |
+| N4 | Optional device-owner authentication before terminal access and before copying keys to a host. | `present`. iPhone offers Face ID or passcode for terminal access (#119) and reviewed provider-key transfer (#215). Android offers device lock for both (#379). Verify the available authentication methods on physical devices. | G7 |
 
 ## Stays elsewhere, with the reason
 
@@ -131,16 +133,16 @@ and release evidence and the checks still open.
 
 | Gate | Evidence and remaining checks |
 | --- | --- |
-| G1 TestFlight processing and tester access | App Store Connect reported `VALID` and `IN_BETA_TESTING` for signed build 2085.1 from main at `370fc50`. The delivery workflow advanced the TestFlight marker to that commit. On 2026-12-03, an iPhone tester reported regular use and confirmed that tapping notifications consistently opened OX Mobile. The tester’s installed build number is unverified. [TestFlight 2085.1](https://github.com/oxstack/ox/actions/runs/47136797192) · [Delivery record](https://github.com/oxstack/ox/actions/runs/47137065882) |
-| G2 A signed app that can receive push | The 2085.1 TestFlight signing job verified `aps-environment=production` in the signed build before uploading it. The regular-use tester report supports real iPhone delivery. The locked cold-start and exact-request checks are tracked in G6. [2085.1 signing log](https://github.com/oxstack/ox/actions/runs/47129039199/job/144354696439) |
+| G1 TestFlight processing and tester access | App Store Connect reported `VALID` and `IN_BETA_TESTING` for signed build 2503.1 from main at `8c34384`, including #434. The Apple status is confirmed independently of the delivery marker. On 2026-12-03, an iPhone tester reported regular use and confirmed that tapping notifications consistently opened OX Mobile. The tester’s installed build number is unverified. [TestFlight 2503.1](https://github.com/oxstack/ox/actions/runs/47325733720) · [Delivery record](https://github.com/oxstack/ox/pull/444) |
+| G2 A signed app that can receive push | The 2503.1 TestFlight signing job verified `aps-environment=production` in the signed build before uploading it. The regular-use tester report supports real iPhone delivery. G6 tracks opening the exact request from a locked device and a cold launch. [2503.1 signing log](https://github.com/oxstack/ox/actions/runs/47319797856/job/145013785658) |
 | G3 Camera QR scanning | iPhone QR (#101) linked with xtool on Linux and passed the iOS 27 simulator launch check. The Android camera implementation (#124) scanned a synthetic invitation in the Android 15 emulator and returned to the pairing form. In a loopback-only Android API 35 rehearsal, Camera2 scanned the QR printed by `ox host pair` on a real headless OX host. The host registered one device, and a cold app restart reused that grant. The emulator used a fixture TLS certificate and a synthetic tailnet identity. Physical camera permission, rotation, and live Tailscale pairing remain open. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | The iOS 27 simulator verifies launch and Keychain access. A crash report for TestFlight 1689.1 identified a stack overflow in Settings. GPUI's `stacker` feature now moves deep layout, prepaint and paint onto heap stack segments, so nesting depth no longer depends on the 1,008 KiB main-thread stack. OX Mobile guarantees each protected call 2 MiB, about 1,100 levels of Taffy layout, because Taffy lays out a whole subtree inside one call. The simulator runs every screen at 512 KiB, half the device stack, and a 1,000-level `--stack-stress` tree must draw. Without `stacker` that tree crashed at 256 KiB and at 512 KiB while every real screen passed. Retest the current pilot build on the affected iPhone. End-to-end setup from a physical iPhone against a headless host remains open. [Crash and first fix](https://github.com/oxstack/ox/pull/299) · [stacker and the 2x margin test](https://github.com/oxstack/ox/pull/339) · [Main simulator run](https://github.com/oxstack/ox/actions/runs/46467580066/job/142049971553) |
 | G5 A real Android device: keyboard, camera, notifications, distribution | The API 36 emulator exercised keyboard typing and dismissal. A fixture-signed ARM64 release passed signature and 16 KiB alignment checks. An opt-in Firebase ARM64 package passed unsigned release checks (#235). The 1766 ARM64 APK from main contains the native conversation reader and composer and passes 16 KiB alignment. Its protected signing job was skipped. Signed installation and notification delivery on a physical Android device remain open. [1766 APK](https://github.com/oxstack/ox/actions/runs/46467580066/artifacts/15405837149) · [Signing job](https://github.com/oxstack/ox/actions/runs/46467580066/job/142056614579) |
-| G6 Approval push and tap-through | The self-operated relay passed tests and the non-root OCI runtime check. The hosted APNs pilot worker deployed from main and received Apple's `BadDeviceToken` response for a synthetic routing token. A notification tap can open the exact paired approval after a fresh signed lookup (#206). On 2026-12-03, a tester reported that tapping alerts consistently opened OX Mobile correctly during regular iPhone use. Verify production enrollment, delivery, and cold-start tap-through on physical iPhone and Android devices. Include expired and resolved approvals and an offline host. The hosted worker covers APNs. FCM still needs a pilot deployment and signed Android app. [OCI runtime check](https://github.com/oxstack/ox/actions/runs/46228148582) · [APNs deployment from main](https://github.com/oxstack/ox/actions/runs/46477859747/job/142056911055) |
-| G7 Live Activity and biometric gate | The opt-in Live Activity preview follows the selected conversation and passed [iOS 27 simulator verification](https://github.com/oxstack/ox/actions/runs/46238610742). The [unsigned arm64 iPhone archive](https://github.com/oxstack/ox/actions/runs/46256378866/job/141325812265) contains the device widget. Verify signed installation, session status, and Face ID or passcode on a physical iPhone. |
-| G8 Accessibility and input on both platforms | The UIKit editor passed simulator launch and input-layout checks (#100). An iOS 27 simulator cold launch rendered the native offline approval alert with the banner behind it. On a 320 × 640 API 36 emulator at 200% text, TalkBack focused the native pairing entry and the Firebase approval notices. Android 1698 exposed no focusable transcript, editor, or Send control in the conversation. In the same emulator, the native conversation prototype exposed its launcher, role-labeled messages, a multiline Message field and Send above the keyboard. Reading caused no signed host action. Each explicit Send produced one signed action on the selected thread for text, a photo, or both. A delayed rejection restored the draft. Test the full workflow on physical devices, including VoiceOver, TalkBack speech and gestures, iPhone Dynamic Type, dictation, selection, and hardware-keyboard behavior. [iOS approval check](https://github.com/oxstack/ox/actions/runs/46424825658/job/141869120260) · [Android pairing](https://github.com/oxstack/ox/pull/297) · [Android approval notices](https://github.com/oxstack/ox/pull/298) · [Android transcript](https://github.com/oxstack/ox/pull/302) · [Android composer](https://github.com/oxstack/ox/pull/303) |
+| G6 Approval push and tap-through | The self-operated relay passed tests and the non-root OCI runtime check. The hosted APNs pilot worker deployed from main at `224002d` and received Apple's `BadDeviceToken` response for a synthetic routing token. After #442, the branded and legacy worker origins each returned Apple's `BadDeviceToken` for a synthetic approval-actions request. A notification tap can open the exact paired approval after a fresh signed lookup (#206). On 2026-12-03, a tester reported that tapping alerts consistently opened OX Mobile during regular iPhone use. The tester's installed build number and lock state are unverified. Build 2476.1 includes opt-in iPhone notification actions (#391). Verify production enrollment, locked cold-start tap-through, and actions on a physical iPhone. Verify production enrollment, delivery, and cold-start tap-through on a physical Android device. Include expired and resolved approvals and an offline host. The hosted worker covers APNs. FCM still needs a pilot deployment and signed Android app. [OCI runtime check](https://github.com/oxstack/ox/actions/runs/46228148582) · [APNs deployment from main](https://github.com/oxstack/ox/actions/runs/47160817622/job/144447724168) |
+| G7 Live Activity and biometric gate | The opt-in Live Activity preview follows the selected conversation and passed [iOS 27 simulator verification](https://github.com/oxstack/ox/actions/runs/46238610742). The [unsigned ARM64 iPhone archive](https://github.com/oxstack/ox/actions/runs/47161527474) contains the device widget with the same version as the app. TestFlight 2503.1 was signed with Live Activity disabled. TestFlight packaging resolves the widget App ID to `dev.ox.mobile.LiveActivityWidget`. The `apple-release` environment needs the App Store provisioning profile for that extension. Verify the widget and device unlock on physical phones. [2503.1 signing log](https://github.com/oxstack/ox/actions/runs/47319797856/job/145013785658) |
+| G8 Accessibility and input on both platforms | The UIKit editor passed simulator launch and input-layout checks (#100). An iOS 27 simulator cold launch rendered the native offline approval alert with the banner behind it. On a 320 × 640 API 36 emulator at 200% text, TalkBack focused the native pairing entry and the Firebase approval notices. Android 1698 exposed no focusable transcript, editor, or Send control in the conversation. In the same emulator, the native conversation prototype exposed its launcher, role-labeled messages, a multiline Message field and Send above the keyboard. Reading caused no signed host action. Each explicit Send produced one signed action on the selected thread for text, a photo, or both. A delayed rejection restored the draft. The iOS 27 simulator also checked the multiline composer with Stop and Steer visible, and the Photos and Files menu choices after #439. Test the full workflow on physical devices, including VoiceOver, TalkBack speech and gestures, iPhone Dynamic Type, dictation, selection, and hardware-keyboard behavior. [iOS approval check](https://github.com/oxstack/ox/actions/runs/46424825658/job/141869120260) · [Android pairing](https://github.com/oxstack/ox/pull/297) · [Android approval notices](https://github.com/oxstack/ox/pull/298) · [Android transcript](https://github.com/oxstack/ox/pull/302) · [Android composer](https://github.com/oxstack/ox/pull/303) · [Conversation simulator check](https://github.com/oxstack/ox/actions/runs/47299079699/job/144925929529) |
 | G9 A phone-only setup | ChatGPT and Claude Code sign-in, one custom provider with a static model, provider API-key entry, and paired-device management are available in the app. Run the end-to-end setup from a physical phone against a headless host. |
-| G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
+| G10 PWA retirement | Existing users were moved to the native apps manually. The maintainer approved a single cutover release. The browser upgrade and signed native compatibility checks passed in rehearsal. The public cutover release is pending. The open native checks in G1–G9 remain tracked in #95. |
 
 ### Android internal testing evidence for G5
 
@@ -163,10 +165,15 @@ An APK generated with a fixture signing key cold-launched to the pairing screen
 on Android 16 with 16 KiB pages. This bundle uses the standard build without
 Firebase. Play delivery is tracked in [#389](https://github.com/oxstack/ox/pull/389).
 
-## Retirement checklist
+The ARM64 Firebase test bundle built from the #434 merge candidate at
+`209d55b` passed bundletool validation with a synthetic Firebase project.
+An APK generated with a test signing key passed signature and 16 KiB ZIP
+alignment checks. Its manifest includes the private notification action
+activity. Play installation and live FCM delivery remain open.
 
-Do not remove the browser client until all of these are true and recorded
-with the run that proved them:
+## Native production checklist
+
+Record the run for each completed item in #95:
 
 - [ ] Every `native` row is `present` and device-verified on a
       real iPhone and a real Android device.
@@ -178,61 +185,89 @@ with the run that proved them:
       settings, with large Dynamic Type and the software keyboard open.
 - [ ] The replacement for every browser-only affordance is in place: QR
       camera, install flow, notification preferences and terminal grants.
-- [ ] An existing browser install can update to the migration page. The native
-      host checks still pass after the PWA routes and assets are removed.
 
 ## Retirement rollout
 
-Once the device gates above are closed, make the cutover in small releases:
+Existing browser users were moved to the native apps manually. The maintainer
+approved removing the browser client in one release. That release replaces the
+browser shell and removes its assets, manifest, revision build hook, and legacy
+Web Push. Physical-device verification and Google Play internal testing stay
+open in #95. The signed HTTP
+and WebSocket endpoints and their Tailscale checks remain available to native
+apps and linked hosts. The host still reads registries from earlier versions
+and drops the retired Web Push fields the next time it saves one.
 
-1. Give existing browser users a migration notice and the verified native
-   install and pairing instructions. Keep current installs working during the
-   notice period.
-2. Replace the browser shell with a small migration page and keep serving
-   `/sw.js` at its existing URL. The replacement service worker should release
-   control and clear only the old `ox-remote-shell-*` caches. Test an upgrade
-   from a previously installed PWA with a populated cache and an open tab.
-   Go offline, return online, then reopen the install and verify that it
-   reaches the migration page. Keep the small page and replacement worker
-   available so installs that skipped the migration release can still update.
-3. Remove legacy Web Push code and any remaining browser-only assets and tests.
-   Remove the [shell revision build hook](../app/ox-host-web/build.rs) when
-   deleting the assets it reads. Keep the signed HTTP and WebSocket endpoints
-   used by native apps and linked hosts, together with their Tailscale checks.
-   Preserve the ability to read existing host state and verify that upgrading
-   a host leaves existing native pairings usable. Keep the
-   [signed native integration suite](../app/ox-host-web/tests/native_client.py)
-   in CI as the browser-only checks are removed.
+The [cutover assets](../app/ox-host-web/cutover/) serve install and pairing
+instructions at `/`, a same-origin stylesheet at `/mobile-migration.css`, and
+the retiring worker at the existing `/sw.js` URL. Keep this URL available for
+old installations that reconnect after the cutover. Keep the
+[signed native integration suite](../app/ox-host-web/tests/native_client.py) in
+CI to verify pairings and preferences across the upgrade.
 
-### Prepared stage 2 cutover
-
-[`app/ox-host-web/cutover/`](../app/ox-host-web/cutover/) holds the
-stage 2 migration page and replacement worker. Nothing in `server.rs` serves
-them yet, so the current PWA routes, shell revision and checks are unchanged.
-The stage 2 patch serves the migration page at `/`, its same-origin stylesheet
-at `/mobile-migration.css`, and the retiring worker at `/sw.js`. Stage 3 removes
-the legacy assets.
+The released Linux x86-64 desktop package `0.0.1-dev.2503` from
+`8c34384` matched its public release checksum and was rehearsed against the
+cutover host with #434 and #442 included. With the old host stopped, Chromium reopened the
+installed shell offline. On reconnect, the same origin served the migration
+page, cleared the old OX shell cache and preserved unrelated browser data.
+The existing native device grant survived the host upgrade and was usable
+for signed reconnect and self-revocation.
+The migration page fit a 320 px viewport at 200% text in light and dark
+appearance. Its install link kept a 48 px touch target and a visible keyboard
+focus indicator. [Desktop release run](https://github.com/oxstack/ox/actions/runs/47319797856).
 
 `python3 app/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
-loopback-only Chromium profile and also runs in the
-[browser acceptance suite](../app/ox-host-web/tests/browser.py).
-It installs the genuine current `assets/sw.js` shell, leaves a tab open, stops
-the listener to prove the offline shell still loads, then serves the candidate
-files at the same URLs. It checks that only `ox-remote-shell-*` CacheStorage
-entries disappear, unrelated caches and pairing storage survive,
-`/api/settings` and `/api/worker-link` still reach the server, the retirement
-worker unregisters, and a reopened tab reaches the migration page.
+loopback-only Chromium profile and runs in
+[`app/ox-host-web/tests/check.sh`](../app/ox-host-web/tests/check.sh).
+It installs the preserved previous worker,
+[`tests/fixtures/legacy-shell-sw.js`](../app/ox-host-web/tests/fixtures/legacy-shell-sw.js),
+as an installed PWA and serves compact inert bodies for the shell paths it
+precached, leaves a tab open, stops the listener to prove the offline shell
+still loads, then serves the candidate files at the same URLs. It checks that
+only `ox-remote-shell-*` CacheStorage entries disappear, unrelated caches and
+pairing storage survive, `/api/settings` and `/api/worker-link` still reach the
+server, the retirement worker unregisters, and a reopened tab reaches the
+migration page.
+
+The release rehearsal also installed the real PWA from the published Linux
+desktop build 0.0.1-dev.2456 (`7402096`). It stopped that host, then started the
+cutover build on the same origin with the same host state. Chromium reopened
+the old shell offline, reached the migration page when the host returned, and
+preserved unrelated cached content and local storage. The signed native restart
+check paired before that upgrade and reused and revoked the same grant afterward.
+With the conversation changes from #439 included, local host fixtures also
+passed photo and PDF delivery, a two-device approval race, and stale approval
+rejection after a host crash.
+The [iOS simulator check for #439](https://github.com/oxstack/ox/actions/runs/47294756283/job/144912043127)
+also verified that a multiline draft fits while a turn is running, the
+attachment menu offers Photos and Files, and the transcript scrolls.
 
 The page links only to the TestFlight invitation confirmed in
 [README](../README.md#install-and-first-run). Android copy directs the user to
 the host operator's Google Play internal-testing invitation; the Android link
 is validated when the cutover merge runs, not by this rehearsal.
 
-The browser [assets directory](../app/ox-host-web/assets/) contains about
-676 KiB of uncompressed assets as of `fdd084e`. The host embeds most of them in
-the executable and serves them on demand. The macOS and Linux desktop packages
-include that host executable. The iPhone and Android apps already exclude these
-server assets. The [stylesheet](../app/ox-host-web/src/cartridges.rs)
-allocates its generated CSS on the first stylesheet request. Measure the
-`ox-host` executable, desktop package, and idle host memory before and after
-removal with matching release builds. The raw asset total measures source bytes.
+The original browser assets directory is gone; the offline upgrade fixture keeps
+only the previous worker and its typed placeholders. Removing the static routes
+also removed their asset copies and the lazily generated stylesheet from
+`ox-host`. The macOS and Linux desktop packages include that executable. The
+iPhone and Android apps already exclude these server assets.
+
+The separate Web Push removal reduced the Linux x86-64 `ox-host` executable by
+248,704 bytes, or 85,471 bytes when gzipped. Both release builds used the same
+toolchain, migration page, and native push routing (`2e467f1` and `93428ae`).
+In seven alternating runs per build, median idle proportional set size was
+12,614 KiB with Web Push and 13,086 KiB after removal. The measured ranges
+overlapped (12,550–12,810 KiB and 12,645–13,278 KiB). macOS package size remains
+unmeasured.
+
+The full shell and Web Push removal reduced the stripped Linux x86-64
+`ox-host` by 977,152 bytes in matching Rust 1.100.0 release builds (`121815c`
+and `5dc6911`). Repacking the same dev.2456 Linux desktop archive with each
+host binary reduced the archive by 284,647 bytes. The native approval-action
+code is present in both builds.
+
+In seven alternating runs per build, median idle proportional set size was
+12,764 KiB before removal and 12,925 KiB after removal. After loading the
+respective browser routes, the medians were 13,759 KiB and 13,471 KiB. The
+ranges overlapped in both phases, so the run did not establish an idle or
+post-request memory reduction.

@@ -37,8 +37,9 @@ or `"approval"`) whose `eventRef` is a canonical 43-character approval
 reference and whose `pairingHint` is the canonical hint above. It adds one
 fixed `aps.category` of `OX_APPROVAL_ACTIONS`; the alert copy and reference
 fields stay exactly as they are. Absent or `false` sends the payload
-unchanged, and no custom category or content is a field. No host sends it
-yet: it is groundwork for a signed opt-in action flow.
+unchanged, and no custom category or content is a field. The host requests
+this category only for an eligible approval when the paired iPhone has opted
+in to notification actions. The phone sends any decision to the paired host.
 
 | Answer | Meaning |
 | --- | --- |

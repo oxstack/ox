@@ -3,7 +3,7 @@
 # Usage: check.sh [all|native|browser]
 #   all (default) runs both groups in the order below for local callers.
 #   native runs the Rust host tests and the signed native client integration.
-#   browser runs the PWA's JavaScript checks and the headless Chromium phone fixture.
+#   browser runs the Chromium migration fixtures.
 set -euo pipefail
 mode=${1:-all}
 case "$mode" in
@@ -17,18 +17,13 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root"
 profile=${OX_TEST_CARGO_PROFILE:-dev}
 if [[ "$profile" == dev ]]; then profile=debug; fi
-harness=$(app/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
 
 if [[ "$mode" != browser ]]; then
+    harness=$(app/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
     # The unit tests, in the package directory, where cargo test runs them.
     (cd app/ox-host-web && "$harness")
 fi
-if [[ "$mode" != native ]]; then
-    npx --yes --package typescript@5.9.3 tsc --noEmit --allowJs --checkJs --target es2023 \
-        --module esnext --moduleResolution bundler app/ox-host-web/assets/{wire,model}.js
-    node --test app/ox-host-web/tests/*.test.mjs
-fi
-# Both fixtures use the CLI and the host, including the browser key-copy checks.
+# Both lanes use the CLI and the host.
 export OX_TEST_SETTINGS_OX="${OX_TEST_OX_BIN:-$root/app/target/$profile/ox}"
 if [[ ! -x "$OX_TEST_SETTINGS_OX" ]]; then
     cargo build --locked --manifest-path Cargo.toml --bin ox --profile "${OX_TEST_CARGO_PROFILE:-dev}"
@@ -38,18 +33,19 @@ host="${OX_TEST_HOST_BIN:-$root/app/target/$profile/ox-host}"
 if [[ -z "${OX_TEST_HOST_BIN:-}" ]]; then
     cargo build --locked --manifest-path app/Cargo.toml --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host
 fi
-# The native Linux key-copy fixture and Chromium's linked-worker fixture
-# use the real host test binary with disposable peer transport enabled.
+# The native Linux key-copy fixture uses the real host test binary with
+# disposable peer transport enabled.
 linux_native=false
 if [[ "$mode" != browser && "$(uname -s)" == Linux ]]; then
     linux_native=true
 fi
-if $linux_native || [[ "$mode" != native && -n "${CODEOX_TEST_CODEX_BIN:-}" ]]; then
+if $linux_native; then
     OX_TEST_PARENT_HARNESS=$(app/ci/test-bin.sh ox-host --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host --bin ox-host)
     export OX_TEST_PARENT_HARNESS
 fi
 if [[ "$mode" != native ]]; then
-    OX_TEST_HOST_BIN="$host" python3 app/ox-host-web/tests/browser.py "$harness"
+    python3 app/ox-host-web/tests/pwa_migration.py "$host" "$OX_TEST_SETTINGS_OX"
+    python3 app/ox-host-web/tests/pwa_cutover.py
 fi
 if [[ "$mode" != browser ]]; then
     set -- "$host" "$OX_TEST_SETTINGS_OX" "$harness"

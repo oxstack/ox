@@ -1,13 +1,10 @@
 pub(crate) use crate::serve::origin;
 use crate::{
     admin::{Device, DeviceClass, Pairing, Reply},
-    push::{Event, Preference, PreferenceEdit, PreferenceState, Preferences, Subscription},
+    push::{Event, Preference, PreferenceEdit, PreferenceState, Preferences},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use p256::{
-    PublicKey, SecretKey,
-    elliptic_curve::{rand_core::OsRng, sec1::ToEncodedPoint},
-};
+use p256::PublicKey;
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -80,7 +77,6 @@ pub(crate) struct Registered {
     pub device: Device,
     token_hash: String,
     key: String,
-    pub push: Option<Subscription>,
     #[serde(default, skip_serializing_if = "Preferences::is_default")]
     push_preferences: Preferences,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -108,7 +104,6 @@ struct Disk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     https_port: Option<u16>,
     devices: HashMap<String, Registered>,
-    vapid: Option<String>,
 }
 impl Disk {
     fn split(mut self) -> (Self, WorkerDisk) {
@@ -163,7 +158,6 @@ struct Invite {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Purpose {
     Connect,
-    Push,
     Settings,
     Terminal,
     Worker,
@@ -838,7 +832,6 @@ impl State {
             },
             token_hash: digest(&t),
             key: key.into(),
-            push: None,
             push_preferences: Preferences::default(),
             approval_actions: false,
         };
@@ -1053,36 +1046,6 @@ impl State {
         }
         true
     }
-    pub fn vapid(&mut self) -> io::Result<SecretKey> {
-        if self.disk.vapid.is_none() {
-            let key = SecretKey::random(&mut OsRng);
-            self.update(|d| d.vapid = Some(B64.encode(key.to_bytes())))?
-        }
-        let secret = B64
-            .decode(self.disk.vapid.as_ref().unwrap())
-            .map_err(io::Error::other)?;
-        SecretKey::from_slice(&secret).map_err(|_| io::Error::other("Invalid stored Web Push key"))
-    }
-    pub fn public_key(&mut self) -> io::Result<String> {
-        Ok(B64.encode(
-            self.vapid()?
-                .public_key()
-                .to_encoded_point(false)
-                .as_bytes(),
-        ))
-    }
-    pub fn set_push(&mut self, id: &str, push: Option<Subscription>) -> io::Result<()> {
-        if !self.alive(id) {
-            return Err(io::Error::other("Device expired"));
-        }
-        self.update(|d| d.devices.get_mut(id).unwrap().push = push)?;
-        self.signal();
-        Ok(())
-    }
-    pub fn is_subscribed(&self, id: &str, subscription: &Subscription) -> bool {
-        self.alive(id)
-            && self.disk.devices.get(id).and_then(|r| r.push.as_ref()) == Some(subscription)
-    }
     pub(crate) fn push_preferences(
         &mut self,
         id: &str,
@@ -1100,7 +1063,6 @@ impl State {
             ));
         }
         let registration = &self.disk.devices[id];
-        let subscribed = registration.push.is_some();
         let mut preferences = registration.push_preferences;
         if let Some(change) = change {
             preferences.set(change);
@@ -1113,7 +1075,7 @@ impl State {
         }
         Ok(PreferenceState {
             preferences,
-            subscribed,
+            subscribed: false,
         })
     }
 
@@ -1150,14 +1112,6 @@ impl State {
             .get(id)
             .is_some_and(|registration| registration.push_preferences.fcm_session_alerts())
     }
-    pub fn subscriptions(&self) -> Vec<(String, Subscription)> {
-        self.disk
-            .devices
-            .iter()
-            .filter(|(id, _)| self.alive(id))
-            .filter_map(|(id, r)| Some((id.clone(), r.push.clone()?)))
-            .collect()
-    }
 }
 fn verify(key: &str, challenge: &str, sig: &str) -> bool {
     let (Ok(k), Ok(s)) = (B64.decode(key), B64.decode(sig)) else {
@@ -1173,7 +1127,10 @@ fn verify(key: &str, challenge: &str, sig: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+    use p256::{
+        ecdsa::{Signature, SigningKey, signature::Signer},
+        elliptic_curve::rand_core::OsRng,
+    };
     fn sign(k: &SigningKey, nonce: &str) -> String {
         let sig: Signature = k.sign(nonce.as_bytes());
         B64.encode(sig.to_bytes())
@@ -1232,7 +1189,7 @@ mod tests {
         let id = s.identity("a@example.test", &cookie).unwrap();
         assert!(s.identity("b@example.test", &cookie).is_none());
         let nonce = s.challenge(&id, Purpose::Connect).unwrap();
-        assert!(!s.prove(&id, Purpose::Push, &nonce, &sign(&key, &nonce)));
+        assert!(!s.prove(&id, Purpose::Terminal, &nonce, &sign(&key, &nonce)));
         let nonce = s.challenge(&id, Purpose::Connect).unwrap();
         let signed = sign(&key, &nonce);
         assert!(s.prove(&id, Purpose::Connect, &nonce, &signed));
@@ -1263,6 +1220,91 @@ mod tests {
         assert!(!s.prove(&id, Purpose::Connect, &next, &sign(&key, &next)));
         assert!(s.identity("a@example.test", &cookie).is_none());
     }
+    #[test]
+    fn legacy_web_push_state_keeps_pairings_and_native_alert_preferences() {
+        use crate::push::Preference;
+        use ox_desk_core::host_protocol::NotificationKind;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut state = State::load(dir.path()).unwrap();
+        state
+            .set_origin(Some("https://fixture.tail.ts.net".into()), 8443)
+            .unwrap();
+        let key = SigningKey::random(&mut OsRng);
+        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let (cookie, phone) = state
+            .register(
+                "fixture@example.test",
+                &public,
+                "Phone",
+                DeviceClass::Phone,
+                false,
+                None,
+            )
+            .unwrap();
+        let (_, second) = state
+            .register(
+                "fixture@example.test",
+                &public,
+                "Second phone",
+                DeviceClass::Phone,
+                false,
+                None,
+            )
+            .unwrap();
+        state
+            .push_preferences(
+                &phone,
+                Some(PreferenceEdit {
+                    event: Preference::Finished,
+                    value: false,
+                }),
+            )
+            .unwrap();
+        state.approval_actions(&phone, Some(true)).unwrap();
+
+        let path = dir.path().join("remote.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        legacy["vapid"] = serde_json::json!("old-browser-signing-key");
+        legacy["devices"][&phone]["push"] = serde_json::json!({
+            "endpoint": "https://push.example.test/old",
+            "keys": {"p256dh": "old-browser-key", "auth": "old-browser-auth"}
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let mut state = State::load(dir.path()).unwrap();
+        assert_eq!(
+            state.identity("fixture@example.test", &cookie).as_deref(),
+            Some(phone.as_str())
+        );
+        let nonce = state.challenge(&phone, Purpose::Connect).unwrap();
+        assert!(state.prove(&phone, Purpose::Connect, &nonce, &sign(&key, &nonce)));
+        assert_eq!(state.approval_actions(&phone, None).unwrap(), Some(true));
+        assert!(!state.push_preferences(&phone, None).unwrap().subscribed);
+        let finished = Event::Session(NotificationKind::Finished);
+        assert!(!state.allows_push(&phone, finished));
+        assert!(state.allows_push(&second, finished));
+
+        state
+            .push_preferences(
+                &phone,
+                Some(PreferenceEdit {
+                    event: Preference::Enabled,
+                    value: false,
+                }),
+            )
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("vapid").is_none());
+        assert!(saved["devices"][&phone].get("push").is_none());
+        let state = State::load(dir.path()).unwrap();
+        assert!(!state.allows_push(&phone, Event::Session(NotificationKind::Approval)));
+        assert!(state.allows_push(&second, finished));
+    }
+
     #[test]
     fn notification_action_opt_in_belongs_to_one_live_phone_pairing() {
         use std::os::unix::fs::PermissionsExt;
@@ -1680,12 +1722,7 @@ mod tests {
         assert!(redeem(&mut state, &invite, &invite).is_none());
         let token = redeem(&mut state, &invite, &format!("{invite}.host.{source}")).unwrap();
         let id = state.identity(login, &token).unwrap();
-        for purpose in [
-            Purpose::Connect,
-            Purpose::Settings,
-            Purpose::Push,
-            Purpose::Terminal,
-        ] {
+        for purpose in [Purpose::Connect, Purpose::Settings, Purpose::Terminal] {
             assert!(state.challenge(&id, purpose).is_none());
         }
         assert!(state.terminal_grant(&id, true).is_err());
