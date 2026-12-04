@@ -252,6 +252,13 @@ you call it done.
   queue runs, none caused by its pull request. Stock clients install through
   `app/ci/npm.sh`, which reads the downloads `main` saved today or
   yesterday before asking the registry. A job on `main` deletes older days.
+- **Ubuntu Snapshot is a convenience, not a dependency.** On 2026-12-04
+  snapshot.ubuntu.com served the ARM64 package index at 25 kB/s for nine
+  minutes and then answered 500; ports.ubuntu.com served it in 3 seconds.
+  `app/ci/apt-update.sh` uses the index `main` saved today or yesterday
+  first (0.1 s, no network), then a snapshot for at most 120 seconds, then
+  ports. Install ARM64 packages through it or `linux-deps.sh`, after
+  `.github/actions/apt-index`.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
 - **A pinned download is fetched once, not on every run.** A required job
