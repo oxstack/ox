@@ -14,6 +14,14 @@ fn native_command(runtime: Runtime, text: &str) -> bool {
     matches!(runtime, Runtime::Codex | Runtime::Claude) && text.trim_start().starts_with('/')
 }
 
+fn attachments_ready(store: &ox_desk_core::store::Store, owner: Option<&str>) -> bool {
+    let images = store.draft_images(owner);
+    super::mention_menu::accepted_attachments(store, owner, images)
+        && (!super::mention_menu::needs_model_schema(store, images)
+            || (store.has_command_schema() && !store.commands_loading()))
+        && store.image_model_warning(owner).is_none()
+}
+
 /// Which controls the submit row shows. The Stop slot is owned by the running
 /// turn, not by the draft: typing a steer message must never take it away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,11 +92,8 @@ impl Workbench {
         if self.image_work.contains_key(&owner.map(str::to_owned)) || store.selected() != owner {
             return;
         }
-        if !store.draft_images(owner).is_empty()
-            && !store.draft(owner).trim_start().starts_with('/')
-            && (!store.has_command_schema()
-                || store.commands_loading()
-                || store.image_model_warning(owner).is_some())
+        if !native_command(self.route.runtime, store.draft(owner))
+            && !attachments_ready(store, owner)
         {
             return;
         }
@@ -160,6 +165,7 @@ impl Workbench {
         let model_controls = self.model_controls(width, cx);
         let selected = store.selected().map(str::to_owned);
         let key = selected.as_deref();
+        let show_attach = self.can_pick_files(store, key);
         let antigravity = self.route.runtime == Runtime::Antigravity;
         let draft = store.draft(key);
         let busy = store.sending(key);
@@ -168,11 +174,7 @@ impl Workbench {
             .is_some_and(|t| t.active_turn().is_some());
         let enabled = store.can_compose(key)
             && !self.image_work.contains_key(&selected)
-            && (store.draft_images(key).is_empty()
-                || draft.trim_start().starts_with('/')
-                || (store.has_command_schema()
-                    && !store.commands_loading()
-                    && store.image_model_warning(key).is_none()))
+            && (native_command(self.route.runtime, draft) || attachments_ready(store, key))
             && (!draft.trim().is_empty() || !store.draft_images(key).is_empty());
         let enter_sends = cx
             .global::<crate::preferences::behavior::Active>()
@@ -460,7 +462,8 @@ impl Workbench {
         let native = key.filter(|id| store.is_native_live(id)).map(str::to_owned);
         let editor_for_menu = editor.clone();
         let attach_owner = selected.clone();
-        let can_attach = store.can_compose(key) && !self.image_work.contains_key(&selected);
+        let can_attach =
+            show_attach && store.can_compose(key) && !self.image_work.contains_key(&selected);
         let attach_button = crate::kit::icon(
             p,
             "attach-file",
@@ -501,7 +504,15 @@ impl Workbench {
                             div()
                                 .text_size(p.text(Step::Meta))
                                 .text_color(rgb(p.muted))
-                                .child("Images attach directly; other files attach as @path"),
+                                .child(if self.link.remote().is_some() {
+                                    if store.replica_can_attach_file(key) {
+                                        "Upload files to this host"
+                                    } else {
+                                        "Attach images to this conversation"
+                                    }
+                                } else {
+                                    "Reference local files in this conversation"
+                                }),
                         ),
                 )
             })
@@ -567,6 +578,7 @@ impl Workbench {
                     selected.clone(),
                     store,
                     self.image_work.contains_key(&selected),
+                    can_attach,
                     self.mention_index,
                     cx,
                 )),
@@ -587,10 +599,7 @@ impl Workbench {
                             .gap(px(crate::kit::SPACE_XS))
                             // Chip text lines up with the textarea's text inset.
                             .pl(px(2.))
-                            .when(
-                                !antigravity && self.route.runtime != Runtime::OpenCode,
-                                |r| r.child(attach_button),
-                            )
+                            .when(show_attach, |r| r.child(attach_button))
                             .children(model_controls)
                             .child(access)
                             .when(effective.is_some_and(Access::bypasses_permissions), |r| {
@@ -652,6 +661,72 @@ fn stop_key() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{submit_label, submit_slots};
+
+    #[test]
+    fn antigravity_image_send_uses_host_capability_without_a_codex_model_schema() {
+        use ox_desk_core::{
+            host_protocol::{Cursor, Scope, ScopeState, Server},
+            links::LinkEvent,
+            mentions::ImageInput,
+            runtime::{Billing, Route, Runtime},
+            store::{Profile, Store},
+        };
+        let route = Route {
+            runtime: Runtime::Antigravity,
+            billing: Billing::Subscription,
+        };
+        let mut store = Store::remote_client(
+            Profile {
+                project: "/p".into(),
+                route: route.clone(),
+                provider: "google".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        let update = |caps: &[&str], seq| {
+            LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq,
+                },
+                scopes: vec![ScopeState {
+                    scope: Scope {
+                        project: "/p".into(),
+                        route: route.clone(),
+                    },
+                    connection: "ready".into(),
+                    capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+                    sessions: vec![],
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail: serde_json::json!({}),
+                }],
+            }))
+        };
+        store.apply(update(&["start", "attach_image"], 1));
+        store.attach_image(
+            None,
+            crate::platform::attachments::encode("image/png", b"png"),
+        );
+        assert!(!store.has_command_schema());
+        assert!(super::attachments_ready(&store, None));
+        store.apply(update(&["start", "attach_file"], 2));
+        assert!(!super::attachments_ready(&store, None));
+        store.remove_image(None, 0);
+        store.attach_image(
+            None,
+            ImageInput::Document {
+                name: "spec.pdf".into(),
+                data: "YQ==".into(),
+            },
+        );
+        assert!(super::attachments_ready(&store, None));
+        store.apply(update(&["start", "attach_image"], 3));
+        assert!(!super::attachments_ready(&store, None));
+        store.remove_image(None, 0);
+        store.attach_image(None, ImageInput::File("/tmp/remote-path.png".into()));
+        assert!(!super::attachments_ready(&store, None));
+    }
 
     #[test]
     fn stop_keeps_its_slot_while_a_steer_draft_is_typed() {
