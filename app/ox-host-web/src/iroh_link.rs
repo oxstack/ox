@@ -39,6 +39,7 @@ pub fn is_origin(input: &str) -> bool {
     input.starts_with(SCHEME)
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn origin_of(id: EndpointId) -> String {
     format!("{SCHEME}{id}")
 }
@@ -168,6 +169,7 @@ pub(crate) struct Stream {
     recv: RecvStream,
 }
 impl Stream {
+    #[cfg(feature = "server")]
     pub(crate) fn new(send: SendStream, recv: RecvStream) -> Self {
         Self { send, recv }
     }
