@@ -28,6 +28,8 @@ class DistributionInputs(unittest.TestCase):
             "desktop/new-shared-crate/src/lib.rs": {"dev", "testflight"},
             "app/packaging/macos-download.md": {"dev"},
             "new-toolchain.toml": {"dev", "testflight"},
+            "mobile-push-worker/src/worker.js": set(),
+            "relay-gate/src/worker.js": set(),
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
