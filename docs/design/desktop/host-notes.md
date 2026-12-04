@@ -147,6 +147,8 @@ cross-origin requests, unknown or revoked devices, and expired challenges.
 Revocation closes the live stream. Unused phone and desktop pairings expire
 after 30 days.
 
+Native phone and desktop clients request `x-ox-history-blocks: 1` when opening the paired session WebSocket. After the host hello, the bridge streams large snapshots and deltas in ordered 256 KiB binary messages. A shorter final message completes the update, including an empty message after an exact multiple. The native reader publishes the decoded update and its cursor together after receiving the final block. An interrupted transfer leaves the previous cursor in place. Peers without this option exchange the existing JSON text messages.
+
 ### Remote access by host key
 
 `ox host pair --iroh` pairs without Tailscale. The host creates its own key once (`iroh-key.json` in its state directory) and answers on it over QUIC through [iroh](https://iroh.computer); its address is `iroh://<key>`. The invitation is the same five-minute, single-use code, printed as a QR code, a link, and an address and 12-character code. `--terminal`, `--worker-host` and `--window` work as they do for Serve. `ox host iroh` shows the address, and `ox host iroh off` stops answering on it.

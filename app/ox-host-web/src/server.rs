@@ -1049,12 +1049,15 @@ async fn upgrade(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let history_blocks = h
+        .get(crate::client::HISTORY_BLOCKS_HEADER)
+        .is_some_and(|v| v == "1");
     Ok(ws
         .max_frame_size(9 * 1024 * 1024)
         .max_message_size(9 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            bridge::session(app, id, socket).await
+            bridge::session(app, id, socket, history_blocks).await
         }))
 }
 
@@ -1754,14 +1757,14 @@ mod tests {
             .await
             .expect("device authenticated over the host key")
             .unwrap();
-        session.set_nonblocking(true).unwrap();
-        let mut session = UnixStream::from_std(session).unwrap();
         tokio::time::timeout(
-            Duration::from_secs(30),
-            receive_large_history(&mut host, &mut session),
+            Duration::from_secs(60),
+            receive_large_history(&mut host, session.try_clone().unwrap()),
         )
         .await
         .expect("timed out receiving the session history");
+        session.set_nonblocking(true).unwrap();
+        let mut session = UnixStream::from_std(session).unwrap();
         let mut byte = [0u8; 1];
         assert!(
             tokio::time::timeout(Duration::from_millis(300), session.read(&mut byte))
@@ -1785,53 +1788,111 @@ mod tests {
     }
 
     /// Exercise the same Hello and scoped Subscribe as a phone opening a catalog row.
-    async fn receive_large_history(host: &mut UnixStream, session: &mut UnixStream) {
-        use ox_desk_core::host_protocol::VERSION;
+    async fn receive_large_history(host: &mut UnixStream, session: std::os::unix::net::UnixStream) {
+        use ox_desk_core::{
+            host_protocol::{Client, Scope, Server, VERSION, read_frame, write_frame},
+            runtime::Route,
+        };
+
+        const OUTPUT_BYTES: usize = 65 * 1024 * 1024;
+        let scope = Scope {
+            project: "/project".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let selected = scope.clone();
+        let phone = tokio::task::spawn_blocking(move || {
+            session
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut phone = std::io::BufReader::new(session);
+            write_frame(phone.get_mut(), &Client::Hello { version: VERSION }).unwrap();
+            assert!(matches!(
+                read_frame(&mut phone).unwrap(),
+                Server::Hello { .. }
+            ));
+            write_frame(
+                phone.get_mut(),
+                &Client::Subscribe {
+                    scope: Some(selected),
+                    after: None,
+                    terminal: false,
+                },
+            )
+            .unwrap();
+            let Server::Snapshot { scopes, cursor } = read_frame(&mut phone).unwrap() else {
+                panic!("expected the complete snapshot");
+            };
+            let text = &scopes[0].transcripts["old"].items[0].text;
+            assert_eq!(text.len(), OUTPUT_BYTES);
+            assert!(text.bytes().all(|b| b == b'x'));
+            assert_eq!(cursor.seq, 1);
+            write_frame(
+                phone.get_mut(),
+                &Client::ListProcesses {
+                    id: "after-history".into(),
+                },
+            )
+            .unwrap();
+            assert!(
+                matches!(read_frame(&mut phone).unwrap(), Server::Processes { id, .. } if id == "after-history")
+            );
+        });
 
         let mut host = BufReader::new(host);
-        let mut session = BufReader::new(session);
-        let route = json!({"runtime":"claude","billing":"subscription"});
-        let scope = json!({"project":"/project","route":route});
-        let hello = json!({"type":"hello","version":VERSION});
-        let reply = json!({"type":"hello","version":VERSION,"capabilities":[],
-                           "projects":["/project"],"routes":[route]});
-        let subscribe = json!({"type":"subscribe","scope":scope,"terminal":false});
-        let mut received = Vec::new();
-        for (request, response) in [
-            (hello, reply),
-            (
-                subscribe,
-                json!({
-                    "type":"snapshot","cursor":{"epoch":"boot","seq":1},
-                    "scopes":[{"scope":scope,"connection":"ready","capabilities":[],"sessions":[],
-                        "asks":[],"detail":null,"transcripts":{"old":{"detail":null,"items":[{
-                            "turn":"1","id":"1","role":"agent","revision":1,"detail":null,
-                            "text":"x".repeat(16 * 1024 * 1024)
-                        }]}}}]
-                }),
-            ),
-            (
-                json!({"type":"list_processes","id":"after-history"}),
-                json!({"type":"processes","id":"after-history","processes":[]}),
-            ),
-        ] {
-            bridge::write(session.get_mut(), &request).await.unwrap();
-            received.clear();
-            host.read_until(b'\n', &mut received).await.unwrap();
+        for request in ["hello", "subscribe", "list_processes"] {
+            let mut line = Vec::new();
+            host.read_until(b'\n', &mut line).await.unwrap();
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&received).unwrap()["type"],
-                request["type"]
+                serde_json::from_slice::<serde_json::Value>(&line).unwrap()["type"],
+                request
             );
-            bridge::write(host.get_mut(), &response).await.unwrap();
-            received.clear();
-            session.read_until(b'\n', &mut received).await.unwrap();
-            assert!(
-                !received.is_empty(),
-                "session closed receiving {}",
-                response["type"]
-            );
-            assert!(serde_json::from_slice::<serde_json::Value>(&received).unwrap() == response);
+            match request {
+                "hello" => bridge::write(
+                    host.get_mut(),
+                    &Server::Hello {
+                        version: VERSION,
+                        capabilities: vec![],
+                        projects: vec![scope.project.clone()],
+                        routes: vec![scope.route.clone()],
+                        host: None,
+                    },
+                )
+                .await
+                .unwrap(),
+                "subscribe" => {
+                    // Write the host encoder's snapshot in pieces to keep the test host
+                    // from also holding a second copy of this large tool result.
+                    let snapshot: Server = serde_json::from_value(json!({
+                        "type":"snapshot","cursor":{"epoch":"boot","seq":1},
+                        "scopes":[{"scope":scope,"connection":"ready","capabilities":[],"sessions":[],
+                            "asks":[],"detail":null,"transcripts":{"old":{"detail":null,"items":[{
+                                "turn":"1","id":"1","role":"tool","revision":1,"detail":null,
+                                "text":"OUTPUT_PLACEHOLDER"
+                            }]}}}]
+                    })).unwrap();
+                    let sample = serde_json::to_string(&snapshot).unwrap();
+                    let (before, after) = sample.split_once("OUTPUT_PLACEHOLDER").unwrap();
+                    let writer = host.get_mut();
+                    writer.write_all(before.as_bytes()).await.unwrap();
+                    let block = vec![b'x'; 64 * 1024];
+                    for _ in 0..(OUTPUT_BYTES / block.len()) {
+                        writer.write_all(&block).await.unwrap();
+                    }
+                    writer.write_all(after.as_bytes()).await.unwrap();
+                    writer.write_all(b"\n").await.unwrap();
+                }
+                _ => bridge::write(
+                    host.get_mut(),
+                    &Server::Processes {
+                        id: "after-history".into(),
+                        processes: vec![],
+                    },
+                )
+                .await
+                .unwrap(),
+            }
         }
+        phone.await.unwrap();
     }
 
     /// Another host links to this one by its key, the way a worker link and a

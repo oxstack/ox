@@ -1216,6 +1216,8 @@ fn goal_reached_is_additive_to_the_v1_finished_notification() {
     );
 }
 
+pub mod history_stream;
+
 use std::io;
 const MAX_FRAME: u64 = 64 * 1024 * 1024;
 
@@ -1225,6 +1227,9 @@ pub fn write_frame(out: &mut impl std::io::Write, request: &Client) -> io::Resul
     out.flush()
 }
 pub fn read_frame(input: &mut impl std::io::BufRead) -> io::Result<Server> {
+    if input.fill_buf()?.first() == Some(&history_stream::MARKER) {
+        return history_stream::read(input);
+    }
     read_local_frame(&mut std::io::Read::take(input, MAX_FRAME))
 }
 

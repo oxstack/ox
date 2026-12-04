@@ -5,7 +5,7 @@ use crate::{
 use axum::extract::ws::{Message, WebSocket};
 use ox_desk_core::{
     actions::Action,
-    host_protocol::{Client, Scope, Server},
+    host_protocol::{Client, Scope, Server, history_stream::BLOCK_BYTES},
     runtime::{Route, Runtime},
 };
 use serde::Serialize;
@@ -41,22 +41,58 @@ pub(crate) async fn line(
     reader: &mut (impl AsyncBufRead + Unpin),
     buf: &mut Vec<u8>,
 ) -> io::Result<Vec<u8>> {
-    loop {
+    if read_to_boundary(reader, buf, 64 * 1024 * 1024 + 1).await? {
+        Ok(std::mem::take(buf))
+    } else {
+        Err(io::Error::other("Oversized session-host frame"))
+    }
+}
+
+/// Consume through a newline (true) or up to the byte budget (false). Only
+/// consume bytes already copied into the caller's cancellation-safe buffer.
+async fn read_to_boundary(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+    budget: usize,
+) -> io::Result<bool> {
+    while buf.len() < budget {
         let part = reader.fill_buf().await?;
         if part.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        let part = &part[..part.len().min(budget - buf.len())];
         let end = part.iter().position(|&b| b == b'\n');
         let len = end.unwrap_or(part.len());
-        if buf.len() + len > 64 * 1024 * 1024 {
-            return Err(io::Error::other("Oversized session-host frame"));
-        }
         buf.extend_from_slice(&part[..len]);
         reader.consume(len + usize::from(end.is_some()));
         if end.is_some() {
-            return Ok(std::mem::take(buf));
+            return Ok(true);
         }
     }
+    Ok(false)
+}
+
+enum HostOutput {
+    Line(Vec<u8>),
+    HistoryBlock(Vec<u8>),
+}
+
+async fn host_output(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+    can_stream: bool,
+    in_history: bool,
+) -> io::Result<HostOutput> {
+    if can_stream {
+        let ended = read_to_boundary(reader, buf, BLOCK_BYTES).await?;
+        if in_history || (!ended && crate::client::history_prefix(buf)) {
+            return Ok(HostOutput::HistoryBlock(std::mem::take(buf)));
+        }
+        if ended {
+            return Ok(HostOutput::Line(std::mem::take(buf)));
+        }
+    }
+    line(reader, buf).await.map(HostOutput::Line)
 }
 // Attach only bytes supplied by this device. Local paths refer to files on the host.
 fn valid_upload(image: &ox_desk_core::mentions::ImageInput) -> bool {
@@ -415,7 +451,7 @@ impl Access {
         }
     }
 }
-pub(crate) async fn session(app: App, id: String, mut ws: WebSocket) {
+pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, history_blocks: bool) {
     let Ok(Some(Ok(Message::Text(frame)))) = timeout(Duration::from_secs(5), ws.recv()).await
     else {
         return;
@@ -443,13 +479,14 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket) {
         class,
         ..Access::default()
     };
+    let mut in_history = false;
     loop {
         if !app.state.lock().unwrap().active_device(&id) {
             break;
         }
         tokio::select! {biased;
             _=changes.changed()=>{},
-            msg=ws.recv()=>{
+            msg=ws.recv(), if !in_history=>{
                 let Some(Ok(msg))=msg else{break};
                 match msg{
                     Message::Text(s)=>{
@@ -469,14 +506,23 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket) {
                     _=>break
                 }
             },
-            frame=line(&mut r,&mut buf)=>{
-                let Ok(bytes)=frame else{break};
-                let Ok(declare)=access.host(&app,&bytes) else{break};
+            frame=host_output(&mut r,&mut buf,history_blocks && access.ready,in_history)=>{
+                let Ok(frame)=frame else{break};
+                let message = match frame {
+                    HostOutput::HistoryBlock(bytes) => {
+                        in_history = bytes.len() == BLOCK_BYTES;
+                        Message::Binary(bytes.into())
+                    }
+                    HostOutput::Line(bytes) => {
+                        let Ok(declare)=access.host(&app,&bytes) else{break};
+                        if let Some(declare)=declare
+                            && (!app.state.lock().unwrap().alive(&id) || !matches!(timeout(Duration::from_secs(5),write(&mut w,&declare)).await,Ok(Ok(())))){break}
+                        let Ok(text)=String::from_utf8(bytes) else{break};
+                        Message::Text(text.into())
+                    }
+                };
                 if !app.state.lock().unwrap().alive(&id){break}
-                if let Some(declare)=declare
-                    && !matches!(timeout(Duration::from_secs(5),write(&mut w,&declare)).await,Ok(Ok(()))){break}
-                let Ok(s)=String::from_utf8(bytes) else{break};
-                if !matches!(timeout(Duration::from_secs(8),ws.send(Message::Text(s.into()))).await,Ok(Ok(()))){break}
+                if !matches!(timeout(Duration::from_secs(8),ws.send(message)).await,Ok(Ok(()))){break}
             },
         }
     }
@@ -488,6 +534,41 @@ mod tests {
     use super::*;
     use ox_desk_core::host_protocol::VERSION;
     use ox_desk_core::runtime::Runtime;
+    #[tokio::test]
+    async fn only_opted_in_history_uses_binary_blocks() {
+        for (prefix, history) in [
+            (r#"{"type":"snapshot","#, true),
+            (r#"{"type":"delta","#, true),
+            (r#"{"type":"discovered","#, false),
+        ] {
+            let mut frame = prefix.as_bytes().to_vec();
+            frame.resize(BLOCK_BYTES, b' ');
+            frame.push(b'\n');
+            for requested in [false, true] {
+                let mut input = frame.as_slice();
+                let mut partial = Vec::new();
+                match host_output(&mut input, &mut partial, requested, false)
+                    .await
+                    .unwrap()
+                {
+                    HostOutput::Line(bytes) => {
+                        assert!(!requested || !history);
+                        assert_eq!(bytes.len(), BLOCK_BYTES);
+                    }
+                    HostOutput::HistoryBlock(bytes) => {
+                        assert!(requested && history);
+                        assert_eq!(bytes.len(), BLOCK_BYTES);
+                        assert!(
+                            matches!(host_output(&mut input, &mut partial, requested, true).await.unwrap(),
+                            HostOutput::HistoryBlock(end) if end.is_empty())
+                        );
+                    }
+                }
+                assert!(input.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn the_bridge_declares_the_phone_itself_and_never_forwards_a_declaration() {
         use ox_desk_core::surface::{CAPABILITY, Surface};
