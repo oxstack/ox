@@ -104,6 +104,14 @@ pub(crate) fn hosts() -> io::Result<Vec<PairedHost>> {
     crate::credentials::hosts()
 }
 
+/// Remove a saved pairing made through Tailscale. It cannot reach its host,
+/// so only this phone's copy and its drafts go.
+pub(crate) fn remove_tailscale(pairing: &str) -> io::Result<()> {
+    crate::credentials::remove_tailscale(pairing)?;
+    let _ = crate::drafts::DraftStorage::clear_pairing(pairing);
+    Ok(())
+}
+
 /// Open one saved pairing by its local reference.
 ///
 /// The client is built before the choice is recorded, so a saved credential
@@ -444,6 +452,10 @@ pub(crate) fn folders(
 
 pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
     let mut link = Link::open(&client)?;
+    // The host's name as it reports it now, so a rename reaches the host list.
+    if let Some(name) = &link.directory.host_name {
+        let _ = crate::credentials::rename(client.local_pairing_id(), name);
+    }
     if !link.caps.iter().any(|cap| cap == "project_directory") {
         return Ok(link.directory);
     }

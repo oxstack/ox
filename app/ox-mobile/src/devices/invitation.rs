@@ -144,7 +144,7 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                     div()
                         .text_sm()
                         .text_color(rgb(p.muted))
-                        .child("On a host paired through Tailscale, use the same Tailscale login on the other phone."),
+                        .child("On the other device, enter this address and code under Add host. The code works once."),
                 )
                 .child(
                     arcade::mono_well(p, cx)

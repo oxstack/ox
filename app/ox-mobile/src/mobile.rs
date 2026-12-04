@@ -1328,6 +1328,7 @@ impl Mobile {
                         app.connected(pairing, origin, client, identity, None, window, cx)
                     }
                     Ok(None) => {
+                        app.show_tailscale_pairings(window, cx);
                         #[cfg(any(
                             target_os = "ios",
                             all(target_os = "android", feature = "android-fcm")
@@ -2685,7 +2686,7 @@ impl Mobile {
                         ) {
                             io::Error::new(
                                 error.kind(),
-                                "Couldn’t reach the host. Check that OX is running there and your phone is online, and connected to Tailscale if you paired through it, then try again.",
+                                "Couldn’t reach the host. Check that OX is running there and your phone is online, then try again.",
                             )
                         } else {
                             error
@@ -3136,6 +3137,59 @@ impl Mobile {
                     }
                     Err(error) => app.failure(error, cx),
                 }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// With no host to open, read the saved list once so the pair form can
+    /// say why pairings made through Tailscale stopped working.
+    fn show_tailscale_pairings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move { remote::hosts() });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(hosts) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.client.is_none() && app.hosts.is_empty() {
+                    app.hosts = hosts;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Remove a pairing made through Tailscale from this phone. Its host is
+    /// not reachable that way any more, so there is nothing to revoke.
+    fn remove_tailscale_host(
+        &mut self,
+        pairing: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let removed = pairing.clone();
+        let task = cx.background_spawn(async move { remote::remove_tailscale(&pairing) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(()) => {
+                        app.drafts.retain(|key, _| key.pairing != removed);
+                        app.hosts.retain(|host| host.pairing != removed);
+                        if app.hosts.is_empty() && app.client.is_none() {
+                            app.navigate(Screen::Pair, window, cx);
+                        }
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
             });
         }));
         cx.notify();
@@ -7069,7 +7123,7 @@ impl Mobile {
                     .text_sm()
                     .text_color(rgb(palette.muted))
                     .child(
-                        "Run ox host pair on your host, or open Remote access in OX Desktop. For a Tailscale invitation, connect your phone to the same Tailscale network first.",
+                        "Run ox host pair on your host, or open Remote access in OX Desktop, then scan or paste the invitation. It reaches the host by its key, from any network.",
                     ),
             )
             .child(
@@ -7126,6 +7180,20 @@ impl Mobile {
             });
         let form = scroll("pair-form")
             .child(hero)
+            .when(self.hosts.iter().any(|host| host.legacy), |form| {
+                form.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "PAIR AGAIN",
+                    ox_host_web::LEGACY_TAILSCALE_HELP,
+                    cx,
+                ))
+                .child(
+                    button("pair-old-hosts", "Paired hosts")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|app, _, window, cx| app.open_hosts(window, cx))),
+                )
+            })
             .when(self.unreadable_storage, |view| {
                 view.child(arcade::banner(
                     palette,
@@ -7746,6 +7814,35 @@ impl Mobile {
             })
             .children(self.hosts.iter().enumerate().map(|(index, host)| {
                 let pairing = host.pairing.clone();
+                let title = host
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| ox_host_web::short_address(&host.origin));
+                if host.legacy {
+                    // An old pairing cannot be opened; it can only be removed.
+                    return arcade::card(palette)
+                        .border_color(rgb(palette.line))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child(ox_host_web::LEGACY_TAILSCALE_HELP),
+                        )
+                        .child(
+                            button(("remove-legacy-host", index), "Remove")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.remove_tailscale_host(pairing.clone(), window, cx);
+                                })),
+                        );
+                }
                 let current = self.pairing.as_deref() == Some(host.pairing.as_str());
                 let open = current && self.client.is_some();
                 arcade::card(palette)
@@ -7766,11 +7863,25 @@ impl Mobile {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(host.origin.clone()),
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    )
+                                    .when(host.name.is_some(), |column| {
+                                        column.child(
+                                            div()
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(rgb(palette.muted))
+                                                .child(ox_host_web::short_address(&host.origin)),
+                                        )
+                                    }),
                             )
                             .when(current, |row| {
                                 row.child(arcade::status_pill(
