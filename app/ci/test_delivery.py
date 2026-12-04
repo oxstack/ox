@@ -85,7 +85,7 @@ class DeliveryPositions(unittest.TestCase):
         self.assertIn(self.shared, output.getvalue())
         self.assertNotIn("::error::dev:", output.getvalue())
 
-    def test_late_completion_and_duplicate_do_not_move_tags_back(self):
+    def test_late_completion_and_duplicate_do_not_move_delivery_back(self):
         delivery.advance("testflight", self.initial)
         delivery.advance("testflight", self.shared)
         delivery.advance("testflight", self.cli)
@@ -94,6 +94,67 @@ class DeliveryPositions(unittest.TestCase):
         detached = self.commit("src/unlanded.rs")
         with self.assertRaises(ValueError):
             delivery.advance("testflight", detached)
+
+    def test_old_workflow_revision_can_be_recorded_without_pushing_its_tree(self):
+        workflow = self.commit(".github/workflows/ci.yml")
+        self.commit("docs/later.md")
+        delivery.git("push", "-q", "origin", "main")
+        hook = self.remote / "hooks/pre-receive"
+        delivery.git("--git-dir", str(self.remote), "config", "core.hooksPath", str(hook.parent))
+        hook.write_text(
+            '#!/bin/sh\n'
+            'while read -r before proposed ref; do\n'
+            '  if git cat-file -e "$proposed:.github/workflows/ci.yml" 2>/dev/null; then\n'
+            '    echo "workflow file requires permission" >&2\n'
+            '    exit 1\n'
+            '  fi\n'
+            'done\n'
+        )
+        hook.chmod(0o755)
+        with self.assertRaises(subprocess.CalledProcessError):
+            delivery.git("push", "origin", f"{workflow}:refs/tags/delivered/testflight")
+        delivery.advance("testflight", workflow)
+        ref, record, position = delivery.delivery_state("testflight")
+        self.assertEqual(ref, "refs/heads/delivery-state/testflight")
+        self.assertEqual(position, workflow)
+        self.assertEqual(delivery.git("ls-tree", "--name-only", record), "commit")
+        self.assertNotEqual(record, workflow)
+
+    def test_legacy_writer_during_rollout_cannot_lose_a_delivery(self):
+        tag = "refs/tags/delivered/testflight"
+        delivery.git("push", "origin", f"{self.cli}:{tag}")
+        self.assertEqual(delivery.remote_position("testflight"), self.cli)
+        delivery.advance("testflight", self.shared)
+        self.assertEqual(delivery.remote_position("testflight"), self.shared)
+        delivery.git("push", f"--force-with-lease={tag}:{self.cli}", "origin", f"{self.docs}:{tag}")
+        self.assertEqual(delivery.remote_position("testflight"), self.docs)
+        delivery.advance("testflight", self.shared)
+        self.assertEqual(delivery.remote_position("testflight"), self.docs)
+
+    def test_concurrent_advance_keeps_the_newer_verified_commit(self):
+        run = subprocess.run
+        racing = False
+
+        def with_race(command, *args, **kwargs):
+            nonlocal racing
+            if "push" in command and not racing:
+                racing = True
+                delivery.advance("testflight", self.docs)
+            return run(command, *args, **kwargs)
+
+        with patch.object(delivery.subprocess, "run", side_effect=with_race):
+            delivery.advance("testflight", self.shared)
+        self.assertTrue(racing)
+        self.assertEqual(delivery.remote_position("testflight"), self.docs)
+
+    def test_fresh_checkout_fetches_the_advertised_record_branch(self):
+        delivery.advance("testflight", self.shared)
+        other = self.remote.parent / "reader"
+        delivery.git("clone", "-q", "--no-local", "--single-branch", "--branch", "main",
+                     str(self.remote), str(other))
+        with contextlib.chdir(other), patch.object(delivery, "git", wraps=delivery.git) as git:
+            self.assertEqual(delivery.remote_position("testflight"), self.shared)
+        git.assert_any_call("fetch", "--quiet", "--no-tags", "origin", "refs/heads/delivery-state/testflight")
 
     def test_historical_workspace_edits_keep_their_delivery_channels(self):
         android = self.commit("desktop/ox-mobile/src/android_fcm.rs")
@@ -257,4 +318,4 @@ class DeliveryPositions(unittest.TestCase):
               contextlib.redirect_stdout(output)):
             self.assertEqual(delivery.check_age("o/r", self.initial), 0)
         self.assertIn("no delivery marker yet", output.getvalue())
-        self.assertNotIn("::error::Missing verified baseline delivered/android", output.getvalue())
+        self.assertNotIn("::error::Missing verified delivery position for android", output.getvalue())

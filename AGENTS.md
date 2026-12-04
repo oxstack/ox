@@ -44,8 +44,8 @@ decides.
    merges it. A branch does not have to be current with `main`, so do not
    update one just to catch up.
 4. **On main**, each channel delivers outstanding changes to its inputs.
-   `delivered/dev` advances after a verified public installation. An iPhone
-   submission advances `delivered/testflight` only after App Store Connect
+   The dev delivery position advances after a verified public installation.
+   The TestFlight delivery position advances only after App Store Connect
    reports VALID. A CLI-only change creates no TestFlight obligation. Shared
    protocol changes count toward both. The hourly workflow rechecks pending
    uploads and reports outstanding relevant merges over two hours old.
