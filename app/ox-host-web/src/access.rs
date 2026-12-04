@@ -69,7 +69,9 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
         op,
         Operation::Pair(_) | Operation::PairWorker | Operation::OpenWindow
     );
-    if needs_key && !prior.enabled {
+    // `iroh`, not `enabled`: a host service of the previous release sets
+    // `enabled` from its Tailscale listener even while its key is off.
+    if needs_key && prior.iroh.is_none() {
         request(Request::Iroh { enabled: true })?;
     }
     let host = match op {
