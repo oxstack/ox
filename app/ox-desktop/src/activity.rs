@@ -2,9 +2,11 @@ use crate::appearance::Palette;
 use gpui::*;
 use std::time::{Duration, Instant};
 
+pub mod cabinet;
 mod scene;
 use scene::Ink;
 pub use scene::Scene;
+pub use scene::cartridge_for_scene;
 
 /// Seconds the app has been up: the slow clock that rotates the thinking sprites.
 fn uptime() -> u64 {
@@ -42,6 +44,11 @@ impl Scene {
 /// A one-shot scene has played through; its owner clears the slot.
 pub struct Finished;
 
+/// The user clicked an activity sprite to open the Pocket Cabinet.
+pub struct PlayRequested {
+    pub game: ox_desk_core::pocket_arcade::CartridgeGame,
+}
+
 /// Schedule one tick after a rendered frame. A covered surface cannot spin its own timer.
 pub struct Runner {
     pub scene: Scene,
@@ -49,11 +56,10 @@ pub struct Runner {
     frame: u8,
     left: Option<u8>,
     tick: Option<Task<()>>,
-    bonus_frames: u8,
-    bonus_kind: u8,
 }
 
 impl EventEmitter<Finished> for Runner {}
+impl EventEmitter<PlayRequested> for Runner {}
 
 impl Runner {
     pub fn new(scene: Scene, seed: u64) -> Self {
@@ -63,13 +69,17 @@ impl Runner {
             frame: 0,
             left: scene.one_shot(),
             tick: None,
-            bonus_frames: 0,
-            bonus_kind: scene::BONUS_KINDS - 1,
         }
     }
 
     pub fn burning(_: &mut Context<Self>) -> Self {
         Self::new(Scene::Fire, 0)
+    }
+
+    fn clicked_game(&self, motion: bool) -> ox_desk_core::pocket_arcade::CartridgeGame {
+        let seconds = if motion { uptime() } else { 0 };
+        let variant = scene::thinking_variant(self.seed, seconds);
+        scene::cartridge_for_scene(self.scene, variant)
     }
 }
 
@@ -92,7 +102,6 @@ impl Render for Runner {
                     cx.background_executor().timer(wait).await;
                     let _ = this.update(cx, |s, cx| {
                         s.frame = (s.frame + 1) % 8;
-                        s.bonus_frames = s.bonus_frames.saturating_sub(1);
                         s.tick = None;
                         if let Some(left) = &mut s.left {
                             *left = left.saturating_sub(frames as u8);
@@ -106,22 +115,23 @@ impl Render for Runner {
             }
             let sprite = if !p.motion {
                 self.scene.still(p, self.seed)
-            } else if self.bonus_frames > 0 {
-                cabinet(p, self.scene, 0, self.frame, Some(self.bonus_kind)).into_any_element()
             } else {
                 self.scene.sprite_for(p, self.seed, self.frame)
             };
             if self.scene == Scene::Fire {
                 return sprite;
             }
+            let motion = p.motion;
             div()
                 .id("arcade-sprite")
                 .cursor_pointer()
+                .tooltip(|window, cx| {
+                    gpui_component::tooltip::Tooltip::new("Play Pocket Arcade").build(window, cx)
+                })
                 .child(sprite)
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.bonus_kind = (s.bonus_kind + 1) % scene::BONUS_KINDS;
-                    s.bonus_frames = 16;
-                    cx.notify();
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    let game = s.clicked_game(motion);
+                    cx.emit(PlayRequested { game });
                 }))
                 .into_any_element()
         })

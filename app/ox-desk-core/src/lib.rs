@@ -47,6 +47,8 @@ pub mod runtime;
 pub mod titles;
 
 pub mod cartridge;
+pub mod pocket_arcade;
+pub mod sky_clock;
 
 pub mod state_file;
 

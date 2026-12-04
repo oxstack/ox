@@ -4,7 +4,8 @@ use crate::android_qr as qr;
 mod android_alerts;
 use crate::arcade::{
     self, Palette, TabIcon, Tone,
-    runner::{Finished, Runner},
+    cabinet::{CabinetEvent, MarqueeEasterEgg, PocketCabinet, TurnStatus},
+    runner::{Finished, PlayRequested, Runner},
     scene::{self, Scene},
 };
 use crate::device_auth;
@@ -663,6 +664,15 @@ pub(crate) struct Mobile {
     _alert_events: Task<()>,
     arcade_runner: Entity<Runner>,
     lobby_ox: Entity<Runner>,
+    /// Lazily instantiated Pocket Cabinet (zero entities & zero timers when closed).
+    cabinet: Option<Entity<PocketCabinet>>,
+    cabinet_sub: Option<Subscription>,
+    /// Paused game stashed (< 256 bytes, zero timers) when jumping out to review an approval.
+    stashed_cabinet: Option<ox_desk_core::pocket_arcade::PocketGame>,
+    cabinet_seed: u32,
+    marquee_egg: MarqueeEasterEgg,
+    marquee_shimmer_task: Option<Task<()>>,
+    last_finale_haptic_seed: u64,
     /// The last turn and the one-shot finale for the open conversation.
     finale: scene::FinaleState,
     conversation_tools_open: bool,
@@ -1133,6 +1143,13 @@ impl Mobile {
             _alert_events: alert_events,
             arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
             lobby_ox: cx.new(|_| Runner::lobby()),
+            cabinet: None,
+            cabinet_sub: None,
+            stashed_cabinet: None,
+            cabinet_seed: 1,
+            marquee_egg: MarqueeEasterEgg::default(),
+            marquee_shimmer_task: None,
+            last_finale_haptic_seed: 0,
             finale: scene::FinaleState::default(),
             conversation_tools_open: false,
             conversation_worker_count: Cell::new(None),
@@ -1205,7 +1222,15 @@ impl Mobile {
             app.finale.clear();
             cx.notify();
         });
+        let arcade_play = cx.subscribe(&app.arcade_runner, |app, _, event: &PlayRequested, cx| {
+            app.open_pocket_cabinet(event.game, cx);
+        });
+        let lobby_play = cx.subscribe(&app.lobby_ox, |app, _, event: &PlayRequested, cx| {
+            app.open_pocket_cabinet(event.game, cx);
+        });
         app._subscriptions.push(arcade_finished);
+        app._subscriptions.push(arcade_play);
+        app._subscriptions.push(lobby_play);
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -2317,6 +2342,11 @@ impl Mobile {
             self.flush_drafts();
             self.image_picker.invalidate();
             self.finale.clear();
+            self.stashed_cabinet = None;
+        }
+        if self.screen != screen {
+            self.cabinet = None;
+            self.cabinet_sub = None;
         }
         if self.recovery == Recovery::Opening
             && !matches!(screen, Screen::Sessions | Screen::Conversation)
@@ -5860,11 +5890,25 @@ impl Render for Mobile {
                 session.store.last_result(id),
                 palette.motion,
             );
+            if let Some((scene, seed)) = finale
+                && seed != self.last_finale_haptic_seed
+            {
+                self.last_finale_haptic_seed = seed;
+                match scene {
+                    Scene::Done => arcade::haptics::trigger(arcade::haptics::Haptic::Success),
+                    Scene::GameOver => arcade::haptics::trigger(arcade::haptics::Haptic::Error),
+                    _ => {}
+                }
+            }
             if activity.is_none() {
                 activity = finale;
             }
         } else {
             self.finale.clear();
+        }
+        if let Some(cabinet) = &self.cabinet {
+            let status = self.current_turn_status(activity);
+            cabinet.update(cx, |cabinet, cx| cabinet.sync_turn_status(status, cx));
         }
         if let Some((scene, seed)) = activity {
             let needs_update = {
@@ -5978,7 +6022,15 @@ impl Render for Mobile {
                 )
             })
             .when(show_marquee, |header| {
-                header.child(arcade::marquee(palette, false, true))
+                let shimmer = self.marquee_egg.is_shimmering(std::time::Instant::now());
+                header.child(
+                    div()
+                        .id("home-arcade-marquee")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.tap_home_marquee(cx);
+                        }))
+                        .child(arcade::marquee(palette, shimmer, true)),
+                )
             })
             .children(inline_title)
             .children(conversation_state)
@@ -6098,6 +6150,8 @@ impl Render for Mobile {
         let tap_notice: Option<&'static str> = None;
         let padding = px(12.);
         let header_bar = div()
+            .relative()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -6109,6 +6163,12 @@ impl Render for Mobile {
             .pr(insets.right + padding)
             .pb(px(8.))
             .pl(insets.left + padding)
+            .when(show_marquee, |bar| {
+                bar.child(arcade::sky::horizon(
+                    palette,
+                    ox_desk_core::sky_clock::ClockSky::now(),
+                ))
+            })
             .child(header)
             .children(below_controls);
         let activity_strip = activity
@@ -6269,6 +6329,48 @@ impl Render for Mobile {
                         )
                     })
                     .when_some(alert_offer, |root, offer| root.child(offer))
+                    .when_some(self.cabinet.clone(), |root, cabinet| root.child(cabinet))
+                    .when_some(
+                        self.stashed_cabinet
+                            .filter(|_| self.cabinet.is_none() && self.ask().is_none()),
+                        |root, saved| {
+                            root.child(
+                                arcade::banner(
+                                    palette,
+                                    Tone::Accent,
+                                    "PAUSED GAME",
+                                    format!("{} · Score {}", saved.kind().title(), saved.score()),
+                                    cx,
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .pr(px(8.))
+                                        .child(button("resume-stashed-cabinet", "Resume").on_click(
+                                            cx.listener(|app, _, _, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.resume_stashed_cabinet(cx);
+                                            }),
+                                        ))
+                                        .child(
+                                            button("dismiss-stashed-cabinet", "Dismiss")
+                                                .ghost()
+                                                .on_click(cx.listener(|app, _, _, cx| {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.stashed_cabinet = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                            )
+                        },
+                    )
                     .child(body),
             )
             .when_some(bottom_bar, |root, bar| root.child(bar))
@@ -6277,6 +6379,101 @@ impl Render for Mobile {
 }
 
 impl Mobile {
+    fn current_turn_status(&self, activity: Option<(Scene, u64)>) -> TurnStatus {
+        if self.screen != Screen::Conversation {
+            return TurnStatus::Idle;
+        }
+        if self.ask().is_some() {
+            return TurnStatus::NeedsApproval;
+        }
+        match activity.map(|(scene, _)| scene) {
+            Some(Scene::Waiting) => TurnStatus::NeedsApproval,
+            Some(Scene::Done) => TurnStatus::Done,
+            Some(Scene::GameOver | Scene::Stopped) => TurnStatus::Failed,
+            Some(scene) => TurnStatus::Running(scene.label()),
+            None => TurnStatus::Idle,
+        }
+    }
+
+    fn mount_pocket_cabinet(
+        &mut self,
+        game: ox_desk_core::pocket_arcade::PocketGame,
+        status: TurnStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let cabinet = cx.new(|_| PocketCabinet::new(game, status));
+        let sub = cx.subscribe(&cabinet, |app, _, event: &CabinetEvent, cx| match event {
+            CabinetEvent::Close => {
+                app.cabinet = None;
+                app.cabinet_sub = None;
+                cx.notify();
+            }
+            CabinetEvent::StashForApproval(paused) => {
+                app.stashed_cabinet = Some(*paused);
+                app.cabinet = None;
+                app.cabinet_sub = None;
+                cx.notify();
+            }
+        });
+        self.cabinet = Some(cabinet);
+        self.cabinet_sub = Some(sub);
+        cx.notify();
+    }
+
+    fn open_pocket_cabinet(
+        &mut self,
+        kind: ox_desk_core::pocket_arcade::CartridgeGame,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cabinet.is_some() {
+            self.cabinet = None;
+            self.cabinet_sub = None;
+            cx.notify();
+            return;
+        }
+        let status = self.current_turn_status(None);
+        let game = if let Some(mut saved) = self.stashed_cabinet.take() {
+            saved.resume();
+            saved
+        } else {
+            self.cabinet_seed = self.cabinet_seed.wrapping_add(1);
+            ox_desk_core::pocket_arcade::PocketGame::new(kind, self.cabinet_seed)
+        };
+        self.mount_pocket_cabinet(game, status, cx);
+    }
+
+    fn resume_stashed_cabinet(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut saved) = self.stashed_cabinet.take() {
+            saved.resume();
+            let status = self.current_turn_status(None);
+            self.mount_pocket_cabinet(saved, status, cx);
+        }
+    }
+
+    fn tap_home_marquee(&mut self, cx: &mut Context<Self>) {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        let unlocked = self.marquee_egg.tap(std::time::Instant::now());
+        self.marquee_shimmer_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(950))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .marquee_egg
+                    .clear_shimmer_if_done(std::time::Instant::now())
+                {
+                    cx.notify();
+                }
+            });
+        }));
+        if unlocked {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+            self.open_pocket_cabinet(ox_desk_core::pocket_arcade::CartridgeGame::Breakout, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     /// A text field other than the screen itself holds focus.
     fn field_focused(&self, window: &Window, cx: &App) -> bool {
         window

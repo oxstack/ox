@@ -304,6 +304,21 @@ pub(crate) fn save_confirm_host_removal(choice: ConfirmHostRemoval) -> std::io::
     store::save_confirm_host_removal(choice)
 }
 
+#[allow(dead_code)]
+pub(crate) fn load_arcade_best_scores() -> ox_desk_core::pocket_arcade::BestScores {
+    store::load_arcade_best_scores()
+        .ok()
+        .map(|value| ox_desk_core::pocket_arcade::BestScores::parse(&value))
+        .unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub(crate) fn save_arcade_best_scores(
+    scores: ox_desk_core::pocket_arcade::BestScores,
+) -> std::io::Result<()> {
+    store::save_arcade_best_scores(&scores.encode())
+}
+
 #[cfg(target_os = "ios")]
 mod store {
     use super::{Appearance, ConfirmHostRemoval, EnterKey, ReduceMotion, TextSize};
@@ -317,6 +332,7 @@ mod store {
     const REDUCE_MOTION_KEY: &str = "OXPhoneReduceMotion";
     const ENTER_KEY: &str = "OXPhoneEnterKey";
     const CONFIRM_HOST_REMOVAL_KEY: &str = "OXPhoneConfirmHostRemoval";
+    const ARCADE_BEST_KEY: &str = "OXPhoneArcadeBest";
 
     unsafe extern "C" {
         fn ox_ios_preference_read(key: *const c_char, value: *mut c_char, capacity: usize)
@@ -336,7 +352,7 @@ mod store {
         String::from_utf8(bytes).map_err(io::Error::other)
     }
 
-    fn write(key: &'static str, value: &'static str) -> io::Result<()> {
+    fn write(key: &'static str, value: &str) -> io::Result<()> {
         let key = CString::new(key).map_err(io::Error::other)?;
         let value = CString::new(value).map_err(io::Error::other)?;
         unsafe { ox_ios_preference_write(key.as_ptr(), value.as_ptr()) };
@@ -382,6 +398,14 @@ mod store {
     pub(super) fn save_confirm_host_removal(choice: ConfirmHostRemoval) -> io::Result<()> {
         write(CONFIRM_HOST_REMOVAL_KEY, choice.key())
     }
+
+    pub(super) fn load_arcade_best_scores() -> io::Result<String> {
+        read(ARCADE_BEST_KEY)
+    }
+
+    pub(super) fn save_arcade_best_scores(encoded: &str) -> io::Result<()> {
+        write(ARCADE_BEST_KEY, encoded)
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -401,6 +425,7 @@ mod store {
     const REDUCE_MOTION_FILE: &str = "phone-reduce-motion.json";
     const ENTER_KEY_FILE: &str = "phone-enter-key.json";
     const CONFIRM_HOST_REMOVAL_FILE: &str = "phone-confirm-host-removal.json";
+    const ARCADE_BEST_FILE: &str = "phone-arcade-best.json";
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
     pub(super) fn initialize(directory: Option<PathBuf>) {
@@ -463,6 +488,14 @@ mod store {
     pub(super) fn save_confirm_host_removal(choice: ConfirmHostRemoval) -> io::Result<()> {
         ox_desk_core::state_file::write_json(&path(CONFIRM_HOST_REMOVAL_FILE)?, &choice.key())
     }
+
+    pub(super) fn load_arcade_best_scores() -> io::Result<String> {
+        read(ARCADE_BEST_FILE)
+    }
+
+    pub(super) fn save_arcade_best_scores(encoded: &str) -> io::Result<()> {
+        ox_desk_core::state_file::write_json(&path(ARCADE_BEST_FILE)?, &encoded)
+    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -508,6 +541,14 @@ mod store {
     }
 
     pub(super) fn save_confirm_host_removal(_: super::ConfirmHostRemoval) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn load_arcade_best_scores() -> io::Result<String> {
+        Ok(String::new())
+    }
+
+    pub(super) fn save_arcade_best_scores(_: &str) -> io::Result<()> {
         Ok(())
     }
 }

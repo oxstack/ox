@@ -5,11 +5,13 @@
 //! shared with OX Desktop (`ox-desktop/src/appearance.rs`, `docs/design/polish-plan.md`),
 //! while transcripts, code, diffs, and forms stay calm and legible on phones.
 
+pub(crate) mod cabinet;
 pub(crate) mod gallery;
 pub(crate) mod haptics;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) mod runner;
 pub(crate) mod scene;
+pub(crate) mod sky;
 
 use ox_desk_core::{
     cartridge::Cartridge,

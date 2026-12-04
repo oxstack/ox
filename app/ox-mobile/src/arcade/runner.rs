@@ -3,6 +3,10 @@
 //! Honors system Reduce Motion (drawing the crisp key frame instead of ticking)
 //! and stops scheduling timers while the window is inactive so backgrounded
 //! apps burn zero battery.
+//!
+//! While idle (not tapped), standard pixel animations run untouched. Tapping
+//! the sprite opens the Pocket Cabinet directly into the matching playable
+//! retro game.
 
 use super::{Palette, flame, ox, scene};
 use gpui::prelude::FluentBuilder as _;
@@ -11,6 +15,7 @@ use gpui::{
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas,
     div, fill, point, px, rgb, size,
 };
+use ox_desk_core::pocket_arcade::CartridgeGame;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -30,14 +35,8 @@ pub(crate) fn seed(thread: &str, turn: &str) -> u64 {
     scene::seed(thread, turn)
 }
 
-/// Draw one frame of a scene on the 20x11 pixel grid (or one of the tap easter eggs).
-fn cabinet(
-    p: Palette,
-    scene: Scene,
-    variant: u8,
-    frame: u8,
-    bonus: Option<u8>,
-) -> impl IntoElement {
+/// Draw one frame of a scene on the 20x11 pixel grid.
+fn cabinet(p: Palette, scene: Scene, variant: u8, frame: u8) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -58,10 +57,6 @@ fn cabinet(
                     rgb(color),
                 ));
             };
-            if let Some(kind) = bonus {
-                scene::draw_bonus(kind, frame, &mut paint);
-                return;
-            }
             scene::draw(scene, variant, frame, &mut paint);
         },
     )
@@ -78,7 +73,7 @@ fn sprite_for(scene: Scene, p: Palette, seed: u64, frame: u8, motion: bool) -> A
             // A redraw for unrelated content must not rotate the still scene.
             let seconds = if !motion { 0 } else { uptime() };
             let variant = scene::thinking_variant(seed, seconds);
-            cabinet(p, scene, variant, frame, None).into_any_element()
+            cabinet(p, scene, variant, frame).into_any_element()
         }
     }
 }
@@ -87,8 +82,13 @@ fn sprite_for(scene: Scene, p: Palette, seed: u64, frame: u8, motion: bool) -> A
 #[allow(dead_code)]
 pub(crate) struct Finished;
 
-/// Animated sprite entity. Tapping cycles through arcade cameo easter eggs when
-/// motion is enabled, matching OX Desktop.
+/// Emitted when the user taps an arcade sprite to open the Pocket Cabinet.
+pub(crate) struct PlayRequested {
+    pub(crate) game: CartridgeGame,
+}
+
+/// Animated sprite entity. Standard animations loop gently when not tapped;
+/// tapping launches the Pocket Cabinet with the matching retro cartridge.
 pub(crate) struct Runner {
     id: u64,
     pub(crate) scene: Scene,
@@ -96,12 +96,11 @@ pub(crate) struct Runner {
     frame: u8,
     left: Option<u8>,
     tick: Option<Task<()>>,
-    bonus_frames: u8,
-    bonus_kind: u8,
     lobby: bool,
 }
 
 impl EventEmitter<Finished> for Runner {}
+impl EventEmitter<PlayRequested> for Runner {}
 
 impl Runner {
     pub(crate) fn new(scene: Scene, seed: u64) -> Self {
@@ -112,13 +111,11 @@ impl Runner {
             frame: 0,
             left: scene.one_shot(),
             tick: None,
-            bonus_frames: 0,
-            bonus_kind: scene::BONUS_KINDS - 1,
             lobby: false,
         }
     }
 
-    /// A still ox until tapped. Its cameo runs for two seconds and then rests.
+    /// A still ox in an empty conversation; tapping opens Ox Jump.
     pub(crate) fn lobby() -> Self {
         Self {
             lobby: true,
@@ -142,8 +139,16 @@ impl Runner {
 
     pub(crate) fn motion_changed(&mut self, cx: &mut Context<Self>) {
         self.tick = None;
-        self.bonus_frames = 0;
         cx.notify();
+    }
+
+    fn tapped_game(&self, motion: bool) -> CartridgeGame {
+        if self.lobby {
+            return CartridgeGame::OxJump;
+        }
+        let seconds = if motion { uptime() } else { 0 };
+        let variant = scene::thinking_variant(self.seed, seconds);
+        scene::cartridge_for_scene(self.scene, variant)
     }
 }
 
@@ -157,7 +162,7 @@ impl Render for Runner {
         #[cfg(target_os = "ios")]
         let motion = motion && !super::reduce_motion_enabled();
         let frames = match self.left {
-            _ if motion && (!self.lobby || self.bonus_frames > 0) => Some(1),
+            _ if motion && !self.lobby => Some(1),
             Some(left) => Some(u64::from(left)),
             None => None,
         };
@@ -167,7 +172,6 @@ impl Render for Runner {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |runner, cx| {
                     runner.frame = (runner.frame + 1) % 8;
-                    runner.bonus_frames = runner.bonus_frames.saturating_sub(1);
                     runner.tick = None;
                     if let Some(left) = &mut runner.left {
                         *left = left.saturating_sub(frames as u8);
@@ -179,16 +183,14 @@ impl Render for Runner {
                 });
             }));
         }
-        let sprite = if self.lobby && (!motion || self.bonus_frames == 0) {
+        let sprite = if self.lobby {
             ox(p, 0, 3.).into_any_element()
         } else if !motion {
             sprite_for(self.scene, p, self.seed, self.scene.key_frame(), false)
-        } else if self.bonus_frames > 0 {
-            cabinet(p, self.scene, 0, self.frame, Some(self.bonus_kind)).into_any_element()
         } else {
             sprite_for(self.scene, p, self.seed, self.frame, true)
         };
-        if self.scene == Scene::Fire || !motion {
+        if self.scene == Scene::Fire {
             return sprite;
         }
         div()
@@ -201,11 +203,10 @@ impl Render for Runner {
                     .justify_center()
             })
             .child(sprite)
-            .on_click(cx.listener(|runner, _, _, cx| {
+            .on_click(cx.listener(move |runner, _, _, cx| {
                 super::haptics::trigger(super::haptics::Haptic::Light);
-                runner.bonus_kind = (runner.bonus_kind + 1) % scene::BONUS_KINDS;
-                runner.bonus_frames = 16;
-                cx.notify();
+                let game = runner.tapped_game(motion);
+                cx.emit(PlayRequested { game });
             }))
             .into_any_element()
     }
