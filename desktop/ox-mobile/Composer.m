@@ -345,6 +345,30 @@ static __weak OXComposer *composer;
     return self;
 }
 
+#if TARGET_OS_SIMULATOR
+- (void)verifyActiveLayout {
+    if (_verifyActiveLayout && !self.hidden && !_stop.hidden && !_send.hidden && !_attach.hidden &&
+        _editorHeight.constant > 48 && CGRectGetWidth(_editor.bounds) > 0) {
+        // Verify in footer coordinates: Stop and Steer are nested in the actions stack.
+        CGRect attach = [_attach convertRect:_attach.bounds toView:_footer];
+        CGRect stop = [_stop convertRect:_stop.bounds toView:_footer];
+        CGRect steer = [_send convertRect:_send.bounds toView:_footer];
+        CGRect editor = [_editor convertRect:_editor.bounds toView:_footer];
+        // The fixture is shorter than the five-line height cap. Its entire
+        // laid-out content must fit even with no insertion caret on screen.
+        CGFloat contentHeight = _editor.contentSize.height;
+        if (contentHeight > 48 && contentHeight <= editor.size.height + 1 &&
+            fabs(CGRectGetMaxY(attach) - CGRectGetMaxY(stop)) <= 1 &&
+            fabs(CGRectGetMaxY(stop) - CGRectGetMaxY(steer)) <= 1 &&
+            fabs(attach.size.height - steer.size.height) <= 1 &&
+            CGRectGetWidth(editor) >= 120 && _attach.menu.children.count == 2) {
+            _verifyActiveLayout = NO;
+            fputs("OX Mobile multiline composer aligned with Photos and Files\n", stderr);
+        }
+    }
+}
+#endif
+
 - (void)updateArcadeLayerColors {
     UIColor *border = _editor.isFirstResponder ? OXCAccent() : OXCLineStrong();
     _footer.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
@@ -369,22 +393,9 @@ static __weak OXComposer *composer;
     }
     [self updateEditorHeight];
 #if TARGET_OS_SIMULATOR
-    if (_verifyActiveLayout && !self.hidden && !_stop.hidden && !_send.hidden && !_attach.hidden &&
-        _editorHeight.constant > 48 && CGRectGetWidth(_editor.bounds) > 0) {
-        // Verify in footer coordinates: Stop and Steer are nested in the actions stack.
-        CGRect attach = [_attach convertRect:_attach.bounds toView:_footer];
-        CGRect stop = [_stop convertRect:_stop.bounds toView:_footer];
-        CGRect steer = [_send convertRect:_send.bounds toView:_footer];
-        CGRect editor = [_editor convertRect:_editor.bounds toView:_footer];
-        CGRect lastLine = [_editor caretRectForPosition:_editor.endOfDocument];
-        if (!CGRectIsEmpty(lastLine) && CGRectGetMaxY(lastLine) <= CGRectGetHeight(_editor.bounds) + 1 &&
-            fabs(CGRectGetMaxY(attach) - CGRectGetMaxY(stop)) <= 1 &&
-            fabs(CGRectGetMaxY(stop) - CGRectGetMaxY(steer)) <= 1 &&
-            fabs(attach.size.height - steer.size.height) <= 1 &&
-            CGRectGetWidth(editor) >= 120 && _attach.menu.children.count == 2) {
-            _verifyActiveLayout = NO;
-            fputs("OX Mobile multiline composer aligned with Photos and Files\n", stderr);
-        }
+    if (_verifyActiveLayout) {
+        // Nested stack views and TextKit finish layout after their parent.
+        dispatch_async(dispatch_get_main_queue(), ^{ [self verifyActiveLayout]; });
     }
 #endif
     if (_showingInputTest && !_reportedInputTest && !self.hidden && self.window
