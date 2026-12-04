@@ -1126,7 +1126,7 @@ mod tests {
             pub key: SigningKey,
             pub cookie: String,
             pub id: String,
-            pub host_connected: tokio::sync::mpsc::UnboundedReceiver<()>,
+            pub host_connected: tokio::sync::mpsc::UnboundedReceiver<UnixStream>,
             _listener: Listener,
         }
         impl Live {
@@ -1169,10 +1169,8 @@ mod tests {
             let host = UnixListener::bind(&socket).unwrap();
             let (tx, host_connected) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(async move {
-                let mut held = Vec::new();
                 while let Ok((stream, _)) = host.accept().await {
-                    held.push(stream);
-                    let _ = tx.send(());
+                    let _ = tx.send(stream);
                 }
             });
             let app = App {
@@ -1752,12 +1750,18 @@ mod tests {
         assert_ne!(id, live.id, "a new device, not the Tailscale one");
 
         let session = paired.session().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), live.host_connected.recv())
+        let mut host = tokio::time::timeout(Duration::from_secs(5), live.host_connected.recv())
             .await
             .expect("device authenticated over the host key")
             .unwrap();
         session.set_nonblocking(true).unwrap();
         let mut session = UnixStream::from_std(session).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            receive_large_history(&mut host, &mut session),
+        )
+        .await
+        .expect("timed out receiving the session history");
         let mut byte = [0u8; 1];
         assert!(
             tokio::time::timeout(Duration::from_millis(300), session.read(&mut byte))
@@ -1778,6 +1782,56 @@ mod tests {
             .unwrap();
         assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
         listener.stop().await;
+    }
+
+    /// Exercise the same Hello and scoped Subscribe as a phone opening a catalog row.
+    async fn receive_large_history(host: &mut UnixStream, session: &mut UnixStream) {
+        use ox_desk_core::host_protocol::VERSION;
+
+        let mut host = BufReader::new(host);
+        let mut session = BufReader::new(session);
+        let route = json!({"runtime":"claude","billing":"subscription"});
+        let scope = json!({"project":"/project","route":route});
+        let hello = json!({"type":"hello","version":VERSION});
+        let reply = json!({"type":"hello","version":VERSION,"capabilities":[],
+                           "projects":["/project"],"routes":[route]});
+        let subscribe = json!({"type":"subscribe","scope":scope,"terminal":false});
+        let mut received = Vec::new();
+        for (request, response) in [
+            (hello, reply),
+            (
+                subscribe,
+                json!({
+                    "type":"snapshot","cursor":{"epoch":"boot","seq":1},
+                    "scopes":[{"scope":scope,"connection":"ready","capabilities":[],"sessions":[],
+                        "asks":[],"detail":null,"transcripts":{"old":{"detail":null,"items":[{
+                            "turn":"1","id":"1","role":"agent","revision":1,"detail":null,
+                            "text":"x".repeat(16 * 1024 * 1024)
+                        }]}}}]
+                }),
+            ),
+            (
+                json!({"type":"list_processes","id":"after-history"}),
+                json!({"type":"processes","id":"after-history","processes":[]}),
+            ),
+        ] {
+            bridge::write(session.get_mut(), &request).await.unwrap();
+            received.clear();
+            host.read_until(b'\n', &mut received).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&received).unwrap()["type"],
+                request["type"]
+            );
+            bridge::write(host.get_mut(), &response).await.unwrap();
+            received.clear();
+            session.read_until(b'\n', &mut received).await.unwrap();
+            assert!(
+                !received.is_empty(),
+                "session closed receiving {}",
+                response["type"]
+            );
+            assert!(serde_json::from_slice::<serde_json::Value>(&received).unwrap() == response);
+        }
     }
 
     /// Another host links to this one by its key, the way a worker link and a
@@ -1950,7 +2004,7 @@ mod tests {
             .await
             .unwrap();
         // The bridge opens its session-host connection only after the proof verifies.
-        tokio::time::timeout(Duration::from_secs(5), live.host_connected.recv())
+        let _host = tokio::time::timeout(Duration::from_secs(5), live.host_connected.recv())
             .await
             .expect("device authenticated")
             .unwrap();

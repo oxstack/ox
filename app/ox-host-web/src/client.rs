@@ -12,7 +12,9 @@ use std::{io, os::unix::net::UnixStream, sync::OnceLock, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
-    tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest},
+    tungstenite::{
+        Error as WebSocketError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
+    },
 };
 
 const COOKIE: &str = "__Host-ox-device";
@@ -901,6 +903,13 @@ impl PairedClient {
         );
         req.headers_mut()
             .insert(header::COOKIE, self.cookie.clone());
+        // The bridge sends each host frame as one text message. A project snapshot
+        // can exceed tungstenite's default 16 MiB single-frame limit.
+        let config = (path == "socket").then(|| {
+            WebSocketConfig::default()
+                .max_frame_size(Some(LIMIT))
+                .max_message_size(Some(LIMIT))
+        });
         let connect = async {
             #[cfg(any(test, feature = "fixture-transport"))]
             if let Some((addr, tls)) = &self.fixture {
@@ -908,7 +917,7 @@ impl PairedClient {
                 return tokio_tungstenite::client_async_tls_with_config(
                     req,
                     stream,
-                    None,
+                    config,
                     Some(tls.clone()),
                 )
                 .await;
@@ -921,7 +930,7 @@ impl PairedClient {
                 let port = url.port_or_known_default().unwrap_or(443);
                 Wire::Tcp(tokio::net::TcpStream::connect((host, port)).await?)
             };
-            tokio_tungstenite::client_async_tls_with_config(req, stream, None, None).await
+            tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await
         };
         let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
         if iroh && !matches!(connected, Ok(Ok(_))) {
