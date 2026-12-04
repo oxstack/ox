@@ -173,6 +173,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Test fixtures are scripts that begin `#!/usr/bin/python3`. On a new
+      # macOS runner the first start of that Python took 1.0 s on Apple silicon
+      # and 2.6, 4.6 and 8.0 s on Intel (later starts: 0.04-0.12 s), and
+      # ox-host-service waits 8 s for the daemon a fixture stands in for. Pay
+      # for the first start here, not inside a test's deadline.
+      - name: Start the system Python once
+        if: runner.os == 'macOS'
+        run: time /usr/bin/python3 -c pass
       # The macos-26-intel leg compiles nothing (see intel-build above). The
       # build is unpacked where it was made, below the same checkout path,
       # and app/target/release points at it for every later step.
