@@ -68,6 +68,10 @@ enum DeviceAction {
         activity: String,
         routing_token: protocol::model::Secret,
     },
+    SetLiveActivityAnchor {
+        activity: String,
+        started_at: i64,
+    },
     StopLiveActivity {
         activity: String,
     },
@@ -457,6 +461,20 @@ pub(super) async fn settings(
                     }
                     None
                 }
+                DeviceAction::SetLiveActivityAnchor {
+                    activity,
+                    started_at,
+                } => {
+                    if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
+                        return Err(DENY);
+                    }
+                    if !crate::approval_ref::is_ref(activity)
+                        || !(978_307_200..=9_007_199_254_740_991).contains(started_at)
+                    {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    None
+                }
                 DeviceAction::StopLiveActivity { activity } => {
                     if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
                         return Err(DENY);
@@ -593,6 +611,18 @@ pub(super) async fn settings(
             token,
         )
         .await;
+        return Ok(Json(json!({"tracking": tracking})));
+    }
+    if let Some(DeviceAction::SetLiveActivityAnchor {
+        activity,
+        started_at,
+    }) = &device_action
+    {
+        let tracking = app.push_relay.as_ref().is_some_and(|service| {
+            service
+                .live_activities
+                .set_anchor(&id, activity, *started_at)
+        });
         return Ok(Json(json!({"tracking": tracking})));
     }
     if let Some(DeviceAction::StopLiveActivity { activity }) = &device_action {

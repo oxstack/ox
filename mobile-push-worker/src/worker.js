@@ -40,12 +40,19 @@ const MAX_LIFETIME_MS = 10 * 60_000;
 const MAX_ACTIVITY_LIFETIME_MS = 120_000;
 /** The app keeps an ended activity on screen this long, and so does a push. */
 const ACTIVITY_DISMISSAL_DELAY_SECONDS = 10;
+/** An update carries no dismissal; the widget goes stale if it stops arriving. */
+const ACTIVITY_STALE_DELAY_SECONDS = 180;
+/** Foundation's reference date, 2001-01-01T00:00:00Z, in Unix seconds. */
+const FOUNDATION_EPOCH_SECONDS = 978_307_200;
 /** Apple accepts a provider token for an hour and a new one every 20 minutes. */
 const JWT_REUSE_MS = 45 * 60_000;
 const JWT_KV_TTL_SECONDS = 3600;
 
 const FIELDS = new Set(['provider', 'routingToken', 'eventRef', 'expiresAt', 'pairingHint', 'kind', 'approvalActions']);
 const ACTIVITY_END_FIELDS = new Set(['routingToken', 'expiresAt']);
+const ACTIVITY_UPDATE_FIELDS = new Set(['routingToken', 'expiresAt', 'phase', 'startedAt']);
+/** These are the only phases a push may set; an end has its own path. */
+const ACTIVITY_UPDATE_PHASES = new Set(['running', 'needs_approval']);
 const APNS_TOKEN = /^[0-9a-f]{64,200}$/;
 const EVENT_REF = /^[A-Za-z0-9_-]{16,128}$/;
 const BASE64URL_32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
@@ -75,8 +82,15 @@ export async function handle(request, env, deps = {}) {
   const now = deps.now ?? Date.now;
   const send = deps.fetch ?? fetch;
   const url = new URL(request.url);
-  const activityEnd = url.pathname === '/v2/activity-end';
-  if (!activityEnd && url.pathname !== '/v2/push') return reply(404, 'not_found');
+  const path = url.pathname;
+  const activityKind = path === '/v2/activity-end'
+    ? 'end'
+    : path === '/v2/activity-update'
+      ? 'update'
+      : path === '/v2/push'
+        ? 'alert'
+        : undefined;
+  if (!activityKind) return reply(404, 'not_found');
   if (request.method !== 'POST') return reply(405, 'method_not_allowed', { allow: 'POST' });
 
   // Best effort: Cloudflare counts per location and loosely. The hostname's
@@ -88,7 +102,7 @@ export async function handle(request, env, deps = {}) {
   }
 
   const input = await readBody(request);
-  if (activityEnd) return handleActivityEnd(input, env, now, send);
+  if (activityKind !== 'alert') return handleActivity(activityKind, input, env, now, send);
 
   const alert = readAlert(input);
   if (!alert) return reply(400, 'invalid_request');
@@ -140,14 +154,20 @@ export async function handle(request, env, deps = {}) {
 }
 
 /**
- * Ends the phone's Live Activity through the same relay. The caller supplies
- * only the routing token and a short-lived deadline; the event, content state
- * and dismissal time are fixed here.
+ * Ends or updates the phone's Live Activity through the same relay. The caller
+ * supplies the routing token, a short-lived deadline and, for an update, one
+ * generic phase plus an optional timer anchor. The event, the rest of the
+ * content state and the timing are fixed here.
  */
-async function handleActivityEnd(input, env, now, send) {
-  const end = readActivityEnd(input);
-  if (!end) return reply(400, 'invalid_request');
-  const remainingMs = end.expiresAt - now();
+async function handleActivity(kind, input, env, now, send) {
+  const update = kind === 'update';
+  // An update's timer anchor may not be in the relay's future, so compare it
+  // with the wall clock that admits the request.
+  const activity = update
+    ? readActivityUpdate(input, Math.floor(now() / 1000))
+    : readActivityEnd(input);
+  if (!activity) return reply(400, 'invalid_request');
+  const remainingMs = activity.expiresAt - now();
   if (remainingMs <= 0) return reply(422, 'expired');
   if (remainingMs > MAX_ACTIVITY_LIFETIME_MS) return reply(400, 'invalid_request');
 
@@ -160,12 +180,16 @@ async function handleActivityEnd(input, env, now, send) {
   } catch {
     return reply(503, 'provider_auth', {}, 'signing_failed');
   }
-  const sendWithinMs = end.expiresAt - now();
+  const sendWithinMs = activity.expiresAt - now();
   if (sendWithinMs <= 0) return reply(422, 'expired');
 
+  const timestampSeconds = Math.floor(now() / 1000);
+  const payload = update
+    ? buildActivityUpdatePayload(activity.phase, activity.startedAt, timestampSeconds)
+    : buildActivityEndPayload(timestampSeconds);
   let response;
   try {
-    response = await send(`${APNS_ORIGIN}/3/device/${end.routingToken}`, {
+    response = await send(`${APNS_ORIGIN}/3/device/${activity.routingToken}`, {
       method: 'POST',
       headers: {
         authorization: `bearer ${jwt}`,
@@ -173,11 +197,14 @@ async function handleActivityEnd(input, env, now, send) {
         // app's fixed bundle id. There is no alert and no collapse id.
         'apns-topic': `${config.topic}${LIVE_ACTIVITY_TOPIC_SUFFIX}`,
         'apns-push-type': 'liveactivity',
-        'apns-priority': '10',
-        'apns-expiration': String(Math.ceil(end.expiresAt / 1000)),
+        // An end is the last visible state and is sent at once. A routine
+        // phase update stays at Apple's lower priority, which is the normal
+        // budget for a Live Activity update.
+        'apns-priority': update ? '5' : '10',
+        'apns-expiration': String(Math.ceil(activity.expiresAt / 1000)),
         'content-type': 'application/json',
       },
-      body: JSON.stringify(buildActivityEndPayload(Math.floor(now() / 1000))),
+      body: JSON.stringify(payload),
       redirect: 'manual',
       signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, sendWithinMs)),
     });
@@ -199,6 +226,28 @@ export function buildActivityEndPayload(timestampSeconds) {
       event: 'end',
       'content-state': { phase: 'ended' },
       'dismissal-date': timestampSeconds + ACTIVITY_DISMISSAL_DELAY_SECONDS,
+    },
+  };
+}
+
+/**
+ * A routine phase update for the activity shown by the app. `phase` is one of
+ * the two generic non-ended states, and `startedAt` is the optional Unix
+ * second timer anchor carried only by running. Apple's content state is
+ * `OXSessionActivitySnapshot`: Swift's default `Date` coding is a number of
+ * seconds since Foundation's 2001 reference date, so the anchor is shifted
+ * here. There is no alert, identifier, URL, dismissal or push-to-start.
+ */
+export function buildActivityUpdatePayload(phase, startedAt, timestampSeconds) {
+  return {
+    aps: {
+      timestamp: timestampSeconds,
+      event: 'update',
+      'content-state': {
+        phase,
+        ...(startedAt === undefined ? {} : { startedAt: startedAt - FOUNDATION_EPOCH_SECONDS }),
+      },
+      'stale-date': timestampSeconds + ACTIVITY_STALE_DELAY_SECONDS,
     },
   };
 }
@@ -317,6 +366,27 @@ function readActivityEnd(input) {
   if (typeof routingToken !== 'string' || !APNS_TOKEN.test(routingToken)) return undefined;
   if (!Number.isSafeInteger(expiresAt)) return undefined;
   return { routingToken, expiresAt };
+}
+
+/**
+ * Only the routing token, deadline, generic phase and optional timer anchor.
+ * Every other field, including any caller text, is refused. `startedAt` is
+ * Unix seconds since the epoch, no earlier than Foundation's reference date
+ * and no later than the relay's wall clock, and exists only for running.
+ */
+function readActivityUpdate(input, nowSeconds) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  for (const field of Object.keys(input)) if (!ACTIVITY_UPDATE_FIELDS.has(field)) return undefined;
+  const { routingToken, expiresAt, phase, startedAt } = input;
+  if (typeof routingToken !== 'string' || !APNS_TOKEN.test(routingToken)) return undefined;
+  if (!Number.isSafeInteger(expiresAt)) return undefined;
+  if (typeof phase !== 'string' || !ACTIVITY_UPDATE_PHASES.has(phase)) return undefined;
+  if (startedAt !== undefined) {
+    if (phase !== 'running') return undefined;
+    if (!Number.isSafeInteger(startedAt)) return undefined;
+    if (startedAt < FOUNDATION_EPOCH_SECONDS || startedAt > nowSeconds) return undefined;
+  }
+  return { routingToken, expiresAt, phase, startedAt };
 }
 
 function readConfig(env) {

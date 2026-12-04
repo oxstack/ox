@@ -3,6 +3,15 @@ import XCTest
 @testable import OXSessionActivity
 
 final class OXSessionActivityModelTests: XCTestCase {
+    func testRemoteRunningCanKeepTheLocallyAnchoredTimer() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let later = start.addingTimeInterval(3)
+        XCTAssertEqual(OXSessionActivitySnapshot(phase: .running).withElapsedAnchor(start).startedAt, start)
+        XCTAssertEqual(OXSessionActivitySnapshot(phase: .running, startedAt: later).withElapsedAnchor(start).startedAt, later)
+        XCTAssertNil(OXSessionActivitySnapshot(phase: .needsApproval).withElapsedAnchor(start).startedAt)
+        XCTAssertNil(OXSessionActivitySnapshot.ended().withElapsedAnchor(start).startedAt)
+    }
+
     func testSnapshotRoundTrips() throws {
         let snapshot = OXSessionActivitySnapshot(
             phase: .needsApproval,

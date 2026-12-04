@@ -15,9 +15,11 @@ struct OXLiveActivityWidgetBundle: WidgetBundle {
 struct OXSessionLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: OXSessionActivityAttributes.self) { context in
-            OXSessionLockScreenView(snapshot: context.state, isStale: context.isStale)
+            OXSessionLockScreenView(snapshot: context.state.withElapsedAnchor(context.attributes.startedAt),
+                isStale: context.isStale)
         } dynamicIsland: { context in
-            oxSessionDynamicIsland(for: context.state, isStale: context.isStale)
+            oxSessionDynamicIsland(for: context.state.withElapsedAnchor(context.attributes.startedAt),
+                isStale: context.isStale)
         }
     }
 }

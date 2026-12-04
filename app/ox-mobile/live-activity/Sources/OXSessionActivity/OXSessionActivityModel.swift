@@ -25,6 +25,12 @@ public struct OXSessionActivitySnapshot: Codable, Hashable, Sendable {
         self.startedAt = startedAt
     }
 
+    /// Preserve a locally anchored timer when a remote running phase has no date.
+    public func withElapsedAnchor(_ anchor: Date?) -> Self {
+        guard phase == .running, startedAt == nil else { return self }
+        return Self(phase: phase, startedAt: anchor)
+    }
+
     /// The final state passed to ActivityKit when an activity ends.
     public static func ended() -> OXSessionActivitySnapshot {
         OXSessionActivitySnapshot(phase: .ended, startedAt: nil)

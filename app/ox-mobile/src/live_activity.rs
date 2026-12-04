@@ -253,7 +253,10 @@ pub(crate) mod remote {
     use ox_host_web::client::{self, PairedClient};
     use std::{
         ffi::{CString, c_char},
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicI64, AtomicU64, Ordering},
+        },
         time::Duration,
     };
 
@@ -273,6 +276,7 @@ pub(crate) mod remote {
         client: PairedClient,
         id: String,
         generation: u64,
+        anchor: Arc<AtomicI64>,
         _poll: Task<()>,
     }
 
@@ -288,6 +292,7 @@ pub(crate) mod remote {
             let mut id = [0u8; 32];
             getrandom::fill(&mut id).ok()?;
             let id = URL_SAFE_NO_PAD.encode(id);
+            let anchor = Arc::new(AtomicI64::new(0));
             let poll = executor.spawn(track(
                 executor.clone(),
                 client.clone(),
@@ -296,12 +301,14 @@ pub(crate) mod remote {
                 turn.clone(),
                 id.clone(),
                 generation,
+                anchor.clone(),
             ));
             Some(Self {
                 turn,
                 client,
                 id,
                 generation,
+                anchor,
                 _poll: poll,
             })
         }
@@ -312,6 +319,9 @@ pub(crate) mod remote {
                 Command::Update { phase, started_at } => (phase, started_at),
                 Command::End => return,
             };
+            if let Some(started_at) = started_at {
+                self.anchor.store(started_at as i64, Ordering::Relaxed);
+            }
             let phase = CString::new(phase.name()).expect("phase names contain no NUL");
             unsafe {
                 ox_live_activity_remote_show(
@@ -357,9 +367,13 @@ pub(crate) mod remote {
         turn: String,
         id: String,
         generation: u64,
+        anchor: Arc<AtomicI64>,
     ) {
         let mut previous = None;
         let mut failures = 0;
+        let mut tracked = false;
+        let mut offered_anchor = 0;
+        let mut anchor_failures = 0;
         let mut fast_polls = 8u8;
         loop {
             let delay = if fast_polls > 0 && previous.is_none() {
@@ -375,16 +389,34 @@ pub(crate) mod remote {
             if previous.as_ref() != Some(&token) {
                 previous = Some(token.clone());
                 failures = 0;
+                tracked = false;
             }
-            if failures < 3 {
+            if !tracked && failures < 3 {
                 let request = serde_json::json!({
                     "action": "track_live_activity", "scope": scope, "thread": thread,
                     "turn": turn, "activity": id, "routing_token": token,
                 });
-                let tracked = super::settings(client.clone(), request)
+                tracked = super::settings(client.clone(), request)
                     .await
                     .is_ok_and(|result| result["tracking"] == true);
-                failures = if tracked { 3 } else { failures + 1 };
+                if !tracked {
+                    failures += 1;
+                }
+            }
+            let started_at = anchor.load(Ordering::Relaxed);
+            if tracked && started_at > 0 && offered_anchor != started_at && anchor_failures < 3 {
+                let request = serde_json::json!({
+                    "action": "set_live_activity_anchor", "activity": id, "started_at": started_at,
+                });
+                if super::settings(client.clone(), request)
+                    .await
+                    .is_ok_and(|result| result["tracking"] == true)
+                {
+                    offered_anchor = started_at;
+                    anchor_failures = 0;
+                } else {
+                    anchor_failures += 1;
+                }
             }
         }
     }

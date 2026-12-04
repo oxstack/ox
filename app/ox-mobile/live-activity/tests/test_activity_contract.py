@@ -88,10 +88,11 @@ class ActivityContractTests(unittest.TestCase):
                 stored.add(match.group(1))
         self.assertEqual(stored, {"phase", "startedAt"})
 
-    def test_attributes_store_nothing(self):
+    def test_attributes_store_only_an_immutable_elapsed_anchor(self):
         source = read("Sources/OXSessionActivity/OXSessionActivityAttributes.swift")
         body = swift_struct_body(source, "OXSessionActivityAttributes")
-        self.assertNotRegex(body, r"\bpublic var\b")
+        stored = re.findall(r"\bpublic (?:let|var) (\w+):\s*([^\n{]+)", body)
+        self.assertEqual(stored, [("startedAt", "Date?")])
 
     def test_bridge_keeps_a_local_path_and_an_optional_token_path(self):
         source = read("Sources/OXSessionLiveActivity/OXSessionLiveActivityBridge.swift")

@@ -217,7 +217,7 @@ public final class OXSessionLiveActivityBridge {
 
         do {
             let activity = try Activity.request(
-                attributes: OXSessionActivityAttributes(),
+                attributes: OXSessionActivityAttributes(startedAt: content.state.startedAt),
                 content: content,
                 pushType: .token
             )
@@ -229,7 +229,7 @@ public final class OXSessionLiveActivityBridge {
             // behavior: show the activity without a token.
             do {
                 trackedActivityID = try Activity.request(
-                    attributes: OXSessionActivityAttributes(),
+                    attributes: OXSessionActivityAttributes(startedAt: content.state.startedAt),
                     content: content,
                     pushType: nil
                 ).id
