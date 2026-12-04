@@ -597,6 +597,32 @@ test('only 200 hosts are admitted by a pairing alone at one time', async () => {
   assert.equal((await admits(late.endpointId)).text, 'true');
 });
 
+test('a vouch frees the places of the hosts it admits, and a vouched host takes none', async () => {
+  const stage = world();
+  const { post, clock } = stage;
+  const pair = async (machine) => post('/v1/pairing', await machine.request({ issuedAt: clock.now }));
+  const machines = [];
+  for (let count = 0; count < 200; count += 1) {
+    const machine = await host();
+    machines.push(machine);
+    assert.equal((await pair(machine)).status, 200);
+  }
+  assert.deepEqual(await pair(await host()), { status: 503, body: { status: 'busy' } });
+
+  // A phone vouches for eight of them: eight places come free.
+  const phone = await stage.registered();
+  const vouched = machines.slice(0, 8);
+  assert.equal((await stage.vouch(phone, vouched.map((machine) => machine.endpointId))).status, 200);
+  for (let count = 0; count < 8; count += 1) assert.equal((await pair(await host())).status, 200);
+  assert.deepEqual(await pair(await host()), { status: 503, body: { status: 'busy' } });
+
+  // A vouched host that pairs again is answered without taking a place.
+  const again = await pair(vouched[0]);
+  assert.equal(again.status, 200);
+  assert.equal(again.body.admittedUntil, NOW + 30 * DAY);
+  assert.deepEqual(await pair(await host()), { status: 503, body: { status: 'busy' } });
+});
+
 test('pairing asks its own, tighter limiter when there is one', async () => {
   const asked = [];
   const { post } = world({

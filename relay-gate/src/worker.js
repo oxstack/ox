@@ -771,13 +771,16 @@ export class RelayGate {
     const now = this.now();
     const recent = ((await this.storage.get(`pair:${endpointId}`)) ?? []).filter((at) => at > now - DAY_MS);
     if (recent.length >= PAIRINGS_PER_DAY) return { status: 'rate_limited' };
-    // `open` maps each host admitted by a pairing to the end of that pairing.
-    const open = Object.fromEntries(
-      Object.entries((await this.storage.get('open')) ?? {}).filter(([, until]) => until > now),
-    );
-    if (!(endpointId in open) && Object.keys(open).length >= MAX_OPEN_PAIRINGS) return { status: 'busy' };
-    open[endpointId] = now + ADMIT_PAIRING_MS;
-    await this.storage.put('open', open);
+    // A host a phone vouched for is admitted beyond any pairing and takes no
+    // place among the hosts admitted by a pairing alone.
+    const current = await this.storage.get(`admit:${endpointId}`);
+    if (!(typeof current === 'number' && current >= now + ADMIT_PAIRING_MS)) {
+      // `open` maps each host admitted by a pairing alone to the end of that pairing.
+      const open = await this.openPairings(now);
+      if (!(endpointId in open) && Object.keys(open).length >= MAX_OPEN_PAIRINGS) return { status: 'busy' };
+      open[endpointId] = now + ADMIT_PAIRING_MS;
+      await this.storage.put('open', open);
+    }
     await this.storage.put(`pair:${endpointId}`, [...recent, now]);
     const admittedUntil = await this.extend(endpointId, now + ADMIT_PAIRING_MS);
     await this.scheduleSweep(now);
@@ -827,6 +830,12 @@ export class RelayGate {
     });
     const admittedUntil = now + ADMIT_VOUCH_MS;
     for (const endpointId of endpointIds) await this.extend(endpointId, admittedUntil);
+    // Vouched hosts free their place among those admitted by a pairing alone.
+    const open = await this.openPairings(now);
+    if (endpointIds.some((endpointId) => endpointId in open)) {
+      for (const endpointId of endpointIds) delete open[endpointId];
+      await this.storage.put('open', open);
+    }
     await this.scheduleSweep(now);
     return { status: 'admitted', admittedUntil };
   }
@@ -858,6 +867,12 @@ export class RelayGate {
     if (typeof current === 'number' && current >= until) return current;
     await this.storage.put(`admit:${endpointId}`, until);
     return until;
+  }
+
+  async openPairings(now) {
+    return Object.fromEntries(
+      Object.entries((await this.storage.get('open')) ?? {}).filter(([, until]) => until > now),
+    );
   }
 
   async challengeIsLive(value, now) {
