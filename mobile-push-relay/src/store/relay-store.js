@@ -83,6 +83,7 @@ export const EnqueueStatus = Object.freeze({
  * @property {string} registrationId
  * @property {string} eventRef The caller's opaque event reference.
  * @property {'approval'|'finished'|'failed'|'goal_reached'} kind
+ * @property {boolean} [approvalActions] The selected FCM approval format.
  * @property {'queued'|'leased'|'delivered'|'failed'|'expired'|'invalidated'} state
  * @property {number} attempts
  * @property {number} maxAttempts
@@ -107,6 +108,7 @@ export const EnqueueStatus = Object.freeze({
  * @property {string} routingToken APNs device token or FCM registration token.
  * @property {string} eventRef
  * @property {'approval'|'finished'|'failed'|'goal_reached'} kind
+ * @property {boolean} [approvalActions] The selected FCM approval format.
  * @property {number} expiresAt Epoch milliseconds; the event's deadline.
  * @property {number} attempt 1-based attempt number for this claim.
  * @property {number} maxAttempts
@@ -200,7 +202,10 @@ export class RelayStore {
    * reference. An approval (the default) keeps the legacy event reference and
    * provider rules.
    *
-   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number, kind?: 'approval'|'finished'|'failed'|'goal_reached', registrationVersion?: number }} request
+   * An approval may ask for actions with a versioned canonical binding. The
+   * relay selects that format only when the matching registration supports it.
+   *
+   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number, kind?: 'approval'|'finished'|'failed'|'goal_reached', registrationVersion?: number, approvalActions?: boolean }} request
    * @returns {Promise<
    *   | { status: 'queued', delivery: Delivery }
    *   | { status: 'duplicate', delivery: Delivery }

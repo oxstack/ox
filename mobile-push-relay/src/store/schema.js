@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /**
  * The schema as shipped in version 1. A database that already has it is moved
@@ -138,7 +138,17 @@ ALTER TABLE registrations
     CHECK (approval_actions IN (0, 1));
 `;
 
-export const SCHEMA_SQL = `${SCHEMA_V3_SQL}\n${APPROVAL_ACTIONS_COLUMN_SQL}`;
+export const SCHEMA_V4_SQL = `${SCHEMA_V3_SQL}\n${APPROVAL_ACTIONS_COLUMN_SQL}`;
+
+// Freeze the format when the relay queues a delivery. Old queued approvals
+// and session notifications keep their existing formats after a restart.
+export const MIGRATION_4_TO_5_SQL = `
+ALTER TABLE deliveries
+  ADD COLUMN approval_actions INTEGER NOT NULL DEFAULT 0
+    CHECK (approval_actions IN (0, 1) AND (approval_actions = 0 OR kind = 'approval'));
+`;
+
+export const SCHEMA_SQL = `${SCHEMA_V4_SQL}\n${MIGRATION_4_TO_5_SQL}`;
 
 /**
  * Add the marker and the fence table without reading or rewriting any existing

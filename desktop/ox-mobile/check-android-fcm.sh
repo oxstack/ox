@@ -71,6 +71,12 @@ assert activity.get(android + 'exported') == 'false'
 assert activity.get(android + 'launchMode') == 'singleTop'
 assert alias.get(android + 'exported') == 'true'
 assert alias.get(android + 'targetActivity') == activity.get(android + 'name')
+decision = next(node for node in app.findall('activity')
+                if node.get(android + 'name') == 'dev.ox.mobile.OXApprovalActionActivity')
+assert decision.get(android + 'exported') == 'false'
+assert not decision.findall('intent-filter')
+assert all(node.get(android + 'targetActivity') != decision.get(android + 'name')
+           for node in app.findall('activity-alias'))
 assert any(node.get(android + 'name') == 'android.app.lib_name'
            and node.get(android + 'value') == 'ox_mobile' for node in alias.findall('meta-data'))
 filters = {(entry.find('action').get(android + 'name'), entry.find('category').get(android + 'name'))
@@ -242,14 +248,15 @@ fi
 fcm_java="$pilot/java/dev/ox/mobile"
 for source in OXCloudMessaging.java OXCloudMessagingService.java \
     OXNotificationPermission.java OXNotificationPermissionActivity.java \
-    OXApprovalIntents.java OXApprovalNotice.java OXAlertActivity.java OXApprovalNotification.java; do
+    OXApprovalIntents.java OXApprovalNotice.java OXAlertActivity.java \
+    OXApprovalNotification.java OXApprovalActionActivity.java; do
     [[ -f "$fcm_java/$source" ]] || die "the pilot bridge is missing $source"
 done
 for source in "$fcm_java"/*.java; do
     case "$(basename "$source")" in
         OXCloudMessaging.java|OXCloudMessagingService.java|OXNotificationPermission.java|\
         OXNotificationPermissionActivity.java|OXApprovalIntents.java|OXApprovalNotice.java|\
-        OXAlertActivity.java|OXApprovalNotification.java) ;;
+        OXAlertActivity.java|OXApprovalNotification.java|OXApprovalActionActivity.java) ;;
         *) die "unexpected pilot Java source: $(basename "$source")" ;;
     esac
 done
@@ -272,6 +279,10 @@ grep -Fq 'FORMAT = "ox_approval_review_v1"' "$fcm_java/OXApprovalNotification.ja
     die "the pilot must recognize the explicit review format"
 grep -Fq 'PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT' "$fcm_java/OXApprovalNotification.java" ||
     die "a review notification must use an immutable, one-shot intent"
+grep -Fq '.setAuthenticationRequired(true)' "$fcm_java/OXApprovalNotification.java" ||
+    die "approval buttons must ask Android to authenticate the device owner"
+grep -Fq 'keyguard.isDeviceSecure() && !keyguard.isDeviceLocked()' "$fcm_java/OXApprovalActionActivity.java" ||
+    die "the decision activity must check the device remains securely unlocked"
 grep -Fq 'Build.VERSION_CODES.TIRAMISU' "$fcm_java/OXNotificationPermission.java" || die "the Android 13 permission gate is missing"
 grep -Fq 'Manifest.permission.POST_NOTIFICATIONS' "$fcm_java/OXNotificationPermission.java" || die "the notification permission request is missing"
 grep -Fq 'requestPermissions' "$fcm_java/OXNotificationPermissionActivity.java" || die "the permission prompt Activity is missing"

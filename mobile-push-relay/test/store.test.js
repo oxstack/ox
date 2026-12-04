@@ -30,6 +30,7 @@ import {
   MIGRATION_1_TO_2_SQL,
   MIGRATION_2_TO_3_SQL,
   SCHEMA_V1_SQL,
+  SCHEMA_V4_SQL,
   SCHEMA_VERSION,
 } from '../src/store/schema.js';
 import {
@@ -1953,6 +1954,51 @@ test('opens a version 3 database and keeps its registration and queued approval'
   assert.equal(lease.deliveryId, 'v3-delivery');
   assert.equal(lease.attempt, 1);
   assert.equal(lease.routingToken, FCM_TOKEN);
+});
+
+test('migration and restart preserve the delivery format selected at enqueue', async (t) => {
+  const { open, path } = workspace(t);
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.exec(SCHEMA_V4_SQL);
+    legacy.exec('PRAGMA user_version = 4');
+    legacy.prepare(`
+      INSERT INTO registrations (registration_id, host_id, installation_id,
+        provider, routing_token, generation, state, ordered, approval_actions, created_at, updated_at)
+      VALUES ('v4-registration', ?, ?, 'fcm', ?, 1, 'active', 1, 1, ?, ?)
+    `).run(HOST_A, PAIRING_HINT_INSTALLATION, FCM_TOKEN, NOW, NOW);
+    legacy.prepare(`
+      INSERT INTO registration_fences
+        (host_id, installation_id, version, operation, recorded_at, retain_until)
+      VALUES (?, ?, 1, 'register', ?, ?)
+    `).run(HOST_A, PAIRING_HINT_INSTALLATION, NOW, NOW + 60_000);
+    legacy.prepare(`
+      INSERT INTO deliveries (delivery_id, host_id, registration_id,
+        registration_generation, event_ref, state, max_attempts, expires_at,
+        next_attempt_at, created_at, updated_at)
+      VALUES ('v4-delivery', ?, 'v4-registration', 1, ?, 'queued', 3, ?, ?, ?, ?)
+    `).run(HOST_A, eventRef('v4'), NOW + 60_000, NOW, NOW, NOW);
+  } finally {
+    legacy.close();
+  }
+  const store = open();
+  const first = await store.claimDeliveries({ limit: 1 });
+  assert.equal(first[0].deliveryId, 'v4-delivery');
+  assert.equal(first[0].approvalActions, undefined);
+  const queued = await store.enqueueDelivery({
+    hostId: HOST_A,
+    installationId: PAIRING_HINT_INSTALLATION,
+    eventRef: Buffer.alloc(32, 42).toString('base64url'),
+    expiresAt: NOW + 60_000,
+    registrationVersion: 1,
+    approvalActions: true,
+  });
+  assert.equal(queued.status, EnqueueStatus.QUEUED);
+  await store.close();
+  const reopened = open();
+  const [actionable] = await reopened.claimDeliveries({ limit: 1 });
+  assert.equal(actionable.deliveryId, queued.delivery.deliveryId);
+  assert.equal(actionable.approvalActions, true);
 });
 
 test('queues a typed session only for a canonical FCM registration', async (t) => {

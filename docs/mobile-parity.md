@@ -110,7 +110,7 @@ Issue #95 requires these native capabilities before PWA retirement.
 | # | Capability | Native today | Gate |
 | --- | --- | --- | --- |
 | N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. The OCI relay (#145) supplies APNs and FCM transport and ordered enrollment. The signed host sender (#161) emits an opaque approval reference, which the paired host checks against a live request (#133). The iPhone has enrollment controls (#143) and cold-start tap routing (#147). The opt-in Android Firebase adapter receives approval notices (#149) and captures the opaque reference from a notification launch intent (#156). The opt-in build manages the active host’s enrollment (#194). A fresh signed lookup routes taps to the exact live approval or question on an already paired host with alerts enabled (#206, #236, #239, #288). An Android API 36 fixture opened a later question from a cold intent, waited for an explicit answer, and rejected replay without a second action. End-to-end delivery on signed physical devices remains open. | G6, G1, G2 |
-| N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `absent`. | G6 |
+| N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `partial`. The Android integration test used signed enrollment with the loopback relay and the Firebase adapter's rendered action payload. A locked notification required the emulator PIN. A wrong PIN sent no action, the correct PIN sent one exact denial, and an authenticated replay sent no second action. Physical-device delivery and verification remain open. [Paired button rehearsal](https://github.com/oxstack/ox/pull/425#issuecomment-7391891383) | G6 |
 | N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in simulator preview follows the selected conversation, and Xcode CI builds an unsigned iPhone app and widget (#192). The main signing path supports the widget's separate profile (#195) and can opt in to Live Activity packaging for TestFlight (#196). Signed installation and physical-device behavior remain open. | G7 |
 | N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `present` in iPhone settings for terminal access (#119) and reviewed provider-key transfer (#215). Face ID and passcode behavior still need physical iPhone verification. | G7 |
 
@@ -143,6 +143,15 @@ and release evidence and the checks still open.
 | G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
 
 ### Android internal testing evidence for G5
+
+The Firebase ARM64 release bundle built and passed the upload signer with a
+synthetic app configuration and test key. In a separate Android 35 emulator
+test, Back ended the paired app, and tapping the marked notification in the
+shade launched a new process and opened the exact later question. The signed
+loopback host recorded one answer after an explicit Send answers tap. Replaying
+the answered reference caused no further host actions. Play installation and
+live FCM delivery remain open.
+[Paired notification rehearsal](https://github.com/oxstack/ox/pull/421#issuecomment-7391712665)
 
 The API 36 emulator exercised keyboard typing and dismissal. The dev.1933 ARM64 artifact passed the 16 KiB alignment check, and its locally signed APK exercised TalkBack at 200% text and opened the camera scanner. The first upload-signed Play bundle for `dev.ox.mobile` (version code `1933001`) passed bundletool validation, and an APK generated from it rendered the pairing screen on Android 16. Play Console upload, physical-device installation, and Firebase delivery remain open. This first bundle leaves Firebase out. [dev.1933 ARM64 artifact](https://github.com/oxstack/ox/actions/runs/47002177883/artifacts/15670777307)
 

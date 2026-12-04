@@ -45,6 +45,12 @@
             </intent-filter>
         </activity-alias>
 
+        <activity
+            android:name="dev.ox.mobile.OXApprovalActionActivity"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Receives registration hints and marked data-only review notices. -->
         <service
             android:name="dev.ox.mobile.OXCloudMessagingService"

@@ -182,16 +182,23 @@ impl Service {
     }
 
     /// Read status and its routing hint from the same durable enrollment record.
-    pub(crate) async fn status_with_hint(&self, device: &str) -> (Status, Option<String>) {
+    pub(crate) async fn status_with_hint(
+        &self,
+        device: &str,
+    ) -> (Status, Option<String>, Option<bool>) {
         self.read_status(device, true).await
     }
 
-    async fn read_status(&self, device: &str, include_hint: bool) -> (Status, Option<String>) {
+    async fn read_status(
+        &self,
+        device: &str,
+        include_hint: bool,
+    ) -> (Status, Option<String>, Option<bool>) {
         let Some(device) = device_id(device) else {
-            return (Status::NotConfigured, None);
+            return (Status::NotConfigured, None, None);
         };
         let Some(config) = self.config().await else {
-            return (Status::NotConfigured, None);
+            return (Status::NotConfigured, None, None);
         };
         match self
             .file(move |store| {
@@ -200,19 +207,28 @@ impl Service {
             })
             .await
         {
-            Ok(Some(view)) if !config.supports(view.provider()) => (Status::NotConfigured, None),
-            Ok(Some(view)) => match view.state() {
-                enrollment::State::PendingRegistration => (Status::Pending, None),
-                enrollment::State::Active => (
-                    Status::Enabled,
-                    include_hint.then(|| view.installation_id().routing_hint_v1()),
-                ),
-                enrollment::State::PendingRevocation => (Status::Disabled, None),
-            },
-            Ok(None) => (Status::Disabled, None),
+            Ok(Some(view)) if !config.supports(view.provider()) => {
+                (Status::NotConfigured, None, None)
+            }
+            Ok(Some(view)) => {
+                let actions = (include_hint
+                    && config.credential.is_some()
+                    && view.provider() == Provider::Fcm)
+                    .then_some(view.approval_actions);
+                match view.state() {
+                    enrollment::State::PendingRegistration => (Status::Pending, None, actions),
+                    enrollment::State::Active => (
+                        Status::Enabled,
+                        include_hint.then(|| view.installation_id().routing_hint_v1()),
+                        actions,
+                    ),
+                    enrollment::State::PendingRevocation => (Status::Disabled, None, None),
+                }
+            }
+            Ok(None) => (Status::Disabled, None, None),
             // A host that cannot read its own enrollment state cannot promise
             // delivery either. The reason is never put in the reply.
-            Err(_) => (Status::NotConfigured, None),
+            Err(_) => (Status::NotConfigured, None, None),
         }
     }
 
@@ -255,11 +271,22 @@ impl Service {
         // is never reported as success to the phone.
         self.notify.notify_one();
         let enrollment = enrollment?;
-        Ok(match enrollment {
-            Enrollment::Register => Status::Pending,
-            Enrollment::Registered => Status::Enabled,
-            Enrollment::RevocationPending => Status::Disabled,
-        })
+        Ok(enrollment_status(enrollment))
+    }
+
+    pub(crate) async fn set_fcm_approval_actions(
+        &self,
+        device: &str,
+        enabled: bool,
+    ) -> Result<Status, StateError> {
+        let Some(device) = device_id(device) else {
+            return Err(StateError::InvalidDeviceId);
+        };
+        let enrollment = self
+            .file(move |store| store.set_fcm_approval_actions(&device, enabled))
+            .await;
+        self.notify.notify_one();
+        Ok(enrollment_status(enrollment?))
     }
 
     /// Persist a local revocation for one authenticated phone and return the
@@ -612,6 +639,14 @@ enum Local {
 
 fn device_id(device: &str) -> Option<DeviceId> {
     DeviceId::new(device).ok()
+}
+
+fn enrollment_status(enrollment: Enrollment) -> Status {
+    match enrollment {
+        Enrollment::Register => Status::Pending,
+        Enrollment::Registered => Status::Enabled,
+        Enrollment::RevocationPending => Status::Disabled,
+    }
 }
 
 /// A failure that another pass, or a corrected configuration, may resolve.

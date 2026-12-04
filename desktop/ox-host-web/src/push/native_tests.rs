@@ -1593,11 +1593,25 @@ async fn approval_action_requests(
         .set_origin(Some("https://test.tail.ts.net".into()), 0)
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
+    let apns_opt_in = provider == Provider::Apns && opt_in;
     assert_eq!(
-        state.approval_actions(&phone, Some(opt_in)).unwrap(),
-        Some(opt_in)
+        state.approval_actions(&phone, Some(apns_opt_in)).unwrap(),
+        Some(apns_opt_in)
     );
-    enroll_active_provider(dir.path(), &phone, "routing-token-phone", provider);
+    if provider == Provider::Fcm && opt_in {
+        let mut store = Store::open(dir.path()).unwrap();
+        let device = DeviceId::new(&phone).unwrap();
+        let token = RoutingToken::new("routing-token-phone").unwrap();
+        store
+            .enroll_with_approval_actions(&device, provider, &token, true)
+            .unwrap();
+        let pending = store.pending_registration(&device).unwrap();
+        store
+            .confirm_registration(&device, pending.installation_id(), pending.generation())
+            .unwrap();
+    } else {
+        enroll_active_provider(dir.path(), &phone, "routing-token-phone", provider);
+    }
     let service = Arc::new(Service::new(dir.path().to_path_buf()));
     let app = app(dir.path(), state, service.clone());
     let queue = Arc::new(queue);
@@ -1633,14 +1647,13 @@ async fn approval_action_requests(
 }
 
 #[tokio::test]
-async fn only_an_opted_in_apns_approval_on_a_stateless_worker_asks_for_lock_screen_actions() {
+async fn only_an_opted_in_approval_on_a_supported_relay_asks_for_lock_screen_actions() {
     let pair = LockScreenDecisions {
         allow_once: 0,
         deny: 1,
     };
     let approval = Event::Session(NotificationKind::Approval);
     let question = Event::Session(NotificationKind::Question);
-    // The one eligible case.
     assert_eq!(
         approval_action_requests(
             Some(pair),
@@ -1652,8 +1665,10 @@ async fn only_an_opted_in_apns_approval_on_a_stateless_worker_asks_for_lock_scre
         .await,
         [true]
     );
-    // No opt-in, no metadata, not an approval, not APNs and not stateless all
-    // keep the ordinary alert.
+    assert_eq!(
+        approval_action_requests(Some(pair), approval, true, Provider::Fcm, Queue::new()).await,
+        [true]
+    );
     for (lock_screen, event, opt_in, provider, queue) in [
         (
             Some(pair),
@@ -1678,6 +1693,9 @@ async fn only_an_opted_in_apns_approval_on_a_stateless_worker_asks_for_lock_scre
             Queue::stateless(),
         ),
         (Some(pair), approval, true, Provider::Apns, Queue::new()),
+        (Some(pair), approval, false, Provider::Fcm, Queue::new()),
+        (None, approval, true, Provider::Fcm, Queue::new()),
+        (Some(pair), question, true, Provider::Fcm, Queue::new()),
     ] {
         assert_eq!(
             approval_action_requests(lock_screen, event, opt_in, provider, queue).await,
