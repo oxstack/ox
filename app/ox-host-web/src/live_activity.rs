@@ -245,26 +245,10 @@ pub(crate) async fn watch(app: App) {
             leases.changed.notified().await;
             continue;
         }
-        let feed = watch_catalog(&app, leases);
-        tokio::pin!(feed);
-        loop {
+        if watch_catalog(&app, leases).await.is_err() && leases.pending(&app) {
             tokio::select! {
-                _ = &mut feed => {
-                    if leases.pending(&app) {
-                        tokio::select! {
-                            _ = leases.changed.notified() => {},
-                            _ = tokio::time::sleep(Duration::from_secs(3)) => {},
-                        }
-                    }
-                    break;
-                }
-                // A new lease needs a current snapshot even when another
-                // lease already had this feed open. A completion could land
-                // after the signed scope check but before the lease arrived.
-                _ = leases.changed.notified() => break,
-                _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                    if !leases.pending(&app) { break; }
-                }
+                _ = leases.changed.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {},
             }
         }
     }
@@ -280,12 +264,23 @@ async fn watch_catalog(app: &App, leases: &Leases) -> io::Result<()> {
         tokio::time::timeout(Duration::from_secs(4), bridge::line(&mut reader, &mut buf)).await??;
     if !matches!(serde_json::from_slice::<Server>(&hello)?, Server::Hello { version, .. } if supported(version))
     {
-        return Ok(());
+        return Err(io::Error::other("Incompatible host catalog"));
     }
     bridge::write(&mut writer, &Client::WatchCatalog).await?;
+    let mut prune = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
     while leases.pending(app) {
+        let bytes = tokio::select! {
+            // Refresh the snapshot after a new registration, but only while
+            // reading. A drained completion owns its send until it settles.
+            _ = leases.changed.notified() => return Ok(()),
+            _ = prune.tick() => continue,
+            frame = bridge::line(&mut reader, &mut buf) => frame?,
+        };
         let mut matches = Vec::new();
-        match serde_json::from_slice(&bridge::line(&mut reader, &mut buf).await?)? {
+        match serde_json::from_slice(&bytes)? {
             Server::Snapshot { scopes, .. } => {
                 for state in scopes {
                     matches.extend(leases.completed(&state.scope, &state.sessions));
@@ -301,7 +296,7 @@ async fn watch_catalog(app: &App, leases: &Leases) -> io::Result<()> {
                     matches.extend(leases.completed(&scope, rows));
                 }
             }
-            Server::Error { .. } => return Ok(()),
+            Server::Error { .. } => return Err(io::Error::other("Host catalog closed")),
             _ => {}
         }
         if !matches.is_empty() {

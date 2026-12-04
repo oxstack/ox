@@ -381,11 +381,11 @@ pub(crate) mod remote {
                     "action": "track_live_activity", "scope": scope, "thread": thread,
                     "turn": turn, "activity": id, "routing_token": token,
                 });
-                failures = if client.settings(request).await.is_ok() {
-                    3
-                } else {
-                    failures + 1
-                };
+                let tracked = client
+                    .settings(request)
+                    .await
+                    .is_ok_and(|result| result["tracking"] == true);
+                failures = if tracked { 3 } else { failures + 1 };
             }
         }
     }
