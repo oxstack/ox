@@ -8,13 +8,52 @@ use std::process::Command;
 
 use serde_json::Value;
 
+/// Help pages of the two stock generations, cut to the lines that matter.
+/// OpenCode 2 prints help on stdout and offers a private server. OpenCode 1
+/// prints help on stderr and has one server per process.
+const HELP_2: &str = "\
+USAGE
+  opencode run [flags] [<message...>]
+
+GLOBAL FLAGS
+  --print-logs    Print logs to stderr (server logs require --standalone)
+  --standalone    Run with a private server instead of the background service
+  --server string Connect to a server URL instead of the background service
+";
+const HELP_1: &str = "\
+opencode run [message..]
+
+Options:
+      --print-logs   print logs to stderr                                    [boolean]
+      --attach       attach to a running opencode server                      [string]
+";
+
 #[test]
 fn opencode_launches_with_an_isolated_profile_and_only_the_loopback_credential() {
+    launch(HELP_1, "stderr", &["run", "--", "prompt with spaces"]);
+}
+
+#[test]
+fn opencode_gets_a_private_server_when_the_installed_client_offers_one() {
+    launch(
+        HELP_2,
+        "stdout",
+        &["--standalone", "run", "--", "prompt with spaces"],
+    );
+}
+
+fn launch(help: &str, help_stream: &str, expected_args: &[&str]) {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("ox");
     let bin = temp.path().join("bin");
+    let probed = temp.path().join("probed");
     fs::create_dir(&home).unwrap();
     fs::create_dir(&bin).unwrap();
+    for stream in ["stdout", "stderr"] {
+        let text = if stream == help_stream { help } else { "" };
+        fs::write(temp.path().join(format!("help.{stream}")), text).unwrap();
+    }
+    fs::write(temp.path().join("expected"), expected_args.join("\n")).unwrap();
     fs::write(
         home.join("codeox.toml"),
         r#"
@@ -40,25 +79,39 @@ id = "unavailable"
 "#,
     )
     .unwrap();
+    // OX first asks the client for the help of the user's own command, with
+    // no launch settings and outside both profiles. Then it launches.
     executable::write(
         &bin.join("opencode"),
         r#"#!/bin/sh
 set -eu
-test "$#" = 3
-test "$1" = "run"
-test "$2" = "--"
-test "$3" = "prompt with spaces"
+root="${0%/*}/.."
 test -z "${FIXTURE_VENDOR_KEY+x}"
 test -z "${OX_GATEWAY_KEY+x}"
 test -z "${OPENCODE_DB+x}"
 test -z "${OPENCODE_CONFIG+x}"
-test -z "${OPENCODE_CONFIG_CONTENT+x}"
+if test "$*" = "run --help"; then
+  test -z "${CODEOX_TOKEN+x}"
+  test -z "${CODEX_HOME+x}"
+  test -z "${OPENCODE_CONFIG_DIR+x}"
+  test -z "${OPENCODE_CONFIG_CONTENT+x}"
+  for scratch in "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"; do
+    test -d "$scratch"
+    case "$scratch" in "${0%/bin/opencode}"/*|native-*) exit 1 ;; esac
+  done
+  : > "$root/probed"
+  /bin/cat "$root/help.stdout"
+  /bin/cat "$root/help.stderr" >&2
+  exit 0
+fi
+test "$(printf '%s\n' "$@")" = "$(/bin/cat "$root/expected")"
 test "${#CODEOX_TOKEN}" = 64
 test "$XDG_CONFIG_HOME" = "$CODEX_HOME/ox-clients/opencode/config"
 test "$XDG_DATA_HOME" = "$CODEX_HOME/ox-clients/opencode/data"
 test "$XDG_CACHE_HOME" = "$CODEX_HOME/ox-clients/opencode/cache"
 test "$XDG_STATE_HOME" = "$CODEX_HOME/ox-clients/opencode/state"
 /bin/cat "$OPENCODE_CONFIG_DIR/opencode.json"
+printf '\n%s\n' "$OPENCODE_CONFIG_CONTENT"
 exit 17
 "#,
     );
@@ -77,8 +130,14 @@ exit 17
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(17), "{output:?}");
+    assert!(probed.exists(), "the client was not asked for its help");
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let managed: Value = serde_json::from_str(&stdout).unwrap();
+    let (file, inline) = stdout.trim_end().split_once('\n').unwrap();
+    let managed: Value = serde_json::from_str(file).unwrap();
+    // The native inline config never reaches the client. OX's own document
+    // takes its place, because both stock generations read that source after
+    // the project config and only OpenCode 1 reads the directory that late.
+    assert_eq!(serde_json::from_str::<Value>(inline).unwrap(), managed);
     let provider = &managed["provider"]["ox"];
     assert_eq!(managed["enabled_providers"], serde_json::json!(["ox"]));
     assert_eq!(managed["disabled_providers"], serde_json::json!([]));

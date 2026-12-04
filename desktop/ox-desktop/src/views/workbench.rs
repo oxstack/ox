@@ -9,6 +9,7 @@ use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::{
     inbox::Inbox,
+    links::LinkEvent,
     runtime::Runtime,
     store::{Connection, Route, Store},
 };
@@ -397,7 +398,7 @@ impl Workbench {
         });
         let pump = cx.spawn_in(window, async move |view, cx| {
             let result = start.await;
-            let mut deadline = None;
+            let deadline = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
             if view
                 .update_in(cx, |s, window, cx| {
                     s.connecting = false;
@@ -438,7 +439,7 @@ impl Workbench {
                                     store.attach_image(None, img);
                                 }
                             }
-                            deadline = store.next_deadline();
+                            deadline.set(store.next_deadline());
                             store.set_front(s.front);
                             s.store = Some(store);
                             if let Some(stats) = &mut s.stats {
@@ -469,8 +470,10 @@ impl Workbench {
             }
             let (tick, frames) = flume::bounded(1);
             let frame_pending = std::rc::Rc::new(std::cell::Cell::new(false));
+            let pump_alive = std::rc::Rc::new(());
+            let drained = std::rc::Rc::new(std::cell::Cell::new(false));
             loop {
-                let awakened = if let Some(when) = deadline {
+                let awakened = if let Some(when) = deadline.get() {
                     let timer = cx
                         .background_executor()
                         .timer(when.saturating_duration_since(Instant::now()));
@@ -487,7 +490,7 @@ impl Workbench {
                 }
                 // Keep the inbox full until the visible frame is due. The reader
                 // can continue appending without waking the main thread for each delta.
-                let next = view.update_in(cx, |s, window, _| {
+                let next = view.update_in(cx, |s, window, cx| {
                     if !window.is_visible()
                         || !s.front
                         || inbox.starts_with(|event| event.unblocks_interaction())
@@ -498,8 +501,28 @@ impl Workbench {
                     if !frame_pending.replace(true) {
                         let send = tick.clone();
                         let pending = frame_pending.clone();
-                        window.on_next_frame(move |_, _| {
+                        let pump = std::rc::Rc::downgrade(&pump_alive);
+                        let workbench = cx.weak_entity();
+                        let inbox = inbox.clone();
+                        let deadline = deadline.clone();
+                        let drained = drained.clone();
+                        window.on_next_frame(move |window, cx| {
                             pending.set(false);
+                            // A reconnect replaces the pump and its inbox. Only the
+                            // pump that asked for this frame may apply its events.
+                            if pump.upgrade().is_some()
+                                && workbench
+                                    .update(cx, |s, cx| {
+                                        // Outside a wait, the pump drains by itself.
+                                        if s.waiting_frame.is_some() {
+                                            s.drain_inbox(&inbox, &deadline, window, cx);
+                                            drained.set(true);
+                                        }
+                                    })
+                                    .is_err()
+                            {
+                                return;
+                            }
                             let _ = send.try_send(());
                         });
                     }
@@ -523,90 +546,13 @@ impl Workbench {
                     Ok(None) => (),
                     Err(_) => break,
                 }
+                // The frame callback has already applied this batch when it ran.
+                if drained.replace(false) {
+                    continue;
+                }
                 if view
                     .update_in(cx, |s, window, cx| {
-                        s.waiting_frame = None;
-                        let batch = inbox.take();
-                        let local_result = s.local_command_outcome(&batch);
-                        if let Some(store) = s.store.as_mut() {
-                            if !batch.is_empty()
-                                && let Some(stats) = &mut s.stats
-                            {
-                                stats.drains += 1;
-                            }
-                            let changed = store.drain(batch, Instant::now());
-                            for id in changed.replaced_threads() {
-                                if let Some(view) = s.transcript_views.get_mut(id) {
-                                    view.invalidate_messages();
-                                }
-                            }
-                            if (store.profile().route == Route::CODEX_SUBSCRIPTION
-                                || store.profile().route.runtime
-                                    == ox_desk_core::runtime::Runtime::Antigravity)
-                                && store.state() == &Connection::Ready
-                            {
-                                s.awaiting_login = false;
-                            }
-                            if s.front
-                                && store.state() == &Connection::Ready
-                                && store.profile().route == Route::CODEX_SUBSCRIPTION
-                                && !store.usage.requested
-                            {
-                                let _ = store.read_limits();
-                            }
-                            if matches!(
-                                store.state(),
-                                Connection::Closed(_) | Connection::SignInRequired
-                            ) {
-                                s.pending_new = false;
-                            }
-                            if store.state() == &Connection::Ready
-                                && std::mem::take(&mut s.pending_new)
-                                && let Err(e) = store.dispatch(DeskAction::NewDraft)
-                            {
-                                s.launch_error = Some(e.to_string());
-                            }
-                            if store.state() == &Connection::Ready
-                                && let Some((row, confirmed)) = s.pending_selection.take()
-                                && (confirmed
-                                    || store.selected() != Some(row.id.as_str())
-                                    || !store
-                                        .transcript(&row.id)
-                                        .is_some_and(|t| t.is_ready() || t.active_turn().is_some()))
-                            {
-                                s.launch_error = store
-                                    .dispatch(if confirmed {
-                                        DeskAction::ConfirmAliasAndResume(Box::new(row))
-                                    } else {
-                                        DeskAction::OpenCatalogRow(Box::new(row))
-                                    })
-                                    .err()
-                                    .map(|e| e.to_string());
-                            }
-                            deadline = store.next_deadline();
-                            let disconnected = matches!(store.state(), Connection::Closed(_));
-                            if window.is_visible() && changed.affects_catalog() {
-                                cx.emit(CatalogChanged);
-                            }
-                            if window.is_visible()
-                                && s.front
-                                && changed.affects_view(store.selected())
-                            {
-                                if let Some(stats) = &mut s.stats {
-                                    stats.notifications += 1;
-                                }
-                                cx.notify();
-                            }
-                            s.sync_browser_preview_move(window, cx);
-                            s.finish_local_command(local_result, cx);
-                            s.finish_command_discovery(cx);
-                            s.finish_pending_row_action(window, cx);
-                            s.launch_handoff(cx);
-                            s.open_continued(cx);
-                            if disconnected {
-                                s.retry_once(window, cx);
-                            }
-                        }
+                        s.drain_inbox(&inbox, &deadline, window, cx);
                     })
                     .is_err()
                 {
@@ -615,6 +561,96 @@ impl Workbench {
             }
         });
         (wake, pump)
+    }
+
+    /// Apply what the host delivered and react to it. The frame callback runs this
+    /// before the frame is drawn, so an update is on screen in the frame that was
+    /// waiting for it and not one frame later.
+    fn drain_inbox(
+        &mut self,
+        inbox: &Inbox<LinkEvent>,
+        deadline: &std::cell::Cell<Option<Instant>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.waiting_frame = None;
+        let batch = inbox.take();
+        let local_result = self.local_command_outcome(&batch);
+        if let Some(store) = self.store.as_mut() {
+            if !batch.is_empty()
+                && let Some(stats) = &mut self.stats
+            {
+                stats.drains += 1;
+            }
+            let changed = store.drain(batch, Instant::now());
+            for id in changed.replaced_threads() {
+                if let Some(view) = self.transcript_views.get_mut(id) {
+                    view.invalidate_messages();
+                }
+            }
+            if (store.profile().route == Route::CODEX_SUBSCRIPTION
+                || store.profile().route.runtime == ox_desk_core::runtime::Runtime::Antigravity)
+                && store.state() == &Connection::Ready
+            {
+                self.awaiting_login = false;
+            }
+            if self.front
+                && store.state() == &Connection::Ready
+                && store.profile().route == Route::CODEX_SUBSCRIPTION
+                && !store.usage.requested
+            {
+                let _ = store.read_limits();
+            }
+            if matches!(
+                store.state(),
+                Connection::Closed(_) | Connection::SignInRequired
+            ) {
+                self.pending_new = false;
+            }
+            if store.state() == &Connection::Ready
+                && std::mem::take(&mut self.pending_new)
+                && let Err(e) = store.dispatch(DeskAction::NewDraft)
+            {
+                self.launch_error = Some(e.to_string());
+            }
+            if store.state() == &Connection::Ready
+                && let Some((row, confirmed)) = self.pending_selection.take()
+                && (confirmed
+                    || store.selected() != Some(row.id.as_str())
+                    || !store
+                        .transcript(&row.id)
+                        .is_some_and(|t| t.is_ready() || t.active_turn().is_some()))
+            {
+                self.launch_error = store
+                    .dispatch(if confirmed {
+                        DeskAction::ConfirmAliasAndResume(Box::new(row))
+                    } else {
+                        DeskAction::OpenCatalogRow(Box::new(row))
+                    })
+                    .err()
+                    .map(|e| e.to_string());
+            }
+            deadline.set(store.next_deadline());
+            let disconnected = matches!(store.state(), Connection::Closed(_));
+            if window.is_visible() && changed.affects_catalog() {
+                cx.emit(CatalogChanged);
+            }
+            if window.is_visible() && self.front && changed.affects_view(store.selected()) {
+                if let Some(stats) = &mut self.stats {
+                    stats.notifications += 1;
+                }
+                cx.notify();
+            }
+            self.sync_browser_preview_move(window, cx);
+            self.finish_local_command(local_result, cx);
+            self.finish_command_discovery(cx);
+            self.finish_pending_row_action(window, cx);
+            self.launch_handoff(cx);
+            self.open_continued(cx);
+            if disconnected {
+                self.retry_once(window, cx);
+            }
+        }
     }
 
     pub(super) fn waiting_for_subscription(&self) -> bool {

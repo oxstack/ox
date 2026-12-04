@@ -1598,6 +1598,7 @@ mod tests {
                         timeline: Timeline {
                             items: vec![item.clone()],
                             detail: json!({"pending": leak("timeline")}),
+                            ..Default::default()
                         },
                     },
                     Change::Items {
@@ -1610,6 +1611,7 @@ mod tests {
                         id: "item".into(),
                         text: leak("append"),
                         revision: 2,
+                        target: Default::default(),
                     },
                     Change::TimelineState {
                         thread: "thread-1".into(),

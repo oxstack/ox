@@ -59,6 +59,11 @@ fn admin(pipe: Pipe, opened: Arc<Mutex<HashSet<String>>>) -> io::Result<()> {
             let stream = match &input[..n] {
                 b"stream" => true,
                 b"busy" => false,
+                b"output" => {
+                    let pipe = pipe.clone();
+                    thread::spawn(move || command_output(&pipe, &ids));
+                    continue;
+                }
                 _ => continue,
             };
             let turn = if stream { "stream" } else { "load" };
@@ -105,6 +110,51 @@ fn admin(pipe: Pipe, opened: Arc<Mutex<HashSet<String>>>) -> io::Result<()> {
             });
         }
     });
+    Ok(())
+}
+
+/// One command in the first opened thread prints 1 MiB over five seconds, the
+/// shape of a build log.
+fn command_output(pipe: &Pipe, ids: &[String]) -> io::Result<()> {
+    let Some(id) = ids.first() else {
+        return Ok(());
+    };
+    let item = |status: &str, output: Option<&str>| {
+        json!({"threadId":id,"turnId":"output","item":{"id":"build","type":"commandExecution",
+            "command":"make all","cwd":"/demo","status":status,
+            "exitCode":output.map(|_| 0),"aggregatedOutput":output}})
+    };
+    event(
+        pipe,
+        "turn/started",
+        json!({"threadId":id,"turn":{"id":"output","status":"inProgress"}}),
+    )?;
+    event(pipe, "item/started", item("inProgress", None))?;
+    trace("output-start", id);
+    let start = Instant::now();
+    let line = "   Compiling synthetic-crate v0.1.0 (/demo/crates/synthetic)\n";
+    let piece = line.repeat(1024 / line.len());
+    let mut all = String::new();
+    for i in 0..1024 {
+        all.push_str(&piece);
+        event(
+            pipe,
+            "item/commandExecution/outputDelta",
+            json!({"threadId":id,"turnId":"output","itemId":"build","delta":piece}),
+        )?;
+        if let Some(delay) =
+            (start + Duration::from_millis(5 * (i + 1))).checked_duration_since(Instant::now())
+        {
+            thread::sleep(delay);
+        }
+    }
+    event(pipe, "item/completed", item("completed", Some(&all)))?;
+    event(
+        pipe,
+        "turn/completed",
+        json!({"threadId":id,"turn":{"id":"output","status":"completed"}}),
+    )?;
+    trace("output-end", &all.len().to_string());
     Ok(())
 }
 
