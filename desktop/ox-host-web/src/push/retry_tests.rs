@@ -70,6 +70,26 @@ fn register_phone(state: &mut crate::state::State) -> (String, Subscription) {
     state.set_push(&id, Some(sub.clone())).unwrap();
     (id, sub)
 }
+
+fn register_device(state: &mut crate::state::State, label: &str, class: DeviceClass) -> String {
+    let key = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let public = B64.encode(key.public_key().to_encoded_point(false).as_bytes());
+    let invite = state.invite(Some("me".into()), false).unwrap();
+    let code = invite.url.split_once("#pair=").unwrap().1;
+    let sig: Signature = SigningKey::from(key).sign(code.as_bytes());
+    let cookie = state
+        .pair(
+            "me",
+            code,
+            &public,
+            &B64.encode(sig.to_bytes()),
+            label,
+            class,
+        )
+        .unwrap();
+    state.identity("me", &cookie).unwrap()
+}
+
 fn notice(payload: &[u8]) -> Notice {
     Notice {
         bytes: payload.to_owned(),
@@ -108,6 +128,70 @@ fn preferences_survive_restart_and_apply_only_to_the_paired_device() {
     assert!(!state.allows_push(&first, Event::Session(NotificationKind::Finished)));
     assert!(state.allows_push(&second, Event::Session(NotificationKind::Finished)));
     assert!(!state.allows_push(&second, Event::GoalReached));
+}
+
+#[test]
+fn fcm_session_alerts_defaults_off_for_old_preferences() {
+    let old: Preferences = serde_json::from_str(
+        r#"{"enabled":true,"approval":true,"question":true,"finished":true,"goal_reached":false,"failed":true}"#,
+    )
+    .unwrap();
+    assert!(!old.fcm_session_alerts);
+    assert_eq!(
+        serde_json::to_value(Preferences::default()).unwrap()["fcm_session_alerts"],
+        false
+    );
+}
+
+#[test]
+fn only_a_paired_phone_can_write_the_fcm_session_alert_opt_in() {
+    let (_dir, app, phone, _sub) = paired_phone();
+    let mut state = app.state.lock().unwrap();
+    let initial = state.push_preferences(&phone, None).unwrap();
+    assert!(!initial.preferences.fcm_session_alerts);
+    state
+        .push_preferences(
+            &phone,
+            Some(PreferenceEdit {
+                event: Preference::FcmSessionAlerts,
+                value: true,
+            }),
+        )
+        .unwrap();
+    assert!(
+        state
+            .push_preferences(&phone, None)
+            .unwrap()
+            .preferences
+            .fcm_session_alerts
+    );
+    assert!(state.allows_fcm_session_alerts(&phone));
+
+    let desktop = register_device(&mut state, "Desktop", DeviceClass::Desktop);
+    assert_eq!(
+        state
+            .push_preferences(
+                &desktop,
+                Some(PreferenceEdit {
+                    event: Preference::FcmSessionAlerts,
+                    value: true,
+                }),
+            )
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(!state.allows_fcm_session_alerts(&desktop));
+    // The existing per-event choices keep their existing write path.
+    state
+        .push_preferences(
+            &desktop,
+            Some(PreferenceEdit {
+                event: Preference::Enabled,
+                value: false,
+            }),
+        )
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]

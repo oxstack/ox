@@ -622,6 +622,54 @@ async fn typed_send_fails_closed_without_the_exact_capability_body() {
 }
 
 #[tokio::test]
+async fn session_alert_support_reuses_the_exact_capability_request() {
+    let cases = [
+        (capability_enabled(), true),
+        (json!({"status": 200, "body": {"sessionAlerts": 0}}), false),
+        (
+            json!({"status": 404, "body": {"error": "not_found"}}),
+            false,
+        ),
+        (
+            json!({"status": 200, "body": {"sessionAlerts": 1, "extra": true}}),
+            false,
+        ),
+        (json!({"status": 200, "body": [1]}), false),
+        (json!({"status": 200, "raw": "not json"}), false),
+    ];
+    for (index, (step, expected)) in cases.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, port) = spawn_server(dir.path(), &json!([step]));
+        let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+        assert_eq!(
+            client.supports_session_alerts().await,
+            expected,
+            "capability case {index}"
+        );
+        assert!(server.wait().unwrap().success());
+        let records = records(dir.path());
+        assert_eq!(records.len(), 1, "capability case {index}");
+        assert_eq!(records[0]["method"], "GET", "capability case {index}");
+        assert_eq!(
+            records[0]["path"], "/v1/capabilities",
+            "capability case {index}"
+        );
+        assert_eq!(
+            records[0]["authorization"],
+            format!("Bearer {}", credential()),
+            "capability case {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stateless_worker_has_no_session_alert_capability_probe() {
+    let config = Config::stateless("https://relay.fixture.test").unwrap();
+    let client = Client::with_http(config, None, reqwest::Client::new());
+    assert!(!client.supports_session_alerts().await);
+}
+
+#[tokio::test]
 async fn typed_capability_and_enqueue_stop_on_authentication_failure() {
     let dir = tempfile::tempdir().unwrap();
     let (mut server, port) = spawn_server(
@@ -1159,6 +1207,18 @@ async fn a_relay_with_a_credential_is_never_sent_the_route() {
     let scenario = json!([{"status": 202, "body": {"status": "queued"}}]);
     let (mut server, port) = spawn_server(dir.path(), &scenario);
     let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+    // A queued notification built for the stateless worker must survive a
+    // concurrent relay change without ever becoming an approval.
+    let pending_session = routed(unix_ms() + 60_000).with_route(
+        Provider::Apns,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+        None,
+        Kind::GoalReached,
+    );
+    assert_eq!(
+        client.queue(&pending_session).await,
+        Err(Error::SessionAlertsUnavailable)
+    );
     assert_eq!(
         client.queue(&routed(unix_ms() + 60_000)).await,
         Ok(QueueStatus::Queued)
