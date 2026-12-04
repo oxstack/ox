@@ -172,6 +172,7 @@ async fn serve(
         }
     }
     tokio::spawn(push::watch(app.clone()));
+    tokio::spawn(crate::live_activity::watch(app.clone()));
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
     let mut staged: Option<Staged> = None;
     let (released, mut ended) = tokio::sync::mpsc::unbounded_channel::<String>();

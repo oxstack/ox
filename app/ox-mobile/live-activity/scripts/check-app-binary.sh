@@ -3,9 +3,9 @@
 #
 # Usage: check-app-binary.sh OPT_IN_BINARY [STANDARD_BINARY]
 #
-# The opt-in simulator app must define the three C shim entry points. The
-# default app must define none of them. This reads symbols with nm; it does not
-# launch the app or run ActivityKit.
+# The opt-in simulator app must define every C shim entry point. The default app
+# must define none of them. This reads symbols with nm; it does not launch the
+# app or run ActivityKit.
 set -eu
 
 usage() {
@@ -33,7 +33,7 @@ defined_symbol() {
   '
 }
 
-symbols="ox_live_activity_start ox_live_activity_update ox_live_activity_end"
+symbols="ox_live_activity_start ox_live_activity_update ox_live_activity_remote_show ox_live_activity_copy_push_token ox_live_activity_end"
 
 for symbol in $symbols; do
   if ! defined_symbol "$opt_in_symbols" "$symbol"; then

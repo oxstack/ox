@@ -8,7 +8,7 @@ import OXSessionLiveActivity
 // They are fire-and-forget; the Swift bridge returns the outcome for callers
 // that can await it.
 //
-// Ordering: every function copies its arguments into one
+// Ordering: every show/update/end function copies its arguments into one
 // `OXSessionLiveActivityRequest` before it returns and submits that request to
 // the single dispatcher. The dispatcher applies requests one at a time on the
 // main actor and awaits each ActivityKit call before taking the next, so a
@@ -16,6 +16,10 @@ import OXSessionLiveActivity
 // even when an ActivityKit await suspends the main actor. At most one latest
 // request is kept pending, so a fast UI coalesces to its final phase, and a
 // request made after `end` is newer and starts a new activity on purpose.
+//
+// The token query is the one exception: it only reads the thread-safe token
+// store for the generation it was asked about, so it never waits on, or races,
+// the in-flight ActivityKit work.
 
 private let oxLiveActivityDispatcher = OXSessionLiveActivityDispatcher<OXSessionLiveActivityRequest> { request in
     switch request {
@@ -23,6 +27,12 @@ private let oxLiveActivityDispatcher = OXSessionLiveActivityDispatcher<OXSession
         _ = await OXSessionLiveActivityBridge.shared.start(startedAt: startedAt)
     case let .update(phase, startedAt):
         _ = await OXSessionLiveActivityBridge.shared.update(phase: phase, startedAt: startedAt)
+    case let .remoteShow(generation, phase, startedAt):
+        _ = await OXSessionLiveActivityBridge.shared.remoteShow(
+            generation: generation,
+            phase: phase,
+            startedAt: startedAt
+        )
     case .end:
         _ = await OXSessionLiveActivityBridge.shared.end()
     }
@@ -44,6 +54,41 @@ public func ox_live_activity_update(_ phaseName: UnsafePointer<CChar>, _ started
     }
     oxLiveActivityDispatcher.submit(
         .update(phase: phase, startedAt: oxLiveActivityDate(fromEpoch: startedAtEpoch))
+    )
+}
+
+@_cdecl("ox_live_activity_remote_show")
+public func ox_live_activity_remote_show(
+    _ generation: UInt64,
+    _ phaseName: UnsafePointer<CChar>,
+    _ startedAtEpoch: Double
+) {
+    // Copy and decode the phase synchronously: the caller may reuse or free
+    // the buffer as soon as this function returns.
+    guard let phase = OXSessionActivityPhase(rawValue: String(cString: phaseName)) else {
+        return
+    }
+    oxLiveActivityDispatcher.submit(
+        .remoteShow(
+            generation: generation,
+            phase: phase,
+            startedAt: oxLiveActivityDate(fromEpoch: startedAtEpoch)
+        )
+    )
+}
+
+@_cdecl("ox_live_activity_copy_push_token")
+public func ox_live_activity_copy_push_token(
+    _ generation: UInt64,
+    _ buffer: UnsafeMutablePointer<CChar>?,
+    _ capacity: Int
+) -> Int {
+    // Lower-case hex bytes, no NUL, or 0 when the token is unavailable for this
+    // generation or the buffer is too small. Only this query ever reads a token.
+    OXSessionLiveActivityTokenStore.shared.copyHex(
+        generation: generation,
+        into: buffer,
+        capacity: capacity
     )
 }
 

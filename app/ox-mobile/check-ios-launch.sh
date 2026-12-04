@@ -66,6 +66,27 @@ launch_ready() {
     { [[ "$mode" != launch ]] || grep -Fq 'OX Mobile Keychain lookup succeeded' "$stderr"; }
 }
 
+capture_screenshot() {
+  local mode="$1"
+  # CoreSimulator can hang taking a screenshot even after the app recorded
+  # its success marker. Keep the capture bounded so the other screens still run.
+  python3 - "$mode" "${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/$mode.png" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+
+mode, *command = sys.argv[1:]
+for attempt in range(1, 3):
+    try:
+        subprocess.run(command, check=True, timeout=45)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        Path(command[-1]).unlink(missing_ok=True)
+        print(f"::warning::iOS screenshot for {mode}, attempt {attempt}: {error}", flush=True)
+    else:
+        break
+PY
+}
+
 check_launch() {
   local mode="$1" marker="$2"
   shift 2
@@ -88,7 +109,7 @@ check_launch() {
     sleep 1
   done
   sleep 3
-  "${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/$mode.png"
+  capture_screenshot "$mode"
   if ! kill -0 "$pid" 2>/dev/null || ! launch_ready "$mode" "$marker" "$stderr"; then
     cat "$stderr" >&2
     echo "::error::OX Mobile did not complete the $mode launch check." >&2

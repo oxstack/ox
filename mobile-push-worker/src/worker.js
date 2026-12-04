@@ -36,16 +36,22 @@ const MAX_BODY_BYTES = 4096;
 const REQUEST_TIMEOUT_MS = 10_000;
 /** The host's alerts live two minutes; nothing is accepted far past that. */
 const MAX_LIFETIME_MS = 10 * 60_000;
+/** A Live Activity end is only useful while the activity is still current. */
+const MAX_ACTIVITY_LIFETIME_MS = 120_000;
+/** The app keeps an ended activity on screen this long, and so does a push. */
+const ACTIVITY_DISMISSAL_DELAY_SECONDS = 10;
 /** Apple accepts a provider token for an hour and a new one every 20 minutes. */
 const JWT_REUSE_MS = 45 * 60_000;
 const JWT_KV_TTL_SECONDS = 3600;
 
 const FIELDS = new Set(['provider', 'routingToken', 'eventRef', 'expiresAt', 'pairingHint', 'kind', 'approvalActions']);
+const ACTIVITY_END_FIELDS = new Set(['routingToken', 'expiresAt']);
 const APNS_TOKEN = /^[0-9a-f]{64,200}$/;
 const EVENT_REF = /^[A-Za-z0-9_-]{16,128}$/;
 const BASE64URL_32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const TOPIC = /^[A-Za-z0-9.-]{1,155}$/;
 const KEY_ID = /^[A-Z0-9]{10}$/;
+const LIVE_ACTIVITY_TOPIC_SUFFIX = '.push-type.liveactivity';
 
 // Provider text is untrusted. Only these words may reach a response.
 const INVALID_TOKEN_REASONS = new Set(['BadDeviceToken', 'DeviceTokenNotForTopic', 'Unregistered']);
@@ -69,7 +75,8 @@ export async function handle(request, env, deps = {}) {
   const now = deps.now ?? Date.now;
   const send = deps.fetch ?? fetch;
   const url = new URL(request.url);
-  if (url.pathname !== '/v2/push') return reply(404, 'not_found');
+  const activityEnd = url.pathname === '/v2/activity-end';
+  if (!activityEnd && url.pathname !== '/v2/push') return reply(404, 'not_found');
   if (request.method !== 'POST') return reply(405, 'method_not_allowed', { allow: 'POST' });
 
   // Best effort: Cloudflare counts per location and loosely. The hostname's
@@ -80,7 +87,10 @@ export async function handle(request, env, deps = {}) {
     if (!success) return reply(429, 'rate_limited');
   }
 
-  const alert = readAlert(await readBody(request));
+  const input = await readBody(request);
+  if (activityEnd) return handleActivityEnd(input, env, now, send);
+
+  const alert = readAlert(input);
   if (!alert) return reply(400, 'invalid_request');
   const remainingMs = alert.expiresAt - now();
   if (remainingMs <= 0) return reply(422, 'expired');
@@ -126,12 +136,81 @@ export async function handle(request, env, deps = {}) {
     return reply(503, 'transient', {}, 'provider_unreachable');
   }
 
+  return providerAnswer(response, config, env);
+}
+
+/**
+ * Ends the phone's Live Activity through the same relay. The caller supplies
+ * only the routing token and a short-lived deadline; the event, content state
+ * and dismissal time are fixed here.
+ */
+async function handleActivityEnd(input, env, now, send) {
+  const end = readActivityEnd(input);
+  if (!end) return reply(400, 'invalid_request');
+  const remainingMs = end.expiresAt - now();
+  if (remainingMs <= 0) return reply(422, 'expired');
+  if (remainingMs > MAX_ACTIVITY_LIFETIME_MS) return reply(400, 'invalid_request');
+
+  const config = readConfig(env);
+  if (!config) return reply(503, 'not_configured');
+
+  let jwt;
+  try {
+    jwt = await providerToken(config, env.TOKENS, now);
+  } catch {
+    return reply(503, 'provider_auth', {}, 'signing_failed');
+  }
+  const sendWithinMs = end.expiresAt - now();
+  if (sendWithinMs <= 0) return reply(422, 'expired');
+
+  let response;
+  try {
+    response = await send(`${APNS_ORIGIN}/3/device/${end.routingToken}`, {
+      method: 'POST',
+      headers: {
+        authorization: `bearer ${jwt}`,
+        // A Live Activity has its own topic and push type, derived from the
+        // app's fixed bundle id. There is no alert and no collapse id.
+        'apns-topic': `${config.topic}${LIVE_ACTIVITY_TOPIC_SUFFIX}`,
+        'apns-push-type': 'liveactivity',
+        'apns-priority': '10',
+        'apns-expiration': String(Math.ceil(end.expiresAt / 1000)),
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(buildActivityEndPayload(Math.floor(now() / 1000))),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, sendWithinMs)),
+    });
+  } catch {
+    return reply(503, 'transient', {}, 'provider_unreachable');
+  }
+
+  return providerAnswer(response, config, env);
+}
+
+/**
+ * The only Live Activity push this worker sends. Apple requires these fields
+ * inside `aps`, and the content state must decode as `OXSessionActivitySnapshot`.
+ */
+export function buildActivityEndPayload(timestampSeconds) {
+  return {
+    aps: {
+      timestamp: timestampSeconds,
+      event: 'end',
+      'content-state': { phase: 'ended' },
+      'dismissal-date': timestampSeconds + ACTIVITY_DISMISSAL_DELAY_SECONDS,
+    },
+  };
+}
+
+/** Maps an APNs answer to the same fixed words for both endpoints. */
+async function providerAnswer(response, config, env) {
   if (response.status >= 200 && response.status <= 299) return reply(200, 'delivered');
 
   const reason = await providerReason(response);
   if (INVALID_TOKEN_REASONS.has(reason)) return reply(410, 'invalid_token', {}, reason);
   if (AUTH_REASONS.has(reason)) {
-    // The next alert signs again. This one is not retried: a second token
+    // The next push signs again. This one is not retried: a second token
     // inside Apple's rotation interval would be refused as well.
     if (reason === 'ExpiredProviderToken') await forgetProviderToken(config, env.TOKENS);
     return reply(503, 'provider_auth', {}, reason);
@@ -228,6 +307,16 @@ function readAlert(input) {
   if (typeof approvalActions !== 'boolean') return undefined;
   if (approvalActions && !isActionableApproval(kind, eventRef, pairingHint)) return undefined;
   return { routingToken, eventRef, expiresAt, pairingHint, kind, approvalActions };
+}
+
+/** Only the routing token and the deadline: the end itself is not caller text. */
+function readActivityEnd(input) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  for (const field of Object.keys(input)) if (!ACTIVITY_END_FIELDS.has(field)) return undefined;
+  const { routingToken, expiresAt } = input;
+  if (typeof routingToken !== 'string' || !APNS_TOKEN.test(routingToken)) return undefined;
+  if (!Number.isSafeInteger(expiresAt)) return undefined;
+  return { routingToken, expiresAt };
 }
 
 function readConfig(env) {

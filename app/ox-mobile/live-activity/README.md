@@ -17,8 +17,10 @@ The lock-screen and Dynamic Island views show only:
 
 They never show a prompt, transcript item, thread title, host name or
 identifier, command, approval identifier, pairing key or token. Updates come
-from the app through ActivityKit. This prototype requests no push token, has no
-widget URL, no action button and no remote payload.
+from the app through ActivityKit. The default app-local path requests no push
+token. The opt-in, generation-scoped path below requests one per activity only
+when the caller supplies it; there is no push-to-start, widget URL, action
+button or remote payload.
 
 ## Layout
 
@@ -26,7 +28,7 @@ widget URL, no action button and no remote payload.
 Package.swift                 SwiftPM package: app, extension, shared model
 xtool.yml                     app + WidgetKit extension for the fixture build
 Sources/OXSessionActivity/    reusable ActivityAttributes and generic state
-Sources/OXSessionLiveActivity/ app-side start/update/end bridge
+Sources/OXSessionLiveActivity/ bridge, token store and generation gate
 Sources/OXLiveActivityWidget/ native lock-screen and Dynamic Island views
 Sources/OXLiveActivityPrototype/ fixture app and C bridge for App.m
 Support/                      app and extension Info.plist, C header
@@ -76,24 +78,56 @@ It calls `Activity.request(attributes:content:pushType: nil)` and
 minutes after the bridge receives it. If no fresh update arrives, the widget
 stops claiming the old phase and shows the neutral stale state instead.
 `end()` keeps `staleDate: nil`, so the final ended state does not go stale.
-It never reads `pushToken`, never starts an
-`Activity.pushType`, and has no action or URL handling.
+The local path never reads `pushToken`. `remoteShow(generation:phase:startedAt:)`
+is the only token-enabled entry point, described below. Neither path performs
+push-to-start, and there is no action or URL handling.
+
+### Remote update tokens
+
+`remoteShow` starts or reuses an app-started activity that requests
+`pushType: .token`, so the host can later send at most remote updates to that
+activity. The C caller owns the turn identity:
+
+- `generation` is a nonzero local identity for one exact turn. A repeated
+  generation updates the same activity and keeps its one token listener. A new
+  generation immediately ends the previous activity and drops its token before
+  requesting a fresh one. Generation 0 keeps the local-only behavior.
+- If the token-enabled request throws, the bridge requests the same content with
+  `pushType: nil` and the token query reports 0. Showing the activity never
+  fails just because a token is unavailable.
+- After an activity ends or is dismissed, its generation is closed. A later
+  show or refresh for that same generation does nothing; only a newer
+  generation, or the local path, may start an activity again.
+- The bridge listens only to the activity's own `pushToken` and
+  `pushTokenUpdates`, one task per activity. It clears the token at the public
+  `end`, at a generation replacement, and when the activity ends or is
+  dismissed, so a token cannot outlive its turn.
+
+The token never enters the activity state, the widget or a URL. It leaves only
+through `ox_live_activity_copy_push_token(generation, buffer, capacity)`, which
+copies the lower-case hex bytes with no NUL and returns the count, or 0 when the
+token is not available for that generation or the buffer is too short. The
+copied length is always between 64 and 200 hex characters.
 
 The existing OX Mobile host is Objective-C and Rust.
 `Sources/OXLiveActivityPrototype/OXLiveActivityCShim.swift` exports the same
-start/update/end operations as C functions declared in
-`Support/OXLiveActivityBridge.h`. They are fire-and-forget; the Swift bridge
-returns the outcome for callers that can await it. A non-positive
-`startedAtEpoch` means the elapsed time is unknown. Compile the shim into the
-app target, not the widget extension.
+start/update/end operations, plus `ox_live_activity_remote_show` and the
+`ox_live_activity_copy_push_token` query, as C functions declared in
+`Support/OXLiveActivityBridge.h`. The show/update/end calls are fire-and-forget;
+the Swift bridge returns the outcome for callers that can await it. A
+non-positive `startedAtEpoch` means the elapsed time is unknown. Compile the
+shim into the app target, not the widget extension.
 
-The C functions may be called from any thread and in rapid succession, so the
-shim does not create one Task per call. Each call copies its phase (and start
-time) into an `OXSessionLiveActivityRequest` before it returns, then submits it
-to the single `OXSessionLiveActivityDispatcher` in
-`Sources/OXSessionLiveActivity/`. The dispatcher keeps one latest request
-pending and applies requests one at a time on the main actor, awaiting the
-existing `OXSessionLiveActivityBridge` before taking the next.
+The show/update/end C functions may be called from any thread and in rapid
+succession, so the shim does not create one Task per call. Each call copies its
+phase (and start time, and generation) into an `OXSessionLiveActivityRequest`
+before it returns, then submits it to the single
+`OXSessionLiveActivityDispatcher` in `Sources/OXSessionLiveActivity/`. The
+dispatcher keeps one latest request pending and applies requests one at a time
+on the main actor, awaiting the existing `OXSessionLiveActivityBridge` before
+taking the next. The token query is the exception: it reads the thread-safe
+token store for the generation it was asked about, so it never waits on, or
+races, the in-flight ActivityKit work.
 
 That gives a simple ordering contract:
 
@@ -172,14 +206,16 @@ app/ox-mobile/live-activity/scripts/check.sh
 ```
 
 These platform-neutral tests check the generic payload fixture, the stored
-properties of the model, the empty attributes, the app-local bridge policy, the
-two-minute stale date, the widget's `ActivityConfiguration` and stale
-presentation, both plists, the xtool extension wiring, the C header, the shim's
-ordering and coalescing contract and the generated extension plist. They also
-check that the Rust call site is behind the opt-in Cargo feature, that the
-build enables it only in the `OX_LIVE_ACTIVITY=1` branch, that only a phase and
-a start time cross the C boundary, and that the preview reads the replica's
-active turn and matching ask rather than a local send. The generated plists are
+properties of the model, the empty attributes, the app-local and token-enabled
+bridge policy, the two-minute stale date, the widget's `ActivityConfiguration`
+and stale presentation, both plists, the xtool extension wiring, the C header
+with its generation-scoped functions, the shim's ordering and coalescing
+contract, the token store's 64..200 hex cap and the closed-generation gate, and
+the generated extension plist. They also check that the Rust call site is
+behind the opt-in Cargo feature, that the build enables it only in the
+`OX_LIVE_ACTIVITY=1` branch, that the local call passes only a phase and a
+start time, and that the preview reads the replica's active turn and matching
+ask rather than a local send. The generated plists are
 checked exactly for the simulator and the device platform, from synthetic app
 metadata, so the derived identifier and versions, the WidgetKit extension point
 and `NSSupportsLiveActivities` are fixed for both packages. They are contract
@@ -206,8 +242,10 @@ On a signed device, check lock-screen and Dynamic Island presentations, disabled
 
 - One activity at a time is assumed. The bridge updates the first activity of
   this type and ends any others.
-- There is no push-to-start, no remote update, no action and no tap-through.
-  Those need a new security review before they are added.
+- This slice only collects an app-started activity's token and hands it to the
+  C caller over one generation-scoped query. It starts no push-to-start
+  activity, sends no push, and has no action or tap-through. Those need a new
+  security review before they are added.
 - The C shim does not report the asynchronous outcome to Objective-C.
 - The ended state stays on screen for ten seconds before the system dismisses
   it.

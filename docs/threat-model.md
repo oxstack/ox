@@ -231,6 +231,23 @@ alerts on.
   while its enrollment is active and the reference is current. The worker
   receives the reference without the route or thread.
 
+### Live Activity completion
+
+- The iPhone must opt in to show status for one conversation. It creates a
+  Live Activity and shares that activity’s routing token in a signed settings
+  request to the paired host. The host checks the live turn and keeps the
+  token and exact scope, thread, and turn in memory. This is separate from
+  the phone’s notification enrollment.
+- The host can request one completion for that exact turn. It rechecks the
+  active pairing and the configured OX relay before sending. The worker gets
+  only that activity’s token and a short expiry. It sends an APNs `end` event
+  with the fixed ended state and no conversation address. The activity token
+  can end the paired display and does not authorize a session action.
+- Stopping the activity ends it locally and clears its matching host binding,
+  including authorization for a queued completion. A request already handed
+  to the relay can still finish. A host restart discards in-memory bindings.
+  An offline host or relay can leave a stale display until iOS retires it.
+
 ### The release pipeline
 
 - The signing certificate and the App Store Connect key are in the

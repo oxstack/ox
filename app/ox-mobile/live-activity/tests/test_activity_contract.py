@@ -93,14 +93,48 @@ class ActivityContractTests(unittest.TestCase):
         body = swift_struct_body(source, "OXSessionActivityAttributes")
         self.assertNotRegex(body, r"\bpublic var\b")
 
-    def test_bridge_requests_only_app_local_updates(self):
+    def test_bridge_keeps_a_local_path_and_an_optional_token_path(self):
         source = read("Sources/OXSessionLiveActivity/OXSessionLiveActivityBridge.swift")
+        # The default local path and the token-refused fallback keep pushType
+        # nil; only `remoteShow` asks for a per-activity token.
         self.assertIn("pushType: nil", source)
-        self.assertNotIn("PushType", source)
-        self.assertNotIn("pushToken", source)
+        self.assertIn("pushType: .token", source)
+        # No push-to-start and no remote payload, action or URL.
+        self.assertNotIn("pushToStart", source)
+        self.assertNotIn("PushToStart", source)
         self.assertNotIn("widgetURL", source)
-        for method in ("func start(", "func update(", "func end("):
+        for method in ("func start(", "func update(", "func remoteShow(", "func end("):
             self.assertIn(method, source)
+
+    def test_the_token_never_enters_the_widget_state(self):
+        # The snapshot, the attributes and the widget stay token-free; a token is
+        # only ever read through the C query.
+        for path in (
+            "Sources/OXSessionActivity/OXSessionActivityModel.swift",
+            "Sources/OXSessionActivity/OXSessionActivityAttributes.swift",
+            "Sources/OXLiveActivityWidget/OXLiveActivityWidget.swift",
+        ):
+            source = read(path)
+            self.assertNotIn("pushToken", source, path)
+            self.assertNotIn("pushTokenUpdates", source, path)
+
+    def test_the_token_store_caps_the_hex_length(self):
+        source = read("Sources/OXSessionLiveActivity/OXSessionLiveActivityTokenStore.swift")
+        self.assertIn("public static let minimumHexLength = 64", source)
+        self.assertIn("public static let maximumHexLength = 200", source)
+
+    def test_a_closed_generation_cannot_be_recreated(self):
+        coordinator = read(
+            "Sources/OXSessionLiveActivity/OXSessionLiveActivityGeneration.swift"
+        )
+        bridge = read("Sources/OXSessionLiveActivity/OXSessionLiveActivityBridge.swift")
+        self.assertIn("case ignoreCurrentGeneration", coordinator)
+        self.assertIn("public mutating func close(generation: UInt64)", coordinator)
+        self.assertIn(".ignoreCurrentGeneration:", bridge)
+        self.assertIn("coordinator.close(generation: generation)", bridge)
+        # Only a newer generation, or generation 0, leaves the gate.
+        self.assertIn("return .endCurrentAndStart", coordinator)
+        self.assertIn("return .localShow", coordinator)
 
     def test_widget_is_an_activity_configuration_without_actions(self):
         source = read("Sources/OXLiveActivityWidget/OXLiveActivityWidget.swift")
@@ -166,6 +200,21 @@ class ActivityContractTests(unittest.TestCase):
         )
         self.assertIn("void ox_live_activity_end(void);", header)
 
+    def test_c_header_adds_the_generation_scoped_token_functions(self):
+        header = read("Support/OXLiveActivityBridge.h")
+        self.assertIn(
+            "void ox_live_activity_remote_show(uint64_t generation, "
+            "const char *phase, double startedAtEpoch);",
+            header,
+        )
+        self.assertIn(
+            "size_t ox_live_activity_copy_push_token(uint64_t generation, "
+            "char *buffer, size_t capacity);",
+            header,
+        )
+        self.assertIn("#include <stdint.h>", header)
+        self.assertIn("#include <stddef.h>", header)
+
 
 class ShimOrderingContractTests(unittest.TestCase):
     """The C shim serialises start/update/end instead of racing Tasks."""
@@ -182,11 +231,16 @@ class ShimOrderingContractTests(unittest.TestCase):
         submit = body.index(".submit(")
         self.assertLess(copy, submit)
 
-    def test_each_c_function_only_submits_to_the_dispatcher(self):
+    def test_show_and_end_entry_points_only_submit_to_the_dispatcher(self):
         source = read(self.SHIM)
         self.assertNotIn("Task {", source)
-        self.assertEqual(source.count("oxLiveActivityDispatcher.submit("), 3)
-        for request in (".start(startedAt:", ".update(phase:", ".end)"):
+        self.assertEqual(source.count("oxLiveActivityDispatcher.submit("), 4)
+        for request in (
+            ".start(startedAt:",
+            ".update(phase:",
+            ".remoteShow(",
+            ".end)",
+        ):
             self.assertIn(request, source)
 
     def test_dispatcher_keeps_one_pending_request(self):
@@ -201,11 +255,21 @@ class ShimOrderingContractTests(unittest.TestCase):
         self.assertIn("while let request = mailbox.next()", source)
         self.assertIn("await handler(request)", source)
 
+    def test_the_token_query_reads_the_store_and_never_dispatches(self):
+        source = read(self.SHIM)
+        start = source.index('@_cdecl("ox_live_activity_copy_push_token")')
+        end = source.index('@_cdecl("ox_live_activity_end")', start)
+        body = source[start:end]
+        self.assertNotIn("submit(", body)
+        self.assertIn("OXSessionLiveActivityTokenStore.shared.copyHex(", body)
+
     def test_requests_preserve_the_c_start_update_end_meaning(self):
         source = read(self.DISPATCHER)
         for case in (
             "case start(startedAt: Date?)",
             "case update(phase: OXSessionActivityPhase, startedAt: Date?)",
+            "case remoteShow(generation: UInt64, phase: OXSessionActivityPhase, "
+            "startedAt: Date?)",
             "case end",
         ):
             self.assertIn(case, source)
@@ -451,6 +515,8 @@ class AppBinaryLinkTests(unittest.TestCase):
         for symbol in (
             "ox_live_activity_start",
             "ox_live_activity_update",
+            "ox_live_activity_remote_show",
+            "ox_live_activity_copy_push_token",
             "ox_live_activity_end",
         ):
             self.assertIn(f"-Xlinker -u -Xlinker _{symbol}", block)
@@ -627,6 +693,14 @@ class SymbolCheckTests(unittest.TestCase):
             "void ox_live_activity_update(const char *phase, double epoch) {\n"
             "    (void)phase; (void)epoch;\n"
             "}\n"
+            "void ox_live_activity_remote_show(unsigned long long generation,\n"
+            "    const char *phase, double epoch) {\n"
+            "    (void)generation; (void)phase; (void)epoch;\n"
+            "}\n"
+            "unsigned long ox_live_activity_copy_push_token(\n"
+            "    unsigned long long generation, char *buffer, unsigned long capacity) {\n"
+            "    (void)generation; (void)buffer; (void)capacity; return 0;\n"
+            "}\n"
             "void ox_live_activity_end(void) {}\n"
             "int main(void) { return 0; }\n"
         )
@@ -639,6 +713,22 @@ class SymbolCheckTests(unittest.TestCase):
         result = self.run_checker(plain, plain)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing defined symbol ox_live_activity_start", result.stderr)
+
+    def test_checker_requires_the_two_token_entry_points(self):
+        without_token_query = self.compile_binary(
+            "void ox_live_activity_start(double epoch) { (void)epoch; }\n"
+            "void ox_live_activity_update(const char *phase, double epoch) {\n"
+            "    (void)phase; (void)epoch;\n"
+            "}\n"
+            "void ox_live_activity_end(void) {}\n"
+            "int main(void) { return 0; }\n"
+        )
+        result = self.run_checker(without_token_query)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "missing defined symbol ox_live_activity_remote_show",
+            result.stderr,
+        )
 
     def test_checker_refuses_a_missing_binary(self):
         result = self.run_checker()

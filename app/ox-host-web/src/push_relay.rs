@@ -58,6 +58,8 @@ const REGISTRATIONS: &str = "/v1/registrations";
 const NOTIFICATIONS: &str = "/v1/notifications";
 const CAPABILITIES: &str = "/v1/capabilities";
 const PUSH: &str = "/v2/push";
+#[cfg(feature = "server")]
+const LIVE_ACTIVITY_END: &str = "/v2/activity-end";
 const SESSION_REF_PREFIX: &str = "s1_";
 
 /// Trusted host configuration: one canonical HTTPS origin and, for a
@@ -1116,6 +1118,43 @@ impl Client {
             Ok(Capabilities { session_alerts: 1 }) => Ok(()),
             _ => Err(Error::SessionAlertsUnavailable),
         }
+    }
+
+    /// End a single ActivityKit token through the configured OX worker.
+    /// The caller passes no thread, turn, or user-defined presentation data.
+    #[cfg(feature = "server")]
+    pub(crate) async fn end_live_activity(&self, token: &RoutingToken) -> Result<(), Error> {
+        if !self.supports_live_activity() {
+            return Err(Error::BadRequest);
+        }
+        let lifetime = self
+            .max_notification_lifetime()
+            .min(Duration::from_secs(90));
+        let expires_at = unix_ms().saturating_add(lifetime.as_millis() as i64);
+        self.check_expiry(expires_at)?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "routingToken": token.0,
+            "expiresAt": expires_at,
+        }))
+        .map_err(|_| Error::UnexpectedResponse)?;
+        let result = self.send(Method::POST, LIVE_ACTIVITY_END, body).await?;
+        match result.status().as_u16() {
+            200 => {
+                let body = bounded_body(result).await?;
+                if push_error_status(&body).as_deref() == Some("delivered") {
+                    Ok(())
+                } else {
+                    Err(Error::UnexpectedResponse)
+                }
+            }
+            410 => Err(Error::InvalidToken),
+            code => Err(Error::UnexpectedStatus(code)),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn supports_live_activity(&self) -> bool {
+        self.is_stateless() && crate::push_service::is_built_in_origin(&self.origin)
     }
 
     /// `POST /v2/push` at a stateless worker. One answer per alert: the

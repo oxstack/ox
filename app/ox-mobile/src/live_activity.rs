@@ -131,6 +131,11 @@ impl<K: PartialEq> Preview<K> {
         self.presentation.is_some()
     }
 
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    pub(crate) fn turn(&self) -> Option<&str> {
+        self.run.as_deref()
+    }
+
     pub(crate) fn mark_replica(&mut self, observed_at: Instant) {
         self.latest_replica = Some(observed_at);
     }
@@ -156,6 +161,7 @@ impl<K: PartialEq> Preview<K> {
             Observation::Running { turn } => {
                 if self.run.as_deref() != Some(turn.as_str()) {
                     self.run = Some(turn);
+                    self.last_sent_at = None;
                     self.run_started_at = Some(now.epoch_seconds);
                 } else if self.run_started_at.is_none() {
                     self.run_started_at = Some(now.epoch_seconds);
@@ -170,6 +176,7 @@ impl<K: PartialEq> Preview<K> {
                     && self.run.as_deref() != Some(turn.as_str())
                 {
                     self.run = Some(turn);
+                    self.last_sent_at = None;
                     self.run_started_at = None;
                 }
                 self.show(Phase::NeedsApproval, None, now.monotonic)
@@ -234,6 +241,152 @@ pub(crate) fn issue(command: Command) {
             }
         }
         Command::End => unsafe { ox_live_activity_end() },
+    }
+}
+
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+pub(crate) mod remote {
+    use super::{Command, Phase};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use gpui::{BackgroundExecutor, Task};
+    use ox_desk_core::host_protocol::Scope;
+    use ox_host_web::client::{self, PairedClient};
+    use std::{
+        ffi::{CString, c_char},
+        sync::atomic::{AtomicU64, Ordering},
+        time::Duration,
+    };
+
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+    unsafe extern "C" {
+        fn ox_live_activity_remote_show(generation: u64, phase: *const c_char, epoch_seconds: f64);
+        fn ox_live_activity_copy_push_token(
+            generation: u64,
+            buffer: *mut c_char,
+            capacity: usize,
+        ) -> usize;
+    }
+
+    pub(crate) struct Registration {
+        pub(crate) turn: String,
+        client: PairedClient,
+        id: String,
+        generation: u64,
+        _poll: Task<()>,
+    }
+
+    impl Registration {
+        pub(crate) fn start(
+            client: PairedClient,
+            scope: Scope,
+            thread: String,
+            turn: String,
+            executor: BackgroundExecutor,
+        ) -> Option<Self> {
+            let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let mut id = [0u8; 32];
+            getrandom::fill(&mut id).ok()?;
+            let id = URL_SAFE_NO_PAD.encode(id);
+            let poll = executor.spawn(track(
+                executor.clone(),
+                client.clone(),
+                scope,
+                thread,
+                turn.clone(),
+                id.clone(),
+                generation,
+            ));
+            Some(Self {
+                turn,
+                client,
+                id,
+                generation,
+                _poll: poll,
+            })
+        }
+
+        pub(crate) fn show(&self, command: Command) {
+            let (phase, started_at) = match command {
+                Command::Start { started_at } => (Phase::Running, Some(started_at)),
+                Command::Update { phase, started_at } => (phase, started_at),
+                Command::End => return,
+            };
+            let phase = CString::new(phase.name()).expect("phase names contain no NUL");
+            unsafe {
+                ox_live_activity_remote_show(
+                    self.generation,
+                    phase.as_ptr(),
+                    started_at.unwrap_or(0.0),
+                );
+            }
+        }
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            if let Ok(runtime) = client::runtime() {
+                let client = self.client.clone();
+                let request = serde_json::json!({"action":"stop_live_activity","activity":self.id});
+                runtime.spawn(async move {
+                    let _ = client.settings(request).await;
+                });
+            }
+        }
+    }
+
+    fn token(generation: u64) -> Option<String> {
+        let mut bytes = [0u8; 200];
+        let length = unsafe {
+            ox_live_activity_copy_push_token(generation, bytes.as_mut_ptr().cast(), bytes.len())
+        };
+        let bytes = bytes.get(..length)?;
+        (bytes.len() >= 64
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)))
+        .then(|| String::from_utf8(bytes.to_vec()).ok())
+        .flatten()
+    }
+
+    async fn track(
+        executor: BackgroundExecutor,
+        client: PairedClient,
+        scope: Scope,
+        thread: String,
+        turn: String,
+        id: String,
+        generation: u64,
+    ) {
+        let mut previous = None;
+        let mut failures = 0;
+        let mut fast_polls = 8u8;
+        loop {
+            let delay = if fast_polls > 0 && previous.is_none() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(10)
+            };
+            executor.timer(delay).await;
+            fast_polls = fast_polls.saturating_sub(1);
+            let Some(token) = token(generation) else {
+                continue;
+            };
+            if previous.as_ref() != Some(&token) {
+                previous = Some(token.clone());
+                failures = 0;
+            }
+            if failures < 3 {
+                let request = serde_json::json!({
+                    "action": "track_live_activity", "scope": scope, "thread": thread,
+                    "turn": turn, "activity": id, "routing_token": token,
+                });
+                let tracked = super::settings(client.clone(), request)
+                    .await
+                    .is_ok_and(|result| result["tracking"] == true);
+                failures = if tracked { 3 } else { failures + 1 };
+            }
+        }
     }
 }
 
@@ -320,6 +473,19 @@ mod tests {
             })
         );
         assert_eq!(preview.observe(running("turn-2"), time(1_011.0)), None);
+    }
+
+    #[test]
+    fn a_new_turn_needs_a_new_activity_even_when_its_phase_and_clock_match() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), time(1_000.0));
+        assert!(preview.observe(running("turn-2"), time(1_000.0)).is_some());
+        preview.observe(approval(Some("turn-2")), time(1_001.0));
+        assert!(
+            preview
+                .observe(approval(Some("turn-3")), time(1_002.0))
+                .is_some()
+        );
     }
 
     #[test]

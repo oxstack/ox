@@ -61,6 +61,16 @@ enum DeviceAction {
         scope: ox_desk_core::host_protocol::Scope,
         thread: String,
     },
+    TrackLiveActivity {
+        scope: ox_desk_core::host_protocol::Scope,
+        thread: String,
+        turn: String,
+        activity: String,
+        routing_token: protocol::model::Secret,
+    },
+    StopLiveActivity {
+        activity: String,
+    },
     EditWorkerLink {
         id: String,
         before: crate::admin::WorkerGrant,
@@ -422,6 +432,40 @@ pub(super) async fn settings(
                     }
                     None
                 }
+                DeviceAction::TrackLiveActivity {
+                    thread,
+                    turn,
+                    activity,
+                    routing_token,
+                    ..
+                } => {
+                    if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
+                        return Err(DENY);
+                    }
+                    let token = routing_token.expose();
+                    if thread.is_empty()
+                        || thread.len() > 512
+                        || turn.is_empty()
+                        || turn.len() > 512
+                        || !crate::approval_ref::is_ref(activity)
+                        || !(64..=200).contains(&token.len())
+                        || !token
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    None
+                }
+                DeviceAction::StopLiveActivity { activity } => {
+                    if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
+                        return Err(DENY);
+                    }
+                    if !crate::approval_ref::is_ref(activity) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    None
+                }
                 DeviceAction::PairDevice => Some(
                     serde_json::to_value(
                         state.device_invite(&id).map_err(|_| StatusCode::CONFLICT)?,
@@ -525,6 +569,37 @@ pub(super) async fn settings(
             return Err(DENY);
         }
         return Ok(Json(data));
+    }
+    if let Some(DeviceAction::TrackLiveActivity {
+        scope,
+        thread,
+        turn,
+        activity,
+        routing_token,
+    }) = &device_action
+    {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let token = crate::push_relay::RoutingToken::new(routing_token.expose())
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let tracking = crate::live_activity::track(
+            &app,
+            &id,
+            scope.clone(),
+            thread.clone(),
+            turn.clone(),
+            activity.clone(),
+            token,
+        )
+        .await;
+        return Ok(Json(json!({"tracking": tracking})));
+    }
+    if let Some(DeviceAction::StopLiveActivity { activity }) = &device_action {
+        if let Some(service) = &app.push_relay {
+            service.live_activities.clear(&id, activity);
+        }
+        return Ok(Json(json!({"tracking": false})));
     }
     if let Some(DeviceAction::ReadLiveActivity { scope, thread }) = &device_action {
         let _slot = HELPERS
