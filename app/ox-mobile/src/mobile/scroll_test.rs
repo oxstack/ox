@@ -1,7 +1,9 @@
 //! Exercise the real session and transcript render paths with long fixtures.
+pub(super) mod find;
+
 use super::{Mobile, Screen};
 use crate::remote;
-use gpui::{Context, ListOffset, Window, px};
+use gpui::{Context, Div, ListOffset, ListState, Pixels, Window, px};
 use ox_desk_core::{
     actions::Action,
     host_protocol::{Cursor, Scope, ScopeState, Server, SessionView, Timeline, TimelineItem},
@@ -11,7 +13,7 @@ use ox_desk_core::{
     transcript::ItemKey,
 };
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const SESSIONS: usize = 1_000;
 const TOOLS: usize = 1_000;
@@ -66,7 +68,8 @@ fn activity_items() -> [TimelineItem; 6] {
             &command,
             json!({"item": {"CommandExecution": {
                 "command": command,
-                "status": "inProgress"
+                "status": "inProgress",
+                "aggregated_output": "Starting checks.\n"
             }}}),
         ),
         active_item(
@@ -86,6 +89,7 @@ fn activity_items() -> [TimelineItem; 6] {
 
 thread_local! {
     static BUILT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static ACTIVE_ROW: RefCell<Option<ActiveRow>> = const { RefCell::new(None) };
 }
 
 pub(super) fn record_row(index: usize) {
@@ -96,8 +100,65 @@ pub(super) fn record_row(index: usize) {
     });
 }
 
+struct ActiveRow {
+    list: ListState,
+    index: usize,
+    short_height: Pixels,
+}
+
+impl ActiveRow {
+    fn scroll_to(self, window: &mut Window) {
+        self.list.scroll_to(ListOffset {
+            item_ix: self.index,
+            offset_in_item: px(0.),
+        });
+        ACTIVE_ROW.replace(Some(self));
+        window.refresh();
+    }
+}
+
+// When the last rows fit, a bottom-aligned list can anchor past its last
+// item. bounds_for_item then returns None even for rows it just drew.
+// Measure the rendered child and scroll to the next row after this frame.
+pub(super) fn observe_active_row(index: usize, row: Div) -> Div {
+    if !ACTIVE_ROW.with_borrow(|pending| pending.as_ref().is_some_and(|row| row.index == index)) {
+        return row;
+    }
+
+    row.on_children_prepainted(move |children, window, _| {
+        let Some(mut active) =
+            ACTIVE_ROW.with_borrow_mut(|row| row.take_if(|row| row.index == index))
+        else {
+            return;
+        };
+        let height = children[0].size.height;
+        match index - TOOLS {
+            0 => {
+                assert!(height > px(0.), "missing short Markdown reply");
+                active.short_height = height;
+            }
+            1 => assert!(height > px(0.), "missing reasoning summary"),
+            2 => assert!(height > px(0.), "missing progress message"),
+            3 => assert!(height < px(88.), "command details are open by default"),
+            4 => {
+                assert!(
+                    height > active.short_height + px(32.),
+                    "long Markdown bullets must wrap beyond the short ones ({height:?} vs {:?})",
+                    active.short_height
+                );
+                eprintln!("OX Mobile active transcript rendered with a multiline Markdown reply");
+                eprintln!("OX Mobile virtual Sessions and transcript rendered and scrolled");
+                return;
+            }
+            _ => unreachable!(),
+        }
+        active.index += 1;
+        window.on_next_frame(move |window, _| active.scroll_to(window));
+    })
+}
+
 impl Mobile {
-    pub(super) fn run_session_scroll_test(&mut self, window: &Window, cx: &Context<Self>) {
+    fn prepare_scroll_fixture(&mut self) {
         let scope = Scope {
             project: "/fixture".into(),
             route: Route::CODEX_SUBSCRIPTION,
@@ -128,8 +189,9 @@ impl Mobile {
                         parent: None,
                         status: "idle".into(),
                         updated_at: index as i64,
-                        capabilities: vec!["open".into()],
+                        capabilities: vec!["open".into(), "model_options".into()],
                         detail: serde_json::json!({
+                            "command_caps": (if index == 0 { Some(find::fixture_models()) } else { None }),
                             "row": {
                                 "id": format!("fixture-{index}"),
                                 "cwd": "/fixture",
@@ -176,6 +238,10 @@ impl Mobile {
         store.dispatch(Action::SelectThread(THREAD.into())).unwrap();
         self.scope = Some(scope);
         self.session = Some(remote::Session::scroll_fixture(store));
+    }
+
+    pub(super) fn run_session_scroll_test(&mut self, window: &Window, cx: &Context<Self>) {
+        self.prepare_scroll_fixture();
         self.screen = Screen::Sessions;
         BUILT.with(|built| built.set(Some((0, 0))));
 
@@ -231,31 +297,12 @@ impl Mobile {
                             "the middle of the transcript never rendered"
                         );
                         let list = view.upgrade().unwrap().read(cx).list.clone();
-                        list.scroll_to(ListOffset {
-                            item_ix: TOOLS,
-                            offset_in_item: px(0.),
-                        });
-                        window.refresh();
-                        window.on_next_frame(move |_, _| {
-                            let row_height = |offset| {
-                                list.bounds_for_item(TOOLS + offset)
-                                    .expect("active transcript row must be laid out")
-                                    .size
-                                    .height
-                            };
-                            assert!(row_height(1) > px(0.), "missing reasoning summary");
-                            assert!(row_height(2) > px(0.), "missing progress message");
-                            assert!(row_height(3) < px(88.), "command details are open by default");
-                            let (short, long) = (row_height(0), row_height(4));
-                            assert!(
-                                long > short + px(32.),
-                                "long Markdown bullets must wrap beyond the short ones ({long:?} vs {short:?})"
-                            );
-                            eprintln!("OX Mobile active transcript rendered with a multiline Markdown reply");
-                            eprintln!(
-                                "OX Mobile virtual Sessions and transcript rendered and scrolled"
-                            );
-                        });
+                        ActiveRow {
+                            list,
+                            index: TOOLS,
+                            short_height: px(0.),
+                        }
+                        .scroll_to(window);
                     });
                 });
             });

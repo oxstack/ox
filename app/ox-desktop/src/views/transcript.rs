@@ -362,15 +362,6 @@ impl Workbench {
                         .child(small(p, "Loading history…")),
                 )
             })
-            .when_some(transcript.error(), |d, error| {
-                d.child(
-                    crate::row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(small(p, error.to_owned()))
-                        .child(crate::kit::copy_message(p, "copy-transcript-error", error)),
-                )
-            })
             .when(transcript.has_older() && !transcript.is_loading(), |d| {
                 let id = id.clone();
                 d.child(button(
@@ -498,8 +489,18 @@ impl Workbench {
         match row {
             Row::Message(key) => {
                 let entry = t.entry(key).expect("transcript row has an entry");
-                if view.find.as_ref().and_then(|f| f.selected.as_ref()) == Some(key) {
-                    frame = frame.border_l_2().border_color(rgb(p.accent));
+                let matched = view.find.as_ref().and_then(|f| f.selected.as_ref()) == Some(key);
+                if matched {
+                    frame = frame
+                        .rounded_sm()
+                        .bg(rgb(crate::appearance::mix(p.panel, p.accent, 14)))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .child(
+                            small(p, "MATCH")
+                                .font_family(crate::appearance::LABEL_FONT)
+                                .text_color(rgb(p.accent)),
+                        );
                 }
                 let element = match &entry.item {
                     Item::Reasoning { .. } if view.hide_thinking => div(),
@@ -643,6 +644,11 @@ impl Workbench {
             Row::Tools(keys) => {
                 let mono = cx.theme().mono_font_family.clone();
                 let key = keys.front().unwrap().clone();
+                let matched = view
+                    .find
+                    .as_ref()
+                    .and_then(|f| f.selected.as_ref())
+                    .is_some_and(|selected| keys.contains(selected));
                 let expanded = view.all_expanded ^ view.expanded.contains(&key);
                 let binding = key.clone();
                 let group_size = keys.len();
@@ -655,6 +661,16 @@ impl Workbench {
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(p.line));
+                if matched {
+                    group = group
+                        .bg(rgb(crate::appearance::mix(p.panel, p.accent, 14)))
+                        .border_color(rgb(p.accent))
+                        .child(
+                            small(p, "MATCH")
+                                .font_family(crate::appearance::LABEL_FONT)
+                                .text_color(rgb(p.accent)),
+                        );
+                }
                 group = group.child(cards::header(
                     index,
                     t.entry(keys.back().expect("tool group has entries"))
@@ -699,6 +715,11 @@ impl Workbench {
                             group = group.child(cards::detail(
                                 entry,
                                 offset,
+                                format!(
+                                    "copy-tool:{owner}:{}:{}:{offset}",
+                                    item_key.turn, item_key.item
+                                )
+                                .into(),
                                 group_size > 1,
                                 p,
                                 &mono,

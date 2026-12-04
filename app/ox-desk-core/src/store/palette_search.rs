@@ -46,14 +46,10 @@ impl Store {
     pub fn palette_has_more(&self) -> bool {
         !self.palette_search.pending && self.palette_search.cursor.is_some()
     }
+    pub fn palette_has_more_for(&self, query: &str) -> bool {
+        !query.is_empty() && self.palette_query() == query && self.palette_has_more()
+    }
     pub fn palette_search(&mut self, query: &str) -> io::Result<()> {
-        if self.remote().is_some() {
-            if self.palette_search.query == query {
-                return Ok(());
-            }
-            self.palette_search.query = query.into();
-            return self.forward(crate::actions::Action::PaletteSearch(query.into()));
-        }
         if query == self.palette_search.query {
             return Ok(());
         }
@@ -62,6 +58,9 @@ impl Store {
             query: query.into(),
             ..Default::default()
         };
+        if self.remote().is_some() {
+            return self.forward(crate::actions::Action::PaletteSearch(query.into()));
+        }
         if query.is_empty() || !matches!(self.state, Connection::Ready | Connection::SignInRequired)
         {
             return Ok(());

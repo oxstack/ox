@@ -32,8 +32,8 @@ use rail::{
 };
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Page {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Page {
     Hosts,
     Remote,
     Accounts,
@@ -96,6 +96,10 @@ pub struct Preferences {
     weather_coordinates: Entity<InputState>,
     remote_behavior: Option<Result<behavior::Behavior, String>>,
     page: Page,
+    /// A page asked for while the first settings load was still running. It is
+    /// opened once that load lands, so a palette jump never shows the wrong
+    /// page or a blank one.
+    pending_page: Option<Page>,
     section: Section,
     selected: Option<usize>,
     model: Option<usize>,
@@ -191,6 +195,7 @@ impl Preferences {
             weather_coordinates: forms::input("", "Latitude, longitude", window, cx),
             remote_behavior: None,
             page: Page::Providers,
+            pending_page: None,
             section: Section::Connection,
             selected: None,
             model: None,
@@ -271,7 +276,36 @@ impl Preferences {
         self.goto(Page::Memory, cx);
     }
 
+    /// Open one Settings page from elsewhere (the command palette). The page
+    /// wins over the first settings load: without `prefer_providers` a slow
+    /// answer would bounce an Accounts-less host back to Accounts.
+    pub(crate) fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefer_providers = true;
+        match page {
+            Page::Memory => self.open_memory(window, cx),
+            Page::Advanced => {
+                self.open_advanced(window, cx);
+                if self.page != Page::Advanced {
+                    // The first settings load is in flight and would leave this
+                    // page without its documents. Hold the page until it lands.
+                    self.goto(Page::Advanced, cx);
+                    self.pending_page = Some(Page::Advanced);
+                }
+            }
+            // A remote host has no local Remote access page.
+            Page::Remote if self.link.remote().is_some() => self.goto(Page::Hosts, cx),
+            _ => self.goto(page, cx),
+        }
+    }
+
+    /// Keep Settings open and put focus back on it, for a second ⌘K request.
+    pub(crate) fn focus_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn goto(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.pending_page = None;
         let page = if page == Page::Remote && self.link.remote().is_some() {
             Page::Hosts
         } else {
@@ -485,7 +519,10 @@ impl Preferences {
         self.error = !message.is_empty();
         self.message = message;
         self.settings = data;
-        cx.notify()
+        cx.notify();
+        if let Some(page) = self.pending_page.take() {
+            self.open_page(page, w, cx);
+        }
     }
     fn submit(
         &mut self,

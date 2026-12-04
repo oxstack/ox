@@ -368,7 +368,7 @@ impl Workbench {
             entries.push(("auto".into(), "Auto (match requirements)".into(), true));
         }
         for (i, (id, label, enabled)) in entries.into_iter().enumerate() {
-            choices = choices.child(button(
+            choices = choices.child(kit::choice_button(
                 p,
                 ("worker-host", i),
                 label,

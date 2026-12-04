@@ -32,7 +32,7 @@ class CredentialProvider(Provider):
             "usage": {"input_tokens": 12, "output_tokens": 0},
         })
         self.write_event("content_block_start", index=0, content_block={
-            "type": "tool_use", "id": "toolu_keys", "name": "bash", "input": {},
+            "type": "tool_use", "id": "toolu_keys", "name": self.shell_tool(), "input": {},
         })
         if case == "credential check":
             command = (
@@ -134,13 +134,30 @@ def run(ox, opencode, root, provider):
             assert endpoint.hostname == "127.0.0.1" and endpoint.port not in (None, 0, 4096)
             assert ready["password"] != env["OPENCODE_SERVER_PASSWORD"]
             api = Api(endpoint.geturl(), ready["password"], project)
-            assert api.read("/global/health", authenticate=False, status=401) is None
-            assert Api(endpoint.geturl(), "old-password", project).read("/global/health", status=401) is None
-            assert api.read("/global/health")["healthy"] is True
-            paths = api.read("/path")
-            assert paths["directory"] == str(project)
-            assert paths["config"] == str(profile / "config/opencode")
-            assert paths["state"] == str(profile / "state/opencode")
+            stale = Api(endpoint.geturl(), "old-password", project)
+            # The server's own answer names its contract. OpenCode 1 reports
+            # health as JSON. OpenCode 2 serves its web page on that path and
+            # describes itself under /api.
+            with api.open("/global/health") as response:
+                sessions_api = response.headers.get_content_type() == "application/json"
+            if sessions_api:
+                assert api.read("/global/health", authenticate=False, status=401) is None
+                assert stale.read("/global/health", status=401) is None
+                assert api.read("/global/health")["healthy"] is True
+                paths = api.read("/path")
+                assert paths["directory"] == str(project)
+                assert paths["config"] == str(profile / "config/opencode")
+                assert paths["state"] == str(profile / "state/opencode")
+            else:
+                assert api.read("/api/info", authenticate=False, status=401) is None
+                assert stale.read("/api/info", status=401) is None
+                assert api.read("/api/info")["version"]
+                assert api.read("/api/location")["directory"] == str(project)
+                # This contract reports config sources and no state directory.
+                # The data directory is checked below through its database.
+                directories = [Path(source["path"]) for source in api.read("/api/config")
+                               if source["type"] == "directory"]
+                assert directories and all(path.parent == profile / "config" for path in directories), directories
             launch_config = next((profile / "config").glob(".ox-open-*/opencode.json"))
             config = launch_config.read_text()
             provider_config = json.loads(config)["provider"]["ox"]
@@ -157,24 +174,40 @@ def run(ox, opencode, root, provider):
                 else:
                     raise AssertionError("A duplicate process acquired the same profile")
 
-            session = api.read("/session", {"title": "test clean provider secret boundary"})["id"]
+            if sessions_api:
+                session = api.read("/session", {"title": "test clean provider secret boundary"})["id"]
+                feed, idle = "/event", "session.idle"
+                prompt = api.prompt
+
+                def allow(ask):
+                    assert api.read(f"/permission/{ask['id']}/reply", {"reply": "once"}) is True
+            else:
+                session = api.read("/api/session", {
+                    "title": "test clean provider secret boundary",
+                    "model": {"providerID": "ox", "id": MODEL},
+                })["data"]["id"]
+                feed, idle = "/api/event", "session.execution.succeeded"
+
+                def prompt(session, text):
+                    api.read(f"/api/session/{session}/prompt", {"text": text})
+
+                def allow(ask):
+                    api.read(f"/api/session/{session}/permission/{ask['id']}/reply",
+                             {"decision": "once"}, status=204)
             assert (profile / "data/opencode/opencode.db").exists()
             assert not (root / "wrong.db").exists()
-            with api.open("/event") as stream:
+            with api.open(feed) as stream:
                 events = Events(stream)
                 events.until("server.connected")
-                api.prompt(session, "credential check")
-                ask = events.until("permission.asked", lambda p: p["sessionID"] == session)
-                request = ask["properties"]["id"]
-                assert api.read(f"/permission/{request}/reply", {"reply": "once"}) is True
-                events.until("session.idle", lambda p: p["sessionID"] == session)
+                prompt(session, "credential check")
+                allow(events.until("permission.asked", lambda p: p["sessionID"] == session)["properties"])
+                events.until(idle, lambda p: p["sessionID"] == session)
             assert (project / "credential-check.txt").read_text() == "clean"
-            with api.open("/event") as stream:
+            with api.open(feed) as stream:
                 events = Events(stream)
                 events.until("server.connected")
-                api.prompt(session, "teardown check")
-                ask = events.until("permission.asked", lambda p: p["sessionID"] == session)
-                assert api.read(f"/permission/{ask['properties']['id']}/reply", {"reply": "once"}) is True
+                prompt(session, "teardown check")
+                allow(events.until("permission.asked", lambda p: p["sessionID"] == session)["properties"])
             marker = project / "active-shell.pid"
             shell = wait(lambda: int(marker.read_text()) if marker.exists() and marker.read_text() else 0,
                          "running stock tool")

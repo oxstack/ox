@@ -101,6 +101,8 @@ pub(crate) async fn run(home: &Path) -> Result<u8, RelayError> {
         .stdout(Stdio::piped())
         .env("OPENCODE_SERVER_USERNAME", "opencode")
         .env("OPENCODE_SERVER_PASSWORD", &password)
+        // OpenCode 2 reads this name first and the older one as a fallback.
+        .env("OPENCODE_PASSWORD", &password)
         .spawn()
         .map_err(|error| crate::client_launch_error("opencode", error))?;
     let mut output = child

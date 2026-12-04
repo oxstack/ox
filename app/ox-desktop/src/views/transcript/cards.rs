@@ -15,6 +15,13 @@ const PREVIEW_BYTES: usize = 6 * 1024;
 const PREVIEW_HEAD: usize = 20;
 const PREVIEW_TAIL: usize = 20;
 
+fn copy_key(prefix: &str, text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{prefix}:{hash:016x}")
+}
+
 pub(super) fn markdown(view: TextView, project: Option<std::path::PathBuf>) -> TextView {
     let mut card = StyleRefinement::default()
         .pt(px(42.))
@@ -36,6 +43,8 @@ pub(super) fn markdown(view: TextView, project: Option<std::path::PathBuf>) -> T
             };
             let review = project.clone().zip(shell);
             let script = code.clone();
+            let key = copy_key("copy-code", &code);
+            let copied = crate::kit::copied_recently(&key);
             let p = Palette::get(cx);
             let mono = cx.theme().mono_font_family.clone();
             div()
@@ -54,11 +63,12 @@ pub(super) fn markdown(view: TextView, project: Option<std::path::PathBuf>) -> T
                         .ghost()
                         .compact()
                         .h(px(24.))
-                        .label("Copy")
+                        .label(if copied { "Copied ✓" } else { "Copy" })
                         .accessibility_label("Copy code block")
                         .tooltip("Copy code block")
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                            crate::kit::mark_copied(key.clone(), cx);
                         }),
                 )
                 .when_some(review, |bar,(dir,shell)| {
@@ -145,7 +155,7 @@ fn shell_summary(mut command: &str) -> String {
 }
 
 /// Added and removed line counts over every change's diff.
-fn diff_stats<'a>(diffs: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
+pub(in crate::views) fn diff_stats<'a>(diffs: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
     let (mut added, mut removed) = (0, 0);
     for line in diffs.into_iter().flat_map(str::lines) {
         if line.starts_with('+') && !line.starts_with("+++") {
@@ -402,10 +412,24 @@ fn diff_color(line: &str, p: Palette) -> Option<u32> {
     }
 }
 
+/// The subtle row tint behind one diff line, matching its ink.
+fn diff_row_bg(line: &str, p: Palette) -> Option<u32> {
+    if line.starts_with("+++") || line.starts_with("---") {
+        None
+    } else if line.starts_with('+') {
+        Some(crate::appearance::mix(p.nav, p.success, 12))
+    } else if line.starts_with('-') {
+        Some(crate::appearance::mix(p.nav, p.error, 12))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn detail(
     entry: &Entry,
     index: usize,
+    copy_key: SharedString,
     grouped: bool,
     p: Palette,
     mono: &SharedString,
@@ -416,6 +440,7 @@ pub(super) fn detail(
     let full = full_text(entry);
     let shortened = preview_text(&full);
     let truncated = shortened.is_some();
+    let copied = crate::kit::copied_recently(&copy_key);
     let text = match (&shortened, show_all) {
         (Some(short), false) => short.clone(),
         _ => full,
@@ -475,10 +500,13 @@ pub(super) fn detail(
                         .ghost()
                         .compact()
                         .h(px(24.))
-                        .label("Copy")
+                        .label(if copied { "Copied ✓" } else { "Copy" })
                         .accessibility_label("Copy full tool details")
                         .tooltip("Copy full tool details")
-                        .on_click(copy),
+                        .on_click(move |event, window, cx| {
+                            copy(event, window, cx);
+                            crate::kit::mark_copied(copy_key.clone(), cx);
+                        }),
                 ),
         )
         .child(
@@ -496,9 +524,12 @@ pub(super) fn detail(
                 .when(!is_diff, |d| d.whitespace_nowrap())
                 .when(is_diff, |d| {
                     d.flex().flex_col().children(text.lines().map(|line| {
-                        let mut row = div().w_full().child(line.to_owned());
+                        let mut row = div().w_full().px(px(4.)).child(line.to_owned());
                         if let Some(color) = diff_color(line, p) {
                             row = row.text_color(rgb(color));
+                        }
+                        if let Some(background) = diff_row_bg(line, p) {
+                            row = row.bg(rgb(background));
                         }
                         row
                     }))

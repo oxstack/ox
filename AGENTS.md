@@ -270,6 +270,7 @@ you call it done.
   program has exited and the output is drained
   (`tests/fixtures/setup_selector.py`).
 - **An explicit model prewarms its HTTPS connection even with discovery disabled.** Keep external provider DNS out of terminal fixtures and allow their loopback servers. A slow lookup can hold the CLI open after the client exits.
+- **Measure virtual transcript rows during prepaint.** At the tail, a bottom-aligned GPUI list can return no bounds for rows it just drew.
 - **A test loop that reacts to every event must act once.** The desktop
   lists an approval until the host has taken the answer. A loop that answers
   "whenever an approval is listed" answers twice if any event arrives in
@@ -296,8 +297,9 @@ you call it done.
 - **OpenCode 2 is a different client behind the same command name.** Its
   commands share a background service that keeps the first launch's
   environment, it reads the config directory before the project config, and
-  it ignores a provider whitelist. Ask the installed client's help what it
-  offers, and run a stock fixture against both generations.
+  it ignores a provider whitelist. Its server has another session API under
+  `/api`. Ask the installed client what it offers, and run every stock
+  fixture against both generations.
 - **The Workers runtime is not Node.** `fetch` with `redirect: 'error'`
   throws there and passed every Node test; only the deployed worker showed
   it. The Workers rate limit binding accepted 200 requests a minute against a

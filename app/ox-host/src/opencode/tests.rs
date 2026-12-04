@@ -401,3 +401,174 @@ fn event_timeout_tracks_inactivity_instead_of_the_age_of_the_stream() {
     assert!(matches!(events.read_event(), Err(Error::Io(_))));
     server.join().unwrap();
 }
+
+/// The answers of the real OpenCode 2.4.4 server, cut to what the adapter
+/// reads. That server answers the OpenCode 1 health path with its web page.
+fn api_startup(profile: &Profile) -> Vec<Exchange> {
+    vec![
+        Exchange {
+            headers: "Content-Type: text/html",
+            ..json_reply("GET", "/global/health", Value::Null)
+        },
+        json_reply("GET", "/api/info", json!({"version": "fixture"})),
+        json_reply(
+            "GET",
+            "/api/location",
+            json!({"directory": profile.owner().project()}),
+        ),
+        json_reply(
+            "GET",
+            "/api/config",
+            json!([
+                {"type": "document", "info": {}},
+                {"type": "directory", "path": profile.config_home().join(".ox-open-fixture")},
+            ]),
+        ),
+        json_reply("GET", "/api/session/active", json!({"data": {}})),
+        Exchange {
+            authenticated: false,
+            status: "401 Unauthorized",
+            ..json_reply("GET", "/api/session/active", Value::Null)
+        },
+        json_reply(
+            "GET",
+            "/api/permission/request",
+            json!({"location": {}, "data": []}),
+        ),
+    ]
+}
+
+#[test]
+fn speaks_the_api_contract_when_the_server_offers_it() {
+    let tmp = private_tempdir();
+    let project = tmp.path().join("project #1");
+    std::fs::create_dir(&project).unwrap();
+    let first = owner(&project, "host", "provider/model");
+    let profile = Profile::prepare(tmp.path(), first.clone()).unwrap();
+    // The owner holds the canonical path, which on macOS is not the one the
+    // temporary directory was created under.
+    let project = first.project().to_owned();
+    let mut script = api_startup(&profile);
+    let mut create = json_reply(
+        "POST",
+        "/api/session",
+        json!({"data": {"id": "ses_owned", "location": {"directory": project}}}),
+    );
+    create.request = Some(json!({
+        "title": "test", "model": {"providerID": "ox", "id": "provider/model"},
+    }));
+    script.push(create);
+    let mut prompt = json_reply(
+        "POST",
+        "/api/session/ses_owned/prompt",
+        json!({"data": {"id": "msg_1", "sessionID": "ses_owned", "type": "user"}}),
+    );
+    prompt.request = Some(json!({"id": "msg_1", "text": "hello"}));
+    script.push(prompt);
+    // One record of the page is the end of a run, so the adapter reads on for
+    // the missing message and then looks behind the cursor.
+    script.push(json_reply(
+        "GET",
+        "/api/session/ses_owned/message",
+        json!({
+            "data": [
+                {"id": "msg_3", "type": "idle", "outcome": "succeeded"},
+                {"id": "msg_2", "type": "assistant", "finish": "stop",
+                 "time": {"created": 2, "completed": 3},
+                 "content": [{"type": "text", "text": "done"}]},
+            ],
+            "cursor": {"next": "after-2"},
+        }),
+    ));
+    script.push(json_reply(
+        "GET",
+        "/api/session/ses_owned/message",
+        json!({
+            "data": [{"id": "msg_1", "type": "user", "text": "hello", "time": {"created": 1}}],
+            "cursor": {"next": "after-1"},
+        }),
+    ));
+    script.push(json_reply(
+        "GET",
+        "/api/session/ses_owned/message",
+        json!({"data": [], "cursor": {"next": null}}),
+    ));
+    script.push(json_reply(
+        "GET",
+        "/api/session/active",
+        json!({"data": {"ses_child": {"type": "running"}, "ses_other": {"type": "running"}}}),
+    ));
+    script.push(json_reply(
+        "GET",
+        "/api/session/ses_child",
+        json!({"data": {"id": "ses_child", "parentID": "ses_owned",
+                        "location": {"directory": project}}}),
+    ));
+    script.push(json_reply(
+        "GET",
+        "/api/session/ses_other",
+        json!({"data": {"id": "ses_other", "location": {"directory": project}}}),
+    ));
+    script.push(Exchange {
+        method: "GET",
+        path: "/api/event",
+        status: "200 OK",
+        headers: "Content-Type: text/event-stream",
+        request: None,
+        authenticated: true,
+        reply: concat!(
+            "data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n",
+            ": heartbeat\n\n",
+            "data: {\"id\":\"evt_2\",\"type\":\"model.updated\",\"data\":{}}\n\n",
+            "data: {\"id\":\"evt_3\",\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_other\",\"assistantMessageID\":\"msg_9\",\"ordinal\":0,\"delta\":\"no\"}}\n\n",
+            "data: {\"id\":\"evt_4\",\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_owned\",\"assistantMessageID\":\"msg_2\",\"ordinal\":0,\"delta\":\"do\"}}\n\n",
+        )
+        .into(),
+    });
+    let (address, server) = listen(first.clone(), script);
+    let adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
+    let session = adapter.create(&first, "test").unwrap();
+    adapter
+        .push_text(&first, &session, "msg_1", "hello")
+        .unwrap();
+    let page = adapter.history(&first, &session, 2, None).unwrap();
+    assert_eq!(page.before, None);
+    let [user, assistant] = page.entries.as_slice() else {
+        panic!("{:?}", page.entries);
+    };
+    assert_eq!(user.info["role"], "user");
+    assert_eq!(user.parts[0]["text"], "hello");
+    assert_eq!(assistant.info["parentID"], "msg_1");
+    assert_eq!(assistant.parts[0]["id"], "prt_2_0");
+    // A running child session keeps its parent's turn open. Another running
+    // session does not.
+    assert!(!adapter.is_idle(&first, &session).unwrap());
+    let mut stream = adapter.events(&first, &session).unwrap();
+    assert_eq!(
+        stream.read_event().unwrap().unwrap().name,
+        "server.connected"
+    );
+    let delta = stream.read_event().unwrap().unwrap();
+    assert_eq!(delta.name, "message.part.delta");
+    assert_eq!(delta.properties["partID"], "prt_2_0");
+    assert_eq!(delta.properties["delta"], "do");
+    assert!(stream.read_event().unwrap().is_none());
+    server.join().unwrap();
+}
+
+#[test]
+fn keeps_the_route_closed_when_the_server_offers_neither_contract() {
+    let tmp = private_tempdir();
+    let first = owner(tmp.path(), "host", "provider/model");
+    let profile = Profile::prepare(tmp.path(), first.clone()).unwrap();
+    let page = |path| Exchange {
+        headers: "Content-Type: text/html",
+        ..json_reply("GET", path, Value::Null)
+    };
+    let (address, server) = listen(first, vec![page("/global/health"), page("/api/info")]);
+    assert!(matches!(
+        Adapter::connect(profile, address, "secret".into()),
+        Err(Error::IncompatibleReply("check server health"))
+    ));
+    server.join().unwrap();
+}

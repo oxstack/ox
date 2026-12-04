@@ -1,6 +1,50 @@
-use super::{Connection, Instant, Route, open_store};
+use super::{Connection, HeaderState, Instant, Route, open_store};
 use ox_desk_core::{transcript::Row, transcript::item::Item};
 use std::{sync::mpsc, time::Duration};
+
+#[test]
+fn header_state_reports_connecting_and_streaming_truthfully() {
+    // No store yet is the fresh/unstarted state, not an ended session.
+    assert_eq!(HeaderState::of(None, false), HeaderState::Idle);
+    assert_eq!(HeaderState::of(None, true), HeaderState::Connecting);
+
+    // A reconnect in flight outranks the last known closed state.
+    assert_eq!(
+        HeaderState::classify(&Connection::Connecting, false, false, false, false, None),
+        HeaderState::Connecting
+    );
+    assert_eq!(
+        HeaderState::classify(
+            &Connection::Closed("gone".into()),
+            true,
+            true,
+            false,
+            false,
+            None
+        ),
+        HeaderState::Connecting
+    );
+
+    // A streaming turn keeps the pill LIVE even when the catalog still says idle.
+    assert_eq!(
+        HeaderState::classify(&Connection::Ready, false, true, true, false, Some("Idle")),
+        HeaderState::Live
+    );
+    // An approval takes precedence over the running turn.
+    assert_eq!(
+        HeaderState::classify(&Connection::Ready, false, true, true, true, Some("Running")),
+        HeaderState::NeedsYou
+    );
+    // A selected, quiet thread is IDLE; a failed one is ENDED.
+    assert_eq!(
+        HeaderState::classify(&Connection::Ready, false, true, false, false, None),
+        HeaderState::Idle
+    );
+    assert_eq!(
+        HeaderState::classify(&Connection::Ready, false, true, false, false, Some("Error")),
+        HeaderState::Ended
+    );
+}
 
 #[test]
 #[ignore = "requires the stock Codex OX worker fixture"]

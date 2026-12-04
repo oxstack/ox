@@ -639,12 +639,13 @@ impl Providers {
     }
 
     fn edit_model_form(&self, editor: &ModelEditor, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
         let (title, id_input) = match &editor.target {
-            ModelTarget::Existing(original) => (
-                format!("Edit {}", original.id.as_deref().unwrap_or("static model")),
-                None,
+            ModelTarget::Existing(_) => ("EDIT MODEL".to_owned(), None),
+            ModelTarget::New(input) => (
+                format!("ADD MODEL TO {}", editor.provider.to_uppercase()),
+                Some(input),
             ),
-            ModelTarget::New(input) => (format!("Add model to {}", editor.provider), Some(input)),
         };
         let stale = self.revision != editor.revision;
         let fields_disabled = self.busy || stale;
@@ -655,11 +656,8 @@ impl Providers {
             }
             _ => None,
         };
-        column()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        arcade::card(palette)
+            .child(arcade::section_rule(palette, title, cx))
             .when(id_input.is_none(), |form| {
                 form.child(hint(format!("Provider: {}", editor.provider), cx))
             })
@@ -714,16 +712,19 @@ impl Providers {
                 ))
             })
             .child(
-                button("save-static-model", "Save model settings")
-                    .primary()
-                    .disabled(fields_disabled)
-                    .on_click(cx.listener(|this, _, window, cx| this.save_model(window, cx))),
+                arcade::primary_keycap(
+                    button("save-static-model", "Save model settings").w_full(),
+                    palette,
+                )
+                .disabled(fields_disabled)
+                .on_click(cx.listener(|this, _, window, cx| this.save_model(window, cx))),
             )
             .child(
                 button(
                     "cancel-static-model",
                     if stale { "Back to providers" } else { "Cancel" },
                 )
+                .w_full()
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, window, cx| {
                     window.blur(cx);
@@ -754,7 +755,7 @@ impl Providers {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let field = column().child(section("Input types", cx));
+        let field = column().child(arcade::section_rule(Palette::get(cx), "INPUT TYPES", cx));
         let Some(selected) = editor.input_types else {
             let message = match &editor.target {
                 ModelTarget::Existing(model) if model.input_types == ModelInputTypes::Private => {
@@ -1244,29 +1245,17 @@ fn field(
     cx: &mut Context<Providers>,
 ) -> gpui::Div {
     let focus = input.read(cx).focus_handle(cx);
+    let palette = Palette::get(cx);
     column()
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
+        .child(div().text_sm().text_color(rgb(palette.muted)).child(label))
         .child(keyboard_on_tap(Input::new(input).disabled(busy), focus))
 }
 
-fn section(title: &'static str, cx: &Context<Providers>) -> gpui::Div {
-    div()
-        .mt_2()
-        .text_sm()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(cx.theme().muted_foreground)
-        .child(title)
-}
-
 fn hint(text: impl Into<SharedString>, cx: &Context<Providers>) -> gpui::Div {
+    let palette = Palette::get(cx);
     div()
         .text_xs()
-        .text_color(cx.theme().muted_foreground)
+        .text_color(rgb(palette.muted))
         .child(text.into())
 }
 
