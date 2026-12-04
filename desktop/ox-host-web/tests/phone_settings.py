@@ -20,6 +20,15 @@ def exercise(js, wait):
 
     js("document.querySelector('#home').click()")
     wait(lambda: js("return !document.querySelector('#catalog').hidden"))
+    assert js("""const notice=document.getElementById('migration-notice');
+      const dismiss=notice.querySelector('button');
+      return !notice.hidden && notice.innerText.includes('OX is moving to the native mobile app') &&
+        notice.innerText.includes('continues to work during the transition') &&
+        notice.innerText.includes('ox host pair') && !!dismiss &&
+        dismiss.getBoundingClientRect().height>=44;""")
+    js("document.querySelector('#migration-notice button').click()")
+    assert js("""return document.getElementById('migration-notice').hidden &&
+        localStorage.getItem('ox-pwa-migration-dismissed')==='1'""")
     js("document.querySelector('#catalog .action-menu > summary').click()")
     assert js("return document.querySelector('#catalog .action-menu').open && document.querySelector('#open-phone-settings').getClientRects().length>0")
     js("document.querySelector('#open-phone-settings').click()")
@@ -118,7 +127,15 @@ def exercise(js, wait):
     assert js("return document.querySelector('#settings').innerText.includes('Managed in OX Desktop') && document.documentElement.scrollWidth<=innerWidth")
     go("← Settings")
     go("Install OX")
-    assert js("return document.querySelector('#settings h1').textContent==='Install OX'")
+    assert js("""const text=document.getElementById('settings').innerText;
+      const link=document.querySelector('#settings a[href="https://testflight.apple.com/join/rFUxRdY8"]');
+      return document.querySelector('#settings h1').textContent==='Install OX' &&
+        text.includes('OX is moving to the native mobile app') &&
+        text.includes('continues to work during the transition') &&
+        text.includes('ox host pair') &&
+        text.includes('ask the OX operator for a Google Play internal-testing invitation') &&
+        !!link && link.textContent==='Open the iPhone TestFlight invitation' &&
+        !document.querySelector('#settings a[href*="play.google.com"]');""")
     go("← Settings")
     go("Notifications")
     wait(lambda: js("""return document.querySelectorAll('#settings [role=switch]').length===6 &&

@@ -70,6 +70,74 @@ function details(label, ...children) {
   el.append(node("summary", label), ...children);
   return el;
 }
+const migrationDismissKey = "ox-pwa-migration-dismissed";
+const TESTFLIGHT_INVITATION = "https://testflight.apple.com/join/rFUxRdY8";
+function migrationDismissed() {
+  try {
+    return localStorage.getItem(migrationDismissKey) === "1";
+  } catch {
+    return false;
+  }
+}
+function dismissMigrationNotice() {
+  try {
+    localStorage.setItem(migrationDismissKey, "1");
+  } catch {
+    // Private windows may refuse storage; the notice then returns next time.
+  }
+}
+function migrationCopy() {
+  const copy = node("div", undefined, "migration-notice-copy");
+  const pairing = node("p");
+  pairing.append(
+    "Pair the native app to this host with ",
+    node("code", "ox host pair"),
+    " or its QR code.",
+  );
+  const iphone = node("p");
+  const invitation = node("a", "Open the iPhone TestFlight invitation");
+  invitation.href = TESTFLIGHT_INVITATION;
+  invitation.rel = "noopener noreferrer";
+  invitation.target = "_blank";
+  iphone.append("iPhone beta: ", invitation);
+  copy.append(
+    node("h2", "OX is moving to the native mobile app"),
+    node("p", "This browser version continues to work during the transition."),
+    pairing,
+    iphone,
+    node(
+      "p",
+      "Android: ask the OX operator for a Google Play internal-testing invitation.",
+    ),
+  );
+  return copy;
+}
+function migrationCard() {
+  const card = node("div", undefined, "phone-settings-card migration-settings");
+  card.append(migrationCopy());
+  return card;
+}
+export function showMigrationNotice(id) {
+  const host = document.getElementById(id);
+  if (!host) return;
+  if (migrationDismissed()) {
+    host.hidden = true;
+    return;
+  }
+  const dismiss = button(
+    "Dismiss",
+    () => {
+      dismissMigrationNotice();
+      for (const notice of document.querySelectorAll(".migration-notice"))
+        notice.hidden = true;
+      host.closest("section")?.querySelector("h1")?.focus();
+    },
+    "quiet",
+  );
+  dismiss.setAttribute("aria-label", "Dismiss the OX mobile migration notice");
+  host.replaceChildren(migrationCopy(), dismiss);
+  host.hidden = false;
+}
 function textField(parent, label, name, type = "text") {
   const wrap = node("label", label),
     input = node("input");
@@ -432,7 +500,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
             "Choose which session alerts this device receives",
             () => notificationPreferences(),
           ],
-          ["Install OX", "Add OX to your Home Screen", phone],
+          ["Install OX", "Home Screen install and native app", phone],
         ],
       ],
       [
@@ -1728,6 +1796,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
           ),
         ),
       );
+    body.append(migrationCard());
     body.append(action("Pair another device", remote));
   }
   async function notificationPreferences(back = menu) {

@@ -18,7 +18,11 @@ import { ActivityLine } from "./activity.js";
 import * as wire from "./wire.js";
 import { SessionControls } from "./controls.js";
 import { MoveControls } from "./move-controls.js";
-import { forgetKnownHosts, setupSettings } from "./settings.js";
+import {
+  forgetKnownHosts,
+  setupSettings,
+  showMigrationNotice,
+} from "./settings.js";
 import {
   scopeKey,
   Projection,
@@ -3336,6 +3340,7 @@ function pairingPage() {
   if (!key) forgetKnownHosts();
   page("pair");
   net("Pair device");
+  showMigrationNotice("pair-migration");
   const scanned = Boolean(code);
   $("pair-install").hidden = !ios || standalone;
   $("step-scan").toggleAttribute("aria-current", !scanned);
@@ -3353,6 +3358,7 @@ function pairingPage() {
 function start(justPaired = false) {
   page("catalog");
   notice();
+  showMigrationNotice("migration-notice");
   globalLink?.close();
   globalLink = new Link(null, global);
   repaint();
