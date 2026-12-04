@@ -1632,10 +1632,9 @@ impl Mobile {
             return;
         }
         let observation = self.live_activity_observation();
-        let command = self
-            .preview
-            .as_mut()
-            .and_then(|preview| preview.observe(observation, epoch_seconds()));
+        let command = self.preview.as_mut().and_then(|preview| {
+            preview.observe(observation, crate::live_activity::ObservationTime::now())
+        });
         if let Some(command) = command {
             crate::live_activity::issue(command);
         }
@@ -5355,15 +5354,6 @@ pub(crate) fn keyboard(event: &InputEvent) {
         InputEvent::Blur => gpui_mobile::hide_keyboard(),
         _ => {}
     }
-}
-
-/// The wall-clock epoch the Live Activity timer is anchored to. The C API
-/// stores it as a start date; a non-positive value means "unknown".
-#[cfg(all(target_os = "ios", feature = "live-activity"))]
-fn epoch_seconds() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
 pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
