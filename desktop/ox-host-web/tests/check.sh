@@ -3,7 +3,7 @@
 # Usage: check.sh [all|native|browser]
 #   all (default) runs both groups in the order below for local callers.
 #   native runs the Rust host tests and the signed native client integration.
-#   browser runs the PWA's JavaScript checks and the headless Chromium phone fixture.
+#   browser runs the legacy JavaScript checks and the Chromium migration fixtures.
 set -euo pipefail
 mode=${1:-all}
 case "$mode" in
@@ -38,18 +38,19 @@ host="${OX_TEST_HOST_BIN:-$root/desktop/target/$profile/ox-host}"
 if [[ -z "${OX_TEST_HOST_BIN:-}" ]]; then
     cargo build --locked --manifest-path desktop/Cargo.toml --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host
 fi
-# The native Linux key-copy fixture and Chromium's linked-worker fixture
-# use the real host test binary with disposable peer transport enabled.
+# The native Linux key-copy fixture uses the real host test binary with
+# disposable peer transport enabled.
 linux_native=false
 if [[ "$mode" != browser && "$(uname -s)" == Linux ]]; then
     linux_native=true
 fi
-if $linux_native || [[ "$mode" != native && -n "${CODEOX_TEST_CODEX_BIN:-}" ]]; then
+if $linux_native; then
     OX_TEST_PARENT_HARNESS=$(desktop/ci/test-bin.sh ox-host --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host --bin ox-host)
     export OX_TEST_PARENT_HARNESS
 fi
 if [[ "$mode" != native ]]; then
-    OX_TEST_HOST_BIN="$host" python3 desktop/ox-host-web/tests/browser.py "$harness"
+    python3 desktop/ox-host-web/tests/pwa_migration.py "$host" "$OX_TEST_SETTINGS_OX"
+    python3 desktop/ox-host-web/tests/pwa_cutover.py
 fi
 if [[ "$mode" != browser ]]; then
     set -- "$host" "$OX_TEST_SETTINGS_OX" "$harness"

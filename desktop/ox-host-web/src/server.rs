@@ -517,9 +517,13 @@ fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
             get(|| async {
                 asset(
                     "text/html; charset=utf-8",
-                    include_bytes!("../assets/index.html"),
+                    include_bytes!("../cutover/migration.html"),
                 )
             }),
+        )
+        .route(
+            "/mobile-migration.css",
+            get(|| async { asset("text/css", include_bytes!("../cutover/migration.css")) }),
         )
         .route(
             "/composer-tools.js",
@@ -617,15 +621,7 @@ fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
         )
         .route(
             "/sw.js",
-            get(|| async {
-                const SCRIPT: &str = concat!(
-                    "const shell = \"ox-remote-shell-",
-                    env!("OX_PHONE_SHELL_REVISION"),
-                    "\";\n",
-                    include_str!("../assets/sw.js"),
-                );
-                asset("text/javascript", SCRIPT.as_bytes())
-            }),
+            get(|| async { asset("text/javascript", include_bytes!("../cutover/sw.js")) }),
         )
         .route(
             "/marquee.png",
