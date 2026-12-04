@@ -10385,7 +10385,7 @@ impl Mobile {
         let route_control = self.route_control(model_btn.is_some(), cx);
         let project_label = self.scope.as_ref().map(|scope| {
             let path = std::path::Path::new(&scope.project);
-            defined_projects::owner_name(
+            crate::defined_projects::owner_name(
                 self.directory.defined.as_deref().unwrap_or_default(),
                 path,
             )
