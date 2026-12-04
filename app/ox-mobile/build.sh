@@ -156,6 +156,8 @@ if [[ "$live_activity" == 1 ]]; then
     -Xlinker -force_load -Xlinker "$modules/libOXSessionActivity.a"
     -Xlinker -u -Xlinker _ox_live_activity_start
     -Xlinker -u -Xlinker _ox_live_activity_update
+    -Xlinker -u -Xlinker _ox_live_activity_remote_show
+    -Xlinker -u -Xlinker _ox_live_activity_copy_push_token
     -Xlinker -u -Xlinker _ox_live_activity_end
   )
 fi

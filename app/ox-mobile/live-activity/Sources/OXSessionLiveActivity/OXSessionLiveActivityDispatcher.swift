@@ -8,9 +8,16 @@ import OXSessionActivity
 /// none exists, so an older start or update can be dropped in favour of a
 /// newer request without losing the final state. `end` ends every activity of
 /// this type.
+///
+/// `remoteShow` is the token-enabled form for one exact turn. Its `generation`
+/// is the app's local turn identity: a repeated generation updates the same
+/// activity, and a new generation replaces it before a fresh token is
+/// requested. Generation 0 means "no tracked turn" and falls back to the local
+/// bridge so an older host keeps its current behavior.
 public enum OXSessionLiveActivityRequest: Equatable, Sendable {
     case start(startedAt: Date?)
     case update(phase: OXSessionActivityPhase, startedAt: Date?)
+    case remoteShow(generation: UInt64, phase: OXSessionActivityPhase, startedAt: Date?)
     case end
 }
 

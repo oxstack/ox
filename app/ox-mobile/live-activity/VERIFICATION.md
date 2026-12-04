@@ -136,3 +136,68 @@ lock-screen render was run. The feature is enabled only for the
 `OX_LIVE_ACTIVITY=1` Darwin simulator path, so that path still needs one run
 on an Apple host, and the rendered transitions still need a simulator or
 device check.
+
+## Per-activity update tokens (this slice)
+
+This slice adds the Swift/C adapter for app-started ActivityKit per-activity
+update tokens. It changes only `app/ox-mobile/live-activity` plus two shim
+retention lines in `app/ox-mobile/build.sh`; it makes no Rust, push or deploy
+change. The existing `ox_live_activity_start`/`update`/`end` signatures and the
+local-only behavior stay as they were. The new C surface is:
+
+```c
+void ox_live_activity_remote_show(uint64_t generation, const char *phase,
+                                  double startedAtEpoch);
+size_t ox_live_activity_copy_push_token(uint64_t generation, char *buffer,
+                                        size_t capacity);
+```
+
+Behavior:
+
+- `remoteShow` requests `pushType: .token` for a nonzero generation. A repeated
+  generation reuses the activity and keeps its one token listener; a new
+  generation ends the previous activity immediately and drops its token before
+  requesting a fresh one; generation 0 stays on the local bridge.
+- If the token-enabled request throws, the same content is requested with
+  `pushType: nil`, so the activity still shows and the query reports 0.
+- The bridge listens only to the activity's own `pushToken` and
+  `pushTokenUpdates`, one task per activity, and clears the cache at the public
+  end, at a generation replacement, and when the activity ends or is dismissed.
+- A generation whose activity ended or was dismissed is closed. A later show or
+  refresh for that same generation does nothing; only a newer generation, or the
+  local path, may start an activity again. The reuse path also refuses an
+  activity that is listed but no longer `.active`.
+- `ox_live_activity_copy_push_token` copies lower-case hex bytes with no NUL and
+  returns the count, or 0 when the token is unavailable for that generation or
+  the buffer is too short. The store rejects any token whose hex length is
+  outside 64..200. The token is stored per generation, so a query for another
+  generation never returns it, and it never enters the activity state, the
+  widget or a URL.
+
+Checked on this Linux host (Swift 6.4.3), against `origin/main` at `cc51c7b`:
+
+- `swift test --build-system native --jobs 3` passes 30 tests: 5 model, 5
+  dispatcher, 9 token store (generation gating, late writes, the 64..200 cap, a
+  short buffer and a null buffer) and 11 generation coordinator (reuse, replace,
+  closed-generation gate, new generation, local fallback, old-event isolation).
+- `scripts/check.sh` passes 56 contract tests, including the two new C
+  functions, the token length cap, the closed-generation gate, the token query
+  reading the store without dispatching, the expanded symbol checker and the
+  widened shim checks. The Python checker compiles a C fixture that defines all
+  five entry points and refuses one missing either token function.
+- `bash -n app/ox-mobile/build.sh`, `sh -n scripts/check-app-binary.sh` and
+  `sh -n scripts/check.sh` parse.
+- The C header compiles standalone as C11 and C++17 with a caller that calls all
+  five functions.
+- A throwaway ActivityKit stub (not committed) let Swift 6 type-check
+  `OXSessionActivity`, the dispatcher, token store, generation coordinator,
+  bridge and C shim as separate modules; `nm` shows the five unmangled
+  `ox_live_activity_*` symbols, including `ox_live_activity_remote_show` and
+  `ox_live_activity_copy_push_token`.
+
+Not verified here: this host has no Apple SDK or `xcrun`, so the real
+ActivityKit signature was not compiled and no Live Activity ran. That needs one
+`OX_LIVE_ACTIVITY=1 app/ox-mobile/build.sh aarch64-apple-ios-sim` on an Apple
+host, and real APNs token delivery still needs a signed device. The Rust side
+that chooses generations and calls the query is a separate change and is not in
+this slice; push-to-start and sending a push are deliberately absent.
