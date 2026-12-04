@@ -17,8 +17,8 @@ RECEIPTS = {"testflight": "ox-testflight-submission", "android": "ox-android-sub
 REJECTION_STATES = ("INVALID", "FAILED", "MISSING", "MISMATCH", "SUPERSEDED", "REJECTED")
 
 
-def git(*args):
-    return subprocess.check_output(["git", *args], text=True).strip()
+def git(*args, input=None):
+    return subprocess.check_output(["git", *args], input=input, text=True).strip()
 
 
 def ancestor(older, newer):
@@ -28,21 +28,47 @@ def ancestor(older, newer):
     return result.returncode == 0
 
 
-def remote_position(channel):
-    lines = git("ls-remote", "--refs", "origin", f"refs/tags/delivered/{channel}")
-    if not lines:
-        return None
-    sha = lines.split()[0]
+def fetch_commit(sha, ref):
     if subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], stderr=subprocess.DEVNULL).returncode:
-        git("fetch", "--quiet", "--no-tags", "origin", sha)
-    return sha
+        git("fetch", "--quiet", "--no-tags", "origin", ref)
+
+
+def delivery_state(channel):
+    ref = f"refs/heads/delivery-state/{channel}"
+    tag = f"refs/tags/delivered/{channel}"
+    refs = {}
+    for line in git("ls-remote", "--refs", "origin", ref, tag).splitlines():
+        sha, name = line.split()
+        refs[name] = sha
+    record, legacy = refs.get(ref), refs.get(tag)
+    position = legacy
+    if record:
+        fetch_commit(record, ref)
+        position = git("show", f"{record}:commit")
+        if not re.fullmatch(r"[0-9a-f]{40}", position):
+            raise ValueError(f"Invalid delivered SHA in {ref}")
+    if position:
+        fetch_commit(position, "refs/heads/main" if record else tag)
+    if legacy and position != legacy:
+        # A release job that started before this change can still advance the
+        # old tag during rollout. Keep whichever verified position is newer.
+        fetch_commit(legacy, tag)
+        if ancestor(position, legacy):
+            position = legacy
+        elif not ancestor(legacy, position):
+            raise ValueError(f"{tag} and {ref} diverged")
+    return ref, record, position
+
+
+def remote_position(channel):
+    return delivery_state(channel)[2]
 
 
 def oldest_relevant(channel, position, head):
     if ancestor(head, position):
         return None
     if not ancestor(position, head):
-        raise ValueError(f"delivered/{channel} and {head} diverged")
+        raise ValueError(f"delivery-state/{channel} and {head} diverged")
     history = git("log", "--first-parent", "--reverse", "--format=%H %P", f"{position}..{head}")
     for line in history.splitlines():
         commit, parent, *_ = line.split()
@@ -58,21 +84,28 @@ def advance(channel, head):
     git("fetch", "--quiet", "--no-tags", "origin", "refs/heads/main")
     if not ancestor(head, "FETCH_HEAD"):
         raise ValueError(f"{head} is outside main")
-    ref = f"refs/tags/delivered/{channel}"
     for _ in range(3):
-        old = remote_position(channel)
+        ref, record, old = delivery_state(channel)
         if old:
             if ancestor(head, old):
                 print(f"{ref} already covers {head} at {old}")
                 return
             if not ancestor(old, head):
                 raise ValueError(f"{ref} diverged from {head}")
+        # The metadata branch never contains workflow files, even when the
+        # exact verified main commit changed them or is no longer main's tip.
+        blob = git("hash-object", "-w", "--stdin", input=f"{head}\n")
+        tree = git("mktree", input=f"100644 blob {blob}\tcommit\n")
+        parent = ("-p", record) if record else ()
+        new_record = git("-c", "user.name=github-actions[bot]",
+                         "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                         "commit-tree", tree, *parent, "-m", f"Record {channel} delivery at {head}")
         push = subprocess.run(["git", "-c", "credential.helper=!gh auth git-credential", "push",
-                               f"--force-with-lease={ref}:{old or ''}", "origin", f"{head}:{ref}"])
+                               f"--force-with-lease={ref}:{record or ''}", "origin", f"{new_record}:{ref}"])
         if push.returncode == 0:
             print(f"{channel} delivery covers {old or 'initial delivery'}..{head}")
             return
-        if old == remote_position(channel):
+        if record == delivery_state(channel)[1]:
             push.check_returncode()
     raise RuntimeError(f"concurrent updates to {ref} exhausted the retry")
 
@@ -175,7 +208,7 @@ def check_age(repo, head):
             if channel == "android":
                 print("android: no delivery marker yet; the first verified upload creates it")
                 continue
-            print(f"::error::Missing verified baseline delivered/{channel}")
+            print(f"::error::Missing verified delivery position for {channel}")
             stale = True
             continue
         sha = oldest_relevant(channel, position, head)

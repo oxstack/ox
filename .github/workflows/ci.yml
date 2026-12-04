@@ -1190,12 +1190,8 @@ jobs:
             echo "::error::expected a dev version, got ${VERSION} (${CHANNEL})"
             exit 1
           fi
-          # main may have moved while this build ran; it still publishes, and
-          # the build of the newer commit publishes after it. What must not
-          # happen is an older build replacing a newer release, as a re-run
-          # of an old workflow run would. So: skip only when the released
-          # commit is ahead of this one. Re-publishing the same commit repairs
-          # a release.
+          # Keep an older build from replacing an already published newer one.
+          # Re-publishing the same commit repairs a release.
           released="$(gh api "repos/${repo}/git/matching-refs/tags/dev" \
             --jq '.[] | select(.ref == "refs/tags/dev") | .object.sha')"
           if [ -n "${released}" ]; then
@@ -1205,6 +1201,23 @@ jobs:
               echo "published=false" >> "${GITHUB_OUTPUT}"
               exit 0
             fi
+          fi
+
+          # The Actions token cannot create a release at an older workflow
+          # revision. Leave the public release in place and let the run for
+          # the newer workflow publish the outstanding changes.
+          workflow_changes_since_build() {
+            git fetch --quiet --no-tags origin refs/heads/main &&
+              git diff --name-only "${GITHUB_SHA}" FETCH_HEAD -- .github/workflows/
+          }
+          leave_release_for_newer_workflow() {
+            echo "::notice::main changed workflow files after ${GITHUB_SHA}; the next release run will publish the outstanding changes"
+            echo "published=false" >> "${GITHUB_OUTPUT}"
+          }
+          workflow_changes="$(workflow_changes_since_build)"
+          if [ -n "${workflow_changes}" ]; then
+            leave_release_for_newer_workflow
+            exit 0
           fi
 
           gh run download "${GITHUB_RUN_ID}" --repo "${repo}" --pattern 'ox-*' --dir dist
@@ -1262,8 +1275,15 @@ jobs:
               gh api --method DELETE "repos/${repo}/releases/${id}"
             fi
           done <<< "${releases}"
-          gh release create "${staging}" --repo "${repo}" --draft --prerelease \
-            --target "${GITHUB_SHA}" --title "ox ${VERSION} (dev)" --notes-file "${notes}" "${files[@]}"
+          if ! gh release create "${staging}" --repo "${repo}" --draft --prerelease \
+            --target "${GITHUB_SHA}" --title "ox ${VERSION} (dev)" --notes-file "${notes}" "${files[@]}"; then
+            workflow_changes="$(workflow_changes_since_build)"
+            if [ -z "${workflow_changes}" ]; then
+              exit 1
+            fi
+            leave_release_for_newer_workflow
+            exit 0
+          fi
           staged_id="$(app/ci/staged-release-id.sh "${staging}" "${GITHUB_SHA}" "${#files[@]}")"
 
           # The swap: three quick API calls. If it stops half-way, the staged
