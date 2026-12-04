@@ -3,6 +3,7 @@ import { generateKeyPairSync, verify } from 'node:crypto';
 import { test } from 'node:test';
 
 import {
+  buildActivityEndPayload,
   buildApnsPayload,
   COPY,
   NOTIFICATION_BODY,
@@ -61,6 +62,10 @@ function post(body, path = '/v2/push') {
     headers: { 'content-type': 'application/json' },
     body: typeof body === 'string' ? body : JSON.stringify(body),
   });
+}
+
+function endBody(extra = {}) {
+  return { routingToken: TOKEN, expiresAt: NOW + 60_000, ...extra };
 }
 
 function apns(status = 200, body = '') {
@@ -289,6 +294,169 @@ test('malformed input never reaches the provider', async () => {
     assert.deepEqual(result, { status: 400, body: { status: 'invalid_request' } }, JSON.stringify(body));
     assert.equal(provider.calls.length, 0);
   }
+});
+
+test('an activity end is signed and forwarded as one fixed Live Activity push', async () => {
+  const provider = apns();
+  const environment = env();
+  const result = await run(post(endBody(), '/v2/activity-end'), environment, provider);
+  assert.deepEqual(result, { status: 200, body: { status: 'delivered' } });
+
+  assert.equal(provider.calls.length, 1);
+  const { url, init } = provider.calls[0];
+  assert.equal(url, `https://api.push.apple.com/3/device/${TOKEN}`);
+  assert.equal(init.method, 'POST');
+  assert.equal(init.redirect, 'manual');
+  // The app's fixed topic gains the Live Activity suffix; the push type is
+  // its own, and there is never a collapse id for an end.
+  assert.equal(init.headers['apns-topic'], 'dev.ox.mobile.push-type.liveactivity');
+  assert.equal(init.headers['apns-push-type'], 'liveactivity');
+  assert.equal(init.headers['apns-priority'], '10');
+  assert.equal(init.headers['apns-expiration'], String((NOW + 60_000) / 1000));
+  assert.equal('apns-collapse-id' in init.headers, false);
+  assert.equal(init.headers['content-type'], 'application/json');
+
+  const payload = JSON.parse(init.body);
+  // This is exactly what Apple's end push requires, and exactly what
+  // `OXSessionActivitySnapshot` decodes: no alert, id or caller text.
+  assert.deepEqual(payload, {
+    aps: {
+      timestamp: NOW / 1000,
+      event: 'end',
+      'content-state': { phase: 'ended' },
+      'dismissal-date': NOW / 1000 + 10,
+    },
+  });
+  assert.deepEqual(Object.keys(payload), ['aps']);
+  assert.deepEqual(
+    Object.keys(payload.aps),
+    ['timestamp', 'event', 'content-state', 'dismissal-date'],
+  );
+  assert.deepEqual(Object.keys(payload.aps['content-state']), ['phase']);
+  assert.deepEqual(buildActivityEndPayload(1_800_000_000), payload);
+
+  // Same provider token discipline as an alert.
+  const [head, claims, signature] = init.headers.authorization.replace(/^bearer /, '').split('.');
+  assert.deepEqual(JSON.parse(Buffer.from(head, 'base64url')), { alg: 'ES256', kid: environment.APNS_KEY_ID });
+  assert.deepEqual(JSON.parse(Buffer.from(claims, 'base64url')), { iss: 'TEAM123456', iat: NOW / 1000 });
+  assert.ok(
+    verify(
+      'sha256',
+      Buffer.from(`${head}.${claims}`),
+      { key: publicKey, dsaEncoding: 'ieee-p1363' },
+      Buffer.from(signature, 'base64url'),
+    ),
+  );
+});
+
+test('an activity end refuses anything but the exact two fields', async () => {
+  const bad = [
+    'not json',
+    '[]',
+    'null',
+    '{}',
+    // The end is not the alert shape, and the alert is not the end shape.
+    alert(),
+    endBody({ provider: 'apns' }),
+    endBody({ eventRef: EVENT_REF }),
+    endBody({ kind: 'failed' }),
+    endBody({ pairingHint: HINT }),
+    endBody({ approvalActions: true }),
+    endBody({ title: 'caller text' }),
+    endBody({ routingToken: 'AB'.repeat(32) }),
+    endBody({ routingToken: TOKEN.slice(0, 63) }),
+    endBody({ routingToken: `${TOKEN}/../x` }),
+    endBody({ routingToken: TOKEN.toUpperCase() }),
+    endBody({ expiresAt: '1' }),
+    endBody({ expiresAt: null }),
+    endBody({ expiresAt: NOW + 0.5 }),
+    endBody({ expiresAt: Number.MAX_SAFE_INTEGER + 1 }),
+    endBody({ expiresAt: NOW + 121_000 }),
+    'x'.repeat(5000),
+  ];
+  for (const body of bad) {
+    const provider = apns();
+    const result = await run(post(body, '/v2/activity-end'), env(), provider);
+    assert.deepEqual(result, { status: 400, body: { status: 'invalid_request' } }, JSON.stringify(body));
+    assert.equal(provider.calls.length, 0, JSON.stringify(body));
+  }
+});
+
+test('an activity end expires and its deadline is bounded to two minutes', async () => {
+  const provider = apns();
+  const environment = env();
+  assert.deepEqual(
+    await run(post(endBody({ expiresAt: NOW }), '/v2/activity-end'), environment, provider),
+    { status: 422, body: { status: 'expired' } },
+  );
+  assert.deepEqual(
+    await run(post(endBody({ expiresAt: NOW - 1 }), '/v2/activity-end'), environment, provider),
+    { status: 422, body: { status: 'expired' } },
+  );
+  assert.equal(provider.calls.length, 0);
+
+  assert.deepEqual(
+    await run(post(endBody({ expiresAt: NOW + 120_000 }), '/v2/activity-end'), environment, provider),
+    { status: 200, body: { status: 'delivered' } },
+  );
+  assert.equal(provider.calls.length, 1);
+});
+
+test('an activity end shares the rate limit, size limit, config and provider answers', async () => {
+  const keys = [];
+  const RATE_LIMIT = { limit: async ({ key }) => (keys.push(key), { success: false }) };
+  const limited = post(endBody(), '/v2/activity-end');
+  limited.headers.set('cf-connecting-ip', '203.0.113.9');
+  const provider = apns();
+  assert.deepEqual(
+    await run(limited, env({ RATE_LIMIT }), provider),
+    { status: 429, body: { status: 'rate_limited' } },
+  );
+  assert.deepEqual(keys, ['203.0.113.9']);
+  assert.equal(provider.calls.length, 0);
+
+  assert.deepEqual(
+    await run(post(endBody(), '/v2/activity-end'), env({ APNS_KEY_P8: undefined }), provider),
+    { status: 503, body: { status: 'not_configured' } },
+  );
+
+  const answers = [
+    [400, '{"reason":"BadDeviceToken"}', 410, { status: 'invalid_token', reason: 'BadDeviceToken' }],
+    [410, '{"reason":"Unregistered"}', 410, { status: 'invalid_token', reason: 'Unregistered' }],
+    [403, '{"reason":"InvalidProviderToken"}', 503, { status: 'provider_auth', reason: 'InvalidProviderToken' }],
+    [429, '{"reason":"TooManyRequests"}', 503, { status: 'transient', reason: 'provider_unavailable' }],
+    [500, 'oops', 503, { status: 'transient', reason: 'provider_unavailable' }],
+    [400, '{"reason":"caller text"}', 502, { status: 'provider_rejected', reason: 'bad_request' }],
+  ];
+  for (const [status, body, expected, json] of answers) {
+    assert.deepEqual(
+      await run(post(endBody(), '/v2/activity-end'), env(), apns(status, body)),
+      { status: expected, body: json },
+      body,
+    );
+  }
+
+  const network = await run(
+    post(endBody(), '/v2/activity-end'),
+    env(),
+    { fetch: async () => { throw new TypeError('connection lost'); } },
+  );
+  assert.deepEqual(network, { status: 503, body: { status: 'transient', reason: 'provider_unreachable' } });
+});
+
+test('an activity end is POST only and does not exist on the alert path', async () => {
+  const provider = apns();
+  assert.equal(
+    (await run(new Request('https://push.example/v2/activity-end'), env(), provider)).status,
+    405,
+  );
+  assert.equal((await run(post(endBody(), '/v1/activity-end'), env(), provider)).status, 404);
+  // The alert endpoint refuses the end shape, as the end endpoint refuses its.
+  assert.deepEqual(
+    await run(post(endBody()), env(), provider),
+    { status: 400, body: { status: 'invalid_request' } },
+  );
+  assert.equal(provider.calls.length, 0);
 });
 
 test('an expired alert, a wrong path or method and a missing key are refused', async () => {
