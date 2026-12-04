@@ -1,6 +1,7 @@
 """Exercise the compiled desktop session backend with stock Codex and loopback providers."""
 
 import base64
+import collections
 import json
 import os
 import re
@@ -25,6 +26,11 @@ def jwt(payload):
 
 
 APPS_MCP = "/backend-api/ps/mcp"
+# The last requests stock Codex made, printed only if it sends a turn without
+# the speed tier OX reported as applied. That happened once in 198 merge
+# candidates on 2026-12-03 (run 47171796465) and in none of about 590 looped
+# runs, quiet or with every core busy, so the next one has to explain itself.
+RECENT = collections.deque(maxlen=60)
 
 
 def apps_mcp_reply(body):
@@ -75,6 +81,7 @@ class Fixture(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
+        RECENT.append((round(time.time(), 3), "GET", self.path.split("?")[0]))
         if self.path == APPS_MCP:
             # No server-initiated SSE stream, as the MCP spec allows.
             self.reply(405, "application/json", b"")
@@ -107,6 +114,7 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        RECENT.append((round(time.time(), 3), "POST", self.path.split("?")[0]))
         if self.path == APPS_MCP:
             status, payload = apps_mcp_reply(body)
             self.reply(status, "application/json", payload)
@@ -124,6 +132,11 @@ class Fixture(BaseHTTPRequestHandler):
                 assert params["model"] == expected["model"], params["model"]
                 assert params["reasoning"]["effort"] == expected["effort"], params["reasoning"]
                 if expected["tier"]:
+                    if params.get("service_tier") != expected["tier"]:
+                        print("SPEED TIER MISSING", json.dumps({
+                            "expected": expected, "sent_model": params["model"], "sent_effort": params["reasoning"],
+                            "has_service_tier_key": "service_tier" in params, "request_keys": sorted(params),
+                            "requests_before": list(RECENT)}), file=sys.stderr, flush=True)
                     assert params.get("service_tier") == expected["tier"], (params.get("service_tier"), expected["tier"])
                 (self.server.project / "model-settings-received").touch()
             item = {
