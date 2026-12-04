@@ -327,6 +327,21 @@ impl Workspace {
         }
         cx.notify();
     }
+    pub(crate) fn send_local_error_report(
+        &mut self,
+        report: ox_desk_core::error_report::ErrorReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(local) = self.local.clone() else {
+            return false;
+        };
+        self.set_active(None);
+        local.update(cx, |host, cx| host.send_error_report(report, window, cx));
+        cx.notify();
+        true
+    }
+
     fn set_active(&mut self, id: Option<String>) {
         self.chooser = None;
         self.searching = false;

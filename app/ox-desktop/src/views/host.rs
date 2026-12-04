@@ -1421,9 +1421,29 @@ impl Host {
         cx.subscribe_in(
             view,
             window,
-            |host, owner, report: &ox_desk_core::error_report::ErrorReport, window, cx| {
-                if host.preferences.as_ref() == Some(owner) {
-                    host.send_error_report(report.clone(), window, cx);
+            |host, owner, error: &crate::preferences::SendSettingsError, window, cx| {
+                if host.preferences.as_ref() != Some(owner) {
+                    return;
+                }
+                if error.local && host.link.remote().is_some() {
+                    let opened = host
+                        .workspace
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                        .is_some_and(|workspace| {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.send_local_error_report(error.report.clone(), window, cx)
+                            })
+                        });
+                    if !opened {
+                        host.message = Some(
+                            "A local OX session host is needed to troubleshoot this computer."
+                                .into(),
+                        );
+                        cx.notify();
+                    }
+                } else {
+                    host.send_error_report(error.report.clone(), window, cx);
                 }
             },
         )

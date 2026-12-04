@@ -183,7 +183,7 @@ impl Preferences {
         self.saved = false;
         self.error = false;
         self.message.clear();
-        self.weather_error = None;
+        self.local_error = None;
         cx.notify();
         let pending = cx.background_spawn(async { locate() });
         cx.spawn(async move |view, cx| {
@@ -208,7 +208,6 @@ impl Preferences {
         location: &'static str,
         cx: &mut Context<Self>,
     ) {
-        self.weather_error = None;
         match point {
             Ok(point) => self.save_behavior(
                 before,
@@ -219,13 +218,7 @@ impl Preferences {
                 },
                 cx,
             ),
-            Err(message) => {
-                self.error = true;
-                self.saved = false;
-                self.weather_error = Some((message.clone(), location));
-                self.message = message;
-                cx.notify();
-            }
+            Err(message) => self.report_local_error(message, location, cx),
         }
     }
 }

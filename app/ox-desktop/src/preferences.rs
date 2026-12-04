@@ -74,7 +74,12 @@ impl EventEmitter<ContinueSetup> for Preferences {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClosePreferences;
 impl EventEmitter<ClosePreferences> for Preferences {}
-impl EventEmitter<ox_desk_core::error_report::ErrorReport> for Preferences {}
+
+pub(crate) struct SendSettingsError {
+    pub report: ox_desk_core::error_report::ErrorReport,
+    pub local: bool,
+}
+impl EventEmitter<SendSettingsError> for Preferences {}
 
 pub struct Preferences {
     pub(crate) top_chrome: bool,
@@ -95,7 +100,7 @@ pub struct Preferences {
     settings: Settings,
     rail_filter: Entity<InputState>,
     weather_coordinates: Entity<InputState>,
-    weather_error: Option<(String, &'static str)>,
+    local_error: Option<(String, &'static str)>,
     remote_behavior: Option<Result<behavior::Behavior, String>>,
     page: Page,
     /// A page asked for while the first settings load was still running. It is
@@ -195,7 +200,7 @@ impl Preferences {
             settings: Settings::default(),
             rail_filter,
             weather_coordinates: forms::input("", "Latitude, longitude", window, cx),
-            weather_error: None,
+            local_error: None,
             remote_behavior: None,
             page: Page::Providers,
             pending_page: None,
@@ -320,7 +325,10 @@ impl Preferences {
                 &view,
                 |settings, owner, report: &ox_desk_core::error_report::ErrorReport, cx| {
                     if settings.remote.as_ref() == Some(&owner) {
-                        cx.emit(report.clone());
+                        cx.emit(SendSettingsError {
+                            report: report.clone(),
+                            local: true,
+                        });
                     }
                 },
             )
@@ -386,7 +394,18 @@ impl Preferences {
         view
     }
 
+    fn report_local_error(
+        &mut self,
+        message: String,
+        location: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.report(Err(message.clone()), "", cx);
+        self.local_error = Some((message, location));
+    }
+
     fn report(&mut self, result: Result<(), String>, success: &str, cx: &mut Context<Self>) {
+        self.local_error = None;
         match result {
             Ok(()) => {
                 self.message = success.into();
@@ -1722,20 +1741,21 @@ impl Preferences {
                     notice.px_5().py_2().border_b_1().border_color(rgb(p.line))
                 })
                 .child(if self.error {
-                    let location = self
-                        .weather_error
+                    let local_error = self
+                        .local_error
                         .as_ref()
-                        .filter(|(message, _)| *message == self.message)
-                        .map_or_else(
-                            || format!("Desktop → Settings → {}", rail::page_title(self.page)),
-                            |(_, location)| (*location).to_owned(),
-                        );
+                        .filter(|(message, _)| *message == self.message);
+                    let local = local_error.is_some();
+                    let location = local_error.map_or_else(
+                        || format!("Desktop → Settings → {}", rail::page_title(self.page)),
+                        |(_, location)| (*location).to_owned(),
+                    );
                     crate::kit::error_banner(
                         p,
                         ("settings-error", "Copy"),
                         &self.message,
                         (&location, None),
-                        |_, report, _, cx| cx.emit(report),
+                        move |_, report, _, cx| cx.emit(SendSettingsError { report, local }),
                         cx,
                     )
                     .into_any_element()
