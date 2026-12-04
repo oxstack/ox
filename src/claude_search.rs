@@ -260,7 +260,6 @@ impl BridgeError {
 }
 
 /// Converts the core result into a reply the relay can send.
-#[allow(dead_code)] // convenience for relay wiring
 pub(crate) fn reply_or_error(result: Result<Reply, BridgeError>) -> Reply {
     result.unwrap_or_else(|error| error.reply())
 }
@@ -326,12 +325,6 @@ pub(crate) fn detect(input: &Value) -> Option<Result<DedicatedSearch, BridgeErro
         }),
         Err(error) => Err(error),
     })
-}
-
-/// True when [`detect`] recognises the request (even if its options are bad).
-#[allow(dead_code)] // pure helper for orchestration and tests
-pub(crate) fn is_dedicated_follow_up(input: &Value) -> bool {
-    detect(input).is_some()
 }
 
 /// Pure planning: validates the query and turns domain policy into the exact
@@ -1095,7 +1088,6 @@ mod tests {
         assert_eq!(found.policy.max_uses, Some(8));
         assert!(found.policy.allowed_domains.is_empty());
         assert!(found.policy.blocked_domains.is_empty());
-        assert!(is_dedicated_follow_up(&input));
 
         let mut automatic = input;
         automatic["tool_choice"] = json!({"type": "auto"});

@@ -322,7 +322,6 @@ impl Wire {
         !matches!(self, Self::Responses)
     }
 
-    #[allow(dead_code)] // used by the adapter tests and configuration diagnostics
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Responses => "responses",

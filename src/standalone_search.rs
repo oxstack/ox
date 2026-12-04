@@ -50,9 +50,6 @@ use crate::search::{BraveSearch, SearchError, SearchRequest, SearchResult};
 
 /// Codex's absolute path for a `/v1` provider base. Production relay route.
 pub const ENDPOINT_PATH: &str = "/v1/alpha/search";
-/// The provider-relative endpoint Codex appends to its base URL.
-#[allow(dead_code)] // documented contract; the relay matches the absolute path
-pub const PROVIDER_RELATIVE_PATH: &str = "alpha/search";
 /// Bound the relay should use while buffering a search request body.
 ///
 /// The body may contain Codex's recent-conversation tail, which this handler

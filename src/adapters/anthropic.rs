@@ -1315,7 +1315,6 @@ impl ResponseTranslator {
     /// Constructor for the relay: records `upstream_model`, the name used in
     /// the next request, in thinking envelopes instead of the dated snapshot
     /// Anthropic may echo in `message_start`.
-    #[allow(dead_code)] // convenience constructors used by the adapter contract test
     pub fn for_model(model: impl Into<String>) -> Self {
         let mut translator = Self::new();
         translator.envelope_model = Some(model.into());
@@ -1323,7 +1322,6 @@ impl ResponseTranslator {
     }
 
     /// Deterministic variant of [`for_model`](Self::for_model).
-    #[allow(dead_code)]
     pub fn with_created_at_and_model(created_at: u64, model: impl Into<String>) -> Self {
         let mut translator = Self::for_model(model);
         translator.created_at = created_at;

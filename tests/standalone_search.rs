@@ -851,5 +851,4 @@ async fn request_timeout_is_a_bounded_tool_error() {
 #[test]
 fn production_path_matches_codex_provider_relative_endpoint() {
     assert_eq!(ENDPOINT_PATH, "/v1/alpha/search");
-    assert!(ENDPOINT_PATH.ends_with(standalone_search::PROVIDER_RELATIVE_PATH));
 }

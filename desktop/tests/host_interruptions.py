@@ -409,13 +409,6 @@ class Ctx:
         return p.read_text().count("ran") if p.exists() else 0
 
 
-def subprocess_kill_group(pid):
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
 class Pipe:
     """A subscribed client read by a thread: keeps every frame and approves stock asks."""
 
@@ -586,12 +579,6 @@ class Run:
     def finished(self, n=1, desk=None):
         """Wait for the lead's turn to finish (idle notification) on the current desktop."""
         (desk or self.desk).wait(lambda f: (c := change(f, "notification")) and c["event"] == "finished", "turn finished")
-
-    def worker_ids(self):
-        out = {}
-        for p in (self.ctx.root / "native").glob("projects/*/*.jsonl"):
-            out[p.stem] = p
-        return out
 
 
 def lead_requests(ctx):
@@ -767,16 +754,6 @@ def worker_view(body):
         else:
             out.append(("tool", m["tool_call_id"], m["content"]))
     return out
-
-
-def lead_tool_ids(ctx):
-    names = {}
-    for b in lead_requests(ctx):
-        for m in b["messages"]:
-            for x in blocks(m):
-                if x["type"] == "tool_use":
-                    names[x["id"]] = x["name"]
-    return names
 
 
 def start_result(ctx):

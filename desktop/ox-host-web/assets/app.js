@@ -2467,7 +2467,6 @@ const ceilingLabels = {
   yolo: "YOLO",
 };
 let pendingGrant = null;
-const bypassMode = (m) => m === "yolo" || m === "bypass_permissions";
 // The provider that receives a route's conversation, for the one-line notice.
 const provider = (route) =>
   route.billing?.api

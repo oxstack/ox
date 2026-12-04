@@ -587,33 +587,6 @@ def paired_browser(d, state_dir, stack, camera=False):
     return js, port, base
 
 
-def answer_from_phone(host_socket, state_dir, thread_id, env):
-    """Pair a real mobile Chromium client to the fixture host and allow this thread's pending tool once."""
-    state_dir = Path(state_dir)
-    if not Path(host_socket).is_socket() or not state_dir.is_dir() or not thread_id:
-        raise AssertionError("Expected a running disposable session host")
-    if (
-        env.get("OX_HOST_STATE_DIR")
-        and Path(env["OX_HOST_STATE_DIR"]).resolve() != state_dir.resolve()
-    ):
-        raise AssertionError(
-            "Disposable host state does not match the supplied fixture"
-        )
-    wait(lambda: (state_dir / "remote-admin.sock").exists())
-    if admin(state_dir, {"type": "status"})["devices"]:
-        raise AssertionError("Expected a fresh disposable remote state")
-    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-        js, _, _ = paired_browser(Path(tmp), state_dir, stack)
-        select = f"const item=[...document.querySelectorAll('.session')].find(b=>b.dataset.threadId==={json.dumps(thread_id)}); if(item){{item.click();return true}} return false;"
-        wait(lambda: js(select), 30)
-        allow = """const b=[...document.querySelectorAll('#asks .ask button')].find(b=>/^(allow once|allow tool call|allow for this turn|allow|approve)$/i.test(b.textContent.trim()));
-          if(b&&!b.disabled){b.click();return true;}return false;"""
-        wait(lambda: js(allow), 45)
-        wait(lambda: js("return !document.querySelector('#asks .ask')"), 30)
-        if not js("return document.getElementById('network').innerText==='Connected'"):
-            raise AssertionError("Mobile client disconnected during approval")
-
-
 def phone_report(js, port, base, keypress, capture, screenshot):
     def viewport(width, height):
         return browser(port, "POST", base + "/goog/cdp/execute", {
