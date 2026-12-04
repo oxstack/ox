@@ -193,6 +193,7 @@ pub(super) fn timeline(page: &HistoryPage) -> Timeline {
     Timeline {
         items,
         detail: json!({"ready":true, "loading":false, "older":page.before.is_some()}),
+        ..Default::default()
     }
 }
 

@@ -141,6 +141,7 @@ impl Archive {
             pages.push(handoff::items(&Timeline {
                 items,
                 detail: serde_json::Value::Null,
+                ..Default::default()
             }));
             cursor = previous;
         }
@@ -207,6 +208,7 @@ mod tests {
             Timeline {
                 items,
                 detail: json!({"ready":true}),
+                ..Default::default()
             },
         )
     }

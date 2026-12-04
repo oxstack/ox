@@ -38,7 +38,7 @@ Build the opt-in test executable.
 cargo test --manifest-path app/Cargo.toml -p ox-host --test opencode_stock_runtime --no-run
 ```
 
-Run it against an official stock binary and an OX CLI containing the managed host helper. A fixed release can serve as a regression reference alongside the current stable release. The official 2.4.2 binary started a separate local server in the isolated test and returned HTML at the health endpoint this adapter requires. OX reported that incompatible health response and kept the route closed before creating a session. [OpenCode 2.4.2](https://github.com/anomalyco/opencode/releases/tag/v2.4.2)
+Run it against an official stock binary and an OX CLI containing the managed host helper. A fixed release can serve as a regression reference alongside the current stable release. The official 2.4.2 binary started a separate local server in the isolated test and returned HTML at the health endpoint this adapter requires. OX reported that incompatible health response and kept the route closed before creating a session. [OpenCode 2.4.2](https://github.com/anomalyco/opencode/releases/tag/v2.4.2) The official 2.4.4 binary answers the same way: `opencode serve` offers a different API under `/api`, the paths this adapter reads return the web page, and creating a session returns 405. The standalone `ox opencode` launcher works with both generations. [Standalone verification](../../verification.md#standalone-opencode)
 
 ```sh
 python3 app/tests/opencode_host_runtime.py STOCK OX TEST_BINARY
