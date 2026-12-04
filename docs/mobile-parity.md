@@ -142,7 +142,7 @@ and release evidence and the checks still open.
 | G7 Live Activity and biometric gate | The opt-in Live Activity preview follows the selected conversation and passed [iOS 27 simulator verification](https://github.com/oxstack/ox/actions/runs/46238610742). The [unsigned ARM64 iPhone archive](https://github.com/oxstack/ox/actions/runs/47161527474) contains the device widget with the same version as the app. TestFlight 2503.1 was signed with Live Activity disabled. TestFlight packaging resolves the widget App ID to `dev.ox.mobile.LiveActivityWidget`. The `apple-release` environment needs the App Store provisioning profile for that extension. Verify the widget and device unlock on physical phones. [2503.1 signing log](https://github.com/oxstack/ox/actions/runs/47319797856/job/145013785658) |
 | G8 Accessibility and input on both platforms | The UIKit editor passed simulator launch and input-layout checks (#100). An iOS 27 simulator cold launch rendered the native offline approval alert with the banner behind it. On a 320 × 640 API 36 emulator at 200% text, TalkBack focused the native pairing entry and the Firebase approval notices. Android 1698 exposed no focusable transcript, editor, or Send control in the conversation. In the same emulator, the native conversation prototype exposed its launcher, role-labeled messages, a multiline Message field and Send above the keyboard. Reading caused no signed host action. Each explicit Send produced one signed action on the selected thread for text, a photo, or both. A delayed rejection restored the draft. The iOS 27 simulator also checked the multiline composer with Stop and Steer visible, and the Photos and Files menu choices after #439. Test the full workflow on physical devices, including VoiceOver, TalkBack speech and gestures, iPhone Dynamic Type, dictation, selection, and hardware-keyboard behavior. [iOS approval check](https://github.com/oxstack/ox/actions/runs/46424825658/job/141869120260) · [Android pairing](https://github.com/oxstack/ox/pull/297) · [Android approval notices](https://github.com/oxstack/ox/pull/298) · [Android transcript](https://github.com/oxstack/ox/pull/302) · [Android composer](https://github.com/oxstack/ox/pull/303) · [Conversation simulator check](https://github.com/oxstack/ox/actions/runs/47299079699/job/144925929529) |
 | G9 A phone-only setup | ChatGPT and Claude Code sign-in, one custom provider with a static model, provider API-key entry, and paired-device management are available in the app. Run the end-to-end setup from a physical phone against a headless host. |
-| G10 PWA retirement | Existing users were moved to the native apps manually. The maintainer approved a single cutover release. The browser upgrade and signed native compatibility checks passed in rehearsal. The public cutover release is pending. The open native checks in G1–G9 remain tracked in #95. |
+| G10 PWA retirement | Existing users were moved to the native apps manually. The maintainer approved a single cutover release. Public desktop dev.2541 includes [#400](https://github.com/oxstack/ox/pull/400). The published Linux package passed the browser migration and signed native compatibility checks when upgrading from public dev.2536. The open native checks in G1–G9 remain tracked in #95. |
 
 ### Android internal testing evidence for G5
 
@@ -171,6 +171,18 @@ An APK generated with a test signing key passed signature and 16 KiB ZIP
 alignment checks. Its manifest includes the private notification action
 activity. Play installation and live FCM delivery remain open.
 
+The upload-signed ARM64 bundle from cutover commit `154aa3b` uses package
+`dev.ox.mobile` and version code `2539001`. Bundletool accepted it and the
+native library and generated APK passed 16 KiB alignment checks. The Android 16
+emulator upgraded from `2536001` with the same package and original install
+timestamp. The first run returned to the launcher once and opened pairing on
+three cold starts after an emulator restart. In the timed repeat, the app stayed
+in the foreground after the upgrade. The capture two seconds after Android
+reported the activity started was black. The pairing screen rendered by the
+five-second capture and was visible at 10, 20, and 30 seconds without restarting
+the app. This standard bundle still needs Play installation and physical-device
+checks. Live FCM delivery requires a Firebase-enabled build.
+
 ## Native production checklist
 
 Record the run for each completed item in #95:
@@ -196,6 +208,39 @@ open in #95. The signed HTTP
 and WebSocket endpoints and their Tailscale checks remain available to native
 apps and linked hosts. The host still reads registries from earlier versions
 and drops the retired Web Push fields the next time it saves one.
+
+The cutover merged in [#400](https://github.com/oxstack/ox/pull/400) at
+`154aa3b`. TestFlight build 2539.1 from that commit reached `IN_BETA_TESTING`.
+The [signing job](https://github.com/oxstack/ox/actions/runs/47349082870/job/145120782142)
+verified `aps-environment=production` in both the provisioning profile and
+the signed app. The beta carries the standard app without the Live Activity widget.
+The [TestFlight status check](https://github.com/oxstack/ox/actions/runs/47356621190)
+confirms beta availability. Physical-device acceptance for this build remains open.
+The next beta, [2541.1](https://github.com/oxstack/ox/actions/runs/47364375608),
+also reached `IN_BETA_TESTING`. The
+[delivery record](https://github.com/oxstack/ox/actions/runs/47364488900)
+advanced to its source commit, `56a4a55`, which includes the cutoff.
+
+Public desktop dev.2541 published from that same commit after the macOS and
+Linux clean-account checks passed. The downloaded Linux x86-64 archive matched
+its published checksum and GitHub asset digest. Its CLI and host both reported
+dev.2541. Upgrading from public dev.2536 on the same TLS origin retired the old
+OX shell cache, kept unrelated browser storage, and preserved the signed native
+device grant through reconnect and self-revocation. The migration routes also
+kept the tailnet guard and the `no-store` policy.
+[Public desktop release run](https://github.com/oxstack/ox/actions/runs/47351451427).
+
+The Linux x86-64 package from the
+[cutover CI run](https://github.com/oxstack/ox/actions/runs/47349082870) passed
+an upgrade from public dev.2536 to dev.2539 on the same TLS origin and host
+state. Chromium reopened the installed shell offline before the upgrade.
+After reconnecting it reached the migration page, lost only the old OX
+shell cache, and kept unrelated storage. A previously paired native client
+reconnected and revoked its existing device grant. The same package comparison
+showed a 1,022,336-byte reduction in the host executable and a 288,190-byte
+reduction in the desktop archive. In seven alternating runs per package,
+median idle Linux host RSS was 16,016 KiB for dev.2536 and 15,316 KiB for
+dev.2539. This measures the difference between the two complete package builds.
 
 The [cutover assets](../app/ox-host-web/cutover/) serve install and pairing
 instructions at `/`, a same-origin stylesheet at `/mobile-migration.css`, and

@@ -77,8 +77,8 @@ class PullRequestLanes(unittest.TestCase):
 
     def test_browser_inputs_run_the_browser_itself(self):
         for path in ("app/ox-host/src/engine.rs", "app/ox-host-web/tests/pwa_migration.py",
-                     "app/ox-host-web/tests/pwa_cutover.py",
-                     "app/ox-host-web/tests/operator_browser.py", "app/ox-host-web/tests/check.sh"):
+                     "app/ox-host-web/tests/pwa_cutover.py", "app/ox-host-web/tests/webdriver.py",
+                     "app/ox-host-web/tests/check.sh"):
             with self.subTest(path=path):
                 flags = lanes([path], False)
                 self.assertEqual(flags["focused"], ["ubuntu-24.04"])

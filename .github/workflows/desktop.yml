@@ -369,7 +369,7 @@ jobs:
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         id: browser
         run: app/ci/browser-runtime.sh
-      - name: Exercise the mobile PWA in Chromium
+      - name: Check browser migration from the retired PWA
         if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
