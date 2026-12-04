@@ -565,7 +565,7 @@ impl Host {
         let settings = self
             .preferences
             .as_ref()
-            .map(|p| p.read(cx).probe_state(cx));
+            .map(|p| p.read(cx).probe_state(window, cx));
         serde_json::json!({
             "windows": windows, "layout": layout, "settings": settings,
             "saved_sessions":self.discovery.rows.len(),"discovery_pending":self.discovery.pending,
@@ -906,10 +906,14 @@ impl Host {
         } else {
             let project = self.panes[self.active].read(cx).project.clone();
             self.before_settings = window.focused(cx);
+            let host = cx.entity().entity_id();
+            let workspace = self.workspace.clone();
+            let link = self.link.clone();
             let view = cx.new(|cx| {
-                crate::preferences::Preferences::new(self.link.clone(), project, window, cx)
+                crate::preferences::Preferences::new(link, project, host, workspace, window, cx)
             });
             Self::listen_for_settings_continue(&view, window, cx);
+            Self::listen_for_settings_close(&view, window, cx);
             self.preferences = Some(view);
         }
         let front = self.preferences.is_none();
@@ -1260,14 +1264,16 @@ impl Host {
                 let project = owner.read(cx).project.clone();
                 s.before_settings = window.focused(cx);
                 owner.update(cx, |p, cx| p.set_front(false, cx));
-                s.preferences = Some(cx.new(|cx| {
+                let host = cx.entity().entity_id();
+                let workspace = s.workspace.clone();
+                let link = s.link.clone();
+                let view = cx.new(|cx| {
                     crate::preferences::Preferences::worker_hosts(
-                        s.link.clone(),
-                        project,
-                        window,
-                        cx,
+                        link, project, host, workspace, window, cx,
                     )
-                }));
+                });
+                Self::listen_for_settings_close(&view, window, cx);
+                s.preferences = Some(view);
                 cx.notify();
             },
         )
@@ -1351,6 +1357,24 @@ impl Host {
         .detach();
     }
 
+    /// Settings asks to close from its Back control or Escape.
+    fn listen_for_settings_close(
+        view: &Entity<crate::preferences::Preferences>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            view,
+            window,
+            |host, owner, _: &crate::preferences::ClosePreferences, window, cx| {
+                if host.preferences.as_ref() == Some(owner) {
+                    host.show_settings(window, cx);
+                }
+            },
+        )
+        .detach();
+    }
+
     fn open_providers(
         &mut self,
         owner: &Entity<Workbench>,
@@ -1359,10 +1383,14 @@ impl Host {
     ) {
         let project = owner.read(cx).project.clone();
         owner.update(cx, |p, cx| p.set_front(false, cx));
+        let host = cx.entity().entity_id();
+        let workspace = self.workspace.clone();
+        let link = self.link.clone();
         let view = cx.new(|cx| {
-            crate::preferences::Preferences::providers(self.link.clone(), project, window, cx)
+            crate::preferences::Preferences::providers(link, project, host, workspace, window, cx)
         });
         Self::listen_for_settings_continue(&view, window, cx);
+        Self::listen_for_settings_close(&view, window, cx);
         self.preferences = Some(view);
         cx.notify();
     }

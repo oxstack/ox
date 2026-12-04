@@ -631,6 +631,31 @@ impl SessionNotification {
             registration_version,
         })
     }
+
+    /// The durable FCM installation this alert is addressed to.
+    pub fn installation_id(&self) -> &InstallationId {
+        &self.installation_id
+    }
+
+    /// The canonical `s1_` reference the phone uses for its exact lookup.
+    pub fn event_ref(&self) -> &SessionRef {
+        &self.event_ref
+    }
+
+    /// The relay-clock epoch milliseconds after which this alert is stale.
+    pub fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+
+    /// The fixed copy this alert asks the relay to render.
+    pub fn kind(&self) -> SessionKind {
+        self.kind
+    }
+
+    /// The confirmed host generation carried with the enqueue.
+    pub fn registration_version(&self) -> u64 {
+        self.registration_version
+    }
 }
 
 impl fmt::Debug for SessionNotification {
@@ -923,6 +948,14 @@ impl Client {
         if self.is_stateless() {
             return self.push(notification).await;
         }
+        if matches!(
+            notification.kind(),
+            Some(Kind::Finished | Kind::Failed | Kind::GoalReached)
+        ) {
+            // A pending stateless send can race a switch to a durable relay.
+            // Its session reference cannot be sent as an ordinary approval.
+            return Err(Error::SessionAlertsUnavailable);
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
@@ -973,6 +1006,17 @@ impl Client {
         })
         .map_err(|_| Error::UnexpectedResponse)?;
         self.enqueue(body).await
+    }
+
+    /// Whether this relay advertises the exact typed session-alert capability
+    /// the send path requires. This is the same request, bearer credential,
+    /// timeout and parser as [`Self::queue_session`], so a settings surface
+    /// that reveals the opt-in cannot promise more than an actual send checks.
+    /// A stateless worker has no capability endpoint and answers `false`
+    /// without a request.
+    #[cfg(any(test, feature = "server"))]
+    pub(crate) async fn supports_session_alerts(&self) -> bool {
+        !self.is_stateless() && self.require_session_alerts().await.is_ok()
     }
 
     async fn enqueue(&self, body: Vec<u8>) -> Result<QueueStatus, Error> {

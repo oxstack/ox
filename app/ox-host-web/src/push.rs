@@ -1,7 +1,10 @@
 use crate::{
     admin::DeviceClass,
     bridge,
-    push_relay::{self, EventRef, Notification, QueueStatus, session_alert},
+    push_relay::{
+        self, EventRef, Notification, Provider, QueueStatus, SessionKind, SessionNotification,
+        SessionRef, session_alert,
+    },
     server::App,
     state::now,
 };
@@ -40,6 +43,10 @@ pub(crate) struct Preferences {
     finished: bool,
     goal_reached: bool,
     failed: bool,
+    /// An explicit per-phone opt-in for typed session alerts on a durable
+    /// FCM relay. Off by default, and separate from the per-event switches.
+    #[serde(default)]
+    fcm_session_alerts: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -50,6 +57,7 @@ impl Default for Preferences {
             finished: true,
             goal_reached: false,
             failed: true,
+            fcm_session_alerts: false,
         }
     }
 }
@@ -66,6 +74,7 @@ impl Preferences {
             Preference::Finished => &mut self.finished,
             Preference::GoalReached => &mut self.goal_reached,
             Preference::Failed => &mut self.failed,
+            Preference::FcmSessionAlerts => &mut self.fcm_session_alerts,
         };
         *value = change.value;
     }
@@ -79,6 +88,19 @@ impl Preferences {
                 Event::Session(NotificationKind::Failed) => self.failed,
                 Event::GoalReached => self.goal_reached,
             }
+    }
+
+    /// Whether this phone asked for typed session alerts through a durable
+    /// FCM relay. The per-event choices still gate each kind.
+    pub(crate) fn fcm_session_alerts(&self) -> bool {
+        self.enabled && self.fcm_session_alerts
+    }
+
+    /// The stored per-phone opt-in itself, without the master switch. The
+    /// dedicated setting reports what it saved, not whether the master switch
+    /// currently silences it.
+    pub(crate) fn stored_fcm_session_alerts(&self) -> bool {
+        self.fcm_session_alerts
     }
 }
 
@@ -96,7 +118,7 @@ impl Serialize for Event {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Preference {
     Enabled,
@@ -105,6 +127,7 @@ pub(crate) enum Preference {
     Finished,
     GoalReached,
     Failed,
+    FcmSessionAlerts,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -114,7 +137,7 @@ pub(crate) struct PreferenceEdit {
     pub value: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct PreferenceState {
     pub preferences: Preferences,
     pub subscribed: bool,
@@ -520,6 +543,37 @@ fn native_kind(event: Event) -> push_relay::Kind {
     }
 }
 
+/// The typed copy a durable FCM relay renders for a session event. An
+/// approval or question is never a typed session.
+fn durable_session_kind(event: Event) -> Option<SessionKind> {
+    match event {
+        Event::Session(NotificationKind::Finished) => Some(SessionKind::Finished),
+        Event::Session(NotificationKind::Failed) => Some(SessionKind::Failed),
+        Event::GoalReached => Some(SessionKind::GoalReached),
+        _ => None,
+    }
+}
+
+/// Whether any live phone could take this session as a typed durable FCM
+/// alert. This is a local eligibility check, not the relay capability: the
+/// client asks for that only when it actually sends.
+fn has_fcm_session_target(
+    app: &App,
+    ask: &NativeAsk,
+    candidates: &[crate::push_relay::service::ActiveDelivery],
+) -> bool {
+    candidates.iter().any(|target| {
+        target.provider == Provider::Fcm
+            && live_phone(app, &target.device)
+            && ask.event_for(app, &target.device).is_some()
+            && app
+                .state
+                .lock()
+                .unwrap()
+                .allows_fcm_session_alerts(&target.device)
+    })
+}
+
 /// Resolves when the ask is answered. A session event is never answered.
 async fn answered(done: Option<watch::Receiver<()>>) {
     match done {
@@ -538,6 +592,11 @@ const NATIVE_SESSION_TTL: Duration = Duration::from_secs(600);
 /// Bounded per-connection native queue. A full queue drops the alert.
 const NATIVE_QUEUE: usize = 32;
 
+enum RelayAlert {
+    Ordinary(Notification),
+    Session(SessionNotification),
+}
+
 /// The one relay operation this sender needs. The real implementation is
 /// [`push_relay::Client`]; tests use a local fake with no network.
 trait QueueRelay: Send + Sync {
@@ -548,8 +607,8 @@ trait QueueRelay: Send + Sync {
     fn stateless(&self) -> bool {
         self.session_events()
     }
-    /// Whether the far end has copy for session events. A relay with a host
-    /// credential only knows the approval alert.
+    /// Whether the far end renders session events on the ordinary path.
+    /// A durable relay carries sessions through its separately typed path.
     fn session_events(&self) -> bool {
         false
     }
@@ -562,6 +621,16 @@ trait QueueRelay: Send + Sync {
         &'a self,
         notification: &'a Notification,
     ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>>;
+    /// A typed session enqueue at a durable relay. The real client asks the
+    /// relay for its capability before every send and never falls back to the
+    /// approval body. A relay that cannot carry the kind refuses here.
+    fn queue_session<'a>(
+        &'a self,
+        notification: &'a SessionNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>> {
+        let _ = notification;
+        Box::pin(async { Err(push_relay::Error::SessionAlertsUnavailable) })
+    }
 }
 
 struct ConfiguredQueueRelay {
@@ -615,6 +684,18 @@ impl QueueRelay for ConfiguredQueueRelay {
                 return Err(push_relay::Error::Transport);
             };
             client.queue(notification).await
+        })
+    }
+
+    fn queue_session<'a>(
+        &'a self,
+        notification: &'a SessionNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(client) = self.current().await else {
+                return Err(push_relay::Error::Transport);
+            };
+            client.queue_session(notification).await
         })
     }
 }
@@ -711,9 +792,12 @@ fn native_expiry(ttl: Duration, lifetime: Duration) -> Option<i64> {
 /// has no registration to look the phone up in, so its body carries the
 /// provider, the routing token and the pairing hint in place of the
 /// installation id, and the kind of event. Such a worker is also sent
-/// finished and failed sessions. Every alert follows the phone's own
-/// notification preferences. Retries are bounded by the alert lifetime and recheck
-/// enrollment and the active ask before another send.
+/// finished and failed sessions. A durable relay is sent a typed finished,
+/// failed or goal alert only for an active confirmed FCM enrollment whose
+/// phone explicitly opted in with `fcm_session_alerts`; every alert follows
+/// the phone's own notification preferences. Retries are bounded by the alert
+/// lifetime and recheck enrollment, the opt-in and the active ask before
+/// another send.
 async fn native_notifications<F>(
     app: App,
     service: Arc<crate::push_relay::service::Service>,
@@ -725,11 +809,29 @@ async fn native_notifications<F>(
 {
     while let Some(ask) = rx.recv().await {
         relay.refresh().await;
-        if !ask.live() || (ask.done.is_none() && !relay.session_events()) {
+        if !ask.live() {
             continue;
         }
         let Ok(event_ref) = EventRef::new(&ask.reference) else {
             continue;
+        };
+        // A durable relay has copy only for an FCM phone that opted in. A
+        // stateless worker keeps the existing session path below.
+        let durable_session = ask.done.is_none() && !relay.session_events();
+        // One enrollment snapshot serves both the local precheck and the send
+        // loop below. A durable typed alert takes it before the reachability
+        // probe; the legacy paths keep their existing read after it.
+        let session_candidates = if durable_session {
+            let candidates = service.active_deliveries().await;
+            // Skip the host reachability probe when no local target could
+            // take this typed alert. The relay's own capability is checked
+            // only when an alert is actually sent.
+            if !has_fcm_session_target(&app, &ask, &candidates) {
+                continue;
+            }
+            Some(candidates)
+        } else {
+            None
         };
         // A project can appear after the cursor feed connects. Check a fresh
         // host hello here so waiting on reachability does not stall that feed.
@@ -740,9 +842,12 @@ async fn native_notifications<F>(
         if !reachable {
             continue;
         }
-        // A snapshot of durable active enrollments, taken without any pairing
-        // lock. The pairing registry below decides which of these are phones.
-        let candidates = service.active_deliveries().await;
+        // A durable session reuses the snapshot its precheck just read; the
+        // other paths keep their existing read after the reachability probe.
+        let candidates = match session_candidates {
+            Some(candidates) => candidates,
+            None => service.active_deliveries().await,
+        };
         for target in candidates {
             if !live_phone(&app, &target.device) {
                 continue;
@@ -766,6 +871,27 @@ async fn native_notifications<F>(
             let Some(event) = ask.event_for(&app, &target.device) else {
                 continue;
             };
+            let session_kind = if durable_session {
+                durable_session_kind(event)
+            } else {
+                None
+            };
+            if durable_session && session_kind.is_none() {
+                continue;
+            }
+            // A typed session alert needs the explicit per-phone opt-in and
+            // an FCM registration. APNs and an ordinary enrollment never take
+            // this path.
+            if durable_session
+                && (delivery.provider() != Provider::Fcm
+                    || !app
+                        .state
+                        .lock()
+                        .unwrap()
+                        .allows_fcm_session_alerts(&target.device))
+            {
+                continue;
+            }
             let ttl = if ask.done.is_some() {
                 NATIVE_TTL
             } else {
@@ -774,11 +900,48 @@ async fn native_notifications<F>(
             let Some(expires_at) = native_expiry(ttl, relay.lifetime()) else {
                 continue;
             };
-            let hint = current.routing_hint_v1();
-            let Ok(notification) = Notification::new(current, event_ref.clone(), expires_at)
-                .and_then(|notification| notification.with_registration_version(generation))
-            else {
-                continue;
+            let mut alert = match session_kind {
+                Some(kind) => {
+                    let Ok(reference) = SessionRef::new(&ask.reference) else {
+                        continue;
+                    };
+                    let Ok(notification) =
+                        SessionNotification::new(current, reference, expires_at, kind, generation)
+                    else {
+                        continue;
+                    };
+                    RelayAlert::Session(notification)
+                }
+                None => {
+                    let hint = current.routing_hint_v1();
+                    let Ok(notification) =
+                        Notification::new(current, event_ref.clone(), expires_at).and_then(
+                            |notification| notification.with_registration_version(generation),
+                        )
+                    else {
+                        continue;
+                    };
+                    // Only a stateless worker is sent the route; a relay with
+                    // a credential already holds it and the client leaves it out.
+                    let actionable = lock_screen_enqueue_eligible(
+                        event,
+                        delivery.provider(),
+                        relay.as_ref(),
+                        ask.lock_screen,
+                        &ask.reference,
+                        &hint,
+                    ) && approval_actions_allowed(&app, &target.device);
+                    let mut notification = notification.with_route(
+                        delivery.provider(),
+                        delivery.routing_token().clone(),
+                        Some(hint),
+                        native_kind(event),
+                    );
+                    if actionable {
+                        notification = notification.with_approval_actions();
+                    }
+                    RelayAlert::Ordinary(notification)
+                }
             };
             // Record the exact recipient before queueing: a fast tap can reach
             // the host before the relay returns.
@@ -799,33 +962,16 @@ async fn native_notifications<F>(
                     epoch_ms(),
                 );
             }
-            // Only a stateless APNs worker gets the one fixed approval action
-            // category, and only for a live exact approval whose lock-screen
-            // pair and canonical reference the host proved.
-            let mut actionable = lock_screen_enqueue_eligible(
-                event,
-                delivery.provider(),
-                relay.as_ref(),
-                ask.lock_screen,
-                &ask.reference,
-                &hint,
-            ) && approval_actions_allowed(&app, &target.device);
-            // Only a stateless worker is sent the route; a relay with a
-            // credential already holds it and the client leaves it out.
-            let mut notification = notification.with_route(
-                delivery.provider(),
-                delivery.routing_token().clone(),
-                Some(hint),
-                native_kind(event),
-            );
-            if actionable {
-                notification = notification.with_approval_actions();
-            }
             let mut attempt = 0;
             loop {
                 let result = tokio::select! { biased;
                     _ = answered(ask.done.clone()) => break,
-                    result = relay.queue(&notification) => result,
+                    result = async {
+                        match &alert {
+                            RelayAlert::Session(notification) => relay.queue_session(notification).await,
+                            RelayAlert::Ordinary(notification) => relay.queue(notification).await,
+                        }
+                    } => result,
                 };
                 let Err(error) = result else { break };
                 // A worker that predates the field refuses the whole body
@@ -833,11 +979,13 @@ async fn native_notifications<F>(
                 // ordinary tap-through alert still arrives. Never do this for
                 // a timeout, transport failure or any other status: those may
                 // already have delivered the alert.
-                let refused_actions =
-                    actionable && error == push_relay::Error::ApprovalActionsUnsupported;
-                let delay = if refused_actions {
-                    actionable = false;
-                    notification = notification.without_approval_actions();
+                let mut refused_actions = false;
+                let delay = if error == push_relay::Error::ApprovalActionsUnsupported
+                    && let RelayAlert::Ordinary(notification) = &mut alert
+                    && notification.requests_approval_actions()
+                {
+                    *notification = notification.clone().without_approval_actions();
+                    refused_actions = true;
                     Duration::ZERO
                 } else {
                     match error {
@@ -850,9 +998,16 @@ async fn native_notifications<F>(
                         // A credentialed relay deduplicates the reference. A stateless send
                         // whose response was lost might already have reached the phone.
                         push_relay::Error::Timeout | push_relay::Error::Transport
-                            if !relay.session_events() =>
+                            if !relay.stateless() =>
                         {
                             Duration::from_secs(1 << attempt)
+                        }
+                        // An unsupported typed session alert stays typed.
+                        push_relay::Error::SessionAlertsUnavailable
+                        | push_relay::Error::KindUnavailable
+                            if durable_session =>
+                        {
+                            break;
                         }
                         _ => {
                             eprintln!("ox: native push delivery failed: {error}");
@@ -877,11 +1032,17 @@ async fn native_notifications<F>(
                         _ = tokio::time::sleep(delay) => {}
                     }
                 }
-                // A rotation or a revoked pairing between attempts drops it.
-                // A phone that turned its action opt-in off meanwhile gets
-                // the ordinary alert instead of another actionable one.
+                let still_opted_in = !durable_session
+                    || app
+                        .state
+                        .lock()
+                        .unwrap()
+                        .allows_fcm_session_alerts(&target.device);
+                let selected_event = ask.event_for(&app, &target.device);
                 if !live_phone(&app, &target.device)
-                    || ask.event_for(&app, &target.device).is_none()
+                    || selected_event.is_none()
+                    || (durable_session && selected_event != Some(event))
+                    || !still_opted_in
                     || !service
                         .current_delivery(&target.device)
                         .await
@@ -892,9 +1053,11 @@ async fn native_notifications<F>(
                 {
                     break;
                 }
-                if actionable && !approval_actions_allowed(&app, &target.device) {
-                    actionable = false;
-                    notification = notification.without_approval_actions();
+                if let RelayAlert::Ordinary(notification) = &mut alert
+                    && notification.requests_approval_actions()
+                    && !approval_actions_allowed(&app, &target.device)
+                {
+                    *notification = notification.clone().without_approval_actions();
                 }
             }
         }

@@ -66,7 +66,7 @@ def parent_inventory(env, project, host_id):
             assert row["parent_host"] and row["has_project"] and row["status"] == "online"
 
 
-def paired_host(host_state, root, stack):
+def paired_host(host_state, root, stack, terminal=False):
     """Enable a disposable TLS endpoint and pair one fresh native device."""
     state_dir = Path(host_state)
     root = Path(root)
@@ -87,7 +87,9 @@ def paired_host(host_state, root, stack):
             admin(state_dir, {"type": "revoke", "id": device["id"]})
 
     stack.callback(revoke)
-    invitation = admin(state_dir, {"type": "pair", "login": "phone@example.test"})["pairing"]
+    invitation = admin(state_dir, {
+        "type": "pair", "login": "phone@example.test", "terminal": terminal,
+    })["pairing"]
     (root / "code").write_text(invitation["short_code"])
     (root / "host-id").write_text((state_dir / "host-id").read_text())
     certificate(root)
@@ -158,6 +160,84 @@ def stream_continuity(host_state, root, env, harness, project, route, stack):
 
     stack.push(reap)
     return process, root / "thread", root / "witness"
+
+
+def stop_continuity(host_state, root, env, harness, thread, project, route, stack):
+    """Confirm YOLO, restore Default and stop a pending turn from a signed client."""
+    if not thread:
+        raise AssertionError("Expected an exact thread")
+    state_dir, root, origin, port = paired_host(host_state, root, stack)
+    (root / "scope.json").write_text(
+        json.dumps({"thread": thread, "project": str(project), "route": route})
+    )
+    process = subprocess.Popen(
+        [harness, "--exact", "client::fixture::native_continuity_stop", "--ignored"],
+        env=dict(
+            env,
+            OX_TEST_NATIVE_DIR=str(root),
+            OX_TEST_LOOPBACK=f"127.0.0.1:{port}",
+            OX_TEST_ORIGIN=origin,
+        ),
+    )
+
+    def reap(exc_type, _exc_value, _traceback):
+        if exc_type is not None and process.poll() is None:
+            process.terminate()
+        try:
+            code = process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            if exc_type is None:
+                raise
+            return
+        if exc_type is None:
+            assert code == 0, f"native stop fixture exited {code}"
+            assert not admin(state_dir, {"type": "status"})["devices"], (
+                "native stop fixture did not revoke its device"
+            )
+
+    stack.push(reap)
+    return process, root / "witness", root / "default", root / "stop"
+
+
+def terminal_continuity(host_state, root, env, harness, thread, project, route, stack):
+    """Preview, run and disconnect the exact stock thread from a signed client, then continue it."""
+    if not thread:
+        raise AssertionError("Expected an exact thread")
+    state_dir, root, origin, port = paired_host(host_state, root, stack, terminal=True)
+    (root / "terminal.json").write_text(
+        json.dumps({"thread": thread, "project": str(project), "route": route})
+    )
+    process = subprocess.Popen(
+        [harness, "--exact", "client::fixture::native_continuity_terminal", "--ignored"],
+        env=dict(
+            env,
+            OX_TEST_NATIVE_DIR=str(root),
+            OX_TEST_LOOPBACK=f"127.0.0.1:{port}",
+            OX_TEST_ORIGIN=origin,
+        ),
+    )
+
+    def reap(exc_type, _exc_value, _traceback):
+        if exc_type is not None and process.poll() is None:
+            process.terminate()
+        try:
+            code = process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            if exc_type is None:
+                raise
+            return
+        if exc_type is None:
+            assert code == 0, f"native terminal fixture exited {code}"
+            assert not admin(state_dir, {"type": "status"})["devices"], (
+                "native terminal fixture did not revoke its device"
+            )
+
+    stack.push(reap)
+    return process, root / "witness"
 
 
 def run(host, cli, harness, stock=None):

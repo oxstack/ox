@@ -261,9 +261,52 @@ pub(crate) fn save_enter_key(key: EnterKey) -> std::io::Result<()> {
     store::save_enter_key(key)
 }
 
+/// Whether removing a paired host asks for a second confirmation tap before
+/// clearing this phone's pairing credentials and drafts for that host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ConfirmHostRemoval {
+    #[default]
+    Confirm,
+    Immediate,
+}
+
+impl ConfirmHostRemoval {
+    pub(crate) const fn confirms(self) -> bool {
+        matches!(self, Self::Confirm)
+    }
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Immediate => "immediate",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "confirm" => Some(Self::Confirm),
+            "immediate" => Some(Self::Immediate),
+            _ => None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn load_confirm_host_removal() -> ConfirmHostRemoval {
+    store::load_confirm_host_removal()
+        .ok()
+        .and_then(|value| ConfirmHostRemoval::parse(&value))
+        .unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub(crate) fn save_confirm_host_removal(choice: ConfirmHostRemoval) -> std::io::Result<()> {
+    store::save_confirm_host_removal(choice)
+}
+
 #[cfg(target_os = "ios")]
 mod store {
-    use super::{Appearance, EnterKey, ReduceMotion, TextSize};
+    use super::{Appearance, ConfirmHostRemoval, EnterKey, ReduceMotion, TextSize};
     use std::{
         ffi::{CString, c_char},
         io,
@@ -273,6 +316,7 @@ mod store {
     const APPEARANCE_KEY: &str = "OXPhoneAppearance";
     const REDUCE_MOTION_KEY: &str = "OXPhoneReduceMotion";
     const ENTER_KEY: &str = "OXPhoneEnterKey";
+    const CONFIRM_HOST_REMOVAL_KEY: &str = "OXPhoneConfirmHostRemoval";
 
     unsafe extern "C" {
         fn ox_ios_preference_read(key: *const c_char, value: *mut c_char, capacity: usize)
@@ -330,6 +374,14 @@ mod store {
     pub(super) fn save_enter_key(key: EnterKey) -> io::Result<()> {
         write(ENTER_KEY, key.key())
     }
+
+    pub(super) fn load_confirm_host_removal() -> io::Result<String> {
+        read(CONFIRM_HOST_REMOVAL_KEY)
+    }
+
+    pub(super) fn save_confirm_host_removal(choice: ConfirmHostRemoval) -> io::Result<()> {
+        write(CONFIRM_HOST_REMOVAL_KEY, choice.key())
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -339,7 +391,7 @@ pub(crate) fn initialize_android_storage(directory: Option<std::path::PathBuf>) 
 
 #[cfg(target_os = "android")]
 mod store {
-    use super::{Appearance, EnterKey, ReduceMotion, TextSize};
+    use super::{Appearance, ConfirmHostRemoval, EnterKey, ReduceMotion, TextSize};
     use std::{fs, io, path::PathBuf, sync::OnceLock};
 
     /// The text size keeps the file name and JSON string it has always used,
@@ -348,6 +400,7 @@ mod store {
     const APPEARANCE_FILE: &str = "phone-appearance.json";
     const REDUCE_MOTION_FILE: &str = "phone-reduce-motion.json";
     const ENTER_KEY_FILE: &str = "phone-enter-key.json";
+    const CONFIRM_HOST_REMOVAL_FILE: &str = "phone-confirm-host-removal.json";
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
     pub(super) fn initialize(directory: Option<PathBuf>) {
@@ -402,6 +455,14 @@ mod store {
     pub(super) fn save_enter_key(key: EnterKey) -> io::Result<()> {
         ox_desk_core::state_file::write_json(&path(ENTER_KEY_FILE)?, &key.key())
     }
+
+    pub(super) fn load_confirm_host_removal() -> io::Result<String> {
+        read(CONFIRM_HOST_REMOVAL_FILE)
+    }
+
+    pub(super) fn save_confirm_host_removal(choice: ConfirmHostRemoval) -> io::Result<()> {
+        ox_desk_core::state_file::write_json(&path(CONFIRM_HOST_REMOVAL_FILE)?, &choice.key())
+    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -441,11 +502,43 @@ mod store {
     pub(super) fn save_enter_key(_: super::EnterKey) -> io::Result<()> {
         Ok(())
     }
+
+    pub(super) fn load_confirm_host_removal() -> io::Result<String> {
+        Ok(String::new())
+    }
+
+    pub(super) fn save_confirm_host_removal(_: super::ConfirmHostRemoval) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, EnterKey, ReduceMotion, TextSize};
+    use super::{Appearance, ConfirmHostRemoval, EnterKey, ReduceMotion, TextSize};
+
+    #[test]
+    fn host_removal_confirmation_defaults_to_confirm_and_round_trips() {
+        assert!(ConfirmHostRemoval::default().confirms());
+        assert_eq!(
+            ConfirmHostRemoval::parse(ConfirmHostRemoval::Confirm.key()),
+            Some(ConfirmHostRemoval::Confirm)
+        );
+        assert_eq!(
+            ConfirmHostRemoval::parse(ConfirmHostRemoval::Immediate.key()),
+            Some(ConfirmHostRemoval::Immediate)
+        );
+        assert_eq!(
+            ConfirmHostRemoval::parse(" immediate \n"),
+            Some(ConfirmHostRemoval::Immediate)
+        );
+        assert!(!ConfirmHostRemoval::Immediate.confirms());
+        assert_eq!(ConfirmHostRemoval::parse("other"), None);
+        assert_eq!(
+            super::load_confirm_host_removal(),
+            ConfirmHostRemoval::Confirm
+        );
+        assert!(super::save_confirm_host_removal(ConfirmHostRemoval::Immediate).is_ok());
+    }
 
     #[test]
     fn an_unset_or_unknown_enter_key_keeps_newlines() {

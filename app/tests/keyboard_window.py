@@ -210,25 +210,25 @@ def run(gui, codex, root, drop_probe=None, fleet_harness=None):
         assert selected_text() == "你好"
         print("Pinyin composed 你好 in the composer and 中国 in the palette, and Escape restored the draft.", flush=True)
 
-        # Hide the sidebar to traverse just the Settings control tree. The seventh
-        # page is Favorites. Its unsaved alias is an ordinary Settings text field.
+        # Walk the live focus order so new rail entries or catalog rows can
+        # move these controls without changing what the keyboard test exercises.
         key("b", "ctrl")
         key("comma", "ctrl")
-        time.sleep(.5)
-        for _ in range(7):
-            key("Tab")
-        key("Return")
-        def alias_tab_steps():
-            controls = [c["id"] for c in stats().get("layout", []) if c["enabled"]]
-            if "Starred models" in controls and "add-favorite" in controls:
-                return controls.index("add-favorite") - controls.index("Starred models")
-            return None
+        wait_for("Settings to open", lambda: stats().get("settings"))
 
-        # Each intervening button is a tab stop. The alias input takes the
-        # final stop before Add alias. Avoid copying text while its IME focus
-        # is being established.
-        for _ in range(wait_for("Starred models settings to load", alias_tab_steps)):
-            key("Tab")
+        def tab_to(field):
+            def focused():
+                if (stats().get("settings") or {}).get(field):
+                    return True
+                key("Tab")
+                return False
+            wait_for(field, focused)
+
+        tab_to("favorites_nav_focused")
+        key("Return")
+        wait_for("Starred models settings to load",
+                 lambda: (stats().get("settings") or {}).get("page") == "Favorites")
+        tab_to("alias_focused")
         compose_chinese("beijing","北京")
         key("comma", "ctrl")
         key("b", "ctrl")
