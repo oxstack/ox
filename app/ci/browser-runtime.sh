@@ -18,16 +18,10 @@ echo "Matched Chromium and ChromeDriver $browser on $(uname -m)."
 cat > "$wrapper/chromedriver" <<'SH'
 #!/bin/sh
 # Host networking lets Chromium reach the fixture's loopback TLS forwarder.
-# A camera test may expose one generated Y4M file at the absolute path passed to Chromium.
-if [ -n "${OX_TEST_CAMERA_FILE:-}" ]; then
-    set -- --mount "type=bind,src=$OX_TEST_CAMERA_FILE,dst=$OX_TEST_CAMERA_FILE,readonly" ox-headless-browser:ci /usr/bin/chromedriver "$@"
-else
-    set -- ox-headless-browser:ci /usr/bin/chromedriver "$@"
-fi
 exec docker run --rm -i --init --network=host --cap-drop=ALL --security-opt=no-new-privileges \
     --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
     --user "$(id -u):$(id -g)" -e HOME=/tmp -e XDG_CONFIG_HOME=/tmp/config -e XDG_CACHE_HOME=/tmp/cache \
-    "$@"
+    ox-headless-browser:ci /usr/bin/chromedriver "$@"
 SH
 chmod +x "$wrapper/chromedriver"
 echo "$wrapper" >> "$GITHUB_PATH"
