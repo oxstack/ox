@@ -126,6 +126,22 @@ for line in sys.stdin:
             assert not uploaded.is_relative_to(Path.cwd())
             chunk("agent", "Read Review notes.pdf", "document-read")
             reply(key, stopReason="end_turn")
+        elif text == "Start the steering test":
+            prompt_id = key
+            chunk("agent", "Working", "before-steer")
+        elif text == "Steer while working":
+            assert prompt_id is not None
+            reply(prompt_id, stopReason="end_turn")
+            prompt_id, permission_id = key, "after-steer"
+            chunk("agent", "Steered", "after-steer")
+            ask(permission_id)
+        elif text == "Rejected steer":
+            assert permission_id == "after-steer"
+            send(id=key, error={"code": -32602, "message": "Fixture rejected the steer"})
+        elif text == "Another steer":
+            assert permission_id == "after-steer"
+            reply(key, stopReason="end_turn")
+            chunk("agent", "Still working", "second-steer")
         elif text == "Cancel this turn":
             assert model == "fixture-gemini-b", model
             prompt_id, permission_id = key, "approve-second"
@@ -145,7 +161,7 @@ for line in sys.stdin:
         assert permission_id == "approve-second", permission_id
         cancelled = True
     elif method is None and key == permission_id and permission_id is not None:
-        if permission_id == "approve-first":
+        if permission_id in ("approve-first", "after-steer"):
             assert frame["result"] == {"outcome": {"outcome": "selected", "optionId": "reject-once"}}, frame
             reply(prompt_id, stopReason="end_turn")
         else:

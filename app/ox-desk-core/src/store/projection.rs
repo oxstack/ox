@@ -380,6 +380,7 @@ impl Store {
                 }
             }
             if self.is_antigravity()
+                && !running
                 && self.can_send(Some(id))
                 && !self.command_caps(Some(id)).models.is_empty()
             {
@@ -428,8 +429,12 @@ impl Store {
         let mut detail = detail;
         if self.is_antigravity() {
             detail["access_choices"] = json!(self.antigravity_access_choices(id));
-            if let Some((request, accepted)) = self.antigravity_image_result(id) {
-                detail["image_result"] = json!({"request": request, "accepted": accepted});
+            let results = self.antigravity_image_results(id);
+            if let Some(latest) = results.last() {
+                detail["image_result"] = json!(latest);
+                if results.len() > 1 {
+                    detail["image_results"] = json!(results);
+                }
             }
         }
         let mut parent = r.parent_thread_id.clone();

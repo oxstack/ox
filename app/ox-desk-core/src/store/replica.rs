@@ -46,7 +46,7 @@ pub struct Remote {
     restored_seen: HashMap<String, String>,
     /// Input sent but not yet acknowledged by the host: the owner, the draft it came from
     /// and how many identical user messages the transcript held when it was sent.
-    pending: HashMap<String, (Option<String>, Option<compose::Draft>, usize)>,
+    pending: HashMap<String, PendingInput>,
     /// Input a replacement replica got back from its predecessor because the host never
     /// acknowledged it. The host may still have received it, so it waits in the composer
     /// until the transcript shows it (then it is cleared) and is never sent again for
@@ -66,6 +66,13 @@ pub struct Remote {
     /// loaded length at the last page request made to get back to them.
     pub(super) restore: Option<(usize, Option<usize>)>,
 }
+struct PendingInput {
+    owner: Option<String>,
+    draft: Option<compose::Draft>,
+    seen: usize,
+    acknowledged: bool,
+}
+
 struct Unconfirmed {
     owner: Option<String>,
     text: String,
@@ -279,8 +286,11 @@ impl Store {
         (r.writer)(action, token).map(|_| ())
     }
     pub(super) fn pending_input(&self, owner: Option<&str>) -> bool {
-        self.remote()
-            .is_some_and(|r| r.pending.values().any(|(id, ..)| id.as_deref() == owner))
+        self.remote().is_some_and(|r| {
+            r.pending
+                .values()
+                .any(|p| p.owner.as_deref() == owner && !p.acknowledged)
+        })
     }
     fn send_input(
         &mut self,
@@ -301,9 +311,15 @@ impl Store {
                 let (text, attachments) = d.signature();
                 t.user_messages(&text, &attachments)
             });
-        self.remote_mut()
-            .pending
-            .insert(id.clone(), (owner, draft, seen));
+        self.remote_mut().pending.insert(
+            id.clone(),
+            PendingInput {
+                owner,
+                draft,
+                seen,
+                acknowledged: false,
+            },
+        );
         Ok(id)
     }
     /// Ask the source host to cancel an existing session move.
@@ -520,11 +536,13 @@ impl Store {
             {
                 if self.remote().unwrap().await_new.as_deref() == Some(id.as_str()) {
                     if self.profile.route.runtime == crate::runtime::Runtime::Antigravity
-                        && let Some((owner, Some(draft), _)) =
-                            self.remote_mut().pending.get_mut(&id)
-                        && draft.has_inline_image()
+                        && let Some(pending) = self.remote_mut().pending.get_mut(&id)
+                        && pending
+                            .draft
+                            .as_ref()
+                            .is_some_and(compose::Draft::has_inline_image)
                     {
-                        *owner = Some(thread.clone());
+                        pending.owner = Some(thread.clone());
                     }
                     self.select_replica(&thread);
                     self.remote_mut().await_new = None;
@@ -617,14 +635,19 @@ impl Store {
                 }
                 // Antigravity acknowledges queueing before ACP checks the image.
                 // Keep the sending device's draft until the scoped runtime result.
-                let awaiting_image = self.profile.route.runtime
-                    == crate::runtime::Runtime::Antigravity
-                    && self
-                        .remote()
-                        .and_then(|r| r.pending.get(&id))
-                        .and_then(|(_, d, _)| d.as_ref())
-                        .is_some_and(compose::Draft::has_inline_image);
-                if !awaiting_image && self.remote_mut().pending.remove(&id).is_some() {
+                let antigravity =
+                    self.profile.route.runtime == crate::runtime::Runtime::Antigravity;
+                if let Some(pending) = self.remote_mut().pending.get_mut(&id) {
+                    if antigravity
+                        && pending
+                            .draft
+                            .as_ref()
+                            .is_some_and(compose::Draft::has_inline_image)
+                    {
+                        pending.acknowledged = true;
+                    } else {
+                        self.remote_mut().pending.remove(&id);
+                    }
                     self.changed.mark(Changed::NOTICE);
                 }
             }
@@ -636,8 +659,11 @@ impl Store {
                 {
                     self.changed.transcript(&thread);
                 }
-                if let Some((owner, Some(draft), _)) =
-                    id.and_then(|id| self.remote_mut().pending.remove(&id))
+                if let Some(PendingInput {
+                    owner,
+                    draft: Some(draft),
+                    ..
+                }) = id.and_then(|id| self.remote_mut().pending.remove(&id))
                 {
                     draft.restore_before(self.drafts.entry(owner).or_default());
                     self.changed.mark(Changed::DRAFT);
@@ -684,9 +710,12 @@ impl Store {
         let mut unsent: Vec<_> = std::mem::take(&mut old.pending).into_values().collect();
         let mut unconfirmed = std::mem::take(&mut old.unconfirmed);
         let restored_seen = std::mem::take(&mut old.restored_seen);
-        unsent.sort_by_key(|(_, _, seen)| *seen);
+        unsent.sort_by_key(|p| p.seen);
         let mut restored_pending = false;
-        for (owner, draft, seen) in unsent {
+        for PendingInput {
+            owner, draft, seen, ..
+        } in unsent
+        {
             let Some(draft) = draft else { continue };
             let (text, attachments) = draft.signature();
             draft.restore_before(drafts.entry(owner.clone()).or_default());
@@ -998,24 +1027,31 @@ impl Store {
         let result = s.last_result();
         let id = s.id;
         let data = &s.detail;
-        if self.profile.route.runtime == crate::runtime::Runtime::Antigravity
-            && let (Some(request), Some(accepted)) = (
-                data["image_result"]["request"].as_str(),
-                data["image_result"]["accepted"].as_bool(),
-            )
-            && self
-                .remote()
-                .and_then(|r| r.pending.get(request))
-                .is_some_and(|(owner, draft, _)| {
-                    owner.as_ref().is_none_or(|thread| thread == &id)
-                        && draft.as_ref().is_some_and(compose::Draft::has_inline_image)
-                })
-            && let Some((_, Some(draft), _)) = self.remote_mut().pending.remove(request)
-        {
-            if !accepted {
-                draft.restore_before(self.drafts.entry(Some(id.clone())).or_default());
+        if self.profile.route.runtime == crate::runtime::Runtime::Antigravity {
+            let results = data["image_results"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(&data["image_result"]));
+            for result in results {
+                if let (Some(request), Some(accepted)) =
+                    (result["request"].as_str(), result["accepted"].as_bool())
+                    && self
+                        .remote()
+                        .and_then(|r| r.pending.get(request))
+                        .is_some_and(|p| {
+                            p.owner.as_ref().is_none_or(|thread| thread == &id)
+                                && p.draft
+                                    .as_ref()
+                                    .is_some_and(compose::Draft::has_inline_image)
+                        })
+                    && let Some(pending) = self.remote_mut().pending.remove(request)
+                {
+                    if !accepted && let Some(draft) = pending.draft {
+                        draft.restore_before(self.drafts.entry(Some(id.clone())).or_default());
+                    }
+                    self.changed.mark(Changed::DRAFT | Changed::THREADS);
+                }
             }
-            self.changed.mark(Changed::DRAFT | Changed::THREADS);
         }
         if let Some(mut row) = bits::<ThreadRow>(&data["row"]) {
             row.worker = data["worker"] == true;
@@ -1880,8 +1916,11 @@ mod local_command_tests {
                     id: "from-phone".into(),
                 })
                 .unwrap();
-            store.edit(owner, "Next edit".into());
             let mut result = row.clone();
+            result.capabilities = vec!["steer".into(), "stop".into()];
+            store.apply_session(result.clone());
+            assert!(store.can_send(owner) && !store.sending(owner));
+            store.edit(owner, "Next edit".into());
             result.detail["image_result"] =
                 serde_json::json!({"request":"another-phone", "accepted":false});
             store.apply_session(result.clone());
