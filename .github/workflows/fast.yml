@@ -74,7 +74,7 @@ jobs:
     timeout-minutes: 35
     env:
       CARGO_BUILD_JOBS: '3'
-      CARGO_TARGET_DIR: desktop/target
+      CARGO_TARGET_DIR: app/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,8 +82,8 @@ jobs:
       - id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: desktop/target/debug
-          key: ox-desktop-check-arm64-rust1.100-${{ hashFiles('desktop/Cargo.lock', 'Cargo.lock') }}
+          path: app/target/debug
+          key: ox-desktop-check-arm64-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: ox-desktop-check-arm64-rust1.100-
       # The desktop package job saves these archives. linux-deps.sh stages
       # only files whose size and SHA-256 match APT's current install plan.
@@ -93,7 +93,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ox-package-debs/*.deb
-          key: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-${{ hashFiles('desktop/ci/linux-deps.sh', 'desktop/ci/apt_archives.py', '.github/workflows/desktop.yml') }}-${{ steps.apt-image.outputs.version }}
+          key: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-${{ hashFiles('app/ci/linux-deps.sh', 'app/ci/apt_archives.py', '.github/workflows/desktop.yml') }}-${{ steps.apt-image.outputs.version }}
           restore-keys: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-
       - id: downloads
         uses: ./.github/actions/kept-downloads
@@ -106,10 +106,10 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy --no-self-update
           rustup default 1.100.0
-          desktop/ci/linux-deps.sh sway dbus-daemon
-          desktop/ci/fetch-verified.sh ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07 "$RUNNER_TEMP/nextest.tar.gz" \
+          app/ci/linux-deps.sh sway dbus-daemon
+          app/ci/fetch-verified.sh ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07 "$RUNNER_TEMP/nextest.tar.gz" \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-aarch64-unknown-linux-gnu.tar.gz
-          desktop/ci/fetch-verified.sh --finish
+          app/ci/fetch-verified.sh --finish
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
       - name: Keep this set of downloads for later runs
         if: env.SAVE_CACHE == 'true' && steps.toolchain.outputs.save == 'true'
@@ -117,27 +117,28 @@ jobs:
         with:
           path: ${{ steps.downloads.outputs.path }}
           key: ${{ steps.downloads.outputs.key }}
-      - run: cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
-      - run: python3 -m unittest discover -s desktop/ci -p test_pr_scope.py
-      - run: python3 -m unittest discover -s desktop/ci -p test_queue_timing.py
-      - run: python3 -m unittest discover -s desktop/ci -p test_auto_queue.py
-      - run: sh -n desktop/ci/npm.sh && test -x desktop/ci/npm.sh && python3 -m unittest discover -s desktop/ci -p test_npm.py
-      - run: python3 -m unittest discover -s desktop/ci -p test_stock_client_downloads.py
-      - run: bash -n desktop/ci/release-assets.sh && test -x desktop/ci/release-assets.sh && python3 -m unittest discover -s desktop/ci -p test_release_assets.py
-      - run: python3 -m unittest discover -s desktop/ci -p test_delivery.py
-      - run: python3 -m unittest discover -s desktop/ci -p test_release_version.py
-      - run: python3 -m unittest discover -s desktop/ci -p test_candidate_build.py
-      - run: sh -n desktop/ci/fetch-verified.sh && test -x desktop/ci/fetch-verified.sh && python3 -m unittest discover -s desktop/ci -p test_fetch_verified.py
-      - run: python3 desktop/ci/contract.py --final
-      - run: cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings
-      - run: cargo nextest run --manifest-path desktop/Cargo.toml --locked --workspace
-      - run: cargo run --locked --manifest-path desktop/Cargo.toml -p ox-host-protocol -- --check
-      - run: cargo build --locked --bin ox && cargo build --locked --manifest-path desktop/Cargo.toml -p ox-desktop -p ox-host
-      - run: dbus-run-session -- desktop/ci/wayland-smoke.sh desktop/target/debug/ox-desktop
+      - run: cargo fmt --manifest-path app/Cargo.toml --all -- --check
+      - run: python3 -m unittest discover -s app/ci -p test_pr_scope.py
+      - run: python3 -m unittest discover -s app/ci -p test_queue_timing.py
+      - run: python3 -m unittest discover -s app/ci -p test_auto_queue.py
+      - run: python3 -m unittest discover -s app/ci -p test_workflow_paths.py
+      - run: sh -n app/ci/npm.sh && test -x app/ci/npm.sh && python3 -m unittest discover -s app/ci -p test_npm.py
+      - run: python3 -m unittest discover -s app/ci -p test_stock_client_downloads.py
+      - run: bash -n app/ci/release-assets.sh && test -x app/ci/release-assets.sh && python3 -m unittest discover -s app/ci -p test_release_assets.py
+      - run: python3 -m unittest discover -s app/ci -p test_delivery.py
+      - run: python3 -m unittest discover -s app/ci -p test_release_version.py
+      - run: python3 -m unittest discover -s app/ci -p test_candidate_build.py
+      - run: sh -n app/ci/fetch-verified.sh && test -x app/ci/fetch-verified.sh && python3 -m unittest discover -s app/ci -p test_fetch_verified.py
+      - run: python3 app/ci/contract.py --final
+      - run: cargo clippy --manifest-path app/Cargo.toml --locked --workspace --all-targets -- -D warnings
+      - run: cargo nextest run --manifest-path app/Cargo.toml --locked --workspace
+      - run: cargo run --locked --manifest-path app/Cargo.toml -p ox-host-protocol -- --check
+      - run: cargo build --locked --bin ox && cargo build --locked --manifest-path app/Cargo.toml -p ox-desktop -p ox-host
+      - run: dbus-run-session -- app/ci/wayland-smoke.sh app/target/debug/ox-desktop
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
         with:
-          path: desktop/target/debug
+          path: app/target/debug
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   protocol:
@@ -153,7 +154,7 @@ jobs:
       matrix:
         track: [baseline, latest]
     env:
-      CARGO_TARGET_DIR: desktop/target
+      CARGO_TARGET_DIR: app/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,9 +165,9 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
-            desktop/target/debug
-            !desktop/target/debug/incremental
-          key: ox-fast-protocol-x64-rust1.100-${{ hashFiles('desktop/Cargo.lock') }}
+            app/target/debug
+            !app/target/debug/incremental
+          key: ox-fast-protocol-x64-rust1.100-${{ hashFiles('app/Cargo.lock') }}
           restore-keys: ox-fast-protocol-x64-rust1.100-
       - name: Install pinned Rust 1.100.0
         run: |
@@ -174,12 +175,12 @@ jobs:
           rustup default 1.100.0
       - name: Build the contract test while the stock clients install
         run: |
-          nohup sh -c 'cargo test --no-run --locked --manifest-path desktop/Cargo.toml -p ox-desk-core \
+          nohup sh -c 'cargo test --no-run --locked --manifest-path app/Cargo.toml -p ox-desk-core \
             --test contract_protocol > "$RUNNER_TEMP/build.log" 2>&1; echo $? > "$RUNNER_TEMP/build.status"' &
-      # desktop.yml's package job saves these on main. See desktop/ci/npm.sh.
+      # desktop.yml's package job saves these on main. See app/ci/npm.sh.
       - uses: ./.github/actions/stock-client-downloads
       - name: Install stock Codex and Claude Code (${{ matrix.track }})
-        run: desktop/ci/stock-clients.sh "${{ matrix.track }}" "$RUNNER_TEMP/stock"
+        run: app/ci/stock-clients.sh "${{ matrix.track }}" "$RUNNER_TEMP/stock"
       - name: Allow Codex's bubblewrap sandbox
         run: |
           if ! bwrap --ro-bind / / --dev /dev --proc /proc true 2>/dev/null &&
@@ -187,16 +188,16 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: Codex tells MCP servers the calling thread
-        run: python3 desktop/tests/codex_thread_meta.py "$RUNNER_TEMP/stock/node_modules/.bin/codex"
+        run: python3 app/tests/codex_thread_meta.py "$RUNNER_TEMP/stock/node_modules/.bin/codex"
       - name: Codex accepts injected handoff items
-        run: python3 desktop/tests/codex_inject_items.py "$RUNNER_TEMP/stock/node_modules/.bin/codex"
+        run: python3 app/tests/codex_inject_items.py "$RUNNER_TEMP/stock/node_modules/.bin/codex"
       - name: Claude Code MCP metadata
-        run: python3 desktop/tests/claude_mcp_meta.py "$RUNNER_TEMP/stock/node_modules/.bin/claude"
+        run: python3 app/tests/claude_mcp_meta.py "$RUNNER_TEMP/stock/node_modules/.bin/claude"
       - name: Claude Code subcommands are all known to ox
         run: |
           stage=$(mktemp -d)
           env HOME="$stage" CLAUDE_CONFIG_DIR="$stage/profile" "$RUNNER_TEMP/stock/node_modules/.bin/claude" --help \
-            | python3 desktop/tests/claude_subcommands.py src/clients.rs
+            | python3 app/tests/claude_subcommands.py src/clients.rs
       - name: App-server protocol contract
         env:
           CODEOX_TEST_CODEX_BIN: ${{ runner.temp }}/stock/node_modules/.bin/codex
@@ -204,9 +205,9 @@ jobs:
         run: |
           until [ -s "$RUNNER_TEMP/build.status" ]; do sleep 1; done
           [ "$(cat "$RUNNER_TEMP/build.status")" = 0 ] || { cat "$RUNNER_TEMP/build.log"; exit 1; }
-          cargo test --locked --manifest-path desktop/Cargo.toml -p ox-desk-core --test contract_protocol \
+          cargo test --locked --manifest-path app/Cargo.toml -p ox-desk-core --test contract_protocol \
             -- --ignored --exact installed_protocol
-          cargo test --locked --manifest-path desktop/Cargo.toml -p ox-desk-core \
+          cargo test --locked --manifest-path app/Cargo.toml -p ox-desk-core \
             --test sender_context_codex --test codex_permissions --test claude_prompt_context_live -- --ignored
       - name: Report a latest-client break without blocking
         if: failure() && matrix.track == 'latest'
@@ -217,8 +218,8 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
-            desktop/target/debug
-            !desktop/target/debug/incremental
+            app/target/debug
+            !app/target/debug/incremental
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   host-sessions:
@@ -228,7 +229,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CARGO_TARGET_DIR: desktop/target
+      CARGO_TARGET_DIR: app/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -239,9 +240,9 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
-            desktop/target/debug
-            !desktop/target/debug/incremental
-          key: ox-fast-host-x64-rust1.100-${{ hashFiles('desktop/Cargo.lock', 'Cargo.lock') }}
+            app/target/debug
+            !app/target/debug/incremental
+          key: ox-fast-host-x64-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: ox-fast-host-x64-rust1.100-
       - name: Install pinned Rust 1.100.0
         run: |
@@ -249,26 +250,26 @@ jobs:
           rustup default 1.100.0
       - name: Build the host and helper while stock clients install
         run: |
-          nohup sh -c '{ cargo build --locked --bin ox && cargo build --locked --manifest-path desktop/Cargo.toml -p ox-host; } \
+          nohup sh -c '{ cargo build --locked --bin ox && cargo build --locked --manifest-path app/Cargo.toml -p ox-host; } \
             > "$RUNNER_TEMP/build.log" 2>&1; echo $? > "$RUNNER_TEMP/build.status"' > /dev/null 2>&1 &
-      # desktop.yml's package job saves these on main. See desktop/ci/npm.sh.
+      # desktop.yml's package job saves these on main. See app/ci/npm.sh.
       - uses: ./.github/actions/stock-client-downloads
       - name: Install stock clients (floor)
-        run: desktop/ci/stock-clients.sh baseline "$RUNNER_TEMP/stock"
+        run: app/ci/stock-clients.sh baseline "$RUNNER_TEMP/stock"
       - name: Wait for the build
         run: |
           until [ -s "$RUNNER_TEMP/build.status" ]; do sleep 1; done
           [ "$(cat "$RUNNER_TEMP/build.status")" = 0 ] || { cat "$RUNNER_TEMP/build.log"; exit 1; }
       - name: Recover an interrupted stock Codex turn without replaying it
-        run: python3 desktop/tests/host_codex_interrupt.py desktop/target/debug/ox-host desktop/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/codex"
+        run: python3 app/tests/host_codex_interrupt.py app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/codex"
       - name: A YOLO Codex parent delegates to an API worker without operator prompts
         env:
           OX_DESKTOP_TEST_CASE: worker-inherit
-          OX_TEST_OX_BIN: desktop/target/debug/ox
+          OX_TEST_OX_BIN: app/target/debug/ox
           CODEOX_TEST_CODEX_BIN: ${{ runner.temp }}/stock/node_modules/.bin/codex
-        run: python3 desktop/tests/stock_session.py
+        run: python3 app/tests/stock_session.py
       - name: Two clients, approvals and SIGKILL recovery
-        run: python3 desktop/tests/host_stock_session.py desktop/target/debug/ox-host desktop/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
+        run: python3 app/tests/host_stock_session.py app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
       - name: Prepare worker lifecycle fixture packages
         timeout-minutes: 5
         run: |
@@ -310,19 +311,19 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           bwrap --ro-bind / / --dev /dev --proc /proc true
-          python3 desktop/tests/host_interruptions.py desktop/target/debug/ox-host desktop/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
+          python3 app/tests/host_interruptions.py app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
       - name: Handoff into stock Claude Code
-        run: python3 desktop/tests/host_handoff_session.py desktop/target/debug/ox-host desktop/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
+        run: python3 app/tests/host_handoff_session.py app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
       - name: Hand off a plan through Antigravity ACP
-        run: python3 desktop/tests/host_antigravity_session.py desktop/target/debug/ox-host desktop/target/debug/ox
+        run: python3 app/tests/host_antigravity_session.py app/target/debug/ox-host app/target/debug/ox
       - name: Upgrade the host in the middle of a turn
-        run: python3 desktop/tests/host_upgrade_session.py desktop/target/debug/ox-host desktop/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
+        run: python3 app/tests/host_upgrade_session.py app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
-            desktop/target/debug
-            !desktop/target/debug/incremental
+            app/target/debug
+            !app/target/debug/incremental
           key: ${{ steps.cache.outputs.cache-primary-key }}

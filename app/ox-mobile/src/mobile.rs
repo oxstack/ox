@@ -1,0 +1,12701 @@
+#[cfg(target_os = "android")]
+use crate::android_qr as qr;
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
+mod android_alerts;
+use crate::arcade::{
+    self, Palette, TabIcon, Tone,
+    runner::{Finished, Runner},
+    scene::{self, Scene},
+};
+use crate::device_auth;
+use crate::host_details;
+#[cfg(target_os = "ios")]
+use crate::ios_composer;
+#[cfg(target_os = "ios")]
+use crate::ios_qr as qr;
+use crate::key_transfer;
+#[cfg(target_os = "android")]
+use crate::native_transcript;
+use crate::preferences::{self, Appearance, ReduceMotion, TextSize};
+use crate::{
+    catalog, catalog_rows, composer_mentions, destination_review, handoff, host_connection,
+    keyboard_on_tap, move_destinations, move_open, move_status,
+    probe::Probe,
+    provider_keys::ProviderKeys,
+    remote::{self, Directory, Folders, PairedHost, Session},
+    route_picker, running,
+    settings_ui::{self, SettingsUi},
+    terminal::Terminal,
+    turn_review, updates,
+};
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder, px, relative, rgb,
+};
+#[cfg(target_os = "android")]
+use gpui::{ClipboardItem, EntityInputHandler as _};
+#[cfg(target_os = "android")]
+use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement as _,
+    switch::Switch,
+    text::TextView,
+};
+use ox_desk_core::{
+    actions::Action,
+    asks::{choice_selected, toggle_choice},
+    changed::Changed,
+    host_protocol::Scope,
+    origin::{LinkedWorkerSummary, linked_worker_roster},
+    runtime::{RequestId, Route},
+    slash::{self, Suggestion},
+    store::{Connection, Store, ThreadRow, replica::ReplicaDrafts},
+    transcript::{
+        Entry, ItemKey, Row, Transcript,
+        item::{FileChange, Item, reasoning_parts},
+    },
+};
+use ox_host_web::client::{self, PairedClient};
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, HashMap},
+    io,
+    path::PathBuf,
+    rc::Rc,
+    time::Instant,
+};
+
+use crate::{
+    devices,
+    drafts::{DraftKey, DraftStorage},
+    file_change,
+    preferences::EnterKey,
+    reconnect::Recovery,
+    session_link,
+    session_tree::{self, FoldState, ParentDestination, Role, TreeCounts, TreeInput, TreeRow},
+};
+
+#[cfg(target_os = "ios")]
+use crate::push;
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+use crate::push::{AlertIntent, AlertKind};
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
+mod attachment_picker;
+#[cfg(target_os = "ios")]
+mod notifications;
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+use ox_host_web::{
+    approval_ref,
+    client::{self as host_client, ApprovalLookup},
+};
+
+const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
+
+mod linked_worker;
+mod memory_view;
+mod projects_view;
+mod route_selector;
+pub(crate) mod scroll_rows;
+use scroll_rows::mobile_list;
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+mod alignment_test;
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+mod scroll_test;
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+mod stack_stress;
+mod worker_launch;
+
+use memory_view::ProjectMemoryState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Screen {
+    Usage,
+    SessionDetails,
+    Model,
+    Pair,
+    Appearance,
+    TextSize,
+    EnterKey,
+    Projects,
+    /// One defined project: its folders, details and worker rules.
+    Project,
+    NewProject,
+    /// Choose the project a recent thread's folder joins.
+    AddToProject,
+    Hosts,
+    Folders,
+    Routes,
+    ProjectMemory,
+    Catalog,
+    Sessions,
+    Conversation,
+    TurnReview,
+    StarredModels,
+    FindTranscript,
+    Terminal,
+    Handoff,
+    WorkerLaunch,
+    MoveDestinations,
+    WorkerLinks,
+    LinkedWorkers,
+    Settings,
+    Connection,
+    ChatGpt,
+    KeyTransfer,
+    Devices,
+    Updates,
+    HostDetails,
+    AdvancedConfiguration,
+    Running,
+    Claude,
+    Antigravity,
+    Providers,
+    /// Only the debug build opens this fixture screen; keep the variant in the
+    /// release binary without a dead-code warning.
+    #[cfg_attr(not(any(debug_assertions, target_os = "ios")), allow(dead_code))]
+    InputTest,
+    ArcadeGallery,
+    ProviderKeys,
+}
+
+/// What the Routes screen chooses a route for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RoutePick {
+    /// A folder's sessions, as it always has.
+    #[default]
+    Folder,
+    /// A new thread in the scratch folder `start_thread_in` names.
+    NewThread,
+    /// The draft open in Conversation moves to another route before its first
+    /// message, in the same folder.
+    Draft,
+    /// The host's default for new threads, from Settings. Opens nothing.
+    Default,
+}
+
+impl RoutePick {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Folder => "Choose a route",
+            Self::NewThread => "New thread on…",
+            Self::Draft => "Harness and provider",
+            Self::Default => "New threads",
+        }
+    }
+
+    fn back(self) -> Screen {
+        match self {
+            Self::Folder | Self::NewThread => Screen::Projects,
+            Self::Draft => Screen::Conversation,
+            Self::Default => Screen::Settings,
+        }
+    }
+}
+
+/// Where the Routes screen's Back control goes. The recorded origin wins, so a
+/// picker opened from Model, Sessions, Project or Conversation returns there
+/// instead of dumping the person on Home.
+fn routes_back(route_back: Option<Screen>, pick: RoutePick) -> Screen {
+    route_back.unwrap_or_else(|| pick.back())
+}
+
+enum SessionOpen {
+    Normal,
+    Recover,
+    Catalog(catalog::PendingOpen),
+    Invitation {
+        origin: String,
+        thread: String,
+    },
+    Moved(MovedOpen),
+    LinkedWorker(Box<linked_worker::Opening>),
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    Tap {
+        generation: u64,
+        thread: tap::Thread,
+        destination: Option<Box<remote::ApprovalPairing>>,
+    },
+}
+
+const OPEN_SESSION_NOTE: &str = "That conversation could not be opened. It may have moved or closed. You can open it from Activity.";
+
+#[derive(Clone)]
+struct MoveSource {
+    pairing: String,
+    identity: String,
+    scope: Scope,
+    thread: String,
+    receipt: move_open::Receipt,
+}
+
+/// A transcript Find match the conversation is showing, with the whole result
+/// set so the compact `MATCH n/m` bar can step without reopening Find.
+struct FindJump {
+    binding: crate::session_usage::Binding,
+    needle: String,
+    matches: Vec<ItemKey>,
+    at: usize,
+}
+
+impl PartialEq for MoveSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.pairing == other.pairing
+            && self.identity == other.identity
+            && move_open::same_scope(&self.scope, &other.scope)
+            && self.thread == other.thread
+            && self.receipt == other.receipt
+    }
+}
+
+struct MovedOpen {
+    generation: u64,
+    source: MoveSource,
+    saved: remote::MovePairing,
+}
+
+#[cfg(target_os = "ios")]
+#[derive(PartialEq, Eq)]
+enum ComposerOwner {
+    Hidden,
+    Probe,
+    Gallery,
+    Conversation(Option<Scope>, Option<String>, Option<String>),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewedAsk {
+    id: RequestId,
+    token: String,
+}
+
+/// One row above the composer: a slash command, or an `@` file the host
+/// searched for the exact token the person is editing. Choosing either only
+/// changes the draft.
+#[derive(Clone)]
+enum SuggestionRow {
+    Command(Suggestion),
+    File(composer_mentions::Match),
+}
+
+impl SuggestionRow {
+    #[cfg(target_os = "android")]
+    fn title(&self) -> &str {
+        match self {
+            Self::Command(command) => &command.command,
+            Self::File(file) => &file.path,
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn label(&self) -> &str {
+        match self {
+            Self::Command(command) => &command.label,
+            Self::File(_) => "File",
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn accessibility_label(&self) -> String {
+        match self {
+            Self::Command(command) => format!("{}, {}", command.command, command.label),
+            Self::File(file) => format!("Insert file {}", file.path),
+        }
+    }
+}
+
+/// The address found for a notification on the paired host.
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+#[derive(Clone)]
+struct TappedAlert {
+    scope: Scope,
+    thread: tap::Thread,
+    destination: Option<remote::ApprovalPairing>,
+}
+
+/// The open "Continue in…" form. Its source binding is fixed when it opens, so
+/// a selection or host change cannot make it act on another conversation.
+struct HandoffForm {
+    binding: handoff::Binding,
+    route: Option<Route>,
+    request_id: Option<String>,
+    status: Option<String>,
+    error: Option<String>,
+    /// This attempt finished or its delivery could not be confirmed.
+    done: bool,
+}
+
+/// Key-transfer review and explicit send state.
+///
+/// One request is outstanding at a time. `generation` is bumped whenever the
+/// screen, the selected destination or the paired host changes, so a reply
+/// that describes anything else is dropped instead of shown.
+///
+/// `chosen` holds only names and scopes copied from `review`; it is cleared
+/// whenever a new review arrives. `sending` blocks a second tap while one send
+/// is out. A send that errors, and a send the host confirmed, both set `stale`
+/// because neither leaves revisions that can authorize another send: an error
+/// may hide a write that reached the host, and a confirmed write changes the
+/// destination. The screen then refuses to send until a fresh review is read.
+#[derive(Default)]
+struct KeyTransferState {
+    destinations: Option<Vec<key_transfer::Destination>>,
+    destinations_error: Option<String>,
+    selected: Option<key_transfer::Destination>,
+    review: Option<key_transfer::Review>,
+    review_error: Option<String>,
+    chosen: BTreeSet<key_transfer::Selection>,
+    /// The pairing epoch `review` was read under, rechecked before a send.
+    review_epoch: u64,
+    /// The host's confirmed reply and the request size it answered.
+    receipt: Option<(key_transfer::Receipt, usize)>,
+    /// A send that the phone could not confirm. The review stays stale.
+    send_error: Option<String>,
+    /// The review can no longer authorize a send.
+    stale: bool,
+    busy: bool,
+    sending: bool,
+    authenticating: bool,
+    generation: u64,
+    request: Option<Task<()>>,
+}
+
+impl KeyTransferState {
+    fn blocked(&self) -> bool {
+        self.busy || self.sending || self.authenticating
+    }
+
+    fn cancel(&mut self) {
+        self.request = None;
+        self.busy = false;
+        // Dropping the task abandons a send whose outcome is unknown. It is
+        // never replayed; returning to the screen reads a fresh review.
+        self.sending = false;
+        self.authenticating = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.cancel();
+        self.destinations = None;
+        self.destinations_error = None;
+        self.selected = None;
+        self.review = None;
+        self.review_error = None;
+        self.chosen.clear();
+        self.review_epoch = 0;
+        self.receipt = None;
+        self.send_error = None;
+        self.stale = false;
+    }
+}
+
+/// The host and scope the lock-screen preview was opted in for. This identity
+/// stays in memory and never crosses the C bridge.
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewKey {
+    origin: String,
+    scope: Scope,
+}
+
+pub(crate) struct Mobile {
+    screen: Screen,
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    settings_test: bool,
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    stack_stress: bool,
+    /// This phone's choice, applied to the GPUI theme and the native surfaces.
+    appearance: Appearance,
+    appearance_back: Screen,
+    /// This phone's choice, applied to the GPUI theme's base font size.
+    text_size: TextSize,
+    text_size_back: Screen,
+    #[cfg(target_os = "android")]
+    _text_scale_events: Task<()>,
+    /// This phone's own motion choice. It can reduce motion, never restore it
+    /// over the phone's accessibility setting.
+    reduce_motion: ReduceMotion,
+    confirm_host_removal: preferences::ConfirmHostRemoval,
+    // Read on the event loop. Android must call Java from the native stack.
+    phone_motion_allowed: Option<bool>,
+    enter_key: EnterKey,
+    enter_key_back: Screen,
+    conversation_back: Screen,
+    before_test: Screen,
+    probe: Option<Entity<Probe>>,
+    pub(crate) catalog: catalog::Catalog,
+    providers: Option<Entity<crate::providers::Providers>>,
+    starred_models: Option<Entity<crate::starred_models::StarredModels>>,
+    address: Entity<InputState>,
+    code: Entity<InputState>,
+    handoff_request: Entity<InputState>,
+    handoff: Option<HandoffForm>,
+    worker_form: Option<worker_launch::WorkerForm>,
+    /// The open read-only destination review and the one request that owns it.
+    pub(crate) move_destinations: move_destinations::Review,
+    move_control: Option<move_controls::MoveControlState>,
+    pub(crate) move_review_task: Option<Task<()>>,
+    worker_links: Option<Entity<crate::worker_links::WorkerLinks>>,
+    #[cfg(target_os = "android")]
+    composer: Entity<TextareaState>,
+    /// The debounced file search for the token under the caret. Dropping it
+    /// cancels a reply that belongs to an older draft.
+    mention_task: Option<Task<()>>,
+    #[cfg(target_os = "android")]
+    android_mention_query: Option<(Option<String>, String)>,
+    provider_keys: Option<Entity<ProviderKeys>>,
+    advanced_configuration: Option<Entity<crate::advanced_configuration::AdvancedConfiguration>>,
+    key_transfer: KeyTransferState,
+    /// Bumped for every paired connection, so a reply for an earlier client
+    /// cannot be mistaken for one from the client now on screen.
+    pairing_epoch: u64,
+    move_offer: Option<(MoveSource, Option<remote::MovePairing>)>,
+    move_offer_generation: u64,
+    move_offer_task: Option<Task<()>>,
+    /// A moved conversation opens without selecting a new startup host.
+    temporary_host: bool,
+    #[cfg(target_os = "ios")]
+    composer_owner: ComposerOwner,
+    #[cfg(target_os = "ios")]
+    composer_epoch: u64,
+    #[cfg(target_os = "ios")]
+    composer_revision: u64,
+    /// The exact draft UIKit last reported a selection in, with the collapsed
+    /// caret as a UTF-8 byte offset. The caret is used only while it still
+    /// belongs to the draft the editor shows.
+    #[cfg(target_os = "ios")]
+    composer_caret: Option<(String, usize)>,
+    #[cfg(target_os = "ios")]
+    probe_text: String,
+    /// Wakes when UIKit reports a new phone appearance.
+    #[cfg(target_os = "ios")]
+    _appearance_events: Task<()>,
+    /// Wakes when UIKit recognizes a left-edge swipe-back gesture.
+    #[cfg(target_os = "ios")]
+    _edge_back_events: Task<()>,
+    #[cfg(target_os = "ios")]
+    _composer_events: Task<()>,
+    image_picker: attachment_picker::Picker,
+    _image_picker_events: Task<()>,
+    question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
+    question_subscriptions: Vec<Subscription>,
+    session_actions: session_actions::SessionActions,
+    access_picker: access_picker::AccessPicker,
+    _subscriptions: Vec<Subscription>,
+    account: Account,
+    terminal: Option<TerminalAccess>,
+    login: Option<SubscriptionLogin>,
+    status: Option<Task<()>>,
+    pub(crate) client: Option<PairedClient>,
+    draft_storage: Option<DraftStorage>,
+    draft_save: Option<Task<()>>,
+    draft_epoch: u64,
+    pub(crate) devices: devices::Devices,
+    /// This phone's local reference for the host `client` belongs to. It keys
+    /// drafts and is what the host list switches by, so two hosts on the same
+    /// origin still keep separate local state.
+    pairing: Option<String>,
+    /// Saved hosts read from this phone's storage, never from a host.
+    hosts: Vec<PairedHost>,
+    /// Where the pair screen came from, so adding a host can be abandoned
+    /// without losing the host list.
+    pair_back: Option<Screen>,
+    /// Where the Paired hosts screen returns. It is Settings when the host was
+    /// changed from Settings, Projects otherwise.
+    hosts_back: Screen,
+    /// True while a host switch or pairing request has already been sent and
+    /// its reply is pending. The header Back is held for that wait so the
+    /// screen the reply belongs to cannot be left underneath it.
+    navigation_locked: bool,
+    pub(crate) origin: String,
+    pub(crate) host_connection: host_connection::Connection,
+    pub(crate) updates: updates::Updates,
+    pub(crate) running: running::Running,
+    project_memory: ProjectMemoryState,
+    pub(crate) directory: Directory,
+    /// Defined projects: the open project, its forms and Home's recent threads.
+    projects_ui: projects_view::ProjectsUi,
+    /// The route of the last session this phone opened, which "New thread" uses.
+    last_route: Option<Route>,
+    /// A scratch folder "New thread" made: once its subscription opens, the
+    /// phone goes straight to a new conversation instead of the session list.
+    start_thread_in: Option<PathBuf>,
+    /// What the Routes screen is choosing a route for.
+    route_pick: RoutePick,
+    /// The screen the Routes picker was opened from, so Back returns there.
+    route_back: Option<Screen>,
+    /// A draft moving to another route, applied once the new route's
+    /// conversation opens (`new_thread_route::draft_plan`).
+    carry_draft: Option<crate::new_thread_route::DraftMove>,
+    folders: Option<Folders>,
+    pub(crate) details: host_details::Details,
+    /// The exact conversation the Usage screen was opened for. The screen
+    /// reads the live store; this identity keeps a selection change, route
+    /// change or unpair from showing another conversation's numbers.
+    usage_open: Option<usage::Binding>,
+    session_details_open: Option<crate::session_usage::Binding>,
+    model_open: Option<model_picker::Binding>,
+    model_search: Entity<InputState>,
+    route_picker: route_selector::RoutePickerWidget,
+    favorite_models: Vec<String>,
+    favorites_task: Option<Task<()>>,
+    /// Inline confirmation state for Settings rows. The rows themselves stay in
+    /// `settings_screen`, so nothing else has to know about it.
+    settings_ui: SettingsUi,
+    browsing_unavailable: bool,
+    project: Option<PathBuf>,
+    pub(crate) scope: Option<Scope>,
+    session: Option<Session>,
+    /// The conversation whose linked-worker list is open. The list itself is
+    /// always read from the live store; this only remembers which thread the
+    /// user opened it for so an authority change can close it.
+    linked_workers_owner: Option<crate::session_usage::Binding>,
+    linked_worker_request: Option<uuid::Uuid>,
+    drafts: HashMap<DraftKey, ReplicaDrafts>,
+    /// File patches the person opened, by transcript turn, item and file index.
+    /// The map holds only display counts; the patch text stays in the transcript.
+    file_patch: Option<((String, String, usize), usize)>,
+    open_command: Option<ItemKey>,
+    /// The turn-level review the person opened, bound to the exact host,
+    /// scope, thread and turn it was opened for.
+    turn_review: Option<turn_review::State>,
+    host_terminal: Option<Entity<Terminal>>,
+    host_terminal_back: Screen,
+    device_protection_request: Option<Task<()>>,
+    creating: bool,
+    sessions_list: scroll_rows::ScrollRows<String>,
+    sessions_signature: Option<session_tree::StoreTreeSignature>,
+    sessions_fold: FoldState,
+    sessions_rows: Vec<TreeRow<ThreadRow>>,
+    sessions_counts: TreeCounts,
+    list: ListState,
+    list_owner: Option<String>,
+    list_len: usize,
+    list_prepended: usize,
+    find_input: Entity<InputState>,
+    find_owner: Option<crate::session_usage::Binding>,
+    find_limit: usize,
+    find_list: scroll_rows::ScrollRows<ItemKey>,
+    find_results: Option<(Vec<(ItemKey, String)>, bool)>,
+    /// A Find match the person jumped to, with every match so the stepper can
+    /// move without reopening the Find screen.
+    find_jump: Option<FindJump>,
+
+    busy: bool,
+    error: Option<String>,
+    /// Set only when stored pairing data cannot be decoded. A temporary
+    /// access failure leaves this false, so the reset action is not offered.
+    unreadable_storage: bool,
+    /// The active pairing whose saved credential decoded but is damaged.
+    /// Holds the opaque local identity for the locked revalidation; never
+    /// displayed.
+    damaged_pairing: Option<remote::DamagedPairing>,
+    pub(crate) notice: Option<String>,
+    /// A pairing invitation or pasted session link could not open a conversation.
+    /// Kept separate from a host error because the host and its pairing are fine.
+    open_note: Option<String>,
+    /// A new pairing's conversation target, consumed after the directory read.
+    invitation_pending: crate::pairing_open::Pending,
+    invitation_opening: bool,
+    request: Option<Task<()>>,
+    events: Option<Task<()>>,
+    recovery: Recovery,
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    preview: Option<crate::live_activity::Preview<PreviewKey>>,
+    qr_scanning: bool,
+    _qr_events: Task<()>,
+    /// The screen itself takes focus when a tap lands outside every field, which
+    /// blurs the field and so hides the keyboard. See `crate::keyboard_dismiss`.
+    root_focus: gpui::FocusHandle,
+    /// Software-keyboard height in physical pixels; zero while it is hidden.
+    /// Only the Android host needs this: an edge-to-edge window no longer
+    /// resizes for the keyboard. See `crate::android_ime`.
+    #[cfg(target_os = "android")]
+    keyboard_px: i32,
+    #[cfg(target_os = "android")]
+    _keyboard_events: Option<Task<()>>,
+    #[cfg(target_os = "android")]
+    no_saved_pairing: bool,
+    #[cfg(target_os = "android")]
+    native_pairing_entry: i64,
+    #[cfg(target_os = "android")]
+    _native_pairing_events: Task<()>,
+    #[cfg(target_os = "android")]
+    native_transcript_entry: Option<native_transcript::Entry>,
+    #[cfg(target_os = "android")]
+    _native_transcript_events: Task<()>,
+    #[cfg(target_os = "ios")]
+    notifications: notifications::Notifications,
+    #[cfg(target_os = "ios")]
+    _notification_events: Task<()>,
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    tap: Taps<TappedAlert>,
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    opened_ask: Option<tap::OpenedAsk>,
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    tap_task: Option<Task<()>>,
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    recovering_tap_startup: bool,
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    opening_cross_host_tap: bool,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    android_tap_booting: bool,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    pending_android_tap: Option<crate::android_fcm::AlertTap>,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    alerts: android_alerts::Alerts,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    alert_installation_cleanup: crate::android_alerts::InstallationCleanup,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    _alert_events: Task<()>,
+    arcade_runner: Entity<Runner>,
+    /// The last turn and the one-shot finale for the open conversation.
+    finale: scene::FinaleState,
+    conversation_tools_open: bool,
+    conversation_worker_count: Cell<Option<(u64, usize)>>,
+    copied_ask_id: Option<ox_desk_core::runtime::RequestId>,
+    gallery_scene: Option<arcade::gallery::GalleryScene>,
+}
+
+#[path = "signin.rs"]
+mod signin;
+use signin::{Account, SubscriptionLogin, TerminalAccess};
+
+impl Mobile {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance = preferences::load_appearance();
+        let text_size = preferences::load_text_size();
+        let reduce_motion = preferences::load_reduce_motion();
+        let confirm_host_removal = preferences::load_confirm_host_removal();
+        let phone_motion_allowed = arcade::phone_motion_allowed();
+        let enter_key = preferences::load_enter_key();
+        #[cfg(target_os = "android")]
+        let text_scale_events = {
+            let changes = crate::android_text_scale::watch();
+            cx.spawn_in(window, async move |app, cx| {
+                while changes.recv_async().await.is_ok() {
+                    if app
+                        .update_in(cx, |app, _, cx| app.sync_android_text_size(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
+        let address_placeholder = "Host address or link";
+        #[cfg(not(target_os = "android"))]
+        let address_placeholder = "Host address or invitation link";
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder(address_placeholder));
+        let code = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Pairing code")
+                .masked(true)
+        });
+        let handoff_request =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Request for the new session"));
+        #[cfg(target_os = "ios")]
+        let composer_task = {
+            let events = ios_composer::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| app.composer_event(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        let image_picker_events = {
+            let events = attachment_picker::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| app.finish_image_pick(event, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .submit_on_enter(enter_key == EnterKey::Send)
+                .input_action(gpui::TextInputAction::Enter)
+                .auto_grow(2, 5)
+                .placeholder("Message")
+        });
+        let details = host_details::Details::new(window, cx);
+        let route_picker = route_selector::RoutePickerWidget::new(window, cx);
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
+        let find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search loaded messages"));
+        let mut subscriptions = vec![
+            cx.subscribe_in(&model_search, window, |_, _, event, _, cx| {
+                keyboard(event);
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&find_input, window, |app, _, event, _, cx| {
+                keyboard(event);
+                if matches!(event, InputEvent::Change) {
+                    app.find_limit = crate::transcript_find::RESULTS_PER_PAGE;
+                    app.find_results = None;
+                    app.find_list.scroll_to_start();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
+            cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
+            cx.subscribe_in(&handoff_request, window, |_, _, event, _, cx| {
+                keyboard(event);
+                // The Start button follows whether a request has been typed.
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            #[cfg(target_os = "android")]
+            cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
+                keyboard(event);
+                if matches!(event, InputEvent::Change) {
+                    let owner = this.owner().map(str::to_owned);
+                    let value = input.read(cx).value().to_string();
+                    if let Some(store) = this.store_mut()
+                        && store.draft(owner.as_deref()) != value
+                    {
+                        store.edit(owner.as_deref(), value);
+                        this.schedule_draft_save(window, cx);
+                        cx.notify();
+                    }
+                }
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) && this.enter_key == EnterKey::Send
+                    && this.screen == Screen::Conversation
+                    && !this
+                        .native_transcript_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.is_open())
+                    && this.can_submit()
+                    && native_transcript::has_draft_input(
+                        &input.read(cx).value(),
+                        this.store()
+                            .map_or(0, |store| store.draft_images(this.owner()).len()),
+                    )
+                    && input.update(cx, |state, cx| {
+                        state.marked_text_range(window, cx).is_none()
+                    })
+                {
+                    this.submit(window, cx);
+                }
+            }),
+            #[cfg(target_os = "android")]
+            cx.observe_in(&composer, window, |this, input, _, cx| {
+                this.observe_android_mention(&input, cx);
+            }),
+        ];
+        subscriptions.extend(details.subscriptions(window, cx));
+        let list = ListState::new(0, ListAlignment::Bottom, px(350.));
+        list.set_follow_mode(gpui::FollowMode::Tail);
+        let qr_events = {
+            let events = qr::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| app.scanned(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        let catalog = catalog::Catalog::new(window, cx);
+        #[cfg(target_os = "ios")]
+        let notification_events = {
+            let wakeups = crate::push::event_wakeups();
+            cx.spawn_in(window, async move |this, cx| {
+                while wakeups.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.alert_events(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        // UIKit reports a phone appearance change that happens while OX Mobile
+        // is on screen through the trait handler, which has no GPUI integration
+        // of its own. The pinned platform never calls its appearance callback.
+        #[cfg(target_os = "ios")]
+        let appearance_events = {
+            let changes = ios_appearance::watch();
+            cx.spawn_in(window, async move |this, cx| {
+                while changes.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, _, cx| app.sync_platform_appearance(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "ios")]
+        let edge_back_events = {
+            let swipes = arcade::haptics::ios_edge_back::watch();
+            cx.spawn_in(window, async move |this, cx| {
+                while swipes.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.handle_edge_back(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let alert_events = {
+            let events = crate::android_fcm::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(events) = events.recv_events().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            if !events.controls.is_empty() {
+                                app.android_alert_events(events.controls, window, cx);
+                            }
+                            if let Some(tap) = events.tap {
+                                if app.android_tap_booting {
+                                    app.pending_android_tap = Some(tap);
+                                } else {
+                                    app.follow_android_tap(tap, window, cx);
+                                }
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
+        let native_pairing_events = {
+            let openings = crate::native_pairing::openings();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(ticket) = openings.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.open_native_pairing(ticket, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
+        let native_transcript_events = {
+            let wake = native_transcript::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while wake.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            while let Some(event) = native_transcript::next_event() {
+                                app.native_transcript_event(event, window, cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        let mut app = Self {
+            screen: Screen::Pair,
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            settings_test: false,
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            stack_stress: false,
+            appearance,
+            appearance_back: Screen::Pair,
+            text_size,
+            text_size_back: Screen::Pair,
+            #[cfg(target_os = "android")]
+            _text_scale_events: text_scale_events,
+            reduce_motion,
+            confirm_host_removal,
+            phone_motion_allowed,
+            enter_key,
+            enter_key_back: Screen::Pair,
+            conversation_back: Screen::Sessions,
+            before_test: Screen::Pair,
+            probe: None,
+            catalog,
+            providers: None,
+            starred_models: None,
+            address,
+            code,
+            handoff_request,
+            handoff: None,
+            worker_form: None,
+            move_destinations: move_destinations::Review::default(),
+            move_control: None,
+            move_review_task: None,
+            worker_links: None,
+            #[cfg(target_os = "android")]
+            composer,
+            mention_task: None,
+            #[cfg(target_os = "android")]
+            android_mention_query: None,
+            provider_keys: None,
+            advanced_configuration: None,
+            key_transfer: KeyTransferState::default(),
+            pairing_epoch: 0,
+            move_offer: None,
+            move_offer_generation: 0,
+            move_offer_task: None,
+            temporary_host: false,
+            #[cfg(target_os = "ios")]
+            composer_owner: ComposerOwner::Hidden,
+            #[cfg(target_os = "ios")]
+            composer_epoch: 0,
+            #[cfg(target_os = "ios")]
+            composer_revision: 0,
+            #[cfg(target_os = "ios")]
+            composer_caret: None,
+            #[cfg(target_os = "ios")]
+            probe_text: String::new(),
+            #[cfg(target_os = "ios")]
+            _appearance_events: appearance_events,
+            #[cfg(target_os = "ios")]
+            _edge_back_events: edge_back_events,
+            #[cfg(target_os = "ios")]
+            _composer_events: composer_task,
+            image_picker: attachment_picker::Picker::default(),
+            _image_picker_events: image_picker_events,
+            question_fields: None,
+            question_subscriptions: Vec::new(),
+            session_actions: session_actions::SessionActions::default(),
+            access_picker: access_picker::AccessPicker::default(),
+            _subscriptions: subscriptions,
+            account: Account::default(),
+            terminal: None,
+            login: None,
+            status: None,
+            client: None,
+            draft_storage: None,
+            draft_save: None,
+            draft_epoch: 0,
+            devices: devices::Devices::default(),
+            pairing: None,
+            hosts: Vec::new(),
+            pair_back: None,
+            hosts_back: Screen::Projects,
+            navigation_locked: false,
+            origin: String::new(),
+            host_connection: host_connection::Connection::default(),
+            updates: updates::Updates::default(),
+            running: running::Running::default(),
+            project_memory: ProjectMemoryState::default(),
+            directory: Directory::default(),
+            projects_ui: projects_view::ProjectsUi::default(),
+            last_route: None,
+            start_thread_in: None,
+            route_pick: RoutePick::Folder,
+            route_back: None,
+            carry_draft: None,
+            folders: None,
+            details,
+            usage_open: None,
+            session_details_open: None,
+            model_open: None,
+            model_search,
+            route_picker,
+            favorite_models: Vec::new(),
+            favorites_task: None,
+            settings_ui: SettingsUi::default(),
+            browsing_unavailable: false,
+            project: None,
+            scope: None,
+            session: None,
+            linked_workers_owner: None,
+            linked_worker_request: None,
+            drafts: HashMap::new(),
+            file_patch: None,
+            open_command: None,
+            turn_review: None,
+            host_terminal: None,
+            host_terminal_back: Screen::Sessions,
+            device_protection_request: None,
+            creating: false,
+            sessions_list: scroll_rows::ScrollRows::new(None),
+            sessions_signature: None,
+            sessions_fold: FoldState::default(),
+            sessions_rows: Vec::new(),
+            sessions_counts: TreeCounts::default(),
+            list,
+            list_owner: None,
+            list_len: 0,
+            list_prepended: 0,
+            find_input,
+            find_owner: None,
+            find_limit: crate::transcript_find::RESULTS_PER_PAGE,
+            find_list: scroll_rows::ScrollRows::new(None),
+            find_results: None,
+            find_jump: None,
+            busy: false,
+            error: None,
+            unreadable_storage: false,
+            damaged_pairing: None,
+            notice: None,
+            open_note: None,
+            invitation_pending: Default::default(),
+            invitation_opening: false,
+            request: None,
+            events: None,
+            recovery: Recovery::default(),
+            #[cfg(all(target_os = "ios", feature = "live-activity"))]
+            preview: None,
+            qr_scanning: false,
+            _qr_events: qr_events,
+            root_focus: cx.focus_handle(),
+            #[cfg(target_os = "android")]
+            keyboard_px: 0,
+            #[cfg(target_os = "android")]
+            _keyboard_events: None,
+            #[cfg(target_os = "android")]
+            no_saved_pairing: false,
+            #[cfg(target_os = "android")]
+            native_pairing_entry: 0,
+            #[cfg(target_os = "android")]
+            _native_pairing_events: native_pairing_events,
+            #[cfg(target_os = "android")]
+            native_transcript_entry: None,
+            #[cfg(target_os = "android")]
+            _native_transcript_events: native_transcript_events,
+            #[cfg(target_os = "ios")]
+            notifications: notifications::Notifications::default(),
+            #[cfg(target_os = "ios")]
+            _notification_events: notification_events,
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            tap: Taps::new(),
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            opened_ask: None,
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            tap_task: None,
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            recovering_tap_startup: false,
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            opening_cross_host_tap: false,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            android_tap_booting: true,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            pending_android_tap: None,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            alerts: android_alerts::Alerts::default(),
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            alert_installation_cleanup: crate::android_alerts::InstallationCleanup::default(),
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            _alert_events: alert_events,
+            arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
+            finale: scene::FinaleState::default(),
+            conversation_tools_open: false,
+            conversation_worker_count: Cell::new(None),
+            copied_ask_id: None,
+            gallery_scene: None,
+        };
+        #[cfg(target_os = "android")]
+        {
+            // The keyboard inset arrives from the window-insets callback, which
+            // has no GPUI integration of its own.
+            let (bottom, changes) = crate::android_ime::watch();
+            app.keyboard_px = bottom;
+            app._keyboard_events = Some(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(bottom) = changes.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| {
+                            app.keyboard_px = bottom;
+                            if let Some(providers) = &app.providers {
+                                providers.update(cx, |_, cx| cx.notify());
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+            crate::android_ime::install();
+        }
+        // Paint the stored appearance before the first frame, so a dark-mode
+        // phone never shows a light frame at launch.
+        app.apply_appearance(cx);
+        // Android reports a night-mode change as a window appearance change.
+        // The pinned iOS platform registers that callback but never calls it,
+        // so iOS arrives two other ways: the trait handler in App.m while the
+        // app is on screen, and this activation hook for a change made while
+        // OX Mobile was in the background.
+        let appearance_changed =
+            cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
+        let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                #[cfg(target_os = "android")]
+                {
+                    app.sync_android_text_size(cx);
+                    if let Some(entry) = &app.native_transcript_entry {
+                        native_transcript::set_entry(entry.ticket);
+                    }
+                }
+                app.phone_motion_allowed =
+                    arcade::phone_motion_allowed().or(app.phone_motion_allowed);
+                app.refresh_motion(cx);
+                app.sync_platform_appearance(cx);
+                app.recovery.activated();
+                cx.notify();
+            } else {
+                #[cfg(target_os = "android")]
+                app.flush_drafts();
+            }
+        });
+        app._subscriptions.push(appearance_changed);
+        app._subscriptions.push(scene_activated);
+        let arcade_finished = cx.subscribe(&app.arcade_runner, |app, _, _: &Finished, cx| {
+            app.finale.clear();
+            cx.notify();
+        });
+        app._subscriptions.push(arcade_finished);
+        #[cfg(target_os = "ios")]
+        if std::env::args_os().any(|arg| arg == "--input-test") {
+            app.open_probe(window, cx);
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--settings-test") {
+            app.screen = Screen::Projects;
+            app.settings_test = true;
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if stack_stress::requested() {
+            // Projects needs no host, so the body draws straight away.
+            app.screen = Screen::Projects;
+            app.stack_stress = true;
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--approval-notice-test") {
+            app.screen = Screen::Projects;
+            // Exercise a fast offline result during a cold launch.
+            let pairing = "simulator-pairing";
+            let generation = app
+                .tap
+                .begin("simulator-approval", pairing, AlertKind::Approval);
+            app.tap_looked_up(
+                generation,
+                pairing.to_owned(),
+                None,
+                Err(io::ErrorKind::ConnectionRefused.into()),
+                window,
+                cx,
+            );
+            return app;
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(config) = arcade::gallery::from_env() {
+            app.appearance = if config.light {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            };
+            if config.largest_text {
+                app.text_size = TextSize::Largest;
+            }
+            app.apply_appearance(cx);
+            app.gallery_scene = Some(config.scene);
+            app.screen = Screen::ArcadeGallery;
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if alignment_test::start(&mut app, cx) {
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--sessions-scroll-test") {
+            app.run_session_scroll_test(window, cx);
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--find-navigation-test") {
+            app.run_find_navigation_test(window, cx);
+            return app;
+        }
+        let task = cx.background_spawn(async { remote::cached_client() });
+        app.busy = true;
+        app.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                {
+                    app.android_tap_booting = false;
+                }
+                match result {
+                    Ok(Some((pairing, origin, client, identity))) => {
+                        app.connected(pairing, origin, client, identity, None, window, cx)
+                    }
+                    Ok(None) => {
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
+                        app.discard_taps();
+                        #[cfg(target_os = "android")]
+                        {
+                            app.no_saved_pairing = true;
+                            app.sync_native_pairing_entry();
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        app.load_failed(error, cx);
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
+                        {
+                            app.recovering_tap_startup = true;
+                        }
+                        #[cfg(target_os = "ios")]
+                        app.tapped(window, cx);
+                        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                        if let Some(tap) = app.pending_android_tap.take() {
+                            app.follow_android_tap(tap, window, cx);
+                        }
+                    }
+                }
+            });
+        }));
+        app
+    }
+
+    pub(crate) fn store(&self) -> Option<&Store> {
+        self.session.as_ref().map(|session| &session.store)
+    }
+
+    fn store_mut(&mut self) -> Option<&mut Store> {
+        self.session.as_mut().map(|session| &mut session.store)
+    }
+
+    fn persist_drafts(&self) {
+        let (Some(storage), Some(scope), Some(session)) =
+            (&self.draft_storage, &self.scope, &self.session)
+        else {
+            return;
+        };
+        let drafts = session.store.unsent_drafts();
+        let restored = session.store.applied_restores();
+        let _ = storage.replace_scope(scope, drafts, restored);
+    }
+
+    fn flush_drafts(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.persist_drafts();
+    }
+
+    fn schedule_draft_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_storage.is_none() {
+            return;
+        }
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        let epoch = self.draft_epoch;
+        self.draft_save = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update_in(cx, |app, _, _| {
+                if app.draft_epoch == epoch {
+                    app.persist_drafts();
+                }
+            });
+        }));
+    }
+
+    fn restore_persisted_drafts(&self, scope: &Scope, store: &mut Store) {
+        let Some(storage) = &self.draft_storage else {
+            return;
+        };
+        let (drafts, restored) = storage.restore(scope);
+        for draft in drafts {
+            if store.draft(draft.thread()).is_empty() {
+                store.edit(draft.thread(), draft.text().to_owned());
+            }
+        }
+        // Before the first host snapshot is drained, remember which host
+        // restores this pairing already reviewed. Editing or clearing the text
+        // keeps its marker, so the snapshot cannot put the same text back.
+        store.seed_applied_restores(
+            restored
+                .into_iter()
+                .map(|restore| (restore.thread().to_owned(), restore.message().to_owned())),
+        );
+    }
+
+    /// Clear this composer from private storage before a send is queued. A
+    /// crash after the host may have taken the prompt then cannot rehydrate it.
+    /// Draft writes are best effort: if the phone storage refuses this write,
+    /// the send still happens and a relaunch can restore that prompt.
+    fn clear_persisted_draft(&self, owner: Option<&str>) {
+        let (Some(storage), Some(scope)) = (&self.draft_storage, &self.scope) else {
+            return;
+        };
+        let _ = storage.remove(scope, owner);
+    }
+
+    pub(crate) fn owner(&self) -> Option<&str> {
+        if self.creating {
+            None
+        } else {
+            self.store().and_then(Store::selected)
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn native_transcript_binding(&self) -> Option<native_transcript::Binding<'_>> {
+        if self.screen != Screen::Conversation {
+            return None;
+        }
+        let thread = self.owner()?;
+        self.store()?.transcript(thread)?;
+        Some(native_transcript::Binding {
+            pairing_epoch: self.pairing_epoch,
+            scope: self.scope.as_ref()?,
+            thread,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_native_transcript_entry(&mut self) {
+        let binding = self.native_transcript_binding();
+        if binding
+            == self
+                .native_transcript_entry
+                .as_ref()
+                .map(|entry| entry.binding())
+        {
+            return;
+        }
+        let next = binding.map(native_transcript::Entry::new);
+        self.clear_native_transcript_entry();
+        self.native_transcript_entry = next;
+        if let Some(entry) = &self.native_transcript_entry {
+            native_transcript::set_entry(entry.ticket);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn clear_native_transcript_entry(&mut self) {
+        let Some(mut entry) = self.native_transcript_entry.take() else {
+            return;
+        };
+        let current = self.native_transcript_binding() == Some(entry.binding())
+            && self
+                .store()
+                .is_some_and(|store| !store.sending(self.owner()));
+        let last_edit = native_transcript::discard(&mut entry);
+        if current && let Some(text) = last_edit {
+            self.write_native_transcript_draft(text);
+            self.flush_drafts();
+        }
+        native_transcript::set_entry(0);
+    }
+
+    #[cfg(target_os = "android")]
+    fn publish_native_transcript(&mut self) {
+        let Some(entry) = self.native_transcript_entry.as_ref() else {
+            return;
+        };
+        if !entry.is_open() || self.native_transcript_binding() != Some(entry.binding()) {
+            return;
+        }
+        let owner = self.owner();
+        let Some(store) = self.store() else { return };
+        let view = native_transcript::Presentation {
+            draft: store.draft(owner).to_owned(),
+            notice: self
+                .error
+                .as_deref()
+                .or_else(|| store.notice())
+                .unwrap_or_default()
+                .to_owned(),
+            attachments: store
+                .draft_images(owner)
+                .len()
+                .try_into()
+                .unwrap_or(i32::MAX),
+            can_send: self.can_submit(),
+            waiting: store.sending(owner),
+            running: owner
+                .and_then(|thread| store.transcript(thread))
+                .is_some_and(|transcript| transcript.active_turn().is_some()),
+        };
+        if let Some(entry) = self.native_transcript_entry.as_mut() {
+            entry.present(view);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn write_native_transcript_draft(&mut self, text: String) -> bool {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut()
+            && store.draft(owner.as_deref()) != text
+        {
+            store.edit(owner.as_deref(), text);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn native_transcript_event(
+        &mut self,
+        event: native_transcript::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use native_transcript::EventKind;
+        let Some(entry) = self.native_transcript_entry.as_ref() else {
+            return;
+        };
+        if entry.ticket != event.ticket || self.native_transcript_binding() != Some(entry.binding())
+        {
+            return;
+        }
+        let Some(entry) = self.native_transcript_entry.as_mut() else {
+            return;
+        };
+        if matches!(event.kind, EventKind::Open) {
+            if entry.open(event.request)
+                && let Some(owner) = self.owner()
+                && let Some(store) = self.store()
+                && let Some(transcript) = store.transcript(owner)
+            {
+                let sent = store
+                    .session_mark(owner, "session_messages")
+                    .map(ox_desk_core::session_message::recorded)
+                    .unwrap_or_default();
+                window.blur(cx);
+                native_transcript::show(
+                    event.ticket,
+                    event.request,
+                    native_transcript::snapshot(transcript, sent),
+                );
+                self.publish_native_transcript();
+            }
+            return;
+        }
+        if !entry.accept(&event) {
+            return;
+        }
+        let send = matches!(event.kind, EventKind::Send(_));
+        let text = match event.kind {
+            EventKind::Edit(text) | EventKind::Send(text) => text,
+            EventKind::Close => {
+                entry.close();
+                self.flush_drafts();
+                return;
+            }
+            EventKind::Open => return,
+        };
+        let owner = self.owner();
+        let waiting = self.store().is_some_and(|store| store.sending(owner));
+        // A queued send owns its draft until the host confirms it or the
+        // existing Store restores it. A repeated click cannot put it back.
+        if !waiting {
+            if self.write_native_transcript_draft(text) {
+                self.sync_android_draft(window, cx);
+                self.schedule_draft_save(window, cx);
+                cx.notify();
+            }
+            if send
+                && self.can_submit()
+                && self.store().is_some_and(|store| {
+                    let owner = self.owner();
+                    native_transcript::has_draft_input(
+                        store.draft(owner),
+                        store.draft_images(owner).len(),
+                    )
+                })
+            {
+                self.submit(window, cx);
+            }
+        }
+        self.publish_native_transcript();
+    }
+
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn preview_key(&self) -> Option<PreviewKey> {
+        Some(PreviewKey {
+            origin: self.origin.clone(),
+            scope: self.scope.clone()?,
+        })
+    }
+
+    /// Read the replica, not a local send: a matching pending ask first, then
+    /// the transcript's active turn, then a confirmed idle. Anything the
+    /// replica cannot confirm is `Unknown`, which leaves the widget to go
+    /// stale instead of claiming a phase.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn live_activity_observation(&self) -> crate::live_activity::Observation {
+        use crate::live_activity::Observation;
+        let Some(store) = self.store() else {
+            return Observation::Unknown;
+        };
+        if store.state() != &Connection::Ready {
+            return Observation::Unknown;
+        }
+        let Some(thread) = self.owner() else {
+            return Observation::Unknown;
+        };
+        let Some(transcript) = store.transcript(thread) else {
+            return Observation::Unknown;
+        };
+        if let Some(ask) = store
+            .asks()
+            .iter()
+            .find(|ask| ask.thread.as_deref() == Some(thread))
+        {
+            return Observation::NeedsApproval {
+                turn: ask
+                    .turn
+                    .clone()
+                    .or_else(|| transcript.active_turn().map(str::to_owned)),
+            };
+        }
+        if let Some(turn) = transcript.active_turn() {
+            return Observation::Running {
+                turn: turn.to_owned(),
+            };
+        }
+        if transcript.is_ready() && !transcript.is_loading() && transcript.error().is_none() {
+            Observation::Idle
+        } else {
+            Observation::Unknown
+        }
+    }
+
+    /// Apply the current authoritative state to the one tracked conversation.
+    ///
+    /// The tracker refreshes a confirmed phase after a new host update.
+    /// Leaving the conversation, changing host or scope, and confirmed idle
+    /// each end the activity. A quiet link lets the last phase expire.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn sync_live_activity(&mut self) {
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        let tracked = self.screen == Screen::Conversation
+            && self.owner() == Some(preview.thread())
+            && self
+                .preview_key()
+                .is_some_and(|key| preview.scope() == &key);
+        if !tracked {
+            self.stop_live_activity();
+            return;
+        }
+        let observation = self.live_activity_observation();
+        let command = self
+            .preview
+            .as_mut()
+            .and_then(|preview| preview.observe(observation, epoch_seconds()));
+        if let Some(command) = command {
+            crate::live_activity::issue(command);
+        }
+    }
+
+    /// End the shown activity (if any) and forget the in-memory opt-in.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn stop_live_activity(&mut self) {
+        if let Some(mut preview) = self.preview.take()
+            && let Some(command) = preview.end()
+        {
+            crate::live_activity::issue(command);
+        }
+    }
+
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn toggle_live_activity(&mut self, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.stop_live_activity();
+        } else {
+            let (Some(scope), Some(thread)) = (self.scope.clone(), self.owner().map(str::to_owned))
+            else {
+                return;
+            };
+            self.preview = Some(crate::live_activity::Preview::new(
+                PreviewKey {
+                    origin: self.origin.clone(),
+                    scope,
+                },
+                thread,
+            ));
+            self.sync_live_activity();
+        }
+        cx.notify();
+    }
+
+    /// The explicit, per-conversation opt-in. It is offered only for a real
+    /// open thread, and the wording says what the preview tracks and that it
+    /// is not saved.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn live_activity_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.owner()?;
+        let showing = self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.is_shown());
+        let opted_in = self.preview.is_some();
+        let caption = if showing {
+            "Showing this open conversation's status. Not saved; iOS Settings can turn Live Activities off."
+        } else if opted_in {
+            "Tracking this open conversation. The lock screen updates when it runs."
+        } else {
+            "Show this open conversation's running or approval status. Not saved."
+        };
+        Some(
+            column()
+                .w_full()
+                .child(
+                    button(
+                        "live-activity",
+                        if opted_in {
+                            "Stop lock-screen status"
+                        } else {
+                            "Show lock-screen status"
+                        },
+                    )
+                    .w_full()
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_live_activity(cx))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(caption),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
+    fn stop_live_activity(&mut self) {}
+
+    #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
+    fn live_activity_control(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    /// The host's move mark for exactly the opened conversation. A mark kept
+    /// from a connection that is no longer ready is not current, so it is not
+    /// shown as live.
+    fn move_progress(&self) -> Option<move_status::Progress> {
+        let store = self.store()?;
+        let owner = self.owner()?;
+        move_status::read(
+            store.state() == &Connection::Ready,
+            store.session_mark(owner, "move"),
+        )
+    }
+
+    fn move_source(&self) -> Option<MoveSource> {
+        let store = self.store()?;
+        if self.screen != Screen::Conversation || store.state() != &Connection::Ready {
+            return None;
+        }
+        let thread = self.owner()?;
+        let receipt = move_open::receipt(store.session_mark(thread, "move")?)?;
+        if receipt.origin == self.origin {
+            return None;
+        }
+        Some(MoveSource {
+            pairing: self.pairing.clone()?,
+            identity: self.client.as_ref()?.local_pairing_id().to_owned(),
+            scope: self.scope.clone()?,
+            thread: thread.to_owned(),
+            receipt,
+        })
+    }
+
+    fn clear_move_offer(&mut self) {
+        self.move_offer = None;
+        self.move_offer_task = None;
+        self.move_offer_generation = self.move_offer_generation.wrapping_add(1);
+    }
+
+    /// Read saved pairings locally as the mark changes. The destination is
+    /// contacted only when the user taps the action.
+    fn refresh_move_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.move_source();
+        if self.move_offer.as_ref().map(|(source, _)| source) == source.as_ref() {
+            return;
+        }
+        self.clear_move_offer();
+        let Some(source) = source else {
+            return;
+        };
+        let generation = self.move_offer_generation;
+        self.move_offer = Some((source.clone(), None));
+        let origin = source.receipt.origin.clone();
+        let lookup = cx.background_spawn(async move { remote::move_pairing(&origin) });
+        self.move_offer_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let saved = lookup.await.ok().flatten();
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.move_offer_generation == generation
+                    && app.move_source().as_ref() == Some(&source)
+                {
+                    app.move_offer = Some((source, saved));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn open_moved(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, Some(saved))) = self.move_offer.clone() else {
+            return;
+        };
+        if self.busy
+            || generation != self.move_offer_generation
+            || self.move_source().as_ref() != Some(&source)
+        {
+            return;
+        }
+        self.interrupt_tap();
+        self.connect(
+            source.receipt.scope.clone(),
+            SessionOpen::Moved(MovedOpen {
+                generation,
+                source,
+                saved,
+            }),
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(target_os = "ios")]
+    fn current_composer_owner(&self) -> ComposerOwner {
+        match self.screen {
+            // The sheet carries its own editor; the message composer would cover
+            // it and its draft stays in the store until the sheet closes.
+            Screen::Conversation
+                if self
+                    .session_actions
+                    .thread()
+                    .is_some_and(|thread| self.owner() == Some(thread))
+                    || self.access_picker.belongs_to(self.owner()) =>
+            {
+                ComposerOwner::Hidden
+            }
+            Screen::Conversation => ComposerOwner::Conversation(
+                self.scope.clone(),
+                self.owner().map(str::to_owned),
+                self.client
+                    .as_ref()
+                    .map(|client| client.local_pairing_id().to_owned()),
+            ),
+            Screen::InputTest => ComposerOwner::Probe,
+            Screen::ArcadeGallery
+                if self.gallery_scene == Some(arcade::gallery::GalleryScene::Conversation) =>
+            {
+                ComposerOwner::Gallery
+            }
+            _ => ComposerOwner::Hidden,
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn sync_native_composer(&mut self) {
+        let owner = self.current_composer_owner();
+        if owner != self.composer_owner {
+            self.image_picker.invalidate();
+            self.composer_epoch += 1;
+            self.composer_revision = 0;
+            self.composer_caret = None;
+            self.composer_owner = owner;
+        }
+        let (visible, conversation, can_submit, running, attachments, text) = match &self
+            .composer_owner
+        {
+            ComposerOwner::Conversation(_, owner, _) => {
+                let id = owner.as_deref();
+                let running = id
+                    .and_then(|id| self.store()?.transcript(id))
+                    .is_some_and(|transcript| transcript.active_turn().is_some());
+                let text = self.store().map_or("", |store| store.draft(id));
+                let attachments = self
+                    .store()
+                    .is_some_and(|store| !store.draft_images(id).is_empty());
+                (true, true, self.can_submit(), running, attachments, text)
+            }
+            ComposerOwner::Probe => (true, false, false, false, false, self.probe_text.as_str()),
+            ComposerOwner::Gallery => (true, true, true, false, false, ""),
+            ComposerOwner::Hidden => (false, false, false, false, false, ""),
+        };
+        let can_attach = match &self.composer_owner {
+            ComposerOwner::Conversation(..) => self.can_attach_from_composer(),
+            ComposerOwner::Gallery => true,
+            ComposerOwner::Probe | ComposerOwner::Hidden => false,
+        };
+        // The phone editor runs below the GPUI view, so UIKit draws the
+        // command and file list above it. The input test has neither.
+        let suggestions = if conversation && self.screen == Screen::Conversation {
+            self.ios_suggestions(text, self.caret_in(text))
+        } else {
+            Vec::new()
+        };
+        ios_composer::show(
+            self.composer_epoch,
+            self.composer_revision,
+            ios_composer::Controls {
+                visible,
+                conversation,
+                can_submit,
+                running,
+                enter_sends: conversation && self.enter_key == EnterKey::Send,
+                attachments,
+                can_attach,
+            },
+            text,
+            &suggestions,
+        );
+    }
+
+    #[cfg(target_os = "ios")]
+    fn composer_event(
+        &mut self,
+        event: ios_composer::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use ios_composer::Action as NativeAction;
+        if event.epoch != self.composer_epoch
+            || self.composer_owner != self.current_composer_owner()
+        {
+            return;
+        }
+
+        self.composer_revision = event.revision;
+        match event.action {
+            NativeAction::Edit(text) => {
+                if self.screen == Screen::InputTest {
+                    self.probe_text = text;
+                } else {
+                    self.edit_conversation(text.clone());
+                    self.schedule_draft_save(window, cx);
+                    // UIKit reports the selection that goes with this text in
+                    // the same callback; until it arrives no file row is bound
+                    // to this draft. A report already for this exact text is
+                    // used directly.
+                    if let Some(caret) = self.caret_in(&text) {
+                        self.schedule_mention_search(text, caret, cx);
+                    }
+                }
+            }
+            NativeAction::Select { text, caret } => {
+                if self.screen != Screen::Conversation {
+                    return;
+                }
+                let owner = self.owner().map(str::to_owned);
+                let current = self
+                    .store()
+                    .map(|store| store.draft(owner.as_deref()).to_owned());
+                // A report from before a submit, a thread change or a restored
+                // draft names text the editor no longer shows.
+                if current.as_deref() != Some(text.as_str()) {
+                    return;
+                }
+                match caret {
+                    Some(caret) => {
+                        // UIKit can repeat a selection callback; an unchanged
+                        // caret must not restart the debounced search.
+                        if self
+                            .composer_caret
+                            .as_ref()
+                            .is_some_and(|(reported, at)| reported == &text && *at == caret)
+                        {
+                            return;
+                        }
+                        self.composer_caret = Some((text.clone(), caret));
+                        self.schedule_mention_search(text, caret, cx);
+                    }
+                    None => {
+                        if self.composer_caret.is_none() {
+                            return;
+                        }
+                        self.composer_caret = None;
+                        self.clear_mention_search();
+                    }
+                }
+            }
+            NativeAction::Submit(text) if self.screen == Screen::Conversation => {
+                let has_input = !text.trim().is_empty()
+                    || self
+                        .store()
+                        .is_some_and(|store| !store.draft_images(self.owner()).is_empty());
+                self.edit_conversation(text);
+                self.clear_mention_search();
+                self.composer_caret = None;
+                if has_input && self.can_submit() {
+                    self.submit(window, cx);
+                } else {
+                    self.schedule_draft_save(window, cx);
+                }
+            }
+            NativeAction::Stop if self.screen == Screen::Conversation => {
+                if let Some(owner) = self.owner().map(str::to_owned) {
+                    self.action(Action::Stop(owner), window, cx);
+                }
+            }
+            NativeAction::Attach if self.screen == Screen::Conversation => {
+                self.pick_image(window, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// The iPhone caret last reported for exactly `text`, as a UTF-8 byte
+    /// offset. A caret from another draft is never used for this one.
+    #[cfg(target_os = "ios")]
+    fn caret_in(&self, text: &str) -> Option<usize> {
+        self.composer_caret
+            .as_ref()
+            .filter(|(reported, _)| reported == text)
+            .map(|(_, caret)| *caret)
+    }
+
+    #[cfg(target_os = "ios")]
+    fn edit_conversation(&mut self, text: String) {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            store.edit(owner.as_deref(), text);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn continue_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Screen::Conversation, ComposerOwner::Conversation(_, None, _)) =
+            (self.screen, &self.composer_owner)
+        else {
+            return;
+        };
+        let Some(id) = self.owner().map(str::to_owned) else {
+            return;
+        };
+        if let Some(store) = self.store_mut() {
+            let next_draft = store.draft(None).to_owned();
+            if !next_draft.is_empty() {
+                store.edit(None, String::new());
+                store.edit(Some(&id), next_draft);
+            }
+        }
+        self.schedule_draft_save(window, cx);
+        // This is the same visible conversation. Keep accepting edits already
+        // sent by UIKit while the host was assigning its new thread ID.
+        self.composer_owner = self.current_composer_owner();
+    }
+
+    pub(crate) fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
+        self.error = Some(error.to_string());
+        cx.notify();
+    }
+
+    /// The cached load failed before a screen was shown. Only unreadable bytes
+    /// offer the structural reset, and only a typed local defect offers the
+    /// damaged-pairing removal; a temporary access failure keeps the data and
+    /// shows the error alone.
+    fn load_failed(&mut self, error: io::Error, cx: &mut Context<Self>) {
+        self.note_load_failure(&error);
+        self.failure(error, cx);
+    }
+
+    /// Remember which explicit recovery, if any, this load error allows.
+    fn note_load_failure(&mut self, error: &io::Error) {
+        if let Some(damaged) = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<remote::DamagedPairing>())
+        {
+            self.damaged_pairing = Some(damaged.clone());
+            self.unreadable_storage = false;
+        } else {
+            self.damaged_pairing = None;
+            self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        }
+    }
+
+    /// Explicitly discard stored pairing data this build cannot read, then let
+    /// the user pair again. Never runs on its own and needs no confirmation.
+    fn reset_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.interrupt_tap();
+        self.busy = true;
+        self.navigation_locked = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::reset() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                app.navigation_locked = false;
+                match result {
+                    Ok(true) => {
+                        // Flush and park the open host first, then discard every
+                        // draft file this phone can identify. Only names that are
+                        // the legacy file or one validated pairing reference are
+                        // touched, so the reset cannot reach another path.
+                        app.abandon_host(window, cx);
+                        let _ = DraftStorage::reset_all();
+                        app.drafts.clear();
+                        app.hosts.clear();
+                        app.pairing = None;
+                        app.pair_back = None;
+                        app.client = None;
+                        app.origin.clear();
+                        app.updates.reset();
+                        app.unreadable_storage = false;
+                        app.notice = Some(
+                            "Unreadable pairing data was reset. Pair with the host again.".into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.unreadable_storage = false;
+                        app.notice =
+                            Some("Stored pairing data is readable; nothing was reset.".into());
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Explicitly remove one pairing whose saved device key or session is
+    /// damaged, then let the user pair again. Never runs on its own. The
+    /// identity is revalidated against the stored record under the storage
+    /// lock, so a changed or usable record is preserved.
+    fn reset_damaged_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(damaged) = self.damaged_pairing.clone() else {
+            return;
+        };
+        if self.busy || self.screen != Screen::Pair {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::discard_damaged(damaged) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        app.damaged_pairing = None;
+                        app.open_hosts(window, cx);
+                        app.notice = Some(
+                            "Pairing removed from this phone. Revoke the old device on the host, then pair again."
+                                .into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.damaged_pairing = None;
+                        app.open_hosts(window, cx);
+                        app.notice = Some(
+                            "The saved pairing changed or is usable; nothing was removed.".into(),
+                        );
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.screen;
+        if screen != Screen::Projects {
+            self.cancel_invitation_open();
+        }
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        if self.opening_cross_host_tap && self.tap.phase().is_some() && self.screen != screen {
+            self.interrupt_tap();
+        }
+        if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            #[cfg(target_os = "android")]
+            self.clear_native_transcript_entry();
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            {
+                self.opened_ask = None;
+            }
+            self.clear_move_offer();
+            self.flush_drafts();
+            self.image_picker.invalidate();
+            self.finale.clear();
+        }
+        if self.recovery == Recovery::Opening
+            && !matches!(screen, Screen::Sessions | Screen::Conversation)
+        {
+            self.request = None;
+            self.busy = false;
+            self.recovery = Recovery::Interrupted;
+        }
+        self.session_actions.navigate();
+        self.access_picker.navigate();
+        self.conversation_tools_open = false;
+        self.copied_ask_id = None;
+        let returning_from_find =
+            self.screen == Screen::FindTranscript && screen == Screen::Conversation;
+        if self.screen == Screen::FindTranscript && screen != Screen::FindTranscript {
+            self.find_owner = None;
+            self.find_results = None;
+            self.find_list.replace(Vec::new());
+            self.find_list.scroll_to_start();
+            self.find_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        let opening_from = self.catalog.pending().map(|pending| pending.from_screen);
+        if opening_from == Some(self.screen) && screen != self.screen {
+            self.request = None;
+            self.busy = false;
+            self.catalog.clear_pending();
+        }
+        self.projects_ui.navigate(screen);
+        // An armed removal belongs to the Settings screen. Leaving it, including
+        // through Switch host, cannot leave the confirm waiting for a later tap.
+        if screen != Screen::Settings {
+            self.settings_ui.remove_paired_host.cancel();
+        }
+        if screen == Screen::Projects {
+            // A scratch folder whose route was never chosen opens like any folder.
+            self.start_thread_in = None;
+            self.carry_draft = None;
+        }
+        let leaving_route_pick = self.route_pick;
+        let leaving_route_back = self.route_back;
+        if screen != Screen::Routes {
+            self.route_pick = RoutePick::Folder;
+        }
+        if screen == Screen::Routes {
+            if from != Screen::Routes {
+                self.route_back = Some(from);
+            }
+        } else {
+            self.route_back = None;
+        }
+        // Top-level badges and the conversation's cross-checkout worker list
+        // both read the host-wide catalog.
+        let uses_catalog = matches!(
+            screen,
+            Screen::Projects
+                | Screen::Catalog
+                | Screen::Settings
+                | Screen::Conversation
+                | Screen::LinkedWorkers
+                | Screen::Project
+        );
+        if !uses_catalog {
+            self.catalog.stop();
+        } else if !self.catalog.is_active()
+            && let Some(client) = self.client.clone()
+        {
+            self.catalog.start(client, window, cx);
+        }
+        let returning_from_linked_workers =
+            self.screen == Screen::LinkedWorkers && screen == Screen::Conversation;
+        // The linked-worker list belongs to the conversation in front. Leaving
+        // either surface closes it; opening it again re-reads the active thread.
+        if screen != Screen::LinkedWorkers {
+            self.cancel_linked_worker_open();
+            self.linked_workers_owner = None;
+        }
+        if self.screen == Screen::StarredModels && screen != Screen::StarredModels {
+            self.starred_models = None;
+            self.refresh_favorites(window, cx);
+        }
+        if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
+            self.provider_keys = None;
+        }
+        if self.screen == Screen::AdvancedConfiguration && screen != Screen::AdvancedConfiguration {
+            self.advanced_configuration = None;
+        }
+        // A key transfer reply belongs to the selected destination and the
+        // screen that selected it. Leaving drops the wait and the selection.
+        if self.screen == Screen::KeyTransfer && screen != Screen::KeyTransfer {
+            self.key_transfer.cancel();
+        }
+        let returning_to_conversation = matches!(
+            self.screen,
+            Screen::Handoff | Screen::TurnReview | Screen::SessionDetails
+        ) && screen == Screen::Conversation;
+        if screen != Screen::SessionDetails {
+            self.session_details_open = None;
+        }
+        if self.screen == Screen::Terminal && screen != Screen::Terminal {
+            // Back drops the operator socket; the host reaps the shell.
+            self.host_terminal = None;
+        }
+        if screen != Screen::Settings {
+            self.device_protection_request = None;
+        }
+        window.blur(cx);
+        // The provider screen holds the paired client it was opened for.
+        // Leaving it drops the wait and the form.
+        if self.screen == Screen::Providers && screen != Screen::Providers {
+            self.providers = None;
+        }
+        let sign_in = |screen| {
+            matches!(
+                screen,
+                Screen::ChatGpt | Screen::Claude | Screen::Antigravity
+            )
+        };
+        if sign_in(self.screen) && self.screen != screen {
+            // Leaving the sign-in screen closes its operator socket, so the
+            // host reaps the process and no terminal output or pasted code
+            // outlives the view. Switching provider also cancels the old
+            // login before the new screen can start another.
+            self.cancel_login(window, cx);
+        }
+        // The connection status follows a live link. Leaving the screen closes
+        // it, so no later sample lands on another screen.
+        if self.screen == Screen::Connection && screen != Screen::Connection {
+            self.host_connection.reset();
+        }
+        // An update reply belongs to the screen that asked. Leaving it drops
+        // the wait, and coming back asks the host again.
+        if self.screen == Screen::Updates && screen != Screen::Updates {
+            self.updates.cancel();
+        }
+        if self.screen == Screen::HostDetails && screen != Screen::HostDetails {
+            self.details.cancel();
+        }
+        // The process list is a snapshot too. A reply for the screen that was
+        // left must not land on the one now showing.
+        if self.screen == Screen::Running && screen != Screen::Running {
+            self.running.cancel();
+        }
+        let leaving_project_memory =
+            self.screen == Screen::ProjectMemory && screen != Screen::ProjectMemory;
+        if leaving_project_memory {
+            self.project_memory.reset();
+        }
+        // The destination list is a read for the conversation that was left.
+        // Its reply must not land on a later review.
+        if self.screen == Screen::MoveDestinations && screen != Screen::MoveDestinations {
+            self.move_destinations.close();
+            self.move_review_task = None;
+        }
+        if self.screen == Screen::Devices && screen != Screen::Devices {
+            self.devices.leave();
+        }
+        if self.screen == Screen::WorkerLinks && screen != Screen::WorkerLinks {
+            self.worker_links = None;
+        }
+        if screen == Screen::Conversation {
+            match self.screen {
+                Screen::Projects | Screen::Project | Screen::Catalog | Screen::Sessions => {
+                    self.conversation_back = self.screen;
+                }
+                Screen::Routes if leaving_route_pick == RoutePick::NewThread => {
+                    // Back from a thread started from Project Hub returns to the
+                    // hub, not all the way Home.
+                    self.conversation_back = leaving_route_back.unwrap_or(Screen::Projects);
+                }
+                _ => {}
+            }
+        }
+        self.screen = screen;
+        if screen == Screen::Routes {
+            let preferred = self.route_picker_preferred();
+            self.projects_ui.make_default = false;
+            self.route_picker.seed(preferred.as_ref(), window, cx);
+        } else if screen == Screen::Handoff {
+            let preferred = self.handoff.as_ref().and_then(|form| form.route.clone());
+            self.route_picker.seed(preferred.as_ref(), window, cx);
+        } else if screen == Screen::Model {
+            self.model_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if screen == Screen::Conversation {
+            self.refresh_move_offer(window, cx);
+        }
+        self.error = None;
+        self.notice = None;
+        // A tap or move can adopt a host whose project list was not read yet.
+        if screen == Screen::Projects
+            && self.directory.support.projects
+            && self.directory.defined.is_none()
+        {
+            self.refresh_projects(window, cx);
+        }
+        #[cfg(target_os = "android")]
+        self.sync_native_pairing_entry();
+        if returning_to_conversation || returning_from_linked_workers || returning_from_find {
+            self.refresh_conversation(window, cx);
+        }
+        if screen != Screen::Usage {
+            let left_usage = self.usage_open.take().is_some();
+            if left_usage && screen == Screen::Conversation {
+                self.refresh_conversation(window, cx);
+            }
+        }
+        if screen != Screen::Model
+            && !(screen == Screen::Routes && self.route_back == Some(Screen::Model))
+            && self.model_open.take().is_some()
+            && screen == Screen::Conversation
+        {
+            self.refresh_conversation(window, cx);
+        }
+        if screen == Screen::Settings {
+            self.interrupt_tap();
+        }
+        if leaving_project_memory && screen == Screen::Conversation {
+            self.refresh_conversation(window, cx);
+        }
+        cx.notify();
+        // The preview belongs to one open conversation. Leaving it ends the
+        // activity and clears the in-memory opt-in.
+        if screen != Screen::Conversation {
+            self.find_jump = None;
+            self.stop_live_activity();
+            if self.mention_task.is_some() {
+                self.clear_mention_search();
+            }
+        }
+    }
+
+    fn start_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let address = self.address.read(cx).value().to_string();
+        let code = self.code.read(cx).value().to_string();
+        self.pair_values(address, code, false, window, cx);
+    }
+
+    fn pair_values(
+        &mut self,
+        address: String,
+        code: String,
+        _native_form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        if address.trim().is_empty() {
+            return;
+        }
+        // A fresh pairing is saved inside this request; drop alerts that
+        // arrived for no current host before that can happen.
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        self.discard_taps();
+        self.busy = true;
+        self.navigation_locked = true;
+        self.error = None;
+        self.notice = None;
+        self.open_note = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::pair(address, code) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                app.navigation_locked = false;
+                match result {
+                    Ok(paired) => {
+                        // Taps buffered while the pairing was in flight
+                        // belong to no host; drop them before this one is
+                        // followed.
+                        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+                        app.discard_taps();
+                        app.address
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        app.code
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        app.connected(
+                            paired.pairing,
+                            paired.origin,
+                            paired.client,
+                            paired.identity,
+                            paired.target,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::InvalidData {
+                            app.note_load_failure(&error);
+                        }
+                        let error = if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
+                        ) {
+                            io::Error::new(
+                                error.kind(),
+                                "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again.",
+                            )
+                        } else {
+                            error
+                        };
+                        #[cfg(target_os = "android")]
+                        {
+                            app.sync_native_pairing_entry();
+                            if _native_form {
+                                crate::native_pairing::show_error(
+                                    "Check the host address and pairing code, then try again.",
+                                );
+                            }
+                        }
+                        app.failure(error, cx);
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn open_qr_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.qr_scanning {
+            return;
+        }
+        self.interrupt_tap();
+        self.qr_scanning = true;
+        self.error = None;
+        window.blur(cx);
+        qr::start();
+        cx.notify();
+    }
+
+    fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
+        self.qr_scanning = false;
+        if self.screen != Screen::Pair {
+            cx.notify();
+            return;
+        }
+        match event {
+            qr::Event::Cancelled => cx.notify(),
+            qr::Event::Denied => {
+                self.error = Some(
+                    "Camera access is off. Allow camera access in Settings, then scan again, or paste the pairing link."
+                        .into(),
+                );
+                cx.notify();
+            }
+            qr::Event::Unavailable => {
+                self.error = Some(
+                    "This device cannot open the pairing camera. Paste the pairing link.".into(),
+                );
+                cx.notify();
+            }
+            qr::Event::Failed(message) => {
+                self.error = Some(message);
+                cx.notify();
+            }
+            qr::Event::Code(code) => {
+                if self.busy {
+                    return;
+                }
+                self.address
+                    .update(cx, |input, cx| input.set_value(code, window, cx));
+                self.code
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.start_pair(window, cx);
+            }
+        }
+    }
+
+    /// Adopt a freshly opened client and start from its projects. Any state
+    /// attached to the previous host is saved or dropped here, so nothing from
+    /// one host can land in another host's store, catalog or composer.
+    fn connected(
+        &mut self,
+        pairing: String,
+        origin: String,
+        client: PairedClient,
+        identity: String,
+        invitation: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let binding = client.local_pairing_id().to_owned();
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        let alert_pairing = binding.clone();
+        self.adopt_host(pairing, origin, client, identity, window, cx);
+        self.navigate(Screen::Projects, window, cx);
+        if let Some(target) = invitation {
+            self.invitation_pending
+                .arm(target, self.origin.clone(), binding, self.pairing_epoch);
+        }
+        self.refresh_projects(window, cx);
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        self.tap.host_changed(&alert_pairing);
+        #[cfg(target_os = "ios")]
+        {
+            self.bind_alerts(window, cx);
+            self.tapped(window, cx);
+        }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        {
+            self.bind_android_alerts(window, cx);
+            if let Some(tap) = self.pending_android_tap.take() {
+                self.follow_android_tap(tap, window, cx);
+            }
+        }
+    }
+
+    fn cancel_invitation_open(&mut self) {
+        self.invitation_pending.clear();
+        if std::mem::take(&mut self.invitation_opening) {
+            self.request = None;
+            self.busy = false;
+        }
+    }
+
+    /// Resolve an invitation's conversation after its pairing is already saved.
+    ///
+    /// The user may leave Projects while this one-shot catalog read is
+    /// in flight. Leaving, switching hosts or replacing the pairing wins; the
+    /// saved credential and the host's projects remain available.
+    fn open_invitation(
+        &mut self,
+        target: String,
+        origin: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.open_note = None;
+        let epoch = self.pairing_epoch;
+        let pairing = client.local_pairing_id().to_owned();
+        let resolving_origin = origin.clone();
+        self.invitation_opening = true;
+        self.busy = true;
+        let task = cx
+            .background_spawn(async move { remote::resolve_invitation(&client, &origin, &target) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.invitation_opening = false;
+                app.busy = false;
+                if app.pairing_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != pairing)
+                    || app.origin != resolving_origin.as_str()
+                    || app.screen != Screen::Projects
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(resolved) => app.connect(
+                        resolved.scope,
+                        SessionOpen::Invitation {
+                            origin: resolved.origin,
+                            thread: resolved.thread,
+                        },
+                        window,
+                        cx,
+                    ),
+                    Err(_) => {
+                        app.open_note = Some(OPEN_SESSION_NOTE.into());
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Read a session link from the clipboard after the user asked to paste it.
+    ///
+    /// The clipboard is never read at any other point. A link for another host
+    /// is reported without switching hosts, because the person must select
+    /// that paired host first; the resolution path is the same one a pairing
+    /// invitation uses once its directory read has finished.
+    fn paste_session_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        // A new attempt replaces whatever the previous one reported.
+        self.open_note = None;
+        let Some(text) = Self::read_clipboard(cx) else {
+            self.open_note = Some("The clipboard has no text to open.".into());
+            cx.notify();
+            return;
+        };
+        match session_link::classify(&text, &self.origin) {
+            session_link::Paste::Current(link) => {
+                self.open_invitation(link.target.as_str().to_owned(), link.origin, window, cx);
+            }
+            session_link::Paste::OtherHost(origin) => {
+                self.open_note = Some(format!(
+                    "That session link is for {origin}. Select that paired host in Hosts first, then paste it again."
+                ));
+                cx.notify();
+            }
+            session_link::Paste::Invalid => {
+                self.open_note = Some(
+                    "That is not a session link. Copy the link shown for a session on its host, then paste it again."
+                        .into(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// The user-triggered clipboard read for [`Self::paste_session_link`].
+    fn read_clipboard(cx: &mut Context<Self>) -> Option<String> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = cx;
+            // GPUI's Android store is in-process; the package reads the system
+            // clipboard a link was copied to.
+            gpui_mobile::packages::clipboard::get_text().ok().flatten()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        }
+    }
+
+    fn adopt_host(
+        &mut self,
+        pairing: String,
+        origin: String,
+        client: PairedClient,
+        identity: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Flush and drop the previous host first, while its drafts still have
+        // their original pairing and credential identity.
+        self.abandon_host(window, cx);
+        self.drafts
+            .retain(|key, _| key.pairing != pairing || key.credential == identity);
+        self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
+        self.pairing = Some(pairing);
+        self.origin = origin;
+        self.client = Some(client);
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        {
+            self.recovering_tap_startup = false;
+        }
+        self.pair_back = None;
+        self.unreadable_storage = false;
+    }
+
+    fn draft_key(&self, scope: Scope) -> Option<DraftKey> {
+        Some(DraftKey {
+            pairing: self.pairing.clone()?,
+            credential: self.client.as_ref()?.local_pairing_id().to_owned(),
+            scope,
+        })
+    }
+
+    /// Put the current host's local drafts aside under its pairing and credential
+    /// and reset everything scoped to it. The drafts stay in memory so
+    /// switching back to the same pairing and scope restores them.
+    ///
+    /// The open composer is written to this host's own file first, then the
+    /// pending save and the file handle are dropped, so a delayed save on the
+    /// host being left can neither run under the new host nor write its text
+    /// into the new host's file.
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+    fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "android")]
+        self.clear_native_transcript_entry();
+        self.cancel_linked_worker_open();
+        self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
+        self.temporary_host = false;
+        self.clear_move_offer();
+        self.key_transfer.reset();
+        self.cancel_invitation_open();
+        self.open_note = None;
+        self.settings_ui.remove_paired_host.cancel();
+        self.flush_drafts();
+        self.draft_save = None;
+        self.draft_storage = None;
+        self.catalog.stop();
+        self.stop_live_activity();
+        self.clear_mention_search();
+        if let Some(key) = self.scope.clone().and_then(|scope| self.draft_key(scope))
+            && let Some(drafts) = self.store_mut().and_then(Store::take_replica_drafts)
+        {
+            self.drafts.insert(key, drafts);
+        }
+        self.events = None;
+        self.recovery = Recovery::default();
+        self.session = None;
+        self.scope = None;
+        self.host_terminal = None;
+        self.turn_review = None;
+        self.usage_open = None;
+        self.session_details_open = None;
+        self.model_open = None;
+        self.find_owner = None;
+        self.find_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.worker_form = None;
+        self.linked_workers_owner = None;
+        self.access_picker = access_picker::AccessPicker::default();
+        self.move_destinations.close();
+        self.move_review_task = None;
+        self.creating = false;
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        {
+            self.opened_ask = None;
+        }
+        self.question_fields = None;
+        self.question_subscriptions.clear();
+        // Host settings, the handoff form and the process list belong to the
+        // host being left, and a status read still in flight must not fill
+        // them for the next one.
+        self.host_connection.reset();
+        self.account = Account::default();
+        self.damaged_pairing = None;
+        self.terminal = None;
+        self.login = None;
+        self.status = None;
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        if self.client.is_some() {
+            self.discard_taps();
+        }
+        #[cfg(target_os = "ios")]
+        {
+            self.notifications = notifications::Notifications::default();
+        }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        {
+            self.alerts = android_alerts::Alerts::default();
+        }
+        self.running.reset();
+        self.project_memory.reset();
+        self.updates.reset();
+        self.devices = devices::Devices::default();
+        self.details.reset(window, cx);
+        self.provider_keys = None;
+        self.providers = None;
+        self.handoff = None;
+        self.file_patch = None;
+        self.open_command = None;
+        self.project = None;
+        self.folders = None;
+        self.browsing_unavailable = false;
+        self.directory = Directory::default();
+        self.projects_ui.reset();
+        self.favorite_models.clear();
+        self.favorites_task = None;
+        self.last_route = None;
+        self.start_thread_in = None;
+        self.sessions_list.replace(Vec::new());
+        self.sessions_list.scroll_to_start();
+        self.sessions_signature = None;
+        self.sessions_fold.clear();
+        self.sessions_rows.clear();
+        self.sessions_counts = TreeCounts::default();
+        self.list.reset(0);
+        self.list_owner = None;
+        self.list_len = 0;
+        self.list_prepended = 0;
+        #[cfg(target_os = "android")]
+        self.composer
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Show the saved host list. Reads this phone's storage only.
+    fn open_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.screen != Screen::Hosts {
+            self.hosts_back = if self.screen == Screen::Pair {
+                Screen::Projects
+            } else {
+                self.screen
+            };
+        }
+        self.navigate(Screen::Hosts, window, cx);
+        self.refresh_hosts(window, cx);
+    }
+
+    fn refresh_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let task = cx.background_spawn(async move { remote::hosts() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                if app.screen != Screen::Hosts {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(hosts) => app.hosts = hosts,
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Open one saved pairing. Its local reference selects the credential, so
+    /// two hosts can never be confused for one another even if they share a
+    /// display name.
+    fn choose_host(&mut self, pairing: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.pairing.as_deref() == Some(pairing.as_str())
+            && self.client.is_some()
+            && !self.temporary_host
+        {
+            self.navigate(Screen::Projects, window, cx);
+            return;
+        }
+        self.busy = true;
+        self.navigation_locked = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let selected = pairing.clone();
+        let task = cx.background_spawn(async move { remote::select(&pairing) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                app.navigation_locked = false;
+                match result {
+                    Ok((origin, client, identity)) => {
+                        app.connected(selected.clone(), origin, client, identity, None, window, cx)
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Leave the host list for the existing pair form, keeping a way back.
+    fn add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.pair_back = Some(Screen::Hosts);
+        self.navigate(Screen::Pair, window, cx);
+    }
+
+    /// Back from the pair form. A pairing request already sent holds Back, so
+    /// this only runs once it has finished. Cancelling "Add a host" discards
+    /// what was typed, so the next visit starts blank.
+    fn leave_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation_locked {
+            return;
+        }
+        let Some(back) = self.pair_back.take() else {
+            return;
+        };
+        self.address
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.code
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.navigate(back, window, cx);
+    }
+
+    /// Silently read the host's starred model aliases so the mobile route
+    /// picker prioritizes the same favorites as OX Desktop.
+    fn refresh_favorites(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        let task = cx.background_spawn(async move { remote::favorite_models(client) });
+        self.favorites_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                if let Ok(favorites) = result {
+                    app.favorite_models = favorites;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        let executor = cx.background_executor().clone();
+        let task = cx.background_spawn(async move {
+            remote::read_with_retry(executor, || remote::directory(client.clone())).await
+        });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(mut directory) => {
+                        // A listing older than an edit this phone already saw
+                        // keeps the newer projects.
+                        if !crate::defined_projects::is_current(
+                            app.directory.projects_revision,
+                            directory.projects_revision,
+                        ) {
+                            directory.defined = app.directory.defined.take();
+                            directory.projects_error = app.directory.projects_error.take();
+                            directory.projects_revision = app.directory.projects_revision;
+                            directory.new_thread_route = app.directory.new_thread_route.take();
+                        }
+                        app.directory = directory;
+                        app.projects_loaded(_window, cx);
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                let invitation = app.invitation_pending.after_directory(
+                    app.busy,
+                    app.pairing_epoch,
+                    app.screen == Screen::Projects,
+                    app.client.as_ref().map(|client| client.local_pairing_id()),
+                    &app.origin,
+                );
+                if let Some((target, origin)) = invitation {
+                    app.open_invitation(target, origin, _window, cx);
+                }
+                #[cfg(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                ))]
+                app.pump_tap(_window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Open the host folder picker at the last folder browsed, or at the
+    /// host's home directory the first time.
+    fn open_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.folders.as_ref().map(|folders| folders.path.clone());
+        self.navigate(Screen::Folders, window, cx);
+        self.browse(path, None, window, cx);
+    }
+
+    /// One page of host folders. `after` continues the current listing; any
+    /// other request replaces it, so a slow page cannot merge into a folder
+    /// the user has already left.
+    fn browse(
+        &mut self,
+        path: Option<PathBuf>,
+        after: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        let append = after.is_some();
+        let task = cx.background_spawn(async move { remote::folders(client, path, after) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _window, cx| {
+                app.busy = false;
+                if app.screen == Screen::Folders {
+                    match result {
+                        Ok(folders) => {
+                            app.browsing_unavailable = false;
+                            match (&mut app.folders, append) {
+                                (Some(listing), true) if listing.path == folders.path => {
+                                    listing.folders.extend(folders.folders);
+                                    listing.more = folders.more;
+                                }
+                                _ => app.folders = Some(folders),
+                            }
+                        }
+                        Err(error) => {
+                            app.browsing_unavailable = error.kind() == io::ErrorKind::Unsupported;
+                            app.failure(error, cx);
+                        }
+                    }
+                }
+                #[cfg(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                ))]
+                app.pump_tap(_window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn connect_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect(scope, SessionOpen::Normal, window, cx);
+    }
+
+    /// Open one ordinary subscription.
+    ///
+    /// When `tap` is set, the new subscription stays provisional: the host's
+    /// exact scope snapshot is checked before the app's session, scope or
+    /// screen moves. A stale, cancelled or expired tap leaves the current
+    /// screen and draft untouched.
+    fn connect(
+        &mut self,
+        scope: Scope,
+        intent: SessionOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        let cross_tap = match &intent {
+            SessionOpen::Tap {
+                destination: Some(destination),
+                ..
+            } if !self.is_tap_host_current(destination) => Some(destination.client.clone()),
+            _ => None,
+        };
+        #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
+        let cross_tap: Option<PairedClient> = None;
+        let switching_for_tap = cross_tap.is_some();
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        let exact_session_tap = matches!(
+            &intent,
+            SessionOpen::Tap {
+                thread: tap::Thread::Session(_),
+                ..
+            }
+        );
+        let Some(client) = cross_tap.or_else(|| self.client.clone()) else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        let source_epoch = self.pairing_epoch;
+        self.busy = true;
+        if !switching_for_tap && !matches!(&intent, SessionOpen::LinkedWorker(_)) {
+            self.error = None;
+        }
+        let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
+        let recovering = matches!(intent, SessionOpen::Recover);
+        let executor = cx.background_executor().clone();
+        let subscribing = scope.clone();
+        let target = match &intent {
+            SessionOpen::Moved(opening) => {
+                Some((opening.source.receipt.clone(), opening.saved.clone()))
+            }
+            _ => None,
+        };
+        let worker = match &intent {
+            SessionOpen::LinkedWorker(worker) => Some(worker.clone()),
+            _ => None,
+        };
+        let invitation = match &intent {
+            SessionOpen::Invitation { origin, thread } => Some((origin.clone(), thread.clone())),
+            _ => None,
+        };
+        self.invitation_opening = invitation.is_some();
+        let invitation_task = invitation.clone();
+        let task = cx.background_spawn(async move {
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            if switching_for_tap {
+                return remote::subscribe_approval(&client, subscribing)
+                    .map(|(session, directory)| (session, Some((client, directory))));
+            }
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            if exact_session_tap {
+                return remote::resubscribe(&client, subscribing)
+                    .map(|subscription| (subscription, None));
+            }
+            if recovering {
+                return remote::read_with_retry(executor, || {
+                    remote::resubscribe(&client, subscribing.clone())
+                })
+                .await
+                .map(|subscription| (subscription, None));
+            }
+            if let Some((origin, thread)) = invitation_task {
+                return remote::subscribe_invitation(&client, &origin, subscribing, thread)
+                    .map(|verified| (verified.session, None))
+                    .map_err(|_| remote::invitation_unavailable());
+            }
+            if let Some((receipt, saved)) = target {
+                remote::subscribe_move(&receipt, &saved)
+                    .map(|moved| (moved.session, Some((moved.client, moved.directory))))
+                    .map_err(|_| remote::moved_unavailable())
+            } else if let Some(worker) = worker {
+                worker.subscribe().map(|verified| {
+                    (
+                        verified.session,
+                        Some((verified.client, verified.directory)),
+                    )
+                })
+            } else {
+                remote::subscribe(client, subscribing).map(|subscription| (subscription, None))
+            }
+        });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                let opened = match &intent {
+                    SessionOpen::Catalog(opened) => Some(opened),
+                    _ => None,
+                };
+                let moved = match &intent {
+                    SessionOpen::Moved(moved) => Some(moved),
+                    _ => None,
+                };
+                let worker = match &intent {
+                    SessionOpen::LinkedWorker(worker) => Some(worker.as_ref()),
+                    _ => None,
+                };
+                if worker.is_some_and(|opening| !app.finish_linked_worker_open(opening)) {
+                    cx.notify();
+                    return;
+                }
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+                let tap = match &intent {
+                    SessionOpen::Tap {
+                        generation,
+                        thread,
+                        destination,
+                    } => Some((generation, thread, destination.as_deref())),
+                    _ => None,
+                };
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+                let from_tap = tap.is_some();
+                #[cfg(not(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                )))]
+                let from_tap = false;
+                if let Some(opened) = opened
+                    && (app.screen != opened.from_screen
+                        || opened.origin != app.origin
+                        || app.catalog.pending() != Some(opened))
+                {
+                    // The screen or host changed while this open was in flight.
+                    // Drop the request without leaving the app busy: nothing in
+                    // front will ever claim this result.
+                    if app.catalog.pending() == Some(opened) {
+                        app.catalog.clear_pending();
+                    }
+                    app.busy = false;
+                    cx.notify();
+                    return;
+                }
+                app.busy = false;
+                if invitation.is_some() {
+                    app.invitation_opening = false;
+                }
+                if invitation.as_ref().is_some_and(|(origin, _)| {
+                    app.origin != origin.as_str() || app.screen != Screen::Projects
+                }) {
+                    cx.notify();
+                    return;
+                }
+                if moved.is_some_and(|moved| {
+                    moved.generation != app.move_offer_generation
+                        || app.move_source().as_ref() != Some(&moved.source)
+                }) {
+                    cx.notify();
+                    return;
+                }
+                // The pairing can be removed while the subscription opens. A
+                // session from the old host must not replace the pairing
+                // screen, and no completion from it may navigate.
+                if app.pairing_epoch != source_epoch
+                    || (!switching_for_tap
+                        && app
+                            .client
+                            .as_ref()
+                            .is_none_or(|client| client.local_pairing_id() != binding))
+                {
+                    cx.notify();
+                    return;
+                }
+                let ((mut session, incoming), target) = match result {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        if recovering {
+                            app.recovery = Recovery::Offline;
+                        }
+                        if worker.is_some() {
+                            app.linked_worker_unavailable(cx);
+                            return;
+                        }
+                        if from_catalog {
+                            app.catalog.clear_pending();
+                        }
+                        if invitation.is_some() {
+                            app.open_note = Some(OPEN_SESSION_NOTE.into());
+                            cx.notify();
+                            return;
+                        }
+                        // A tapped approval that cannot be opened says so
+                        // calmly; it is not a red host error the user caused.
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
+                        if let Some((generation, _, _)) = tap {
+                            app.tap.settle(*generation, tap::Notice::Unreachable);
+                            app.pump_tap(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        app.failure(error, cx);
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
+                        app.pump_tap(window, cx);
+                        return;
+                    }
+                };
+                let resolved = Scope {
+                    project: session.store.profile().project.clone(),
+                    route: scope.route.clone(),
+                };
+                if opened.is_some_and(|opened| opened.scope != resolved) {
+                    app.catalog.clear_pending();
+                    return app.failure(
+                        io::Error::other(
+                            "That session's project or route changed. Refresh the list.",
+                        ),
+                        cx,
+                    );
+                }
+                // A tap verifies the exact live ask before taking any drafts
+                // from the active session. Keep its first snapshot until the
+                // replacement store has those drafts and restore markers.
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+                let mut target = target;
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+                let (tap_snapshot, exact) = if let Some((generation, thread, destination)) = tap {
+                    if !app.tap.bound_to(*generation, &binding) {
+                        app.pump_tap(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if destination.is_some_and(|destination| !destination.still_eligible()) {
+                        app.tap.settle(*generation, tap::Notice::ChoosePairedHost);
+                        cx.notify();
+                        return;
+                    }
+                    let Ok(first) = incoming.try_recv() else {
+                        app.tap.settle(*generation, tap::Notice::Offline);
+                        app.pump_tap(window, cx);
+                        cx.notify();
+                        return;
+                    };
+                    let expected_scope =
+                        if switching_for_tap || matches!(thread, tap::Thread::Session(_)) {
+                            &scope
+                        } else {
+                            &resolved
+                        };
+                    let Some(reference) = app.tap.reference(*generation) else {
+                        return;
+                    };
+                    let live =
+                        match thread.verify(&first, expected_scope, reference, switching_for_tap) {
+                            Ok(live) => live,
+                            Err(notice) => {
+                                app.tap.settle(*generation, notice);
+                                app.pump_tap(window, cx);
+                                cx.notify();
+                                return;
+                            }
+                        };
+                    if !app.tap.advance(*generation, TapPhase::Verifying) {
+                        app.tap.settle(*generation, tap::Notice::Unreachable);
+                        app.pump_tap(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    let confirmed = match &live {
+                        Some(tap::Verified::Approval(_, ask, _)) => {
+                            app.tap.confirm(*generation, ask.reference().as_deref()) == Some(true)
+                        }
+                        Some(tap::Verified::Session(_)) => app.tap.confirm_session(*generation),
+                        None => {
+                            app.tap.settle(*generation, tap::Notice::Gone);
+                            false
+                        }
+                    };
+                    if !confirmed {
+                        app.pump_tap(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if let (Some(destination), Some((client, directory))) =
+                        (destination, target.take())
+                    {
+                        app.adopt_host(
+                            destination.pairing.clone(),
+                            destination.origin.clone(),
+                            client,
+                            destination.identity.clone(),
+                            window,
+                            cx,
+                        );
+                        app.temporary_host = true;
+                        app.opening_cross_host_tap = false;
+                        app.project = Some(resolved.project.clone());
+                        app.directory = directory;
+                    }
+                    if let Some(destination) = destination {
+                        app.bind_tapped_alerts(&destination.identity);
+                    }
+                    (Some(first), live)
+                } else {
+                    (None, None)
+                };
+                let (worker_snapshot, target) = if let Some(worker) = worker {
+                    let Some(first) = target.and_then(|target| {
+                        app.adopt_linked_worker(
+                            worker,
+                            target,
+                            (&mut session, &incoming),
+                            window,
+                            cx,
+                        )
+                    }) else {
+                        app.linked_worker_unavailable(cx);
+                        return;
+                    };
+                    (Some(first), None)
+                } else {
+                    (None, target)
+                };
+                let moved_snapshot =
+                    if let (Some(moved), Some((client, directory))) = (moved, target) {
+                        let receipt = &moved.source.receipt;
+                        if !move_open::same_scope(&receipt.scope, &resolved)
+                            || !moved.saved.still_saved(&receipt.origin)
+                        {
+                            return app.failure(remote::moved_unavailable(), cx);
+                        }
+                        let Ok(first) = incoming.try_recv() else {
+                            return app.failure(remote::moved_unavailable(), cx);
+                        };
+                        app.adopt_host(
+                            moved.saved.pairing.clone(),
+                            receipt.origin.clone(),
+                            client,
+                            moved.saved.identity.clone(),
+                            window,
+                            cx,
+                        );
+                        app.temporary_host = true;
+                        app.project = Some(resolved.project.clone());
+                        app.directory = directory;
+                        Some(first)
+                    } else {
+                        None
+                    };
+                let invitation_snapshot = if invitation.is_some() {
+                    let Ok(first) = incoming.try_recv() else {
+                        app.open_note = Some(OPEN_SESSION_NOTE.into());
+                        cx.notify();
+                        return;
+                    };
+                    Some(first)
+                } else {
+                    None
+                };
+                if !app.directory.projects.contains(&resolved.project) {
+                    app.directory.projects.push(resolved.project.clone());
+                    app.projects_ui.invalidate_lists();
+                }
+                #[cfg(target_os = "android")]
+                app.clear_native_transcript_entry();
+                let reconnecting = app.scope.as_ref() == Some(&resolved);
+                // This open is the new conversation a route switch is waiting for.
+                let start_thread_in_here =
+                    !from_tap && app.start_thread_in.as_ref() == Some(&resolved.project);
+                if reconnecting {
+                    if let Some(previous) = app.store_mut() {
+                        session.store.recover_from(previous);
+                    }
+                } else {
+                    #[cfg(any(
+                        target_os = "ios",
+                        all(target_os = "android", feature = "android-fcm")
+                    ))]
+                    {
+                        app.opened_ask = None;
+                    }
+                    // A draft moving to this route leaves its old route empty, so
+                    // switching back cannot bring back text that has moved on.
+                    if let Some(moving) = &app.carry_draft
+                        && app.scope.as_ref() == Some(&moving.from)
+                        && start_thread_in_here
+                        && crate::new_thread_route::draft_plan(&moving.text).clear_source
+                        && let Some(store) = app.store_mut()
+                    {
+                        store.edit(None, String::new());
+                    }
+                    app.flush_drafts();
+                    if let Some(key) = app.scope.clone().and_then(|scope| app.draft_key(scope))
+                        && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
+                    {
+                        app.drafts.insert(key, drafts);
+                    }
+                    let cached = app
+                        .draft_key(resolved.clone())
+                        .and_then(|key| app.drafts.remove(&key));
+                    if let Some(drafts) = cached {
+                        session.store.restore_replica_drafts(drafts);
+                    } else {
+                        app.restore_persisted_drafts(&resolved, &mut session.store);
+                    }
+                    app.question_fields = None;
+                    app.question_subscriptions.clear();
+                    app.turn_review = None;
+                    // The memory screen read the previous scope's project.
+                    app.project_memory.reset();
+                }
+                let first = moved_snapshot.or(worker_snapshot).or(invitation_snapshot);
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+                let first = first.or(tap_snapshot);
+                let draft_changed = first.is_some_and(|first| {
+                    session.store.drain(vec![first], Instant::now()).surfaces() & Changed::DRAFT
+                        != 0
+                });
+                app.events = None;
+                app.image_picker.invalidate();
+                if app.scope.as_ref() != Some(&resolved) {
+                    app.sessions_list.replace(Vec::new());
+                    app.sessions_list.scroll_to_start();
+                    app.sessions_fold.clear();
+                    app.sessions_rows.clear();
+                    app.sessions_counts = TreeCounts::default();
+                }
+                app.sessions_signature = None;
+                app.recovery = if recovering {
+                    Recovery::Reopened
+                } else {
+                    Recovery::Attached
+                };
+                app.session = Some(session);
+                app.last_route = Some(resolved.route.clone());
+                let start_thread = app.start_thread_in.take() == Some(resolved.project.clone());
+                app.scope = Some(resolved);
+                if draft_changed {
+                    app.schedule_draft_save(window, cx);
+                }
+                // The subscription this form sent through is gone. Its reply
+                // cannot arrive on the new one, so the form must not act.
+                app.handoff = None;
+                app.worker_connection_replaced();
+                // A destination review belongs to the connection that read it.
+                app.move_destinations.close();
+                app.move_review_task = None;
+                app.move_control_connection_replaced();
+                app.clear_move_offer();
+                if from_catalog {
+                    app.creating = false;
+                } else if worker.is_some() {
+                    app.creating = false;
+                    app.navigate(Screen::Conversation, window, cx);
+                } else if start_thread && !from_tap {
+                    // "New thread" made this folder for one new conversation.
+                    app.creating = true;
+                    // The text on screen wins over a draft this route cached.
+                    if let Some(text) = app.carry_draft.take().and_then(|moving| {
+                        crate::new_thread_route::draft_plan(&moving.text).destination
+                    }) && let Some(store) = app.store_mut()
+                    {
+                        store.edit(None, text);
+                        app.schedule_draft_save(window, cx);
+                    }
+                    app.navigate(Screen::Conversation, window, cx);
+                    app.refresh_conversation(window, cx);
+                } else if !reconnecting && !from_tap {
+                    app.creating = false;
+                    app.navigate(Screen::Sessions, window, cx);
+                }
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+                match exact {
+                    Some(tap::Verified::Approval(thread, ask, intent)) => {
+                        app.show_tapped(thread, ask, intent, window, cx);
+                    }
+                    Some(tap::Verified::Session(thread)) => app.open_thread(thread, window, cx),
+                    None => {}
+                }
+                app.events = Some(cx.spawn_in(window, async move |app, cx| {
+                    while let Ok(first) = incoming.recv_async().await {
+                        let events: Vec<_> = std::iter::once(first)
+                            .chain(incoming.try_iter().take(255))
+                            .collect::<Vec<_>>();
+                        #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                        let host_update = events
+                            .iter()
+                            .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)));
+                        if app
+                            .update_in(cx, |app, window, cx| {
+                                let transport_closed = events.iter().any(|event| {
+                                    matches!(event, ox_desk_core::links::LinkEvent::Closed { .. })
+                                });
+                                app.apply_move_control_reply(&events);
+                                let was_opening = app.store().is_some_and(Store::opening_thread);
+                                let old_selection =
+                                    app.store().and_then(Store::selected).map(str::to_owned);
+                                let handoff_reply = app
+                                    .handoff
+                                    .as_ref()
+                                    .and_then(|form| form.request_id.as_deref())
+                                    .and_then(|id| {
+                                        events.iter().find_map(|event| handoff::reply(id, event))
+                                    });
+                                // Only the source host's answer to this move's
+                                // own request settles a scheduled move.
+                                let move_reply =
+                                    app.move_destinations.request_id().and_then(|id| {
+                                        events
+                                            .iter()
+                                            .find_map(|event| move_destinations::reply(id, event))
+                                    });
+                                let worker_reply = app.worker_reply(&events);
+                                let draft_changed = app.store_mut().is_some_and(|store| {
+                                    store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
+                                        != 0
+                                });
+                                if transport_closed
+                                    && app.store().is_some_and(|store| {
+                                        matches!(store.state(), Connection::Closed(_))
+                                    })
+                                {
+                                    app.recovery.transport_closed();
+                                }
+                                if let Some(reply) = handoff_reply {
+                                    app.finish_handoff(reply, window, cx);
+                                }
+                                if let Some(reply) = worker_reply {
+                                    app.finish_worker(reply);
+                                }
+                                if let Some(reply) = move_reply {
+                                    app.move_destinations.finish(reply);
+                                }
+                                // An archived thread leaves every client's list. If it was
+                                // the open conversation, go back to the list the way the
+                                // browser client does, and say what happened.
+                                let archived_open = old_selection.as_deref().is_some_and(|id| {
+                                    !app.creating
+                                        && app.store().is_some_and(|store| {
+                                            store.selected().is_none()
+                                                && store.archived_threads().contains(id)
+                                        })
+                                });
+                                if archived_open
+                                    && matches!(
+                                        app.screen,
+                                        Screen::Conversation
+                                            | Screen::Usage
+                                            | Screen::SessionDetails
+                                            | Screen::Model
+                                    )
+                                {
+                                    let requested = app.session_actions.archive_requested();
+                                    app.navigate(Screen::Sessions, window, cx);
+                                    app.session_actions.archived(requested);
+                                }
+                                if let Some(session) = app.session.as_ref() {
+                                    app.session_actions.reconcile(&session.store);
+                                }
+                                if app.creating
+                                    && was_opening
+                                    && app.store().and_then(Store::selected)
+                                        != old_selection.as_deref()
+                                {
+                                    app.creating = false;
+                                    #[cfg(target_os = "ios")]
+                                    app.continue_new_conversation(window, cx);
+                                }
+                                if draft_changed {
+                                    app.flush_drafts();
+                                }
+                                let owner = app.owner().map(str::to_owned);
+                                let scope = app.scope.clone();
+                                if let Some(session) = app.session.as_ref() {
+                                    app.access_picker.reconcile(
+                                        &session.store,
+                                        scope.as_ref(),
+                                        owner.as_deref(),
+                                    );
+                                }
+                                app.refresh_conversation(window, cx);
+                                #[cfg(target_os = "android")]
+                                app.publish_native_transcript();
+                                if from_catalog {
+                                    app.advance_catalog_open(window, cx);
+                                }
+                                #[cfg(any(
+                                    target_os = "ios",
+                                    all(target_os = "android", feature = "android-fcm")
+                                ))]
+                                app.pump_tap(window, cx);
+                                cx.notify();
+                                #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                                if host_update {
+                                    app.sync_live_activity();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+                if let Some(moved) = moved {
+                    app.open_thread(moved.source.receipt.thread.clone(), window, cx);
+                }
+                if let Some((_, thread)) = invitation {
+                    app.open_thread(thread, window, cx);
+                }
+                app.refresh_conversation(window, cx);
+                #[cfg(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                ))]
+                app.pump_tap(window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.navigate(Screen::Catalog, window, cx);
+        if !self.catalog.is_active() {
+            self.catalog.start(client, window, cx);
+        }
+    }
+
+    /// Home's "N conversations need you": the Activity tab's ordinary
+    /// navigation, with its existing Needs approval filter chosen and the old
+    /// search cleared. It approves nothing, opens no session and switches no
+    /// host; the sort and the running catalog watch are left alone.
+    fn open_needs_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.client.is_none()
+            || self.busy
+            || self.navigation_locked
+            || self.catalog.pending().is_some()
+            || self.catalog.visible_waiting_count() == 0
+        {
+            return;
+        }
+        self.interrupt_tap();
+        self.catalog.show_needs_approval(window, cx);
+        self.open_catalog(window, cx);
+    }
+
+    /// The compact secondary action Home shows while this paired host's ready
+    /// catalog lists sessions waiting for the user. It is the same waiting and
+    /// per-scope archived row facts as Activity's Needs approval filter.
+    fn needs_you_action(&self, entity: &Entity<Self>, window: &Window) -> Option<impl IntoElement> {
+        if self.client.is_none()
+            || self.busy
+            || self.navigation_locked
+            || self.catalog.pending().is_some()
+        {
+            return None;
+        }
+        let count = self.catalog.visible_waiting_count();
+        if count == 0 {
+            return None;
+        }
+        let label = match count {
+            1 => "1 conversation needs you".to_owned(),
+            count => format!("{count} conversations need you"),
+        };
+        let spoken = format!("{label}. Open Activity showing sessions that need approval.");
+        Some(
+            div().flex().flex_wrap().gap_2().child(
+                button("home-needs-you", label)
+                    .flex_1()
+                    .accessibility_label(spoken)
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_needs_approval(window, cx);
+                    })),
+            ),
+        )
+    }
+
+    /// Retry reads the catalog again on a fresh link; nothing is polled.
+    pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| !self.busy && self.catalog.pending().is_none())
+        else {
+            return;
+        };
+        self.catalog.start(client, window, cx);
+    }
+
+    pub(crate) fn open_catalog_row(
+        &mut self,
+        scope: Scope,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        // Confirm the row is still live in this catalog before subscribing.
+        if !self.catalog.row_exists(&scope, &id) {
+            self.failure(
+                io::Error::other("That session is no longer in the live list."),
+                cx,
+            );
+            return;
+        }
+        self.catalog.begin_open(
+            scope.clone(),
+            id,
+            self.origin.clone(),
+            Screen::Catalog,
+            true,
+        );
+        if let Some(opened) = self.catalog.pending().cloned() {
+            self.interrupt_tap();
+            self.connect(scope, SessionOpen::Catalog(opened), window, cx);
+        }
+    }
+
+    /// Open a session on the current paired host from any screen (e.g. jumping
+    /// back to a lead in another checkout/route, or opening a cross-scope worker).
+    fn open_host_session(
+        &mut self,
+        scope: Scope,
+        id: String,
+        from_screen: Screen,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        let current = self.scope.as_ref() == Some(&scope)
+            && self
+                .store()
+                .is_some_and(|s| s.state() == &Connection::Ready);
+        if current && self.store().is_some_and(|s| s.catalog_row(&id).is_some()) {
+            self.open_thread(id, window, cx);
+            return;
+        }
+        if live && !self.catalog.row_exists(&scope, &id) {
+            self.failure(
+                io::Error::other("That session is no longer in the live list."),
+                cx,
+            );
+            return;
+        }
+        self.catalog
+            .begin_open(scope.clone(), id, self.origin.clone(), from_screen, live);
+        if let Some(opened) = self.catalog.pending().cloned() {
+            self.interrupt_tap();
+            if current && from_screen == Screen::Conversation && !live {
+                self.discover_lead(opened, window, cx);
+            } else {
+                self.connect(scope, SessionOpen::Catalog(opened), window, cx);
+            }
+        }
+    }
+
+    /// Select the opened thread once the shared subscription reports it, and
+    /// only while the screen that initiated the open is still in front.
+    fn advance_catalog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.catalog.pending().cloned() else {
+            return;
+        };
+        let from = pending.from_screen;
+        if self.busy || self.screen != from || self.scope.as_ref() != Some(&pending.scope) {
+            return;
+        }
+        let Some(store) = self.store() else {
+            return;
+        };
+        let retry = "Could not open this session. Refresh the live list and try again.";
+        let opened = match store.state() {
+            Connection::Connecting => return,
+            Connection::SignInRequired => Err(SIGN_IN_TO_RUNTIME),
+            Connection::Closed(_) => Err(retry),
+            Connection::Ready => {
+                let listed = store
+                    .threads()
+                    .iter()
+                    .any(|thread| thread.id == pending.thread);
+                if pending.live {
+                    // Both subscriptions must still describe the same live thread.
+                    (listed && self.catalog.row_exists(&pending.scope, &pending.thread))
+                        .then_some(())
+                        .ok_or(retry)
+                } else if listed {
+                    Ok(())
+                } else if from == Screen::Conversation {
+                    // A worker can name a lead older than this subscription's first page.
+                    self.discover_lead(pending, window, cx);
+                    return;
+                } else {
+                    Err("")
+                }
+            }
+        };
+        self.catalog.clear_pending();
+        match opened {
+            Ok(()) => self.open_thread(pending.thread, window, cx),
+            // A history thread the folder's first page does not list: show that
+            // folder's sessions, as opening the folder would.
+            Err("") => self.navigate(Screen::Sessions, window, cx),
+            Err(message) => self.failure(io::Error::other(message), cx),
+        }
+    }
+
+    fn discover_lead(
+        &mut self,
+        pending: catalog::PendingOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            self.catalog.clear_pending();
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        self.busy = true;
+        let scope = pending.scope.clone();
+        let id = pending.thread.clone();
+        let lookup = cx.background_spawn(async move {
+            let rows = remote::session_history(client)?;
+            session_tree::discovered_lead(&scope, &id, rows).ok_or_else(|| {
+                io::Error::other("The lead is no longer available in this project and route.")
+            })
+        });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.catalog.pending() != Some(&pending)
+                    || app.scope.as_ref() != Some(&pending.scope)
+                    || app.screen != pending.from_screen
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|c| c.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                app.catalog.clear_pending();
+                app.busy = false;
+                let Some(store) = app.store() else { return };
+                if store.archived_threads().contains(&pending.thread) {
+                    app.failure(io::Error::other("The lead was archived."), cx);
+                } else if store.catalog_row(&pending.thread).is_some() {
+                    app.open_thread(pending.thread, window, cx);
+                } else {
+                    match result {
+                        Ok(row) => app.open_thread_action(
+                            Action::OpenCatalogRow(Box::new(row)),
+                            window,
+                            cx,
+                        ),
+                        Err(error) => app.failure(error, cx),
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conversation_worker_count.set(None);
+        self.refresh_move_offer(window, cx);
+        let owner = self.owner().map(str::to_owned);
+        // The authoritative thread changed under the open list (a different
+        // conversation was selected or the connection was replaced). Close it
+        // rather than keep showing another thread's workers.
+        if self.screen == Screen::LinkedWorkers
+            && !self.linked_workers_current()
+            && self
+                .catalog
+                .pending()
+                .is_none_or(|pending| pending.from_screen != Screen::LinkedWorkers)
+        {
+            self.navigate(Screen::Conversation, window, cx);
+            return;
+        }
+        let (len, prepended) = owner
+            .as_deref()
+            .and_then(|id| self.store()?.transcript(id))
+            .map_or((0, 0), |transcript| {
+                (transcript.len(), transcript.prepended())
+            });
+        if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
+            self.file_patch = None;
+            self.open_command = None;
+            self.list.reset(len);
+            self.list.scroll_to_end();
+        } else if len > self.list_len {
+            let added = prepended
+                .saturating_sub(self.list_prepended)
+                .min(len - self.list_len);
+            if added > 0 {
+                self.list.splice(0..0, added);
+            }
+            let end = self.list_len + added;
+            if end < len {
+                self.list.splice(end..end, len - end);
+            }
+        }
+        let mut transcript_changed = owner != self.list_owner || len != self.list_len;
+        if let Some(id) = owner.as_deref()
+            && let Some(store) = self.store_mut()
+        {
+            let changed = store.take_remeasure(id);
+            transcript_changed |= !changed.is_empty();
+            for index in changed {
+                if index < len {
+                    self.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        if owner != self.list_owner {
+            self.image_picker.invalidate();
+        }
+        if self.screen == Screen::FindTranscript && transcript_changed {
+            self.find_results = None;
+        }
+        self.list_owner = owner.clone();
+        self.list_len = len;
+        self.list_prepended = prepended;
+        if self.screen == Screen::Conversation {
+            #[cfg(target_os = "android")]
+            self.sync_android_draft(window, cx);
+            self.refresh_questions(window, cx);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.store().map_or("", |store| store.draft(self.owner()));
+        if self.composer.read(cx).value().as_ref() != value {
+            let value = value.to_owned();
+            self.composer
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+    }
+
+    fn refresh_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        if let Some(opened) = &mut self.opened_ask
+            && let Some(store) = self.session.as_ref().map(|session| &session.store)
+            && store.state() == &Connection::Ready
+            && opened.reconcile(
+                store,
+                if self.creating {
+                    None
+                } else {
+                    store.selected()
+                },
+            )
+        {
+            self.tap.warn(tap::Notice::NoLongerWaiting);
+        }
+        let current = self
+            .ask()
+            .filter(|ask| !ask.questions.is_empty())
+            .and_then(|ask| {
+                self.reviewed_ask(&ask.id)
+                    .map(|review| (review, ask.questions.clone()))
+            });
+        if current.as_ref().map(|(review, _)| review)
+            == self.question_fields.as_ref().map(|(review, _)| review)
+        {
+            return;
+        }
+        self.question_subscriptions.clear();
+        self.question_fields = current.map(|(review, questions)| {
+            let fields: Vec<_> = questions
+                .iter()
+                .map(|question| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("Answer")
+                            .masked(question.is_secret)
+                    })
+                })
+                .collect();
+            self.question_subscriptions
+                .extend(fields.iter().map(|field| {
+                    cx.subscribe_in(field, window, |_, _, event, _, cx| {
+                        keyboard(event);
+                        cx.notify();
+                    })
+                }));
+            (review, fields)
+        });
+    }
+
+    fn reviewed_ask(&self, id: &RequestId) -> Option<ReviewedAsk> {
+        Some(ReviewedAsk {
+            id: id.clone(),
+            token: self.store()?.command_review_token(id)?.to_owned(),
+        })
+    }
+
+    fn review_is_current(&mut self, review: &ReviewedAsk, cx: &mut Context<Self>) -> bool {
+        if self.screen == Screen::Conversation
+            && self.ask().is_some_and(|ask| ask.id == review.id)
+            && self
+                .store()
+                .and_then(|store| store.command_review_token(&review.id))
+                == Some(review.token.as_str())
+        {
+            return true;
+        }
+        self.failure(
+            io::Error::other("This request changed. Review the current request."),
+            cx,
+        );
+        false
+    }
+
+    fn ask(&self) -> Option<&ox_desk_core::asks::Ask> {
+        let owner = self.owner();
+        let store = self.store()?;
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        if let Some(opened) = &self.opened_ask {
+            return opened.visible(store, owner);
+        }
+        store
+            .asks()
+            .iter()
+            .find(|ask| ask.thread.as_deref() == owner)
+    }
+
+    fn action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.error = None;
+        if let Some(store) = self.store_mut()
+            && let Err(error) = store.dispatch(action)
+        {
+            self.failure(error, cx);
+            return false;
+        }
+        self.refresh_conversation(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn open_project_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.screen, Screen::Sessions | Screen::Conversation) {
+            return;
+        }
+        let (Some(client), Some(scope)) = (self.client.clone(), self.scope.clone()) else {
+            self.failure(
+                io::Error::other("Choose a project and route before opening the project terminal."),
+                cx,
+            );
+            return;
+        };
+        self.show_terminal(client, scope, None, window, cx);
+    }
+
+    fn open_host_terminal(
+        &mut self,
+        pairing: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen != Screen::Settings || self.busy {
+            return;
+        }
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|client| pairing == Some(client.local_pairing_id()))
+        else {
+            return;
+        };
+        let host = self.origin.clone();
+        self.host_terminal = Some(cx.new(|cx| Terminal::new_host(client, host, window, cx)));
+        self.host_terminal_back = self.screen;
+        self.navigate(Screen::Terminal, window, cx);
+    }
+
+    fn session_terminal_target(&self) -> Option<(&str, &Scope, &str)> {
+        use ox_desk_core::runtime::Runtime;
+        let scope = self.scope.as_ref()?;
+        let thread = self.owner()?;
+        let store = self.store()?;
+        let row = store.catalog_row(thread)?;
+        if self.screen != Screen::Conversation
+            || self.busy
+            || self.creating
+            || store.state() != &Connection::Ready
+            || store.selected() != Some(thread)
+            || !matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude)
+            || !store.has_capability(thread, "send")
+            || store.sending(Some(thread))
+            || store.has_capability(thread, "stop")
+            || store.in_terminal(thread)
+            || row.worker
+            || row.parent_thread_id.is_some()
+            || store.origin(thread).is_some()
+            || store.session_mark(thread, "move").is_some_and(|status| {
+                status["phase"]
+                    .as_str()
+                    .is_some_and(|phase| phase != "cancelled")
+            })
+        {
+            return None;
+        }
+        Some((self.client.as_ref()?.local_pairing_id(), scope, thread))
+    }
+
+    fn show_terminal(
+        &mut self,
+        client: PairedClient,
+        scope: Scope,
+        thread: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, thread, window, cx)));
+        self.host_terminal_back = self.screen;
+        self.navigate(Screen::Terminal, window, cx);
+    }
+
+    fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog.pending().is_some() {
+            self.request = None;
+            self.busy = false;
+            self.catalog.clear_pending();
+        }
+        self.open_thread_action(Action::SelectThread(id), window, cx);
+    }
+
+    fn open_thread_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "android")]
+        self.clear_native_transcript_entry();
+        self.interrupt_tap();
+        if self.action(action, window, cx) {
+            self.creating = false;
+            self.turn_review = None;
+            self.navigate(Screen::Conversation, window, cx);
+            self.refresh_conversation(window, cx);
+        }
+    }
+
+    fn can_submit(&self) -> bool {
+        let owner = self.owner();
+        self.store().is_some_and(|store| {
+            store.can_send(owner) && !store.sending(owner) && store.state() == &Connection::Ready
+        })
+    }
+
+    /// Slash commands the phone can run from the conversation itself. The
+    /// Store decides what this particular thread supports; `/terminal` and
+    /// informational hints stay out because only the host can act on them.
+    fn slash_suggestions(&self) -> Vec<Suggestion> {
+        let owner = self.owner();
+        let Some(store) = self.store() else {
+            return Vec::new();
+        };
+        let caps = store.command_caps(owner);
+        slash::suggestions(store.draft(owner), &caps, |command| {
+            matches!(
+                store.parse_command(owner, command),
+                Some(action)
+                    if !matches!(action, slash::Action::Terminal | slash::Action::Hint(_))
+            )
+        })
+    }
+
+    /// The host advertised the scoped file search for this pairing and route,
+    /// so this phone may ask it for `@` rows.
+    fn can_mention(&self) -> bool {
+        self.scope.is_some()
+            && self
+                .store()
+                .is_some_and(|store| store.state() == &Connection::Ready && store.can_mention())
+    }
+
+    /// Rows above the composer. A slash draft owns the list; otherwise the
+    /// token under the caret asks the Store for the exact answer it last
+    /// received. Nothing here reads a file or sends a message.
+    fn suggestion_rows(&self, text: &str, cursor: Option<usize>) -> Vec<SuggestionRow> {
+        let commands = self.slash_suggestions();
+        if !commands.is_empty() {
+            return commands.into_iter().map(SuggestionRow::Command).collect();
+        }
+        if text.trim_start().starts_with('/') || !self.can_mention() {
+            return Vec::new();
+        }
+        let Some(active) = cursor.and_then(|cursor| composer_mentions::active(text, cursor)) else {
+            return Vec::new();
+        };
+        if active.query.len() > composer_mentions::QUERY_LIMIT {
+            return Vec::new();
+        }
+        let Some(store) = self.store() else {
+            return Vec::new();
+        };
+        let (paths, _) = store.mention_matches(self.owner(), &active.query);
+        composer_mentions::matches(&active, paths, composer_mentions::ROW_LIMIT)
+            .into_iter()
+            .map(SuggestionRow::File)
+            .collect()
+    }
+
+    #[cfg(target_os = "android")]
+    fn observe_android_mention(&mut self, input: &Entity<TextareaState>, cx: &mut Context<Self>) {
+        let input = input.read(cx);
+        let range = input.selected_range();
+        let text = input.value();
+        let query = (self.screen == Screen::Conversation
+            && self.can_mention()
+            && range.is_empty()
+            && !text.trim_start().starts_with('/'))
+        .then(|| composer_mentions::active(&text, range.start))
+        .flatten()
+        .filter(|active| active.query.len() <= composer_mentions::QUERY_LIMIT)
+        .map(|active| (self.owner().map(str::to_owned), active.query));
+        if self.android_mention_query == query {
+            return;
+        }
+        if query.is_some() {
+            self.android_mention_query = query;
+            self.schedule_mention_search(text.to_string(), range.start, cx);
+        } else {
+            self.clear_mention_search();
+        }
+        cx.notify();
+    }
+
+    /// Ask the host for the file rows of the token under `cursor`, once the
+    /// person stops typing. Dropping the previous task cancels its answer.
+    fn schedule_mention_search(&mut self, text: String, cursor: usize, cx: &mut Context<Self>) {
+        self.mention_task = None;
+        let query = composer_mentions::active(&text, cursor)
+            .map(|active| active.query)
+            .filter(|query| query.len() <= composer_mentions::QUERY_LIMIT);
+        let Some(query) = query else {
+            self.clear_mention_search();
+            return;
+        };
+        if self.screen != Screen::Conversation || !self.can_mention() || self.store().is_none() {
+            self.clear_mention_search();
+            return;
+        }
+        let owner = self.owner().map(str::to_owned);
+        let scope = self.scope.clone();
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let pairing_id = client.local_pairing_id().to_owned();
+        self.mention_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.screen != Screen::Conversation
+                    || app.owner() != owner.as_deref()
+                    || app.scope != scope
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != pairing_id)
+                    || !app.can_mention()
+                {
+                    return;
+                }
+                if let Some(store) = app.store_mut()
+                    && let Err(error) = store.find_mention(owner.as_deref(), Some(&query))
+                {
+                    app.error = Some(error.to_string());
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Drop the file answer with the draft that asked for it.
+    fn clear_mention_search(&mut self) {
+        self.mention_task = None;
+        #[cfg(target_os = "android")]
+        {
+            self.android_mention_query = None;
+        }
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            let _ = store.find_mention(owner.as_deref(), None);
+        }
+    }
+
+    /// UIKit rows. A file row carries the exact draft to set and the UTF-16
+    /// carets it is bound to, computed from the same text UIKit displays; its
+    /// `insert` is empty only for a slash row. Slash commands read the whole
+    /// draft, so they stay available before UIKit has reported a caret, but a
+    /// file row needs the caret the tap must still match.
+    #[cfg(target_os = "ios")]
+    fn ios_suggestions(&self, text: &str, caret: Option<usize>) -> Vec<ios_composer::Suggestion> {
+        self.suggestion_rows(text, caret)
+            .into_iter()
+            .filter_map(|row| match row {
+                SuggestionRow::Command(command) => Some(ios_composer::Suggestion {
+                    command: command.command,
+                    label: command.label,
+                    insert: String::new(),
+                    mention: None,
+                }),
+                SuggestionRow::File(file) => {
+                    let row =
+                        composer_mentions::mention_row(text, caret?, &file.query, &file.path)?;
+                    Some(ios_composer::Suggestion {
+                        command: file.path,
+                        label: "File".into(),
+                        insert: row.text,
+                        mention: Some(ios_composer::Mention {
+                            caret: row.caret,
+                            caret_after: row.caret_after,
+                        }),
+                    })
+                }
+            })
+            .collect()
+    }
+
+    /// A suggestion only fills the composer; the person still presses Send.
+    #[cfg(target_os = "android")]
+    fn insert_suggestion(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            store.edit(owner.as_deref(), command.clone());
+        }
+        // Commands are one line, so the caret belongs after the text a person
+        // may still extend. `set_value` emits no change event, so the draft was
+        // written above.
+        let end = gpui_component::input::Position {
+            line: 0,
+            character: command.chars().count() as u32,
+        };
+        self.composer.update(cx, |input, cx| {
+            input.set_value(command, window, cx);
+            input.set_cursor_position(end, window, cx);
+        });
+        self.clear_mention_search();
+        self.schedule_draft_save(window, cx);
+        cx.notify();
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_suggestion(
+        &mut self,
+        row: SuggestionRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match row {
+            SuggestionRow::Command(command) => {
+                self.insert_suggestion(command.command, window, cx);
+            }
+            SuggestionRow::File(file) => self.insert_file_mention(file, window, cx),
+        }
+    }
+
+    /// Replace only the `@` token the row answered. The answer must still be
+    /// the Store's answer for this thread and query, and the text must still
+    /// contain that token, so a moved caret or a newer row inserts nothing.
+    #[cfg(target_os = "android")]
+    fn insert_file_mention(
+        &mut self,
+        file: composer_mentions::Match,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.owner().map(str::to_owned);
+        let Some(store) = self.store() else {
+            return;
+        };
+        // Starting a new draft can leave the previous thread selected.
+        if owner
+            .as_deref()
+            .is_some_and(|thread| store.selected() != Some(thread))
+        {
+            return;
+        }
+        let (paths, _) = store.mention_matches(owner.as_deref(), &file.query);
+        if !paths
+            .iter()
+            .any(|path| path.to_str() == Some(file.path.as_str()))
+        {
+            return;
+        }
+        let (value, cursor) = {
+            let input = self.composer.read(cx);
+            let range = input.selected_range();
+            if !range.is_empty() {
+                return;
+            }
+            (input.value().to_string(), range.start)
+        };
+        let Some(inserted) = composer_mentions::insert(&value, cursor, &file.query, &file.path)
+        else {
+            return;
+        };
+        if let Some(store) = self.store_mut() {
+            store.edit(owner.as_deref(), inserted.text.clone());
+        }
+        self.composer.update(cx, |input, cx| {
+            input.set_value(inserted.text, window, cx);
+            input.set_selected_range(inserted.caret..inserted.caret, cx);
+            input.focus_handle(cx).focus(window, cx);
+        });
+        self.clear_mention_search();
+        self.schedule_draft_save(window, cx);
+        cx.notify();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.image_picker.invalidate();
+        let owner = self.owner().map(str::to_owned);
+        let Some(store) = self.store() else { return };
+        let draft = store.draft(owner.as_deref());
+        use ox_desk_core::slash::Action as Command;
+        let action = match store.parse_command(owner.as_deref(), draft) {
+            Some(Command::New) => {
+                self.interrupt_tap();
+                self.stop_live_activity();
+                self.creating = true;
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.flush_drafts();
+                self.refresh_conversation(window, cx);
+                cx.notify();
+                return;
+            }
+            Some(Command::Resume) => {
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.navigate(Screen::Sessions, window, cx);
+                return;
+            }
+            Some(Command::Terminal) => {
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.refresh_conversation(window, cx);
+                self.open_project_terminal(window, cx);
+                return;
+            }
+            Some(_) => {
+                self.clear_persisted_draft(owner.as_deref());
+                Action::ExecuteCommand(owner)
+            }
+            None => {
+                self.clear_persisted_draft(owner.as_deref());
+                Action::Submit(owner)
+            }
+        };
+        let sent = self.action(action, window, cx);
+        // A refused send put the draft back in memory; save it again.
+        self.flush_drafts();
+        if sent {
+            #[cfg(target_os = "android")]
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            self.list.scroll_to_end();
+        }
+    }
+
+    /// The opened conversation may be reviewed for a move only when the host's
+    /// signed capabilities say so. This is the same test the browser's move
+    /// controls use before they show the move menu.
+    pub(crate) fn can_review_move_destinations(&self) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
+        if store.state() != &Connection::Ready {
+            return false;
+        }
+        let Some(thread) = self.owner() else {
+            return false;
+        };
+        let Some(row) = store.catalog_row(thread) else {
+            return false;
+        };
+        let route = store.thread_route(Some(thread));
+        let session_moves = self.session.as_ref().is_some_and(|session| {
+            session
+                .caps
+                .iter()
+                .any(|capability| capability == "session_moves")
+        });
+        move_destinations::eligible(&move_destinations::Source::read(
+            store,
+            thread,
+            row.parent_thread_id.is_some(),
+            row.worker,
+            &route,
+            session_moves,
+        ))
+    }
+
+    /// Open the read-only review for the selected conversation. It binds to
+    /// this exact scope, thread and paired host.
+    fn open_move_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_review_move_destinations() {
+            return;
+        }
+        let (Some(scope), Some(thread)) = (self.scope.clone(), self.owner().map(str::to_owned))
+        else {
+            return;
+        };
+        self.move_destinations.open(handoff::Binding {
+            scope,
+            thread,
+            origin: self.origin.clone(),
+        });
+        self.navigate(Screen::MoveDestinations, window, cx);
+        destination_review::load(self, window, cx);
+    }
+
+    /// Open "Continue in…" for the selected conversation. The form records the
+    /// exact scope, thread and paired host it was opened against.
+    fn open_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        let Some(thread) = self.owner().map(str::to_owned) else {
+            return;
+        };
+        if self.store().is_none() {
+            return;
+        }
+        // Keep a form that still belongs to this conversation, so going back
+        // and returning does not lose a pending request or its typed text.
+        let reusable = self.handoff.as_ref().is_some_and(|form| {
+            !form.done
+                && form
+                    .binding
+                    .is_current(Some(&scope), Some(&thread), &self.origin)
+        });
+        if reusable {
+            self.navigate(Screen::Handoff, window, cx);
+            return;
+        }
+        self.handoff_request
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.handoff = Some(HandoffForm {
+            route: handoff::default_route(&scope, &self.directory.routes),
+            binding: handoff::Binding {
+                scope,
+                thread,
+                origin: self.origin.clone(),
+            },
+            request_id: None,
+            status: None,
+            error: None,
+            done: false,
+        });
+        self.navigate(Screen::Handoff, window, cx);
+    }
+
+    /// Send the typed, host-side `StartHandoff`. The source is the thread the
+    /// form opened on and the destination is one exact configured route; the
+    /// mode stays inherited and YOLO is never confirmed here.
+    fn start_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.handoff.as_ref() else {
+            return;
+        };
+        if form.request_id.is_some() || form.done {
+            return;
+        }
+        let binding = form.binding.clone();
+        let Some(route) = form.route.clone() else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("No model route is available on this host.".into());
+            }
+            cx.notify();
+            return;
+        };
+        if !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin) {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error =
+                    Some("This form belongs to a conversation that is no longer selected. Open Continue in… again.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let request = self.handoff_request.read(cx).value().to_string();
+        let start = match handoff::start(&binding, &route, &self.directory.routes, &request) {
+            Ok(start) => start,
+            Err(error) => {
+                if let Some(form) = self.handoff.as_mut() {
+                    form.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some(store) = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("Reconnect to the host before starting a handoff.".into());
+            }
+            cx.notify();
+            return;
+        };
+        let result = store.start_replica_handoff(start);
+        if let Some(form) = self.handoff.as_mut() {
+            match result {
+                Ok(id) => {
+                    form.request_id = Some(id);
+                    form.status = None;
+                    form.error = None;
+                    window.blur(cx);
+                }
+                Err(error) => form.error = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_handoff(
+        &mut self,
+        reply: handoff::Reply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.handoff.as_mut() else {
+            return;
+        };
+        form.request_id = None;
+        match reply {
+            handoff::Reply::Started(route) => {
+                form.status = Some(format!("Continued in {route}."));
+                form.done = true;
+                self.handoff_request
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            handoff::Reply::Refused(message) => form.error = Some(message),
+            handoff::Reply::Unknown => {
+                form.error = Some(
+                    "The host did not confirm this handoff. Check the session list before trying again."
+                        .into(),
+                );
+                form.done = true;
+            }
+        }
+    }
+
+    fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_tap();
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let Some(pairing) = self.pairing.clone() else {
+            // A client without a local reference was not saved by this build.
+            // Refuse rather than fall back to clearing every saved host.
+            self.failure(
+                io::Error::other("This host is not stored on this phone."),
+                cx,
+            );
+            return;
+        };
+        // Drop the in-flight enrollment before removal. The local opt-in is
+        // removed only once the credential is gone.
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.clear_android_alerts();
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let removed = pairing.clone();
+        let task = cx.background_spawn(async move { remote::remove(client, pairing) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok((next, warning)) => {
+                        app.abandon_host(window, cx);
+                        // Only this host's drafts go; the other hosts keep theirs.
+                        app.drafts.retain(|key, _| key.pairing != removed);
+                        let _ = DraftStorage::clear_pairing(&removed);
+                        app.hosts.retain(|host| host.pairing != removed);
+                        app.client = None;
+                        app.origin.clear();
+                        app.pairing = next.clone();
+                        app.pair_back = None;
+                        match next {
+                            Some(_) => {
+                                app.navigate(Screen::Hosts, window, cx);
+                                app.refresh_hosts(window, cx);
+                            }
+                            None => app.navigate(Screen::Pair, window, cx),
+                        }
+                        app.error = warning;
+                    }
+                    Err(error) => {
+                        // The pairing is still usable. Reload its alert preference
+                        // instead of leaving the card in its unbound checking state.
+                        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                        app.bind_android_alerts(window, cx);
+                        app.failure(error, cx);
+                    }
+                }
+                #[cfg(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                ))]
+                app.pump_tap(window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The user moved on by their own action; a tap still in flight loses.
+    fn interrupt_tap(&mut self) {
+        #[cfg(target_os = "ios")]
+        push::clear_approval_notice();
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        {
+            self.recovering_tap_startup = false;
+            self.opening_cross_host_tap = false;
+            self.opened_ask = None;
+            self.tap.cancel();
+            drop(self.tap_task.take());
+        }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        {
+            self.pending_android_tap = None;
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+impl Mobile {
+    /// Drop the tap in flight and every tap buffered in the push inbox.
+    fn discard_taps(&mut self) {
+        self.interrupt_tap();
+        #[cfg(target_os = "ios")]
+        let _ = push::drain_taps();
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        crate::android_fcm::discard_pending_taps();
+    }
+
+    /// Follow buffered notification taps once the pairing and host UI can take one.
+    ///
+    /// A tap that arrives before a host is paired stays in the bounded push
+    /// inbox: this returns without sending anything.
+    #[cfg(target_os = "ios")]
+    fn tapped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if (self.client.is_none() || self.screen == Screen::Pair) && !self.recovering_tap_startup {
+            return;
+        }
+        let Some(tap) = push::drain_taps().into_iter().last() else {
+            return;
+        };
+        self.follow_notification(
+            tap.kind,
+            tap.reference.as_str(),
+            &tap.pairing_hint,
+            tap.intent,
+            window,
+            cx,
+        );
+    }
+
+    fn save_alert_routing_hint(&self, hint: Option<crate::approval_routing::PairingHint>) {
+        if let (Some(pairing), Some(client)) = (&self.pairing, &self.client) {
+            let _ = crate::credentials::save_routing_hint(pairing, client.local_pairing_id(), hint);
+        }
+    }
+
+    /// Follow one typed Android launch tap through the shared tap path.
+    ///
+    /// A session alert is only produced for an explicit launch envelope with
+    /// its exact per-pairing hint, so it takes the signed session branch. An
+    /// approval keeps its existing legacy and routed behaviour.
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    fn follow_android_tap(
+        &mut self,
+        tap: crate::android_fcm::AlertTap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::android_fcm::{AlertTap, ApprovalDecision};
+
+        match &tap {
+            AlertTap::Approval(reference) => self.follow_notification(
+                AlertKind::Approval,
+                reference.as_str(),
+                reference.pairing_hint(),
+                match reference.decision() {
+                    Some(ApprovalDecision::AllowOnce) => AlertIntent::AllowOnce,
+                    Some(ApprovalDecision::Deny) => AlertIntent::Deny,
+                    None => AlertIntent::Default,
+                },
+                window,
+                cx,
+            ),
+            AlertTap::Session(alert) => self.follow_tap(
+                AlertKind::Session,
+                alert.as_str(),
+                alert.pairing_hint(),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    fn follow_tap(
+        &mut self,
+        kind: AlertKind,
+        reference: &str,
+        hint: &crate::approval_routing::TapHint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_notification(kind, reference, hint, AlertIntent::Default, window, cx);
+    }
+
+    fn follow_notification(
+        &mut self,
+        kind: AlertKind,
+        reference: &str,
+        hint: &crate::approval_routing::TapHint,
+        intent: AlertIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::approval_routing::TapHint;
+
+        let intent = if kind == AlertKind::Approval && matches!(hint, TapHint::Routed(_)) {
+            intent
+        } else {
+            AlertIntent::Default
+        };
+        if self.screen == Screen::Pair && !self.recovering_tap_startup {
+            return;
+        }
+        #[cfg(target_os = "ios")]
+        push::clear_approval_notice();
+        let destination = match hint {
+            TapHint::Routed(hint) => match remote::ApprovalPairing::open(hint) {
+                Ok(Some(destination)) => Some(destination),
+                _ => return self.tap_needs_pairing(kind, cx),
+            },
+            TapHint::Legacy if kind == AlertKind::Approval && !self.temporary_host => None,
+            _ => return self.tap_needs_pairing(kind, cx),
+        };
+        let client = match &destination {
+            Some(destination) => destination.client.clone(),
+            None => {
+                let Some(client) = self.client.clone() else {
+                    return self.tap_needs_pairing(kind, cx);
+                };
+                if !self.pairing.as_ref().is_some_and(|saved| {
+                    crate::credentials::accepts_approval_tap(saved, client.local_pairing_id(), hint)
+                        .unwrap_or(false)
+                }) {
+                    return self.tap_needs_pairing(kind, cx);
+                }
+                client
+            }
+        };
+        let identity = client.local_pairing_id().to_owned();
+        let generation = self.tap.begin(reference, &identity, kind);
+        self.opening_cross_host_tap = destination
+            .as_ref()
+            .is_some_and(|destination| !self.is_tap_host_current(destination));
+        drop(self.tap_task.take());
+        if !approval_ref::is_ref(reference) {
+            self.tap
+                .resolve(generation, &identity, tap::Lookup::Malformed);
+            cx.notify();
+            return;
+        }
+        let reference = reference.to_owned();
+        if let Some(destination) = destination {
+            if !destination.still_eligible() {
+                return self.tap_needs_pairing(kind, cx);
+            }
+            let checking = destination.clone();
+            let check = cx.background_spawn(async move { checking.host_confirms() });
+            self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let status = check.await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if !app.tap.bound_to(generation, &identity) {
+                        return;
+                    }
+                    match status {
+                        Ok(true) if destination.still_eligible() => {
+                            app.lookup_tap(
+                                (client, Some(destination)),
+                                (kind, reference, intent),
+                                generation,
+                                window,
+                                cx,
+                            );
+                        }
+                        Ok(_) => {
+                            app.tap.settle(generation, tap::Notice::ChoosePairedHost);
+                            cx.notify();
+                        }
+                        Err(error) => app.tap_looked_up(
+                            generation,
+                            identity,
+                            Some(destination),
+                            Err(error),
+                            window,
+                            cx,
+                        ),
+                    }
+                });
+            }));
+            cx.notify();
+        } else {
+            self.lookup_tap(
+                (client, None),
+                (kind, reference, intent),
+                generation,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn tap_needs_pairing(&mut self, kind: AlertKind, cx: &mut Context<Self>) {
+        self.opening_cross_host_tap = false;
+        self.tap.cancel();
+        drop(self.tap_task.take());
+        self.tap.warn(tap::Notice::ChoosePairedHost.for_kind(kind));
+        cx.notify();
+    }
+
+    fn lookup_tap(
+        &mut self,
+        (client, destination): (PairedClient, Option<remote::ApprovalPairing>),
+        (kind, reference, intent): (AlertKind, String, AlertIntent),
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let identity = client.local_pairing_id().to_owned();
+        let lookup = cx.background_spawn(async move {
+            host_client::runtime()?.block_on(async {
+                match kind {
+                    AlertKind::Approval => Ok(match client.lookup_approval(&reference).await? {
+                        ApprovalLookup::Available { scope, thread } => {
+                            // The tap remains review-only unless the same signed
+                            // pairing confirms the explicit notification opt-in.
+                            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                            let intent = if intent != AlertIntent::Default {
+                                let status =
+                                    crate::approval_routing::read_status(&client).await.ok();
+                                tap::fcm_opted_in_intent(intent, status.as_ref())
+                            } else {
+                                intent
+                            };
+                            #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+                            let intent = {
+                                let preference = if intent != AlertIntent::Default {
+                                    client
+                                        .settings(crate::alert_settings::approval_actions_request(
+                                            None,
+                                        ))
+                                        .await
+                                        .ok()
+                                } else {
+                                    None
+                                };
+                                tap::opted_in_intent(intent, preference.as_ref())
+                            };
+                            Some((scope, tap::Thread::Approval(thread, intent)))
+                        }
+                        ApprovalLookup::Unavailable => None,
+                    }),
+                    AlertKind::Session => {
+                        let reply = client
+                            .settings(serde_json::json!({
+                                "action": "lookup_session_alert",
+                                "reference": reference,
+                            }))
+                            .await?;
+                        tap::session_lookup_address(reply)
+                    }
+                }
+            })
+        });
+        self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.tap_looked_up(generation, identity, destination, result, window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn tap_looked_up(
+        &mut self,
+        generation: u64,
+        pairing: String,
+        destination: Option<remote::ApprovalPairing>,
+        result: io::Result<Option<(Scope, tap::Thread)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lookup = match result {
+            Ok(Some((scope, thread))) => tap::Lookup::Available(TappedAlert {
+                scope,
+                thread,
+                destination,
+            }),
+            Ok(None) => tap::Lookup::Unavailable,
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => tap::Lookup::Malformed,
+            Err(_) => tap::Lookup::Offline,
+        };
+        match self.tap.resolve(generation, &pairing, lookup) {
+            TapResolution::Open => self.pump_tap(window, cx),
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            TapResolution::Settled(notice @ (tap::Notice::Gone | tap::Notice::Offline)) => {
+                #[cfg(target_os = "ios")]
+                crate::push::show_approval_notice(notice.text());
+                #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                crate::android_fcm::show_approval_notice(notice.text());
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Open the current tap's address with one ordinary subscription.
+    ///
+    /// It waits while another host request is in flight, so a tap taken during
+    /// launch does not race the directory load or a route the user chose.
+    fn pump_tap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || (self.screen == Screen::Pair && !self.recovering_tap_startup)
+            || self.catalog.pending().is_some()
+        {
+            return;
+        }
+        let Some((generation, target)) = self.tap.target() else {
+            return;
+        };
+        let identity = target
+            .destination
+            .as_ref()
+            .map(|destination| destination.identity.as_str())
+            .or_else(|| self.client.as_ref().map(PairedClient::local_pairing_id));
+        if !identity.is_some_and(|identity| self.tap.bound_to(generation, identity)) {
+            return;
+        }
+        if target
+            .destination
+            .as_ref()
+            .is_some_and(|destination| !destination.still_eligible())
+        {
+            self.tap.settle(generation, tap::Notice::ChoosePairedHost);
+            cx.notify();
+            return;
+        }
+        let same_host = target
+            .destination
+            .as_ref()
+            .is_none_or(|destination| self.is_tap_host_current(destination));
+        let same_scope = same_host && self.scope.as_ref() == Some(&target.scope);
+        let state = self.store().map(Store::state);
+        if matches!(target.thread, tap::Thread::Session(_)) {
+            self.subscribe_tap(generation, target, window, cx);
+            return;
+        }
+        match self.tap.phase() {
+            // Only a store whose snapshot has been applied can answer for the
+            // live ask. A store that is still connecting waits for its event
+            // drain to call this again.
+            Some(TapPhase::Resolved) if same_scope && state == Some(&Connection::Ready) => {
+                self.open_tap(generation, target, window, cx)
+            }
+            Some(TapPhase::Resolved) if same_scope && state == Some(&Connection::Connecting) => {}
+            Some(TapPhase::Resolved) => {
+                self.subscribe_tap(generation, target, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_tap_host_current(&self, destination: &remote::ApprovalPairing) -> bool {
+        self.pairing.as_deref() == Some(&destination.pairing)
+            && self
+                .client
+                .as_ref()
+                .is_some_and(|client| client.local_pairing_id() == destination.identity)
+    }
+
+    fn open_tap(
+        &mut self,
+        generation: u64,
+        target: TappedAlert,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tap.advance(generation, TapPhase::Verifying) {
+            self.open_tapped(generation, target, window, cx);
+        }
+    }
+
+    fn subscribe_tap(
+        &mut self,
+        generation: u64,
+        target: TappedAlert,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tap.phase() == Some(TapPhase::Resolved)
+            && self.tap.advance(generation, TapPhase::Subscribing)
+        {
+            let scope = target.scope;
+            self.connect(
+                scope,
+                SessionOpen::Tap {
+                    generation,
+                    thread: target.thread,
+                    destination: target.destination.map(Box::new),
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Show the tapped approval only when the live token hashes to its reference.
+    ///
+    /// The thread's ask is checked before the selection or the composer moves,
+    /// so an expired tap leaves the current screen and draft exactly as they
+    /// were. A default tap opens the approval for review.
+    fn open_tapped(
+        &mut self,
+        generation: u64,
+        target: TappedAlert,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tap::Thread::Approval(thread, intent) = target.thread else {
+            return;
+        };
+        let Some(reference) = self.tap.reference(generation) else {
+            return;
+        };
+        let live = self
+            .store()
+            .and_then(|store| tap::replica_ask(store, thread.as_deref(), reference));
+        let reference = live.as_ref().and_then(tap::OpenAsk::reference);
+        match (self.tap.confirm(generation, reference.as_deref()), live) {
+            (Some(true), Some(ask)) => {
+                if let Some(destination) = &target.destination {
+                    self.bind_tapped_alerts(&destination.identity);
+                }
+                self.show_tapped(thread, ask, intent, window, cx);
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    /// Navigate to an approval already checked against its live token.
+    fn show_tapped(
+        &mut self,
+        thread: Option<String>,
+        ask: tap::OpenAsk,
+        intent: AlertIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "android")]
+        self.clear_native_transcript_entry();
+        if let Some(thread) = thread {
+            self.creating = false;
+            let selected = self
+                .store_mut()
+                .is_some_and(|store| store.dispatch(Action::SelectThread(thread)).is_ok());
+            if !selected {
+                self.tap.warn(tap::Notice::Unreachable);
+                cx.notify();
+                return;
+            }
+        } else {
+            // A YOLO-style ask for a session that does not exist yet is
+            // addressed by its scope alone; it lives on the new-conversation
+            // owner, so no thread is selected.
+            self.creating = true;
+        }
+        self.navigate(Screen::Conversation, window, cx);
+        // The rendered store must still hold the same live token and owner.
+        let decision = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+            .and_then(|store| ask.decision(store, self.owner(), intent));
+        // Local dispatch can succeed before the host sees the decision. Keep
+        // the pinned request until the host removes it, so it can be retried.
+        self.opened_ask = Some(tap::OpenedAsk::Live(ask));
+        if let Some(decision) = decision
+            && self.action(decision, window, cx)
+        {
+            self.notice = Some(match intent {
+                AlertIntent::AllowOnce => "Approval sent.".into(),
+                AlertIntent::Deny => "Denial sent.".into(),
+                AlertIntent::Default => unreachable!("a default tap cannot send a decision"),
+            });
+        }
+        self.refresh_conversation(window, cx);
+        cx.notify();
+    }
+}
+
+pub(crate) fn keyboard(event: &InputEvent) {
+    match event {
+        InputEvent::Focus => gpui_mobile::show_keyboard(),
+        InputEvent::Blur => gpui_mobile::hide_keyboard(),
+        _ => {}
+    }
+}
+
+/// The wall-clock epoch the Live Activity timer is anchored to. The C API
+/// stores it as a start date; a non-positive value means "unknown".
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+fn epoch_seconds() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .label(label)
+        .h(px(arcade::TOUCH_TARGET))
+        .min_h(px(arcade::TOUCH_TARGET))
+        .flex_shrink_0()
+}
+
+pub(crate) fn column() -> gpui::Div {
+    div().flex().flex_col().flex_shrink_0().min_h_0().gap_2()
+}
+
+pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    column().id(id).flex_1().overflow_y_scroll()
+}
+
+/// Whether the phone itself is in dark appearance right now.
+#[cfg(target_os = "android")]
+fn platform_is_dark() -> bool {
+    // The pinned Android platform starts its window at Light and only learns
+    // the night-mode configuration after a config change, so ask the system.
+    gpui_mobile::android::jni::query_night_mode_via_jni()
+}
+
+#[cfg(target_os = "ios")]
+fn platform_is_dark() -> bool {
+    ios_appearance::system_is_dark()
+}
+
+/// The native composer's keyboard, put away by a pan over GPUI content.
+#[cfg(target_os = "ios")]
+mod ios_keyboard {
+    unsafe extern "C" {
+        fn ox_ios_composer_end_editing();
+    }
+
+    pub(super) fn end_editing() {
+        // UIKit ends editing on its own next turn; a composer that is not
+        // editing ignores it.
+        unsafe { ox_ios_composer_end_editing() }
+    }
+}
+
+/// The UIKit surfaces behind the GPUI view: the window's interface style and
+/// the native composer's keyboard. Both use system colours, so they need the
+/// same choice the GPUI theme uses to stay legible.
+#[cfg(target_os = "ios")]
+mod ios_appearance {
+    use std::sync::Mutex;
+
+    unsafe extern "C" {
+        /// UIKit's `UIUserInterfaceStyle`: 0 follows the system, 1 light, 2 dark.
+        fn ox_ios_set_appearance(style: i32);
+        /// The same value for the native composer's editor and keyboard.
+        fn ox_ios_composer_set_appearance(style: i32);
+        fn ox_ios_system_is_dark() -> bool;
+    }
+
+    /// The latest subscriber, woken by the UIKit trait handler. Only one view
+    /// exists, so a new subscriber replaces the previous one.
+    static CHANGES: Mutex<Option<flume::Sender<()>>> = Mutex::new(None);
+
+    /// Starts listening before the first frame, so a change that lands during
+    /// launch is still read once the app is up.
+    pub(super) fn watch() -> flume::Receiver<()> {
+        let (sender, receiver) = flume::unbounded();
+        *CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+        receiver
+    }
+
+    /// UIKit reports the phone's new light or dark appearance on the main
+    /// thread. Sending wakes the GPUI task, which re-reads the phone setting
+    /// on its own turn instead of running inside UIKit's trait change.
+    #[unsafe(no_mangle)]
+    extern "C" fn ox_mobile_appearance_changed() {
+        let changes = CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(changes) = changes.as_ref() {
+            let _ = changes.send(());
+        }
+    }
+
+    pub(super) fn apply(style: i32) {
+        // GPUI renders on the UIKit main thread, and the launch path needs the
+        // value before the first frame, so this is not deferred.
+        unsafe {
+            ox_ios_set_appearance(style);
+            ox_ios_composer_set_appearance(style);
+        }
+    }
+
+    pub(super) fn system_is_dark() -> bool {
+        // Read `UIScreen` rather than the window: the window inherits the
+        // override above, while the screen keeps reporting the phone's own
+        // setting. The GPUI view is also not in the window hierarchy yet when
+        // the stored choice is applied during launch.
+        unsafe { ox_ios_system_is_dark() }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn set_android_system_chrome(cx: &mut Context<Mobile>, dark: bool) {
+    use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle};
+
+    let color = Palette::get(cx).nav;
+    gpui_mobile::set_system_chrome(&SystemChromeStyle {
+        status_bar_color: Some(color),
+        status_bar_style: if dark {
+            StatusBarContentStyle::Light
+        } else {
+            StatusBarContentStyle::Dark
+        },
+        navigation_bar_color: Some(color),
+    });
+}
+
+fn key_transfer_section(title: &str, cx: &mut Context<Mobile>) -> gpui::Div {
+    arcade::section_rule(Palette::get(cx), title.to_uppercase(), cx)
+}
+
+fn key_transfer_row(
+    index: usize,
+    row: &key_transfer::Row,
+    chosen: bool,
+    disabled: bool,
+    cx: &mut Context<Mobile>,
+) -> impl IntoElement {
+    let palette = Palette::get(cx);
+    let selection = row.selection();
+    let interactive = !disabled && row.available;
+    let card_selection = selection.clone();
+    let mut card = arcade::tappable_card(("key-transfer-card", index), palette, chosen)
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_h(px(arcade::TOUCH_TARGET))
+                .child(
+                    Checkbox::new(("key-transfer-row", index))
+                        .label(row.label())
+                        .checked(chosen)
+                        .disabled(!interactive)
+                        .on_change(cx.listener(move |app, checked: &bool, _, cx| {
+                            cx.stop_propagation();
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.set_key_transfer_choice(selection.clone(), *checked, cx);
+                        })),
+                )
+                .when(!row.available, |header| {
+                    header.child(arcade::status_pill(palette, Tone::Error, "UNAVAILABLE", cx))
+                }),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(row.key.scope.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(row.status.clone()),
+        );
+    if interactive {
+        card = card.on_click(cx.listener(move |app, _, _, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.set_key_transfer_choice(card_selection.clone(), !chosen, cx);
+        }));
+    }
+    card
+}
+
+async fn fetch_destinations(client: PairedClient) -> io::Result<Vec<key_transfer::Destination>> {
+    let request =
+        serde_json::to_value(key_transfer::Request::KeyDestinations).map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    let reply: key_transfer::Destinations =
+        serde_json::from_value(reply).map_err(io::Error::other)?;
+    Ok(reply.hosts)
+}
+
+async fn fetch_review(client: PairedClient, host: String) -> io::Result<key_transfer::Review> {
+    let request = serde_json::to_value(key_transfer::Request::ReviewKeyTransfer { host })
+        .map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    serde_json::from_value(reply).map_err(io::Error::other)
+}
+
+/// Send exactly the request the reviewed rows produced. The paired client
+/// retries only a host-busy refusal, which the host returns before the action
+/// runs; a timeout or closed connection is returned to the screen and never
+/// replayed here.
+async fn send_review(
+    client: PairedClient,
+    request: key_transfer::Request,
+) -> io::Result<key_transfer::Receipt> {
+    let request = serde_json::to_value(request).map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    serde_json::from_value(reply).map_err(io::Error::other)
+}
+
+impl Render for Mobile {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session_visible = matches!(self.screen, Screen::Sessions | Screen::Conversation);
+        if session_visible
+            && self.recovery == Recovery::Interrupted
+            && window.is_window_active()
+            && !self.busy
+            && let Some(scope) = self.scope.clone()
+        {
+            self.recovery = Recovery::Opening;
+            self.connect(scope, SessionOpen::Recover, window, cx);
+        }
+        let restoring_session = session_visible && self.recovery.in_progress();
+        #[cfg(target_os = "ios")]
+        self.sync_native_composer();
+        #[cfg(target_os = "android")]
+        {
+            self.sync_native_transcript_entry();
+            self.publish_native_transcript();
+        }
+
+        let title = match self.screen {
+            Screen::Usage => "Usage",
+            Screen::SessionDetails => "Session details",
+            Screen::Model => "Conversation model",
+            Screen::Pair => "OX Mobile",
+            Screen::FindTranscript => "Find in conversation",
+            Screen::Appearance => "Appearance",
+            Screen::TextSize => "Text size",
+            Screen::EnterKey => "Hardware Enter key",
+            Screen::Projects => "Home",
+            Screen::Project => "Project",
+            Screen::NewProject => "New project",
+            Screen::AddToProject => "Add to project",
+            Screen::Hosts => "Paired hosts",
+            Screen::Folders => "Choose a folder",
+            Screen::Routes => self.route_pick.title(),
+            Screen::ProjectMemory => "OX Memory",
+            Screen::Catalog => "Activity",
+            Screen::Sessions => "Sessions",
+            Screen::Conversation => self
+                .owner()
+                .and_then(|id| {
+                    self.store()?
+                        .threads()
+                        .iter()
+                        .find(|thread| thread.id == id)
+                        .map(|thread| thread.title())
+                })
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or("New conversation"),
+            Screen::TurnReview => "Turn review",
+            Screen::StarredModels => "Starred models",
+            Screen::Terminal => self
+                .host_terminal
+                .as_ref()
+                .map_or("Terminal", |terminal| terminal.read(cx).title()),
+            Screen::WorkerLaunch => "Start worker",
+            Screen::Handoff => "Continue in…",
+            Screen::MoveDestinations => "Move destinations",
+            Screen::WorkerLinks => "Worker links",
+            Screen::LinkedWorkers => "Workers",
+            Screen::Settings => "Settings",
+            Screen::Connection => "Host connection",
+            Screen::ChatGpt => "Sign in to ChatGPT",
+            Screen::KeyTransfer => "Review key transfer",
+            Screen::Devices => "Paired devices",
+            Screen::Updates => "Host updates",
+            Screen::HostDetails => "Host details",
+            Screen::AdvancedConfiguration => "Advanced configuration",
+            Screen::Running => "Running processes",
+            Screen::Claude => "Sign in to Claude Code",
+            Screen::Antigravity => "Sign in to Antigravity",
+            Screen::Providers => "Providers",
+            Screen::InputTest => "Input test",
+            Screen::ArcadeGallery => self
+                .gallery_scene
+                .map_or("OX Arcade", arcade::gallery::GalleryScene::title),
+            Screen::ProviderKeys => "API keys",
+        }
+        .to_owned();
+        let back = self.screen_back(cx);
+        let palette = Palette::get(cx);
+        let mut activity = match self.screen {
+            _ if restoring_session => Some((Scene::Loading, 0)),
+            Screen::Conversation => self
+                .owner()
+                .and_then(|id| scene::live_for_thread(self.store()?, id)),
+            Screen::ArcadeGallery
+                if self.gallery_scene == Some(arcade::gallery::GalleryScene::Conversation) =>
+            {
+                Some((Scene::Waiting, 0))
+            }
+            Screen::Pair => Some((Scene::Loading, 0)),
+            _ if self.busy => Some((Scene::Loading, 0)),
+            _ => None,
+        };
+        // A turn that leaves the active slot plays its one-shot finale. The
+        // state machine tracks the last turn per thread, so switching
+        // conversations never shows another thread's finale, and it seeds
+        // every replay so two Done finales both animate and both finish.
+        if self.screen == Screen::Conversation
+            && !self.busy
+            && !self.creating
+            && let Some(session) = &self.session
+            && let Some(id) = session.store.selected()
+        {
+            let finale = self.finale.observe(
+                id,
+                session
+                    .store
+                    .transcript(id)
+                    .and_then(Transcript::active_turn),
+                session.store.last_result(id),
+                palette.motion,
+            );
+            if activity.is_none() {
+                activity = finale;
+            }
+        } else {
+            self.finale.clear();
+        }
+        if let Some((scene, seed)) = activity {
+            let needs_update = {
+                let current = self.arcade_runner.read(cx);
+                current.scene != scene || current.seed != seed
+            };
+            if needs_update {
+                self.arcade_runner
+                    .update(cx, |runner, cx| runner.set_scene(scene, seed, cx));
+            }
+        }
+        // Pair already showcases the full-size OX marquee in its hero card;
+        // show the compact cabinet marquee on the Projects root header.
+        let show_marquee = self.screen == Screen::Projects
+            || (self.screen == Screen::ArcadeGallery
+                && self.gallery_scene == Some(arcade::gallery::GalleryScene::Projects));
+        // Give large titles their own row when navigation controls share a narrow header.
+        let narrow_large_text = window.viewport_size().width < px(380.)
+            && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
+        let separate_title = narrow_large_text && (show_marquee || back.is_some());
+        let title = div()
+            .min_w_0()
+            .text_lg()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .child(title);
+        let (inline_title, below_controls) = if separate_title {
+            (None, Some(title))
+        } else {
+            let title = title
+                .flex_1()
+                .when(!narrow_large_text, |title| title.truncate());
+            (Some(title), None)
+        };
+        let back_locked = self.navigation_locked;
+        let show_header_settings = self.screen == Screen::Projects && self.client.is_none();
+        let header = div()
+            .flex()
+            .min_h(px(arcade::TOUCH_TARGET))
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .when_some(back, |header, back| {
+                header.child(
+                    button("back", "Back")
+                        // A switch or pairing request is already in flight; its
+                        // reply owns this screen, so Back waits for it.
+                        .disabled(back_locked)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
+                            if app.screen == Screen::Pair {
+                                app.leave_pair(window, cx);
+                            } else if app.screen == Screen::Project && app.projects_ui.show_settings
+                            {
+                                // Back steps out of Project Settings first, the
+                                // way the "Done" button does, so one Back never
+                                // skips the hub.
+                                app.projects_ui.show_settings = false;
+                                cx.notify();
+                            } else {
+                                app.navigate(back, window, cx);
+                            }
+                        })),
+                )
+            })
+            .when(show_marquee, |header| {
+                header.child(arcade::marquee(palette, false, true))
+            })
+            .children(inline_title)
+            .when(show_header_settings, |header| {
+                let settings =
+                    button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
+                        app.navigate(Screen::Settings, window, cx);
+                        app.refresh_sign_in_status(window, cx);
+                    }));
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                if self.settings_test {
+                    return header.child(Self::settings_test_button(settings, cx));
+                }
+                header.child(settings)
+            });
+        let body: AnyElement = match self.screen {
+            Screen::Usage => usage::screen(self, cx).into_any_element(),
+            Screen::SessionDetails => session_details::screen(self, cx).into_any_element(),
+            Screen::Model => model_picker::screen(self, cx).into_any_element(),
+            Screen::Pair => self.pair_screen(cx).into_any_element(),
+            Screen::Appearance => self.appearance_screen(cx).into_any_element(),
+            Screen::TextSize => self.text_size_screen(cx).into_any_element(),
+            Screen::EnterKey => self.enter_key_screen(cx).into_any_element(),
+            Screen::Projects => self.home_screen(cx).into_any_element(),
+            Screen::Project => self.project_screen(cx).into_any_element(),
+            Screen::NewProject => self.new_project_screen(cx).into_any_element(),
+            Screen::AddToProject => self.add_to_project_screen(cx).into_any_element(),
+            Screen::Hosts => self.hosts_screen(cx).into_any_element(),
+            Screen::Folders => self.folders_screen(cx).into_any_element(),
+            Screen::Routes => self.routes_screen(cx).into_any_element(),
+            Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
+            Screen::Catalog => self
+                .catalog
+                .screen(self.directory.defined.as_deref(), cx)
+                .into_any_element(),
+            Screen::Sessions => self.sessions_screen(cx).into_any_element(),
+            Screen::Conversation => self.conversation(window, cx).into_any_element(),
+            Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
+            Screen::StarredModels => self
+                .starred_models
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::FindTranscript => self.find_transcript_screen(cx).into_any_element(),
+            Screen::Terminal => self
+                .host_terminal
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::WorkerLaunch => self.worker_launch_screen(cx).into_any_element(),
+            Screen::Handoff => self.handoff_screen(cx).into_any_element(),
+            Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
+            Screen::WorkerLinks => self
+                .worker_links
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
+            Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::Connection => host_connection::screen(self, cx).into_any_element(),
+            Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
+            Screen::KeyTransfer => self.key_transfer_screen(cx).into_any_element(),
+            Screen::Devices => devices::screen(self, cx).into_any_element(),
+            Screen::Updates => updates::screen(self, cx).into_any_element(),
+            Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
+            Screen::AdvancedConfiguration => self
+                .advanced_configuration
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::Running => running::screen(self, cx).into_any_element(),
+            Screen::Claude => self.claude_screen(cx).into_any_element(),
+            Screen::Antigravity => self.antigravity_screen(cx).into_any_element(),
+            Screen::Providers => self
+                .providers
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::InputTest => self
+                .probe
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::ArcadeGallery => arcade::gallery::render(
+                self.gallery_scene
+                    .unwrap_or(arcade::gallery::GalleryScene::Projects),
+                cx,
+            )
+            .into_any_element(),
+            Screen::ProviderKeys => self
+                .provider_keys
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+        };
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let body = if self.stack_stress {
+            stack_stress::render(cx)
+        } else {
+            body
+        };
+        #[cfg(target_os = "android")]
+        let insets = {
+            // The host reports the system bars only; keep the content above the
+            // software keyboard as well, which an edge-to-edge window no longer
+            // does by itself.
+            let insets = window.insets().effective();
+            gpui::Edges {
+                bottom: insets
+                    .bottom
+                    .max(px(self.keyboard_px as f32 / window.scale_factor())),
+                ..insets
+            }
+        };
+        #[cfg(target_os = "ios")]
+        let insets = {
+            // UIKit already confines the GPUI view to the safe area and keyboard guide.
+            let _ = window;
+            gpui::Edges::<gpui::Pixels>::default()
+        };
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        let tap_notice = self.tap.notice().map(tap::Notice::text);
+        #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
+        let tap_notice: Option<&'static str> = None;
+        let padding = px(12.);
+        let header_bar = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .bg(rgb(palette.nav))
+            .border_b_1()
+            .border_color(rgb(palette.line))
+            .pt(insets.top + px(8.))
+            .pr(insets.right + padding)
+            .pb(px(8.))
+            .pl(insets.left + padding)
+            .child(header)
+            .children(below_controls);
+        let activity_strip = activity
+            .filter(|_| self.screen != Screen::Pair)
+            .map(|(scene, _)| {
+                let tone = match scene {
+                    Scene::Waiting => Tone::Warning,
+                    Scene::Done => Tone::Success,
+                    Scene::GameOver => Tone::Error,
+                    Scene::Stopped => Tone::Muted,
+                    _ => Tone::Accent,
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(10.))
+                    .px(padding)
+                    .py(px(6.))
+                    .bg(rgb(palette.panel))
+                    .border_b_1()
+                    .border_color(rgb(palette.line))
+                    .child(self.arcade_runner.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(tone.color(palette)))
+                            .child(if restoring_session {
+                                "Reconnecting to host…"
+                            } else {
+                                scene.label()
+                            }),
+                    )
+            });
+        #[cfg(target_os = "ios")]
+        let alert_offer = self.alert_offer(cx);
+        #[cfg(not(target_os = "ios"))]
+        let alert_offer: Option<AnyElement> = None;
+        // While the keyboard is up its Done bar takes the bottom edge, and the
+        // tab bar waits under the keyboard as a UIKit tab bar does.
+        let done_bar = self.keyboard_done_bar(window, padding, insets.bottom, cx);
+        let bottom_bar = done_bar
+            .is_none()
+            .then(|| self.bottom_nav_bar(palette, insets, cx))
+            .flatten();
+        let body_bottom = if bottom_bar.is_some() || done_bar.is_some() {
+            padding
+        } else {
+            insets.bottom + padding
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .bg(rgb(palette.bg))
+            .text_color(rgb(palette.fg))
+            // A tap that no field or button claims focuses the screen itself.
+            .track_focus(&self.root_focus)
+            .child(self.keyboard_drag_dismissal())
+            .child(header_bar)
+            .when_some(activity_strip, |root, strip| root.child(strip))
+            .child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .pt(padding)
+                    .pr(insets.right + padding)
+                    .pb(body_bottom)
+                    .pl(insets.left + padding)
+                    .when_some(tap_notice, |root, notice| {
+                        root.child(arcade::banner(palette, Tone::Warning, "ALERT", notice, cx))
+                    })
+                    .when_some(self.open_note.as_ref(), |root, note| {
+                        root.child(
+                            arcade::banner(
+                                palette,
+                                Tone::Warning,
+                                "OPEN SESSION",
+                                note.clone(),
+                                cx,
+                            )
+                            .child(
+                                div().flex().items_center().pr(px(8.)).child(
+                                    button("dismiss-open-session-note", "Dismiss")
+                                        .ghost()
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.open_note = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                            ),
+                        )
+                    })
+                    .when_some(
+                        self.session_actions.feedback().map(str::to_owned),
+                        |root, feedback| {
+                            root.child(
+                                arcade::banner(palette, Tone::Accent, "SESSION", feedback, cx)
+                                    .child(
+                                        div().flex().items_center().pr(px(8.)).child(
+                                            button("dismiss-session-feedback", "Dismiss")
+                                                .ghost()
+                                                .on_click(cx.listener(|app, _, _, cx| {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.session_actions.clear_feedback();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    ),
+                            )
+                        },
+                    )
+                    .when_some(self.error.as_ref(), |root, error| {
+                        root.child(
+                            arcade::banner(palette, Tone::Error, "ERROR", error.clone(), cx).child(
+                                div().flex().items_center().pr(px(8.)).child(
+                                    button("dismiss-global-error", "Dismiss").ghost().on_click(
+                                        cx.listener(|app, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.error = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                            ),
+                        )
+                    })
+                    .when_some(self.notice.as_ref(), |root, notice| {
+                        root.child(
+                            arcade::banner(palette, Tone::Success, "STATUS", notice.clone(), cx)
+                                .child(div().flex().items_center().pr(px(8.)).child(
+                                    button("dismiss-global-notice", "Dismiss").ghost().on_click(
+                                        cx.listener(|app, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.notice = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )),
+                        )
+                    })
+                    .when_some(alert_offer, |root, offer| root.child(offer))
+                    .child(body),
+            )
+            .when_some(bottom_bar, |root, bar| root.child(bar))
+            .when_some(done_bar, |root, bar| root.child(bar))
+    }
+}
+
+impl Mobile {
+    /// A text field other than the screen itself holds focus.
+    fn field_focused(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_some_and(|focused| focused != self.root_focus)
+    }
+
+    /// Put the keyboard away and keep what was typed: blur the GPUI field, and
+    /// on iOS end editing in the native composer.
+    fn dismiss_keyboard(window: &mut Window, cx: &mut App) {
+        window.blur(cx);
+        #[cfg(target_os = "ios")]
+        ios_keyboard::end_editing();
+    }
+
+    /// Listens to every scroll before the scrolled element does, so a finger
+    /// pan anywhere hides the keyboard even when a nested list consumes it.
+    fn keyboard_drag_dismissal(&self) -> impl IntoElement {
+        let terminal = self.screen == Screen::Terminal;
+        #[cfg(target_os = "android")]
+        let keyboard_px = self.keyboard_px;
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture {
+                        return;
+                    }
+                    #[cfg(target_os = "android")]
+                    let keyboard_visible = keyboard_px > 0;
+                    // Read now: the native composer's keyboard changes without a render.
+                    #[cfg(target_os = "ios")]
+                    let keyboard_visible = gpui_mobile::keyboard_height() > 0.0;
+                    let delta = event.delta.pixel_delta(px(16.)).y;
+                    if crate::keyboard_dismiss::scroll_dismisses(
+                        keyboard_visible,
+                        event.source == gpui::ScrollSource::Touch,
+                        matches!(
+                            event.touch_phase,
+                            gpui::TouchPhase::Started | gpui::TouchPhase::Moved
+                        ),
+                        f32::from(delta),
+                        terminal,
+                    ) {
+                        Self::dismiss_keyboard(window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// A Done bar directly above the keyboard while a GPUI field holds it. The
+    /// iOS message composer is native and has its own.
+    fn keyboard_done_bar(
+        &self,
+        window: &Window,
+        padding: gpui::Pixels,
+        bottom: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        // The TalkBack conversation panel is a system dialog with its own
+        // field and keyboard; nothing behind it may compete for focus.
+        #[cfg(target_os = "android")]
+        let visible = self.keyboard_px > 0
+            && !self
+                .native_transcript_entry
+                .as_ref()
+                .is_some_and(native_transcript::Entry::is_open);
+        #[cfg(target_os = "ios")]
+        let visible = gpui_mobile::keyboard_height() > 0.0;
+        if !crate::keyboard_dismiss::done_bar(self.field_focused(window, cx), visible) {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .justify_end()
+                .items_center()
+                .gap_2()
+                .px(padding)
+                .pt(px(4.))
+                .pb(bottom + px(4.))
+                .bg(rgb(palette.nav))
+                .border_t_1()
+                .border_color(rgb(palette.line))
+                .child(
+                    button("keyboard-done", "Done")
+                        .accessibility_label("Hide keyboard")
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            Self::dismiss_keyboard(window, cx);
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    fn settings_test_button(button: Button, cx: &Context<Self>) -> impl IntoElement {
+        use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase};
+
+        let view = cx.weak_entity();
+        // Use the hitbox from the frame that just laid out the button. The
+        // embedded window size and insets vary with the simulator model.
+        div()
+            .child(button)
+            .on_children_prepainted(move |children, window, _| {
+                let Some(bounds) = children.first().copied() else {
+                    return;
+                };
+                if !window.is_window_active()
+                    || bounds.size.width <= px(0.)
+                    || bounds.size.height <= px(0.)
+                {
+                    return;
+                }
+                let position = bounds.center();
+                let view = view.clone();
+                window.on_next_frame(move |window, cx| {
+                    let Some(view) = view.upgrade() else {
+                        return;
+                    };
+                    if view.read(cx).screen != Screen::Projects {
+                        return;
+                    }
+                    eprintln!("OX Mobile Settings test tapped rendered button at {position:?}");
+                    for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                        window.dispatch_event(
+                            PlatformInput::Touch(TouchEvent {
+                                id: TouchId(1),
+                                position,
+                                phase,
+                                ..TouchEvent::default()
+                            }),
+                            cx,
+                        );
+                    }
+                    if view.read(cx).screen == Screen::Settings {
+                        window.refresh();
+                        window.on_next_frame(|_, _| {
+                            eprintln!("OX Mobile Settings opened and drew after a tap");
+                        });
+                    }
+                });
+            })
+    }
+
+    /// Thumb-zone OX Arcade bottom navigation bar on top-level paired screens.
+    fn bottom_nav_bar(
+        &self,
+        palette: Palette,
+        insets: gpui::Edges<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let gallery_projects = self.screen == Screen::ArcadeGallery
+            && self.gallery_scene == Some(arcade::gallery::GalleryScene::Projects);
+        if !gallery_projects
+            && (self.client.is_none()
+                || !matches!(
+                    self.screen,
+                    Screen::Projects | Screen::Catalog | Screen::Settings
+                ))
+        {
+            return None;
+        }
+        let approvals = if gallery_projects {
+            2
+        } else {
+            self.catalog
+                .approval_count()
+                .max(self.store().map_or(0, |store| store.asks().len()))
+        };
+        let locked = self.navigation_locked;
+        let mono = cx.theme().mono_font_family.clone();
+        let active_tab_bg = arcade::pressed_tab_bg(palette);
+        let tab = |id: &'static str,
+                   icon: TabIcon,
+                   label: &'static str,
+                   active: bool,
+                   badge: Option<usize>|
+         -> gpui::Stateful<gpui::Div> {
+            let fg = if active {
+                palette.accent
+            } else {
+                palette.muted
+            };
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(54.))
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .pt(px(6.))
+                .pb(px(6.))
+                .border_t(px(2.))
+                .border_color(if active {
+                    rgb(palette.accent)
+                } else {
+                    rgb(palette.nav)
+                })
+                .active(move |style| style.bg(rgb(active_tab_bg)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.))
+                        .child(arcade::tab_icon(palette, icon, active))
+                        .when_some(badge.filter(|count| *count > 0), |row, count| {
+                            row.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(arcade::mix(palette.panel, palette.warning, 22)))
+                                    .border_1()
+                                    .border_color(rgb(palette.warning))
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(palette.warning))
+                                    .child(count.to_string()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(fg))
+                        .child(label),
+                )
+        };
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .bg(rgb(palette.nav))
+                .border_t_1()
+                .border_color(rgb(palette.line))
+                .pl(insets.left)
+                .pr(insets.right)
+                .pb(insets.bottom)
+                .child(
+                    tab(
+                        "tab-projects",
+                        TabIcon::Home,
+                        "HOME",
+                        self.screen == Screen::Projects || gallery_projects,
+                        None,
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if !locked
+                            && app.screen != Screen::Projects
+                            && app.screen != Screen::ArcadeGallery
+                        {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
+                            app.navigate(Screen::Projects, window, cx);
+                        }
+                    })),
+                )
+                .child(
+                    tab(
+                        "tab-live",
+                        TabIcon::Activity,
+                        "ACTIVITY",
+                        self.screen == Screen::Catalog,
+                        Some(approvals),
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if !locked
+                            && app.screen != Screen::Catalog
+                            && app.screen != Screen::ArcadeGallery
+                        {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
+                            app.open_catalog(window, cx);
+                        }
+                    })),
+                )
+                .child(
+                    tab(
+                        "tab-settings",
+                        TabIcon::Settings,
+                        "SETTINGS",
+                        self.screen == Screen::Settings,
+                        None,
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if !locked
+                            && app.screen != Screen::Settings
+                            && app.screen != Screen::ArcadeGallery
+                        {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
+                            app.navigate(Screen::Settings, window, cx);
+                            app.refresh_sign_in_status(window, cx);
+                        }
+                    })),
+                ),
+        )
+    }
+    #[cfg(target_os = "ios")]
+    fn handle_edge_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation_locked {
+            return;
+        }
+        // Dismiss open conversation sheets before popping the screen.
+        if self.screen == Screen::Conversation {
+            if self.session_actions.thread().is_some() {
+                self.session_actions.close();
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                cx.notify();
+                return;
+            }
+            if self.access_picker.belongs_to(self.owner()) {
+                self.access_picker.close();
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                cx.notify();
+                return;
+            }
+            if self.conversation_tools_open {
+                self.conversation_tools_open = false;
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                cx.notify();
+                return;
+            }
+        }
+        let Some(back) = self.screen_back(cx) else {
+            return;
+        };
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.interrupt_tap();
+        if self.screen == Screen::Pair {
+            self.leave_pair(window, cx);
+        } else {
+            self.navigate(back, window, cx);
+        }
+    }
+
+    fn screen_back(&self, cx: &App) -> Option<Screen> {
+        match self.screen {
+            Screen::Usage
+            | Screen::SessionDetails
+            | Screen::Model
+            | Screen::FindTranscript
+            | Screen::ProjectMemory
+            | Screen::TurnReview
+            | Screen::WorkerLaunch
+            | Screen::Handoff
+            | Screen::MoveDestinations
+            | Screen::LinkedWorkers => Some(Screen::Conversation),
+            Screen::Pair => self.pair_back,
+            Screen::Appearance => Some(self.appearance_back),
+            Screen::TextSize => Some(self.text_size_back),
+            Screen::EnterKey => Some(self.enter_key_back),
+            Screen::Projects => None,
+            // Without an open host the list came from removing one, so there
+            // is no project screen to go back to; every row still opens.
+            // Settings opens the host list, so it gets its own screen back.
+            // Other callers keep the established return to the project list.
+            Screen::Hosts => {
+                if self.client.is_some() && self.hosts_back == Screen::Settings {
+                    Some(Screen::Settings)
+                } else {
+                    self.client.is_some().then_some(Screen::Projects)
+                }
+            }
+            Screen::Folders => Some(self.folders_back()),
+            Screen::Routes => Some(self.routes_back()),
+            Screen::Project | Screen::NewProject | Screen::AddToProject | Screen::Sessions => {
+                Some(Screen::Projects)
+            }
+            Screen::Catalog | Screen::Settings => self.client.is_none().then_some(Screen::Projects),
+            Screen::Conversation => Some(self.conversation_back),
+            Screen::Terminal => Some(self.host_terminal_back),
+            Screen::AdvancedConfiguration => self
+                .advanced_configuration
+                .as_ref()
+                .is_none_or(|view| !view.read(cx).editing())
+                .then_some(Screen::Settings),
+            Screen::StarredModels
+            | Screen::WorkerLinks
+            | Screen::Connection
+            | Screen::ChatGpt
+            | Screen::KeyTransfer
+            | Screen::Devices
+            | Screen::Updates
+            | Screen::HostDetails
+            | Screen::Running
+            | Screen::Claude
+            | Screen::Antigravity
+            | Screen::Providers
+            | Screen::ProviderKeys => Some(Screen::Settings),
+            Screen::InputTest => Some(self.before_test),
+            Screen::ArcadeGallery => match self.gallery_scene {
+                Some(arcade::gallery::GalleryScene::Projects) => None,
+                _ => Some(Screen::Projects),
+            },
+        }
+    }
+
+    #[cfg_attr(not(any(debug_assertions, target_os = "ios")), allow(dead_code))]
+    fn open_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_tap();
+        self.before_test = self.screen;
+        #[cfg(target_os = "ios")]
+        self.probe_text.clear();
+        self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
+        self.navigate(Screen::InputTest, window, cx);
+    }
+
+    fn open_worker_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.navigate(Screen::WorkerLinks, window, cx);
+        self.worker_links =
+            Some(cx.new(|cx| crate::worker_links::WorkerLinks::new(client, window, cx)));
+    }
+
+    fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.provider_keys = Some(cx.new(|cx| ProviderKeys::new(client, window, cx)));
+        self.navigate(Screen::ProviderKeys, window, cx);
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_native_pairing_entry(&mut self) {
+        let eligible = self.no_saved_pairing
+            && self.screen == Screen::Pair
+            && self.client.is_none()
+            && self.pair_back.is_none()
+            && !self.unreadable_storage;
+        if eligible && self.native_pairing_entry == 0 {
+            self.native_pairing_entry = crate::native_pairing::next_entry();
+            crate::native_pairing::set_entry(self.native_pairing_entry);
+        } else if !eligible && self.native_pairing_entry != 0 {
+            self.native_pairing_entry = 0;
+            crate::native_pairing::set_entry(0);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_native_pairing(&mut self, ticket: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.qr_scanning
+            || self.screen != Screen::Pair
+            || (ticket != 0 && self.native_pairing_entry != ticket)
+        {
+            return;
+        }
+        let epoch = self.pairing_epoch;
+        self.busy = true;
+        window.blur(cx);
+        let prompt = cx.background_spawn(async move { crate::native_pairing::prompt(ticket) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = prompt.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if let Some((address, code)) = result
+                    && app.screen == Screen::Pair
+                    && app.pairing_epoch == epoch
+                    && (ticket == 0 || app.native_pairing_entry == ticket)
+                {
+                    app.pair_values(address, code, true, window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let hero = arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(arcade::marquee(palette, false, false))
+                            .child(self.arcade_runner.clone()),
+                    )
+                    .child(arcade::status_pill(
+                        palette,
+                        if self.busy { Tone::Warning } else { Tone::Accent },
+                        if self.busy { "CONNECTING" } else { "READY" },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(
+                        "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
+                    ),
+            )
+            .child(
+                arcade::primary_keycap(
+                    button(
+                        "pair-scan",
+                        if self.qr_scanning {
+                            "Opening camera…"
+                        } else {
+                            "Scan pairing QR code"
+                        },
+                    ),
+                    palette,
+                )
+                .disabled(self.busy || self.qr_scanning)
+                .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
+            );
+        let pair = button(
+            "pair",
+            if self.busy {
+                "Connecting…"
+            } else {
+                "Pair with host"
+            },
+        )
+        .disabled(self.busy)
+        .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
+        let manual = arcade::card(palette)
+            .child(keyboard_on_tap(
+                Input::new(&self.address).disabled(self.busy),
+                self.address.read(cx).focus_handle(cx),
+            ))
+            .child(keyboard_on_tap(
+                Input::new(&self.code).disabled(self.busy),
+                self.code.read(cx).focus_handle(cx),
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
+            )
+            .child(pair);
+        let display = arcade::card(palette)
+            .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
+            .child(self.reduce_motion_setting("pair-reduce-motion", cx))
+            .child(self.enter_key_button(cx))
+            .when(cfg!(debug_assertions), |card| {
+                card.child(
+                    button("pair-input-test", "Input test")
+                        .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+                )
+            });
+        let form = scroll("pair-form")
+            .child(hero)
+            .when(self.unreadable_storage, |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "RECOVERY",
+                    "The pairing data saved on this phone is unreadable. Reset it to pair again.",
+                    cx,
+                ))
+                .child(
+                    button(
+                        "reset-pairing",
+                        if self.busy { "Resetting…" } else { "Reset pairing data" },
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+                )
+            })
+            .when(self.damaged_pairing.is_some(), |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "RECOVERY",
+                    "The device key or session saved for this pairing is damaged. Remove that pairing and pair with the host again.",
+                    cx,
+                ))
+                .child(
+                    button(
+                        "discard-damaged-pairing",
+                        if self.busy { "Removing…" } else { "Remove damaged pairing" },
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.reset_damaged_pairing(window, cx))),
+                )
+            })
+            .child(arcade::section_rule(palette, "MANUAL PAIRING", cx))
+            .child(manual)
+            .child(arcade::section_rule(palette, "DISPLAY & INPUT", cx))
+            .child(display);
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        let form = form.child(
+            button("native-pairing", "Try Android pairing form")
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(0, window, cx))),
+        );
+        form
+    }
+
+    /// Home on a host that does not store projects.
+    fn folder_list_header(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let project_count = self.directory.projects.len();
+        let projects_heading = if project_count == 0 {
+            "PROJECTS".to_owned()
+        } else {
+            format!("PROJECTS · {project_count}")
+        };
+        let host_label = self
+            .directory
+            .host_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| self.origin.as_str())
+            .to_owned();
+        let host_bar = arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(arcade::status_pill(
+                        palette,
+                        if self.busy {
+                            Tone::Warning
+                        } else {
+                            Tone::Success
+                        },
+                        if self.busy { "SYNCING" } else { "HOST" },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(host_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("paired-hosts", "Hosts")
+                            .flex_1()
+                            .disabled(self.busy)
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_hosts(window, cx)
+                            })),
+                    )
+                    .child(
+                        button("browse-folders", "Browse")
+                            .flex_1()
+                            .disabled(self.busy)
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_browse(window, cx)
+                            })),
+                    )
+                    .child(
+                        button(
+                            "refresh-projects",
+                            if self.busy { "Loading…" } else { "Refresh" },
+                        )
+                        .flex_1()
+                        .disabled(self.busy)
+                        .on_click(
+                            window.listener_for(entity, |app, _, window, cx| {
+                                app.refresh_projects(window, cx)
+                            }),
+                        ),
+                    ),
+            );
+        column().pb_2()
+            .child(host_bar)
+            .children(self.needs_you_action(entity, window))
+            .when(self.browsing_unavailable, |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "HOST UPDATE",
+                    "This host does not offer folder browsing. Update OX on the host, then try again.",
+                    cx,
+                ))
+            })
+            .child(arcade::section_rule(palette, projects_heading, cx))
+            .when(!self.busy && self.directory.projects.is_empty(), |view| {
+                view.child(
+                    arcade::card(palette)
+                        .items_center()
+                        .py(px(18.))
+                        .child(arcade::ox(palette, 0, 2.))
+                        .child(arcade::eyebrow(palette, Tone::Accent, "NO PROJECTS YET", cx))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Tap Browse above to pick a folder on this host."),
+                        ),
+                )
+            })
+    }
+
+    fn project_folder_row(
+        &self,
+        path: &std::path::Path,
+        status: catalog::ProjectStatus,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let project = path.to_owned();
+        let label = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let subtitle = compact_project_path(path);
+        let border = match status {
+            catalog::ProjectStatus::NeedsApproval => palette.warning,
+            catalog::ProjectStatus::Live => palette.success,
+            catalog::ProjectStatus::Idle => palette.line,
+        };
+        let badge = match status {
+            catalog::ProjectStatus::NeedsApproval => Some((Tone::Warning, "NEEDS YOU")),
+            catalog::ProjectStatus::Live => Some((Tone::Success, "LIVE")),
+            catalog::ProjectStatus::Idle => None,
+        };
+        let active_bg = arcade::pressed_card_bg(palette);
+        arcade::card(palette)
+            .id((
+                gpui::ElementId::from("project-folder"),
+                SharedString::from(path.to_string_lossy().into_owned()),
+            ))
+            .min_h(px(58.))
+            .py(px(10.))
+            .px(px(12.))
+            .gap(px(4.))
+            .border_color(rgb(border))
+            .active(move |style| style.bg(rgb(active_bg)).border_color(rgb(palette.accent)))
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.interrupt_tap();
+                app.project = Some(project.clone());
+                app.navigate(Screen::Routes, window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(badge, |row, (tone, text)| {
+                                row.child(arcade::status_pill(palette, tone, text, cx))
+                            })
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("›"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(subtitle),
+            )
+    }
+
+    fn text_size_button(&self, cx: &mut Context<Self>) -> Button {
+        button(
+            "open-text-size",
+            format!("Text size · {}", self.text_size.label()),
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.text_size_back = app.screen;
+            app.navigate(Screen::TextSize, window, cx);
+        }))
+    }
+
+    fn appearance_button(&self, cx: &mut Context<Self>) -> Button {
+        button(
+            "open-appearance",
+            format!("Appearance · {}", self.appearance.label()),
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.appearance_back = app.screen;
+            app.navigate(Screen::Appearance, window, cx);
+        }))
+    }
+
+    /// A switch whose on state means motion is reduced, either by this phone
+    /// or by the app's own choice. The phone's setting is authoritative, so
+    /// the switch cannot turn motion back on while it is active.
+    fn reduce_motion_setting(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let phone_reduces = self.phone_motion_allowed == Some(false);
+        let next = if self.reduce_motion.reduces() {
+            ReduceMotion::System
+        } else {
+            ReduceMotion::Reduced
+        };
+        div()
+            .id((id, 0_u32))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .min_h(px(arcade::TOUCH_TARGET))
+            .when(!phone_reduces, |row| {
+                row.on_click(cx.listener(move |app, _, _, cx| app.set_reduce_motion(next, cx)))
+            })
+            .child(
+                Switch::new(id)
+                    .label("Reduce motion")
+                    .checked(self.reduce_motion.reduces() || phone_reduces)
+                    .disabled(phone_reduces)
+                    .on_change(cx.listener(move |app, _: &bool, _, cx| {
+                        app.set_reduce_motion(next, cx);
+                    })),
+            )
+            .when(phone_reduces, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child("Reduced by this phone's accessibility setting."),
+                )
+            })
+    }
+
+    fn set_confirm_host_removal(
+        &mut self,
+        choice: preferences::ConfirmHostRemoval,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm_host_removal == choice {
+            return;
+        }
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.confirm_host_removal = choice;
+        if !choice.confirms() {
+            self.settings_ui.remove_paired_host.cancel();
+        }
+        self.error = preferences::save_confirm_host_removal(choice)
+            .err()
+            .map(|_| "Could not save the confirmation choice for the next launch.".into());
+        cx.notify();
+    }
+
+    fn set_reduce_motion(&mut self, reduce_motion: ReduceMotion, cx: &mut Context<Self>) {
+        if self.reduce_motion == reduce_motion {
+            return;
+        }
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.reduce_motion = reduce_motion;
+        self.refresh_motion(cx);
+        self.error = preferences::save_reduce_motion(reduce_motion)
+            .err()
+            .map(|_| "Could not save the motion choice for the next launch.".into());
+        cx.notify();
+    }
+
+    fn motion_allowed(&self) -> bool {
+        self.reduce_motion
+            .motion_allowed(self.phone_motion_allowed)
+            .unwrap_or(false)
+    }
+
+    fn refresh_motion(&mut self, cx: &mut Context<Self>) {
+        if arcade::refresh_motion(cx, self.motion_allowed()) {
+            self.arcade_runner.update(cx, Runner::motion_changed);
+        }
+    }
+
+    fn appearance_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        scroll("appearance")
+            .child(arcade::section_rule(palette, "OX ARCADE THEME", cx))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("System follows this phone's light or dark setting."),
+            )
+            .children(
+                Appearance::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, appearance)| {
+                        let selected = self.appearance == appearance;
+                        arcade::tappable_card(("phone-appearance", index), palette, selected)
+                            .aria_label(appearance.accessibility_label())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.set_appearance(appearance, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(appearance.label()),
+                                    )
+                                    .when(selected, |row| {
+                                        row.child(arcade::status_pill(
+                                            palette,
+                                            Tone::Accent,
+                                            "CURRENT",
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                    }),
+            )
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        if self.appearance == appearance {
+            return;
+        }
+        self.appearance = appearance;
+        self.apply_appearance(cx);
+        self.error = preferences::save_appearance(appearance)
+            .err()
+            .map(|_| "Could not save appearance for the next launch.".into());
+        cx.notify();
+    }
+
+    fn resolved_font_px(&self) -> f32 {
+        #[cfg(target_os = "ios")]
+        {
+            self.text_size.base_font_px()
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.text_size.android_font_px(
+                (self.text_size == TextSize::Default)
+                    .then(crate::android_text_scale::font_px)
+                    .flatten(),
+            )
+        }
+    }
+
+    /// Repaints the app, the native surfaces and the system bars in the OX
+    /// Arcade house palette for the current choice.
+    fn apply_appearance(&self, cx: &mut Context<Self>) {
+        let dark = self.appearance.resolves_dark(platform_is_dark());
+        #[cfg(target_os = "ios")]
+        ios_appearance::apply(self.appearance.ios_style_code());
+        arcade::apply_theme(cx, dark, self.resolved_font_px(), self.motion_allowed());
+        #[cfg(target_os = "android")]
+        set_android_system_chrome(cx, dark);
+    }
+
+    /// Applies a new phone appearance only while the System choice is active,
+    /// so an explicit Light or Dark choice stays fixed.
+    fn sync_platform_appearance(&mut self, cx: &mut Context<Self>) {
+        if self.appearance != Appearance::System {
+            return;
+        }
+        if cx.theme().is_dark() == platform_is_dark() {
+            return;
+        }
+        self.apply_appearance(cx);
+        cx.notify();
+    }
+
+    fn enter_key_button(&self, cx: &mut Context<Self>) -> Button {
+        let short = match self.enter_key {
+            EnterKey::NewLine => "New line",
+            EnterKey::Send => "Send",
+        };
+        button("open-enter-key", format!("Hardware Enter key · {short}")).on_click(cx.listener(
+            |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.enter_key_back = app.screen;
+                app.navigate(Screen::EnterKey, window, cx);
+            },
+        ))
+    }
+
+    fn enter_key_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        scroll("enter-key")
+            .child(arcade::section_rule(palette, "HARDWARE KEYBOARD", cx))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Choose what Enter does in the conversation composer when a hardware keyboard is connected."),
+            )
+            .children(EnterKey::ALL.into_iter().enumerate().map(|(index, key)| {
+                let selected = self.enter_key == key;
+                arcade::tappable_card(("enter-key-choice", index), palette, selected)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.set_enter_key(key, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(key.label()),
+                            )
+                            .when(selected, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Accent, "CURRENT", cx))
+                            }),
+                    )
+            }))
+    }
+
+    fn set_enter_key(&mut self, key: EnterKey, cx: &mut Context<Self>) {
+        if self.enter_key == key {
+            return;
+        }
+        self.enter_key = key;
+        #[cfg(target_os = "android")]
+        self.composer.update(cx, |state, cx| {
+            state.set_submit_on_enter(key == EnterKey::Send, cx);
+        });
+        self.error = preferences::save_enter_key(key)
+            .err()
+            .map(|_| "Could not save the Enter key choice for the next launch.".into());
+        cx.notify();
+    }
+
+    fn apply_text_size(&self, cx: &mut Context<Self>) {
+        let font_px = self.resolved_font_px();
+        if cx.theme().font_size != px(font_px) {
+            arcade::apply_font_size(cx, font_px);
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_text_size(&self, cx: &mut Context<Self>) {
+        if self.text_size == TextSize::Default {
+            self.apply_text_size(cx);
+        }
+    }
+
+    fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        #[cfg(target_os = "ios")]
+        let detail = "The message box follows your iPhone's system text size.";
+        #[cfg(target_os = "android")]
+        let detail = "System follows Android. Larger and Largest use fixed sizes.";
+        scroll("text-size")
+            .child(arcade::section_rule(palette, "TEXT SCALE", cx))
+            .child(div().text_sm().text_color(rgb(palette.muted)).child(detail))
+            .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
+                let selected = self.text_size == size;
+                arcade::tappable_card(("phone-text-size", index), palette, selected)
+                    .aria_label(size.accessibility_label())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.set_text_size(size, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(size.label()),
+                            )
+                            .when(selected, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Accent, "CURRENT", cx))
+                            }),
+                    )
+            }))
+    }
+
+    fn set_text_size(&mut self, size: TextSize, cx: &mut Context<Self>) {
+        if self.text_size == size {
+            return;
+        }
+        self.text_size = size;
+        self.apply_text_size(cx);
+        self.error = preferences::save_text_size(size)
+            .err()
+            .map(|_| "Could not save text size for the next launch.".into());
+        cx.notify();
+    }
+
+    /// The saved hosts on this phone. Each row shows only the canonical origin
+    /// and whether it is the host this app currently holds; the local pairing
+    /// reference stays internal and no host is contacted to draw the list.
+    fn hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        scroll("paired-hosts")
+            .child(arcade::section_rule(palette, "PAIRED HOSTS", cx))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("This phone keeps a separate device pairing for each host."),
+            )
+            .when(self.busy, |view| {
+                view.child(arcade::card(palette).child("Loading hosts…"))
+            })
+            .when(self.hosts.is_empty() && !self.busy, |view| {
+                view.child(
+                    arcade::card(palette).child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("No hosts are saved on this phone yet."),
+                    ),
+                )
+            })
+            .children(self.hosts.iter().enumerate().map(|(index, host)| {
+                let pairing = host.pairing.clone();
+                let current = self.pairing.as_deref() == Some(host.pairing.as_str());
+                let open = current && self.client.is_some();
+                arcade::card(palette)
+                    .border_color(rgb(if open {
+                        palette.success
+                    } else if current {
+                        palette.accent
+                    } else {
+                        palette.line
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(host.origin.clone()),
+                            )
+                            .when(current, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    if open { Tone::Success } else { Tone::Accent },
+                                    if open { "ACTIVE" } else { "CURRENT" },
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .child(
+                        button(
+                            ("host", index),
+                            if open {
+                                "Open Home"
+                            } else {
+                                "Switch to this host"
+                            },
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.choose_host(pairing.clone(), window, cx);
+                            },
+                        )),
+                    )
+            }))
+            .child(
+                arcade::primary_keycap(button("add-host", "Add a host"), palette)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.add_host(window, cx))),
+            )
+    }
+
+    fn folders_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let view = scroll("host-folders");
+        if self.browsing_unavailable {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "HOST UPDATE",
+                "This host does not offer folder browsing. Update OX on the host, then try again.",
+                cx,
+            ));
+        }
+        let Some(folders) = self.folders.as_ref() else {
+            return view
+                .when(self.busy, |view| {
+                    view.child(
+                        arcade::card(palette).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Loading folders…"),
+                        ),
+                    )
+                })
+                .when(!self.busy, |view| {
+                    view.child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "FOLDERS",
+                        "Could not load the host's folders.",
+                        cx,
+                    ))
+                    .child(
+                        arcade::primary_keycap(button("retry-folders", "Try again"), palette)
+                            .w_full()
+                            .on_click(
+                                cx.listener(|app, _, window, cx| {
+                                    app.browse(None, None, window, cx)
+                                }),
+                            ),
+                    )
+                });
+        };
+        let here = folders.path.clone();
+        let busy = self.busy;
+        view.child(
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "CURRENT FOLDER", cx))
+                .child(arcade::mono_well(palette, cx).child(folders.path.display().to_string()))
+                .when_some(folders.parent.clone(), |card, parent| {
+                    card.child(
+                        button("parent-folder", "Parent folder")
+                            .w_full()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.browse(Some(parent.clone()), None, window, cx);
+                            })),
+                    )
+                })
+                .child(self.folder_actions(here, cx)),
+        )
+        .child(arcade::section_rule(palette, "SUBFOLDERS", cx))
+        .when(busy, |view| {
+            view.child(
+                arcade::card(palette).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("Loading folders…"),
+                ),
+            )
+        })
+        .when(!busy && folders.folders.is_empty(), |view| {
+            view.child(
+                arcade::card(palette).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("This folder has no subfolders."),
+                ),
+            )
+        })
+        .children(folders.folders.iter().enumerate().map(|(index, name)| {
+            let path = folders.path.join(name);
+            let label = name.clone();
+            arcade::tappable_card(("folder", index), palette, false)
+                .justify_center()
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if !busy {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.browse(Some(path.clone()), None, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("›"),
+                        ),
+                )
+        }))
+        .when(folders.more, |view| {
+            let path = folders.path.clone();
+            let after = folders.folders.last().cloned().unwrap_or_default();
+            view.child(
+                button("more-folders", "More folders")
+                    .w_full()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.browse(Some(path.clone()), Some(after.clone()), window, cx);
+                    })),
+            )
+        })
+    }
+
+    fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let pick = self.route_pick;
+        let stores_default = self.directory.support.new_thread_route;
+        let default = self
+            .directory
+            .new_thread_route
+            .as_ref()
+            .filter(|_| stores_default);
+        let preferred = self.route_picker_preferred();
+        // Rows marked CURRENT: the folder's open route, or the draft's route.
+        let current_selected: Vec<Route> = match pick {
+            RoutePick::Folder => self
+                .scope
+                .as_ref()
+                .filter(|scope| self.project.as_ref() == Some(&scope.project))
+                .map(|scope| scope.route.clone())
+                .into_iter()
+                .collect(),
+            RoutePick::Draft => self.scope.iter().map(|scope| scope.route.clone()).collect(),
+            // The default carries its own DEFAULT mark (`route_default_mark`).
+            RoutePick::NewThread | RoutePick::Default => Vec::new(),
+        };
+        let on_pick: route_selector::RouteCallback = match pick {
+            RoutePick::Folder => Rc::new(|app, route, window, cx| {
+                app.interrupt_tap();
+                if let Some(project) = app.project.clone() {
+                    let scope = Scope { project, route };
+                    if app.scope.as_ref() == Some(&scope)
+                        && app
+                            .store()
+                            .is_some_and(|store| !matches!(store.state(), Connection::Closed(_)))
+                    {
+                        app.navigate(Screen::Sessions, window, cx);
+                    } else {
+                        app.connect_scope(scope, window, cx);
+                    }
+                }
+            }),
+            RoutePick::NewThread | RoutePick::Draft => Rc::new(|app, route, window, cx| {
+                if app.projects_ui.make_default {
+                    app.set_new_thread_default(Some(route.clone()), window, cx);
+                }
+                app.open_new_thread_on(route, window, cx);
+            }),
+            RoutePick::Default => Rc::new(|app, route, window, cx| {
+                app.set_new_thread_default(Some(route), window, cx);
+            }),
+        };
+        let mut view = scroll("routes");
+        if pick != RoutePick::Default
+            && let Some(project) = self.project.as_ref()
+        {
+            view = view.child(self.route_project_card(project, cx));
+        }
+        if pick != RoutePick::Folder
+            && let Some(route) = default
+                .filter(|route| !crate::new_thread_route::offered(route, &self.directory.routes))
+        {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "DEFAULT UNAVAILABLE",
+                format!(
+                    "The default for new threads, {}, is not offered by this host now. Choose a route below, or make another one the default.",
+                    crate::new_thread_route::title(route)
+                ),
+                cx,
+            ));
+        }
+        if pick == RoutePick::Draft {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Before the first message, the draft moves to the route you choose, in the same folder."),
+            );
+        }
+        if stores_default && matches!(pick, RoutePick::NewThread | RoutePick::Draft) {
+            let on = self.projects_ui.make_default;
+            view = view.child(
+                arcade::selectable_card(palette, on)
+                    .id("route-make-default")
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.projects_ui.make_default = !app.projects_ui.make_default;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("Use as default for new threads"),
+                            )
+                            .when(on, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Accent, "ON", cx))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child("The route you choose below also becomes the host's default, marked DEFAULT."),
+                    ),
+            );
+        }
+        if pick == RoutePick::Default {
+            let none = default.is_none();
+            view = view
+                .child(arcade::section_rule(palette, "DEFAULT FOR NEW THREADS", cx))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("Shared by every phone and desktop paired with this host. You can still choose another route for any thread."),
+                )
+                .child(
+                    arcade::selectable_card(palette, none)
+                        .id("new-thread-no-default")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if !app.busy && app.directory.new_thread_route.is_some() {
+                                app.set_new_thread_default(None, window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("No default (ask / last used)"),
+                                )
+                                .when(none, |row| {
+                                    row.child(arcade::status_pill(palette, Tone::Accent, "DEFAULT", cx))
+                                }),
+                        ),
+                );
+        }
+        view.child(self.route_selector(
+            "routes",
+            &self.directory.routes,
+            preferred.as_ref(),
+            &current_selected,
+            route_selector::ActionMode::Open,
+            self.busy,
+            "Configure a runtime on the host, then refresh projects.",
+            on_pick,
+            cx,
+        ))
+    }
+
+    /// The route the picker opens on for what it is choosing.
+    fn route_picker_preferred(&self) -> Option<Route> {
+        let last = || {
+            self.last_route
+                .clone()
+                .or_else(|| self.scope.as_ref().map(|scope| scope.route.clone()))
+        };
+        match self.route_pick {
+            RoutePick::Folder => last(),
+            RoutePick::Draft => self.scope.as_ref().map(|scope| scope.route.clone()),
+            RoutePick::NewThread => match self.new_thread_route() {
+                crate::new_thread_route::Start::Open(route, _) => Some(route),
+                crate::new_thread_route::Start::Ask { .. } => last(),
+            },
+            RoutePick::Default => self.directory.new_thread_route.clone().or_else(last),
+        }
+    }
+
+    /// Where the Routes screen's Back control goes: the screen it was opened
+    /// from, falling back to the picker kind's historical destination.
+    fn routes_back(&self) -> Screen {
+        routes_back(self.route_back, self.route_pick)
+    }
+
+    /// Whether the route selector marks `route` as the host's default for new
+    /// threads: only on the Routes screen while it picks for a new thread, a
+    /// draft or the default itself.
+    pub(super) fn route_default_mark(&self, route: &Route) -> bool {
+        self.screen == Screen::Routes
+            && self.route_pick != RoutePick::Folder
+            && self.directory.support.new_thread_route
+            && self.directory.new_thread_route.as_ref() == Some(route)
+    }
+
+    fn route_project_card(&self, project: &std::path::Path, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let name = project
+            .file_name()
+            .unwrap_or(project.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let defined = self.defined_owner(project);
+        let name = defined.map_or(name, |p| p.name.clone());
+        let settings = defined.map(|p| p.id.clone());
+        arcade::card(palette)
+            .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .truncate()
+                    .child(name),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(project.display().to_string()),
+            )
+            .when_some(settings, |card, id| {
+                card.child(
+                    button("project-settings", "Project settings")
+                        .w_full()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_project_screen(id.clone(), window, cx);
+                        })),
+                )
+            })
+    }
+
+    /// Settings' "New threads" entry: the host's default harness and provider.
+    /// Hidden on a host that does not store one.
+    fn new_threads_setting(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let summary = crate::new_thread_route::default_summary(
+            self.directory.support.new_thread_route,
+            self.directory.new_thread_route.as_ref(),
+            &self.directory.routes,
+        )?;
+        let palette = Palette::get(cx);
+        Some(
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "NEW THREADS", cx))
+                .child(div().text_sm().text_color(rgb(palette.fg)).child(summary))
+                .child(
+                    div().flex().flex_wrap().items_center().gap_2().child(
+                        button("new-threads-default", "Choose default")
+                            .disabled(self.busy)
+                            .accessibility_label(
+                                "Choose the default harness and provider for new threads",
+                            )
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.route_pick = RoutePick::Default;
+                                app.navigate(Screen::Routes, window, cx);
+                            })),
+                    ),
+                ),
+        )
+    }
+
+    /// The header's harness and provider control where main's Model button is
+    /// not shown. On a draft (no message yet) it opens the route picker, which
+    /// moves the draft and its text to the chosen route in the same folder. In a
+    /// started conversation without model choices it opens the same Routes
+    /// screen as the Model screen's "Switch harness or route". When the Model
+    /// button is shown, that button is the one way to change route.
+    fn route_control(&self, model_button: bool, cx: &mut Context<Self>) -> Option<Button> {
+        if model_button {
+            return None;
+        }
+        let scope = self.scope.as_ref()?;
+        let draft = self.owner().is_none();
+        if !draft && self.store().is_none() {
+            return None;
+        }
+        let label = route_picker::conversation_model_label(&scope.route, None);
+        let title = crate::new_thread_route::title(&scope.route);
+        Some(
+            button("conversation-route", label)
+                .max_w_full()
+                .disabled(self.busy)
+                .accessibility_label(if draft {
+                    format!(
+                        "Harness and provider: {title}. Choose another before the first message"
+                    )
+                } else {
+                    format!("Harness and provider: {title}. Switch harness or route")
+                })
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    window.blur(cx);
+                    app.interrupt_tap();
+                    let Some(project) = app.scope.as_ref().map(|s| s.project.clone()) else {
+                        return;
+                    };
+                    app.project = Some(project);
+                    if app.owner().is_none() {
+                        app.route_pick = RoutePick::Draft;
+                    }
+                    app.navigate(Screen::Routes, window, cx);
+                })),
+        )
+    }
+
+    fn toggle_sessions_branch(&mut self, key: (Scope, String), currently_expanded: bool) {
+        self.sessions_fold.toggle(key, currently_expanded);
+        self.sessions_signature = None;
+    }
+
+    fn sessions_screen(&mut self, cx: &Context<Self>) -> impl IntoElement {
+        let signature = self.store().map(|store| {
+            let waiting = store.asks().iter().filter_map(|ask| ask.thread.clone());
+            let live = store.threads().iter().filter_map(|thread| {
+                (store
+                    .transcript(&thread.id)
+                    .is_some_and(|t| t.active_turn().is_some())
+                    || thread
+                        .status
+                        .as_ref()
+                        .is_some_and(|status| status.kind == "active"))
+                .then(|| thread.id.clone())
+            });
+            session_tree::store_tree_signature(store.catalog_revision(), waiting, live)
+        });
+        if signature != self.sessions_signature {
+            if let (Some(store), Some(scope)) = (self.store(), self.scope.clone()) {
+                let inputs = store
+                    .threads()
+                    .iter()
+                    .map(|thread| {
+                        let origin = store.origin(&thread.id);
+                        let role = session_tree::classify_thread(thread, origin);
+                        let parent = session_tree::parent_lookup(
+                            &scope,
+                            origin,
+                            thread.parent_thread_id.as_deref(),
+                        );
+                        let waiting = store
+                            .asks()
+                            .iter()
+                            .any(|ask| ask.thread.as_deref() == Some(thread.id.as_str()));
+                        let running = !waiting
+                            && (store
+                                .transcript(&thread.id)
+                                .is_some_and(|t| t.active_turn().is_some())
+                                || thread
+                                    .status
+                                    .as_ref()
+                                    .is_some_and(|status| status.kind == "active"));
+                        TreeInput {
+                            key: (scope.clone(), thread.id.clone()),
+                            item: thread.clone(),
+                            title: thread.title().to_owned(),
+                            role,
+                            parent,
+                            updated_at: thread.updated_at,
+                            running,
+                            waiting,
+                            matched: true,
+                        }
+                    })
+                    .collect();
+                let (rows, counts) = session_tree::build_tree(
+                    inputs,
+                    catalog_rows::Sort::Recent,
+                    false,
+                    &self.sessions_fold,
+                );
+                let keys = rows.iter().map(|node| node.item.id.clone()).collect();
+                self.sessions_rows = rows;
+                self.sessions_counts = counts;
+                self.sessions_list.replace(keys);
+            } else {
+                self.sessions_rows.clear();
+                self.sessions_counts = TreeCounts::default();
+                self.sessions_list.replace(Vec::new());
+            }
+            self.sessions_signature = signature;
+        }
+        let view = cx.weak_entity();
+        mobile_list(self.sessions_list.list.clone(), move |index, window, cx| {
+            let Some(entity) = view.upgrade() else {
+                return div().into_any_element();
+            };
+            let app = entity.read(cx);
+            if index == 0 {
+                return app.sessions_header(&entity, window, cx).into_any_element();
+            }
+            let Some(store) = app.store() else {
+                return div().into_any_element();
+            };
+            if let Some(node) = app.sessions_rows.get(index - 1) {
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                scroll_test::record_row(index);
+                app.session_row(index, store, node, &entity, window, cx)
+                    .into_any_element()
+            } else if store.has_more() {
+                button("more-conversations", "Load more conversations")
+                    .on_click(window.listener_for(&entity, |app, _, window, cx| {
+                        app.action(Action::MoreThreads, window, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            }
+        })
+    }
+
+    fn sessions_header(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let store = self.store();
+        let terminal_scope = self.scope.clone();
+        let terminal_pairing = self
+            .client
+            .as_ref()
+            .map(|client| client.local_pairing_id().to_owned());
+        let route_cartridge = self
+            .scope
+            .as_ref()
+            .map(|scope| arcade::cartridge_for_route(&scope.route))
+            .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
+        column()
+            .pb_2()
+            .when_some(self.scope.as_ref(), |view, scope| {
+                let project_name = scope
+                    .project
+                    .file_name()
+                    .unwrap_or(scope.project.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                let (route_title, route_subtitle) = route_picker::compact_route_parts(&scope.route);
+                let switch_project = scope.project.clone();
+                view.child(
+                    arcade::card(palette)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(arcade::cartridge(palette, route_cartridge, true))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(project_name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(22.))
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.accent))
+                                .child(format!("{route_title} · {route_subtitle}")),
+                        )
+                        .child(
+                            div()
+                                .pl(px(22.))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .truncate()
+                                .text_color(rgb(palette.muted))
+                                .child(scope.project.display().to_string()),
+                        )
+                        .child(
+                            button("sessions-switch-route", "Switch harness or route")
+                                .w_full()
+                                .disabled(self.busy)
+                                .on_click(window.listener_for(
+                                    entity,
+                                    move |app, _, window, cx| {
+                                        app.interrupt_tap();
+                                        app.project = Some(switch_project.clone());
+                                        app.navigate(Screen::Routes, window, cx);
+                                    },
+                                )),
+                        ),
+                )
+            })
+            .when(!self.recovery.in_progress(), |view| {
+                view.child(self.connection(entity, window, cx))
+            })
+            .child(
+                arcade::primary_keycap(button("new-conversation", "New conversation"), palette)
+                    .w_full()
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        app.interrupt_tap();
+                        app.creating = true;
+                        app.navigate(Screen::Conversation, window, cx);
+                        app.refresh_conversation(window, cx);
+                    })),
+            )
+            .child(
+                button("project-terminal", "Project terminal")
+                    .w_full()
+                    .disabled(self.busy || terminal_scope.is_none() || terminal_pairing.is_none())
+                    .accessibility_label("Open the reviewed shell for this project")
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        if app.screen == Screen::Sessions
+                            && app.scope == terminal_scope
+                            && app.client.as_ref().is_some_and(|client| {
+                                terminal_pairing.as_deref() == Some(client.local_pairing_id())
+                            })
+                        {
+                            app.open_project_terminal(window, cx);
+                        }
+                    })),
+            )
+            .child(arcade::section_rule(
+                palette,
+                if self.sessions_counts.workers > 0 {
+                    let lead_noun = if self.sessions_counts.leads == 1 {
+                        "LEAD"
+                    } else {
+                        "LEADS"
+                    };
+                    let worker_noun = if self.sessions_counts.workers == 1 {
+                        "WORKER"
+                    } else {
+                        "WORKERS"
+                    };
+                    format!(
+                        "CONVERSATIONS · {} {lead_noun} · {} {worker_noun}",
+                        self.sessions_counts.leads, self.sessions_counts.workers
+                    )
+                } else {
+                    "CONVERSATIONS".into()
+                },
+                cx,
+            ))
+            .when(
+                store.is_some_and(|store| store.threads().is_empty()),
+                |view| {
+                    view.child(
+                        arcade::card(palette)
+                            .items_center()
+                            .py(px(20.))
+                            .child(arcade::ox(palette, 0, 2.))
+                            .child(arcade::eyebrow(
+                                palette,
+                                Tone::Accent,
+                                "READY · PRESS START",
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("No conversations on this route yet."),
+                            ),
+                    )
+                },
+            )
+    }
+
+    fn session_row(
+        &self,
+        index: usize,
+        store: &Store,
+        node: &TreeRow<ThreadRow>,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let thread = &node.item;
+        let route_cartridge = self
+            .scope
+            .as_ref()
+            .map(|scope| arcade::cartridge_for_route(&scope.route))
+            .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
+        let id = thread.id.clone();
+        let own_waiting = store
+            .asks()
+            .iter()
+            .any(|ask| ask.thread.as_deref() == Some(id.as_str()));
+        let own_live = store
+            .transcript(&id)
+            .is_some_and(|t| t.active_turn().is_some())
+            || thread
+                .status
+                .as_ref()
+                .is_some_and(|status| status.kind == "active");
+        let is_subordinate = node.depth > 0 || node.role.is_subordinate();
+        let waiting = own_waiting || (!node.expanded && node.rollup.waiting > 0);
+        let live = !waiting && (own_live || (!node.expanded && node.rollup.running > 0));
+        let border = if waiting {
+            palette.warning
+        } else if live {
+            palette.success
+        } else {
+            palette.line
+        };
+
+        if is_subordinate {
+            let indent = px((node.depth.min(2) as f32) * 16.);
+            let has_children = node.rollup.children > 0;
+            let toggle_key = node.key.clone();
+            let expanded = node.expanded;
+            let branch_tone = if node.rollup.waiting > 0 {
+                Tone::Warning
+            } else if node.rollup.running > 0 {
+                Tone::Success
+            } else {
+                Tone::Muted
+            };
+            let branch_bg = arcade::mix(palette.bg, palette.panel, 38);
+            let branch_label = node.rollup.branch_label(expanded);
+            let bottom_pad = if node.is_last_sibling && !expanded {
+                px(8.)
+            } else {
+                px(4.)
+            };
+            let rail = if waiting {
+                palette.warning
+            } else if live {
+                palette.success
+            } else {
+                palette.line_strong
+            };
+            let recessed = arcade::mix(palette.bg, palette.panel, 55);
+            let active_bg = arcade::pressed_card_bg(palette);
+            let eyebrow_text = match (node.role.eyebrow(), node.parent_label.as_deref()) {
+                (Some(role), Some(parent)) => format!("{role} · {parent}"),
+                (Some(role), None) => role,
+                (None, Some(parent)) => format!("WORKER · {parent}"),
+                (None, None) => "WORKER".into(),
+            };
+            let eyebrow_tone = if waiting {
+                Tone::Warning
+            } else if live {
+                Tone::Success
+            } else {
+                Tone::Muted
+            };
+            return column().pb(bottom_pad).pl(indent).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .rounded(px(arcade::CARD_RADIUS))
+                    .bg(rgb(recessed))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(rail)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id((
+                                        gpui::ElementId::from("thread"),
+                                        SharedString::from(id.clone()),
+                                    ))
+                                    .flex()
+                                    .flex_col()
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .justify_center()
+                                    .gap(px(4.))
+                                    .pl(px(10.))
+                                    .pr(px(12.))
+                                    .py(px(8.))
+                                    .active(move |style| style.bg(rgb(active_bg)))
+                                    .on_click(window.listener_for(
+                                        entity,
+                                        move |app, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.open_thread(id.clone(), window, cx)
+                                        },
+                                    ))
+                                    .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .min_w_0()
+                                            .child(arcade::cartridge(
+                                                palette,
+                                                ox_desk_core::cartridge::Cartridge::Worker,
+                                                waiting || live,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgb(palette.fg))
+                                                    .child(thread.title().to_owned()),
+                                            )
+                                            .when(waiting, |row| {
+                                                row.child(arcade::status_pill(
+                                                    palette,
+                                                    Tone::Warning,
+                                                    "NEEDS YOU",
+                                                    cx,
+                                                ))
+                                            })
+                                            .when(live, |row| {
+                                                row.child(arcade::status_pill(
+                                                    palette,
+                                                    Tone::Success,
+                                                    "LIVE",
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_sm()
+                                                    .text_color(rgb(palette.muted))
+                                                    .child("›"),
+                                            ),
+                                    )
+                                    .when(!thread.preview.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .pl(px(22.))
+                                                .min_w_0()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(rgb(palette.muted))
+                                                .child(thread.preview.clone()),
+                                        )
+                                    }),
+                            )
+                            .when(has_children, |col| {
+                                col.child(div().h(px(1.)).w_full().bg(rgb(palette.line)))
+                                    .child(
+                                        div()
+                                            .id(("session-branch", index))
+                                            .flex()
+                                            .items_center()
+                                            .min_h(px(arcade::TOUCH_TARGET))
+                                            .pl(px(10.))
+                                            .pr(px(12.))
+                                            .py(px(8.))
+                                            .bg(rgb(branch_bg))
+                                            .active(move |style| style.bg(rgb(active_bg)))
+                                            .on_click(window.listener_for(
+                                                entity,
+                                                move |app, _, _, cx| {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.toggle_sessions_branch(
+                                                        toggle_key.clone(),
+                                                        expanded,
+                                                    );
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(branch_tone.color(palette)))
+                                                    .child(branch_label),
+                                            ),
+                                    )
+                            }),
+                    ),
+            );
+        }
+
+        let active_bg = arcade::pressed_card_bg(palette);
+        let has_children = node.rollup.children > 0;
+        let toggle_key = node.key.clone();
+        let expanded = node.expanded;
+        let branch_tone = if node.rollup.waiting > 0 {
+            Tone::Warning
+        } else if node.rollup.running > 0 {
+            Tone::Success
+        } else {
+            Tone::Muted
+        };
+        let branch_bg = arcade::mix(palette.bg, palette.panel, 45);
+        let branch_label = node.rollup.branch_label(expanded);
+        column().pb_2().child(
+            arcade::card(palette)
+                .p(px(0.))
+                .gap(px(0.))
+                .overflow_hidden()
+                .border_color(rgb(border))
+                .child(
+                    div()
+                        .id((
+                            gpui::ElementId::from("thread"),
+                            SharedString::from(id.clone()),
+                        ))
+                        .flex()
+                        .flex_col()
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .justify_center()
+                        .gap(px(4.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .active(move |style| style.bg(rgb(active_bg)))
+                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_thread(id.clone(), window, cx)
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(arcade::cartridge(palette, route_cartridge, waiting || live))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(thread.title().to_owned()),
+                                )
+                                .when(waiting, |row| {
+                                    row.child(arcade::status_pill(
+                                        palette,
+                                        Tone::Warning,
+                                        "NEEDS YOU",
+                                        cx,
+                                    ))
+                                })
+                                .when(!waiting && live, |row| {
+                                    row.child(arcade::status_pill(
+                                        palette,
+                                        Tone::Success,
+                                        "LIVE",
+                                        cx,
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_sm()
+                                        .text_color(rgb(palette.muted))
+                                        .child("›"),
+                                ),
+                        )
+                        .when(!thread.preview.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .pl(px(22.))
+                                    .min_w_0()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(rgb(palette.muted))
+                                    .child(thread.preview.clone()),
+                            )
+                        }),
+                )
+                .when(has_children, |card| {
+                    card.child(div().h(px(1.)).w_full().bg(rgb(palette.line)))
+                        .child(
+                            div()
+                                .id(("session-branch", index))
+                                .flex()
+                                .items_center()
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .bg(rgb(branch_bg))
+                                .active(move |style| style.bg(rgb(active_bg)))
+                                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.toggle_sessions_branch(toggle_key.clone(), expanded);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(branch_tone.color(palette)))
+                                        .child(branch_label),
+                                ),
+                        )
+                }),
+        )
+    }
+
+    fn open_starred_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.starred_models =
+            Some(cx.new(|cx| crate::starred_models::StarredModels::new(client, window, cx)));
+        self.navigate(Screen::StarredModels, window, cx);
+    }
+
+    fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.providers = Some(cx.new(|cx| crate::providers::Providers::new(client, window, cx)));
+        self.navigate(Screen::Providers, window, cx);
+    }
+
+    fn open_advanced_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.advanced_configuration = Some(cx.new(|cx| {
+            crate::advanced_configuration::AdvancedConfiguration::new(client, window, cx)
+        }));
+        self.navigate(Screen::AdvancedConfiguration, window, cx);
+    }
+
+    /// One grouped disclosure row on Settings: title, live subtitle, optional
+    /// status pill and a right-aligned chevron.
+    fn settings_disclosure(
+        id: impl Into<gpui::ElementId>,
+        title: impl Into<SharedString>,
+        subtitle: impl Into<SharedString>,
+        pill: Option<(&'static str, Tone)>,
+        enabled: bool,
+        palette: Palette,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = id.into();
+        let title: SharedString = title.into();
+        let subtitle: SharedString = subtitle.into();
+        let mut top = div().flex().items_center().gap_2().min_w_0().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(title),
+        );
+        if let Some((label, tone)) = pill {
+            top = top.child(arcade::status_pill(palette, tone, label, cx));
+        }
+        top = top.child(
+            div()
+                .flex_shrink_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child("›"),
+        );
+        let row = if enabled {
+            arcade::tappable_card(id, palette, false)
+        } else {
+            arcade::selectable_card(palette, false).id(id)
+        };
+        row.when(!enabled, |row| row.opacity(0.55))
+            .child(top)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(subtitle),
+            )
+    }
+
+    fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+        let android_alert_controls: Option<AnyElement> = None;
+        #[cfg(target_os = "ios")]
+        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        #[cfg(not(target_os = "ios"))]
+        let notification_controls: Option<AnyElement> = None;
+        let terminal_pairing = self
+            .client
+            .as_ref()
+            .map(|client| client.local_pairing_id().to_owned());
+        let host_label = self
+            .directory
+            .host_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(self.origin.as_str())
+            .to_owned();
+        let busy = self.busy;
+        let connected = self.client.is_some();
+        let running_count = self.running.process_count();
+        let (devices_paired, devices_pending) =
+            self.devices.snapshot.as_ref().map_or((None, 0), |reply| {
+                (Some(reply.devices.len()), reply.pending.len())
+            });
+        let updates_subtitle = settings_ui::updates_summary(
+            self.updates
+                .status
+                .as_ref()
+                .map(|status| status.installed.as_str()),
+            self.updates.busy,
+            self.updates
+                .status
+                .as_ref()
+                .is_some_and(|status| status.scheduled),
+        );
+        let update_pill = self
+            .updates
+            .status
+            .as_ref()
+            .is_some_and(|status| status.scheduled)
+            .then_some(("PENDING", Tone::Warning));
+        let routes_subtitle = settings_ui::routes_summary(self.directory.routes.len());
+        let starred_subtitle = settings_ui::starred_summary(self.favorite_models.len());
+        let devices_subtitle = settings_ui::devices_summary(devices_paired, devices_pending);
+        let devices_pill = (devices_pending > 0).then_some(("PENDING", Tone::Warning));
+        let running_pill = running_count
+            .filter(|count| *count > 0)
+            .map(|_| ("RUNNING", Tone::Success));
+        let mut codex_account = self.chatgpt_account();
+        let mut claude_account = self.claude_account();
+        let mut antigravity_account = self.antigravity_account();
+        if !connected {
+            for account in [
+                &mut codex_account,
+                &mut claude_account,
+                &mut antigravity_account,
+            ] {
+                account.unavailable = true;
+                account.checking = false;
+            }
+        }
+        let codex_pill = settings_ui::account_status(&codex_account);
+        let claude_pill = settings_ui::account_status(&claude_account);
+        let antigravity_pill = settings_ui::account_status(&antigravity_account);
+        let account_error = self.account_error().map(str::to_owned);
+
+        let switch_host = arcade::tappable_card("settings-switch-host", palette, false)
+            .on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_hosts(window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(host_label.clone()),
+                            )
+                            .when(host_label != self.origin, |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(rgb(palette.muted))
+                                        .child(self.origin.clone()),
+                                )
+                            }),
+                    )
+                    .child(arcade::status_pill(
+                        palette,
+                        if connected { Tone::Accent } else { Tone::Error },
+                        if connected { "HOST" } else { "OFFLINE" },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("Switch ›"),
+                    ),
+            );
+
+        let host_details_row = Self::settings_disclosure(
+            "settings-host-details",
+            "Host details",
+            host_label.clone(),
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::HostDetails, window, cx);
+            host_details::refresh(app, window, cx);
+        }));
+        let host_connection_row = Self::settings_disclosure(
+            "settings-host-connection",
+            "Host connection",
+            "Check the paired link",
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::Connection, window, cx);
+            host_connection::refresh(app, window, cx);
+        }));
+        let running_row = Self::settings_disclosure(
+            "settings-running",
+            "Running processes",
+            settings_ui::running_summary(running_count),
+            running_pill,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::Running, window, cx);
+            running::refresh(app, window, cx);
+        }));
+        let updates_row = Self::settings_disclosure(
+            "settings-host-updates",
+            "Host updates",
+            updates_subtitle,
+            update_pill,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::Updates, window, cx);
+            updates::refresh(app, window, cx);
+        }));
+        let paired_devices = Self::settings_disclosure(
+            "settings-paired-devices",
+            "Paired devices",
+            devices_subtitle,
+            devices_pill,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::Devices, window, cx);
+            devices::refresh(app, window, cx);
+        }));
+        let worker_links_enabled = !busy && connected;
+        let worker_links = Self::settings_disclosure(
+            "settings-worker-links",
+            "Worker links",
+            "Hosts this phone can start workers on",
+            None,
+            worker_links_enabled,
+            palette,
+            cx,
+        );
+        let worker_links = if worker_links_enabled {
+            worker_links.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_worker_links(window, cx);
+            }))
+        } else {
+            worker_links
+        };
+        let host_terminal_enabled = !busy && terminal_pairing.is_some();
+        let host_terminal = Self::settings_disclosure(
+            "settings-host-terminal",
+            "Host terminal",
+            "Reviewed shell in the host home folder",
+            None,
+            host_terminal_enabled,
+            palette,
+            cx,
+        );
+        let host_terminal = if host_terminal_enabled {
+            host_terminal.on_click(cx.listener(move |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_host_terminal(terminal_pairing.as_deref(), window, cx);
+            }))
+        } else {
+            host_terminal
+        };
+
+        let account_row = |id: &'static str,
+                           kind: ox_desk_core::cartridge::Cartridge,
+                           label: &'static str,
+                           pill: (&'static str, Tone),
+                           screen: Screen|
+         -> gpui::Stateful<gpui::Div> {
+            arcade::tappable_card(
+                SharedString::from(format!("settings-account-{id}")),
+                palette,
+                false,
+            )
+            .on_click(cx.listener(move |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.navigate(screen, window, cx);
+                app.refresh_sign_in_status(window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(arcade::cartridge(palette, kind, true))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(label),
+                    )
+                    .child(arcade::status_pill(palette, pill.1, pill.0, cx))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("›"),
+                    ),
+            )
+        };
+        let chatgpt_row = account_row(
+            "chatgpt",
+            ox_desk_core::cartridge::Cartridge::Codex,
+            "ChatGPT · Codex",
+            codex_pill,
+            Screen::ChatGpt,
+        );
+        let claude_row = account_row(
+            "claude",
+            ox_desk_core::cartridge::Cartridge::Claude,
+            "Claude Code",
+            claude_pill,
+            Screen::Claude,
+        );
+        let antigravity_row = account_row(
+            "antigravity",
+            ox_desk_core::cartridge::Cartridge::Antigravity,
+            "Antigravity · Google ACP",
+            antigravity_pill,
+            Screen::Antigravity,
+        );
+
+        let providers_enabled = !busy && connected;
+        let providers = Self::settings_disclosure(
+            "settings-providers",
+            "Providers",
+            routes_subtitle,
+            None,
+            providers_enabled,
+            palette,
+            cx,
+        );
+        let providers = if providers_enabled {
+            providers.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_providers(window, cx);
+            }))
+        } else {
+            providers
+        };
+        let starred_enabled = !busy && connected;
+        let starred_models = Self::settings_disclosure(
+            "settings-starred-models",
+            "Starred models",
+            starred_subtitle,
+            None,
+            starred_enabled,
+            palette,
+            cx,
+        );
+        let starred_models = if starred_enabled {
+            starred_models.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_starred_models(window, cx);
+            }))
+        } else {
+            starred_models
+        };
+        let api_keys_enabled = !busy && connected;
+        let api_keys = Self::settings_disclosure(
+            "settings-api-keys",
+            "API keys",
+            "Provider keys stored on the host",
+            None,
+            api_keys_enabled,
+            palette,
+            cx,
+        );
+        let api_keys = if api_keys_enabled {
+            api_keys.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_provider_keys(window, cx);
+            }))
+        } else {
+            api_keys
+        };
+        let key_transfer = Self::settings_disclosure(
+            "settings-key-transfer",
+            "Review key transfer",
+            "Move provider keys to this host",
+            None,
+            connected,
+            palette,
+            cx,
+        );
+        let key_transfer = if connected {
+            key_transfer.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_key_transfer(window, cx);
+            }))
+        } else {
+            key_transfer
+        };
+
+        let advanced_enabled = !busy && connected;
+        let advanced = Self::settings_disclosure(
+            "settings-advanced",
+            "Advanced configuration",
+            "Raw host configuration documents",
+            None,
+            advanced_enabled,
+            palette,
+            cx,
+        );
+        let advanced = if advanced_enabled {
+            advanced.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_advanced_configuration(window, cx);
+            }))
+        } else {
+            advanced
+        };
+
+        let app_card = arcade::card(palette)
+            .child(self.text_size_button(cx).w_full())
+            .child(self.appearance_button(cx).w_full())
+            .child(self.reduce_motion_setting("settings-reduce-motion", cx))
+            .child(self.enter_key_button(cx).w_full())
+            .when(cfg!(debug_assertions), |card| {
+                card.child(
+                    button("settings-input-test", "Input test")
+                        .w_full()
+                        .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+                )
+            });
+
+        let security_controls = arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .child(
+                        Switch::new("terminal-protection")
+                            .label(format!("Require {} for terminal", device_auth::METHOD))
+                            .checked(device_auth::Protection::Terminal.required())
+                            .disabled(self.device_protection_request.is_some())
+                            .on_change(cx.listener(|app, required: &bool, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.change_device_protection(
+                                    device_auth::Protection::Terminal,
+                                    *required,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .child(
+                        Switch::new("key-transfer-protection")
+                            .label(format!("Require {} for key transfer", device_auth::METHOD))
+                            .checked(device_auth::Protection::KeyTransfer.required())
+                            .disabled(self.device_protection_request.is_some())
+                            .on_change(cx.listener(|app, required: &bool, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.change_device_protection(
+                                    device_auth::Protection::KeyTransfer,
+                                    *required,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .into_any_element();
+
+        let confirm_removal = self.confirm_host_removal.confirms();
+        let next_confirm = if confirm_removal {
+            preferences::ConfirmHostRemoval::Immediate
+        } else {
+            preferences::ConfirmHostRemoval::Confirm
+        };
+        let confirm_removal_row = arcade::card(palette).child(
+            div()
+                .id(("confirm-remove-host-row", 0_u32))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.))
+                .min_h(px(arcade::TOUCH_TARGET))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.set_confirm_host_removal(next_confirm, cx);
+                }))
+                .child(
+                    Switch::new("confirm-remove-host")
+                        .label("Confirm before removing a paired host")
+                        .checked(confirm_removal)
+                        .on_change(cx.listener(move |app, _: &bool, _, cx| {
+                            app.set_confirm_host_removal(next_confirm, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child("Turn off to remove a paired host and its drafts in one tap."),
+                ),
+        );
+        let danger_card = if confirm_removal && self.settings_ui.remove_paired_host.is_armed() {
+            arcade::card(palette)
+                .border_color(rgb(palette.error))
+                .child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "REVOKES PAIRING",
+                    "Removing this host revokes its pairing on this phone and clears local drafts for it. Sessions stay on the host.",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button("forget-pairing-cancel", "Cancel")
+                                .flex_1()
+                                .disabled(busy)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.settings_ui.remove_paired_host.cancel();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("forget-pairing-confirm", "Confirm remove")
+                                .danger()
+                                .flex_1()
+                                .disabled(busy)
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    if !app.settings_ui.remove_paired_host.take() {
+                                        return;
+                                    }
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                                    app.forget(window, cx);
+                                })),
+                        ),
+                )
+        } else {
+            arcade::card(palette)
+                .border_color(rgb(palette.error))
+                .child(
+                    button("forget-pairing", "Remove paired host")
+                        .w_full()
+                        .danger()
+                        .disabled(busy)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                            if app.confirm_host_removal.confirms() {
+                                app.settings_ui.remove_paired_host.arm();
+                                cx.notify();
+                            } else {
+                                app.forget(window, cx);
+                            }
+                        })),
+                )
+        };
+
+        // Keep each section a flat child of the scroll container so iOS stays
+        // well within the main-thread stack budget while scrolling. Rows are
+        // direct children, never nested inside a second card.
+        scroll("host-settings")
+            .child(switch_host)
+            .child(arcade::section_rule(palette, "HOST & FLEET", cx))
+            .child(host_details_row)
+            .child(host_connection_row)
+            .child(running_row)
+            .child(updates_row)
+            .child(paired_devices)
+            .child(worker_links)
+            .child(host_terminal)
+            .child(arcade::section_rule(palette, "ACCOUNTS & MODELS", cx))
+            .child(chatgpt_row)
+            .child(claude_row)
+            .child(antigravity_row)
+            .child(
+                button("refresh-sign-ins", "Refresh")
+                    .w_full()
+                    .accessibility_label("Refresh the host's saved agent accounts")
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.refresh_sign_in_status(window, cx)
+                    })),
+            )
+            .when_some(account_error, |view, error| {
+                view.child(arcade::banner(palette, Tone::Error, "ACCOUNT", error, cx))
+            })
+            .child(providers)
+            .child(starred_models)
+            .child(api_keys)
+            .child(key_transfer)
+            .child(arcade::section_rule(palette, "WORKSPACE", cx))
+            .children(self.new_threads_setting(cx))
+            .child(app_card)
+            .children(android_alert_controls)
+            .children(notification_controls)
+            .child(arcade::section_rule(palette, "ADVANCED", cx))
+            .child(security_controls)
+            .child(advanced)
+            .child(confirm_removal_row)
+            .child(danger_card)
+    }
+
+    fn change_device_protection(
+        &mut self,
+        protection: device_auth::Protection,
+        required: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.device_protection_request.is_some() || required == protection.required() {
+            return;
+        }
+        self.error = None;
+        let authentication = device_auth::authenticate(protection.change_reason());
+        self.device_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
+            use device_auth::Outcome;
+
+            let result = authentication.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.device_protection_request = None;
+                if matches!(result, Outcome::Allowed) {
+                    if protection.set(required).is_err() {
+                        app.error = Some("Could not save device protection on this phone.".into());
+                    }
+                } else {
+                    app.error = result.error().map(str::to_owned);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn handoff_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let view = scroll("handoff");
+        let Some(form) = self.handoff.as_ref() else {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "CONTINUE IN…",
+                "Open Continue in… from a conversation.",
+                cx,
+            ));
+        };
+        let source = form.binding.scope.route.clone();
+        let current = form
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin);
+        let routes: Vec<Route> = handoff::supported_routes(&self.directory.routes)
+            .cloned()
+            .collect();
+        let title = self
+            .store()
+            .and_then(|store| {
+                store
+                    .threads()
+                    .iter()
+                    .find(|thread| thread.id == form.binding.thread)
+            })
+            .map(|thread| thread.title().to_owned())
+            .unwrap_or_else(|| "this conversation".to_owned());
+        let provider_notice = form
+            .route
+            .as_ref()
+            .and_then(|target| ox_desk_core::handoff::provider_notice(&source, target));
+        let request = self.handoff_request.read(cx).value().trim().to_owned();
+        let locked = form.request_id.is_some() || form.done;
+        let can_start = current
+            && self
+                .store()
+                .is_some_and(|store| store.state() == &Connection::Ready)
+            && !locked
+            && form.route.is_some()
+            && !routes.is_empty()
+            && !request.is_empty();
+
+        let selected: Vec<Route> = form.route.clone().into_iter().collect();
+        let on_pick: route_selector::RouteCallback = Rc::new(|app, route, _, cx| {
+            if let Some(form) = app.handoff.as_mut() {
+                if form.request_id.is_some() || form.done {
+                    return;
+                }
+                if form.route.as_ref() != Some(&route) {
+                    form.route = Some(route);
+                    form.status = None;
+                    form.error = None;
+                }
+            }
+            cx.notify();
+        });
+        let (source_title, source_sub) = route_picker::compact_route_parts(&source);
+        let source_cartridge = arcade::cartridge_for_route(&source);
+
+        let mut view = view
+            .child(
+                arcade::card(palette)
+                    .child(arcade::eyebrow(palette, Tone::Accent, "CONTINUE FROM", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(palette, source_cartridge, true))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(22.))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(format!("{source_title} · {source_sub}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child("Permission mode: inherited from this session."),
+                    ),
+            )
+            .child(self.route_selector(
+                "handoff",
+                &routes,
+                form.route.as_ref(),
+                &selected,
+                route_selector::ActionMode::SelectSingle,
+                locked,
+                "No runtime or model route is configured on this host. Configure one on the host, then refresh projects.",
+                on_pick,
+                cx,
+            ))
+            .when_some(provider_notice, |view, notice| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "PROVIDER CHANGE",
+                    notice,
+                    cx,
+                ))
+            })
+            .child(arcade::section_rule(palette, "REQUEST", cx))
+            .child(arcade::card(palette).child(keyboard_on_tap(
+                Input::new(&self.handoff_request).disabled(locked),
+                self.handoff_request.read(cx).focus_handle(cx),
+            )));
+        if !current && !form.done {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This form belongs to a conversation that is no longer selected. Open Continue in… again.",
+                cx,
+            ));
+        }
+        if let Some(error) = form.error.clone() {
+            view = view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx));
+        }
+        if form.request_id.is_some() {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "STARTING",
+                "Waiting for the host to answer…",
+                cx,
+            ));
+        }
+        if let Some(status) = form.status.clone() {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Success,
+                "HANDOFF",
+                status,
+                cx,
+            ));
+        }
+        view.child(
+            arcade::primary_keycap(
+                button(
+                    "start-handoff",
+                    if form.request_id.is_some() {
+                        "Starting…"
+                    } else {
+                        "Start handoff"
+                    },
+                ),
+                palette,
+            )
+            .w_full()
+            .disabled(!can_start)
+            .on_click(cx.listener(|app, _, window, cx| app.start_handoff(window, cx))),
+        )
+        .when(form.done, |view| {
+            view.child(
+                button("handoff-back", "Back to conversation")
+                    .w_full()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.navigate(Screen::Conversation, window, cx)
+                    })),
+            )
+        })
+    }
+
+    fn open_key_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Screen::KeyTransfer, window, cx);
+        self.key_transfer.reset();
+        self.refresh_key_destinations(window, cx);
+    }
+
+    /// Ask this exact paired client for its destination list. The list is
+    /// metadata only; the host filters out this host itself.
+    fn refresh_key_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.key_transfer.blocked()) else {
+            return;
+        };
+        // A fresh list invalidates the destination chosen from the old one and
+        // every choice made against its review.
+        self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
+        self.key_transfer.destinations = None;
+        self.key_transfer.selected = None;
+        self.key_transfer.review = None;
+        self.key_transfer.review_error = None;
+        self.key_transfer.chosen.clear();
+        self.key_transfer.review_epoch = 0;
+        self.key_transfer.receipt = None;
+        self.key_transfer.send_error = None;
+        self.key_transfer.stale = false;
+        self.key_transfer.busy = true;
+        self.key_transfer.destinations_error = None;
+        let epoch = self.pairing_epoch;
+        let origin = self.origin.clone();
+        let generation = self.key_transfer.generation;
+        let task =
+            cx.background_spawn(
+                async move { client::runtime()?.block_on(fetch_destinations(client)) },
+            );
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                // The host, the pairing or the screen changed while the
+                // request was out: this answer describes something else.
+                if app.pairing_epoch != epoch
+                    || app.origin != origin
+                    || app.key_transfer.generation != generation
+                {
+                    return;
+                }
+                app.key_transfer.busy = false;
+                match result {
+                    Ok(hosts) => {
+                        app.key_transfer.destinations = Some(hosts);
+                        app.key_transfer.destinations_error = None;
+                    }
+                    Err(error) => app.key_transfer.destinations_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Read the metadata-only review for one destination chosen from the
+    /// current list. Nothing is selected for sending and nothing is sent.
+    fn select_key_destination(
+        &mut self,
+        destination: key_transfer::Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_transfer.blocked() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
+        let selected_id = destination.id.clone();
+        self.key_transfer.selected = Some(destination);
+        self.key_transfer.review = None;
+        self.key_transfer.review_error = None;
+        self.key_transfer.chosen.clear();
+        self.key_transfer.review_epoch = 0;
+        self.key_transfer.receipt = None;
+        self.key_transfer.send_error = None;
+        self.key_transfer.stale = false;
+        self.key_transfer.busy = true;
+        let epoch = self.pairing_epoch;
+        let origin = self.origin.clone();
+        let generation = self.key_transfer.generation;
+        let host = selected_id.clone();
+        let task =
+            cx.background_spawn(
+                async move { client::runtime()?.block_on(fetch_review(client, host)) },
+            );
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                if app.pairing_epoch != epoch
+                    || app.origin != origin
+                    || app.key_transfer.generation != generation
+                    || app.key_transfer.selected.as_ref().map(|d| d.id.as_str())
+                        != Some(selected_id.as_str())
+                {
+                    return;
+                }
+                app.key_transfer.busy = false;
+                match result {
+                    Ok(review) => {
+                        // The choices belong to this exact review; a fresh
+                        // review starts from the host's own pre-selection.
+                        app.key_transfer.chosen = review.default_selection();
+                        app.key_transfer.review = Some(review);
+                        app.key_transfer.review_error = None;
+                        app.key_transfer.review_epoch = epoch;
+                        app.key_transfer.receipt = None;
+                        app.key_transfer.send_error = None;
+                        app.key_transfer.stale = false;
+                    }
+                    Err(error) => {
+                        app.key_transfer.review = None;
+                        app.key_transfer.review_error = Some(error.to_string());
+                        app.key_transfer.chosen.clear();
+                        app.key_transfer.review_epoch = 0;
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refresh_key_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(destination) = self.key_transfer.selected.clone() else {
+            return;
+        };
+        self.select_key_destination(destination, window, cx);
+    }
+
+    /// Toggle one reviewed row. Only an available row of the review on screen
+    /// can enter the selection, and nothing changes while a send is out or the
+    /// review is stale.
+    fn set_key_transfer_choice(
+        &mut self,
+        selection: key_transfer::Selection,
+        chosen: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_transfer.blocked() || self.key_transfer.stale {
+            return;
+        }
+        let Some(review) = self.key_transfer.review.as_ref() else {
+            return;
+        };
+        if !review.allows(&selection) {
+            return;
+        }
+        if chosen {
+            self.key_transfer.chosen.insert(selection);
+        } else {
+            self.key_transfer.chosen.remove(&selection);
+        }
+        cx.notify();
+    }
+
+    /// Send the selected names and scopes through the existing signed
+    /// `send_key_transfer` request, using the destination id, pairing and both
+    /// revisions from the review on screen. No key value, document, or URL
+    /// other than the reviewed key scope is part of the request.
+    fn send_selected_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != Screen::KeyTransfer
+            || self.key_transfer.blocked()
+            || self.key_transfer.stale
+        {
+            return;
+        }
+        let Some(review) = self.key_transfer.review.clone() else {
+            return;
+        };
+        let Some(destination) = self.key_transfer.selected.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        // Recheck the exact source client and the reviewed destination now,
+        // before anything leaves the phone.
+        if self.pairing_epoch != self.key_transfer.review_epoch || destination.id != review.host.id
+        {
+            self.key_transfer.stale = true;
+            self.key_transfer.send_error =
+                Some("This review is out of date. Refresh it before sending.".into());
+            cx.notify();
+            return;
+        }
+        let (request, requested) =
+            match review.send_request(&destination.id, &self.key_transfer.chosen) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    // A stale choice makes the whole review unusable, so the
+                    // screen cannot keep offering a send it will not build.
+                    if error == key_transfer::SendError::Stale {
+                        self.key_transfer.stale = true;
+                    }
+                    self.key_transfer.send_error = Some(error.message().into());
+                    cx.notify();
+                    return;
+                }
+            };
+        self.key_transfer.send_error = None;
+        self.key_transfer.receipt = None;
+        let destination_id = destination.id;
+        if device_auth::Protection::KeyTransfer.required() {
+            let epoch = self.pairing_epoch;
+            let generation = self.key_transfer.generation;
+            let authentication = device_auth::authenticate(device_auth::Reason::SendSelectedKeys);
+            self.key_transfer.authenticating = true;
+            self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+                use device_auth::Outcome;
+
+                let result = authentication.await;
+                let _ = view.update_in(cx, |app, window, cx| {
+                    if !app.key_transfer_matches(epoch, generation, &destination_id) {
+                        return;
+                    }
+                    app.key_transfer.authenticating = false;
+                    if matches!(result, Outcome::Allowed) {
+                        app.submit_reviewed_key_transfer(
+                            client,
+                            request,
+                            requested,
+                            destination_id,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        app.key_transfer.send_error = result.error().map(str::to_owned);
+                        cx.notify();
+                    }
+                });
+            }));
+            cx.notify();
+            return;
+        }
+        self.submit_reviewed_key_transfer(client, request, requested, destination_id, window, cx);
+    }
+
+    fn key_transfer_matches(&self, epoch: u64, generation: u64, destination: &str) -> bool {
+        self.screen == Screen::KeyTransfer
+            && self.pairing_epoch == epoch
+            && self.key_transfer.generation == generation
+            && self
+                .key_transfer
+                .selected
+                .as_ref()
+                .is_some_and(|current| current.id == destination)
+    }
+
+    fn submit_reviewed_key_transfer(
+        &mut self,
+        client: PairedClient,
+        request: key_transfer::Request,
+        requested: usize,
+        destination_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.key_transfer.sending = true;
+        let epoch = self.pairing_epoch;
+        let generation = self.key_transfer.generation;
+        let task = cx.background_spawn(async move {
+            client::runtime()?.block_on(send_review(client, request))
+        });
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                // A reply about another pairing, screen or destination is
+                // dropped. The send itself is never replayed.
+                if !app.key_transfer_matches(epoch, generation, &destination_id) {
+                    return;
+                }
+                app.key_transfer.sending = false;
+                // Whether the host confirmed the send or the phone lost the
+                // answer, these revisions cannot authorize another send. A
+                // fresh review is required; nothing retries automatically.
+                app.key_transfer.stale = true;
+                app.key_transfer.chosen.clear();
+                match result {
+                    Ok(receipt) => app.key_transfer.receipt = Some((receipt, requested)),
+                    Err(error) => app.key_transfer.send_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn key_transfer_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let busy = self.key_transfer.busy;
+        let sending = self.key_transfer.sending;
+        let stale = self.key_transfer.stale;
+        let blocked = self.key_transfer.blocked();
+        let mut view =
+            scroll("key-transfer").child(
+                arcade::card(palette)
+                    .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                        "Choose a destination to review which keys are available for transfer.",
+                    ))
+                    .child(
+                        button(
+                            "refresh-key-destinations",
+                            if busy && self.key_transfer.selected.is_none() {
+                                "Refreshing…"
+                            } else {
+                                "Refresh destinations"
+                            },
+                        )
+                        .w_full()
+                        .disabled(blocked)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.refresh_key_destinations(window, cx);
+                        })),
+                    ),
+            );
+
+        match (
+            &self.key_transfer.destinations,
+            &self.key_transfer.destinations_error,
+        ) {
+            (Some(hosts), _) if hosts.is_empty() => {
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Muted,
+                    "NO DESTINATIONS",
+                    "No destination hosts are paired with this host yet. Pair one on the host, then refresh.",
+                    cx,
+                ));
+            }
+            (Some(hosts), error) => {
+                view = view.child(key_transfer_section("Destinations", cx));
+                for (index, destination) in hosts.iter().enumerate() {
+                    let selected = self
+                        .key_transfer
+                        .selected
+                        .as_ref()
+                        .is_some_and(|current| current.id == destination.id);
+                    let destination = destination.clone();
+                    let label = destination.label();
+                    let mut card =
+                        arcade::tappable_card(("key-destination", index), palette, selected).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if blocked {
+                                            palette.muted
+                                        } else {
+                                            palette.fg
+                                        }))
+                                        .child(label),
+                                )
+                                .when(selected, |row| {
+                                    row.child(arcade::status_pill(
+                                        palette,
+                                        Tone::Accent,
+                                        "SELECTED",
+                                        cx,
+                                    ))
+                                })
+                                .when(!selected, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_sm()
+                                            .text_color(rgb(palette.muted))
+                                            .child("›"),
+                                    )
+                                }),
+                        );
+                    if !blocked {
+                        card = card.on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.select_key_destination(destination.clone(), window, cx);
+                        }));
+                    }
+                    view = view.child(card);
+                }
+                if let Some(error) = error {
+                    view = view.child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "DESTINATION ERROR",
+                        error.clone(),
+                        cx,
+                    ));
+                }
+            }
+            (None, Some(error)) => {
+                view = view
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "DESTINATIONS UNAVAILABLE",
+                        error.clone(),
+                        cx,
+                    ))
+                    .child(
+                        arcade::primary_keycap(
+                            button("retry-key-destinations", "Try again"),
+                            palette,
+                        )
+                        .w_full()
+                        .disabled(blocked)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.refresh_key_destinations(window, cx);
+                        })),
+                    );
+            }
+            (None, None) if busy => {
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "LOADING",
+                    "Reading destinations…",
+                    cx,
+                ));
+            }
+            (None, None) => {}
+        }
+
+        if let Some(selected) = &self.key_transfer.selected {
+            view = view
+                .child(arcade::section_rule(palette, "SELECTED DESTINATION", cx))
+                .child(
+                    arcade::card(palette).child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(selected.label()),
+                    ),
+                );
+            if let Some(error) = &self.key_transfer.review_error {
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "REVIEW ERROR",
+                    error.clone(),
+                    cx,
+                ));
+            }
+            let mut sendable = false;
+            if let Some(review) = &self.key_transfer.review {
+                if review.rows.is_empty() {
+                    view = view.child(arcade::banner(
+                        palette,
+                        Tone::Muted,
+                        "NO KEYS",
+                        "This host has no configured API keys to copy.",
+                        cx,
+                    ));
+                } else {
+                    sendable = true;
+                    // The same warning the browser settings page shows before
+                    // its selection: what the destination can do with a copy.
+                    view = view.child(arcade::banner(
+                        palette,
+                        Tone::Warning,
+                        "SECURITY NOTICE",
+                        "Anyone with access to the destination’s OX key store can use these keys and incur charges. The originals stay on this host. Revoking the pairing later leaves the copies on the destination.",
+                        cx,
+                    ));
+                    for (index, row) in review.rows.iter().enumerate() {
+                        let chosen = self.key_transfer.chosen.contains(&row.selection());
+                        view =
+                            view.child(key_transfer_row(index, row, chosen, blocked || stale, cx));
+                    }
+                    view = view.child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(format!("{} selected", self.key_transfer.chosen.len())),
+                    );
+                }
+            } else if busy && self.key_transfer.review_error.is_none() {
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "LOADING",
+                    "Reading the destination review…",
+                    cx,
+                ));
+            }
+
+            if let Some(error) = &self.key_transfer.send_error {
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "TRANSFER ERROR",
+                    error.clone(),
+                    cx,
+                ));
+            }
+            if let Some((receipt, requested)) = &self.key_transfer.receipt {
+                let (message, partial) = receipt.summary(*requested);
+                view = view.child(arcade::banner(
+                    palette,
+                    if partial {
+                        Tone::Warning
+                    } else {
+                        Tone::Success
+                    },
+                    if partial {
+                        "PARTIAL TRANSFER"
+                    } else {
+                        "TRANSFER COMPLETE"
+                    },
+                    message,
+                    cx,
+                ));
+                if partial {
+                    view = view.child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "CHECK DESTINATION",
+                        "The destination confirmed fewer keys than the review sent. Refresh the review before sending again.",
+                        cx,
+                    ));
+                }
+                if stale {
+                    view = view.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child("Refresh the review before sending again."),
+                    );
+                }
+            }
+
+            // A stale review never offers a send: a failed send may already
+            // have reached the host, so only a fresh review can authorize
+            // another write.
+            if sendable && !stale {
+                view = view.child(
+                    arcade::primary_keycap(
+                        button(
+                            "send-selected-keys",
+                            if sending {
+                                "Sending…"
+                            } else if self.key_transfer.authenticating {
+                                "Verifying device…"
+                            } else {
+                                "Send selected keys"
+                            },
+                        ),
+                        palette,
+                    )
+                    .w_full()
+                    .disabled(blocked || self.key_transfer.chosen.is_empty())
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+                        app.send_selected_keys(window, cx);
+                    })),
+                );
+            }
+
+            view = view.child(
+                button(
+                    "refresh-key-review",
+                    if busy && self.key_transfer.selected.is_some() {
+                        "Refreshing…"
+                    } else {
+                        "Refresh review"
+                    },
+                )
+                .w_full()
+                .disabled(blocked)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.refresh_key_review(window, cx);
+                })),
+            );
+        }
+        view
+    }
+
+    fn connection(&self, entity: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
+        let palette = Palette::get(cx);
+        let banner = match self.store().map(Store::state) {
+            Some(Connection::Connecting) => {
+                return arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "CONNECTING",
+                    "Connecting to the host…",
+                    cx,
+                )
+                .into_any_element();
+            }
+            Some(Connection::SignInRequired) => {
+                arcade::banner(palette, Tone::Warning, "SIGN IN", SIGN_IN_TO_RUNTIME, cx)
+            }
+            Some(Connection::Closed(reason)) => {
+                arcade::banner(palette, Tone::Error, "DISCONNECTED", reason.clone(), cx)
+            }
+            _ => return div().into_any_element(),
+        };
+        column()
+            .flex_shrink_0()
+            .child(banner)
+            .child(
+                button(
+                    "reconnect",
+                    if self.busy {
+                        "Reconnecting…"
+                    } else {
+                        "Reconnect"
+                    },
+                )
+                .w_full()
+                .disabled(self.busy)
+                .on_click(window.listener_for(entity, |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.interrupt_tap();
+                    if let Some(scope) = app.scope.clone() {
+                        app.connect_scope(scope, window, cx);
+                    }
+                })),
+            )
+            .into_any_element()
+    }
+
+    fn worker_binding(&self) -> Option<crate::session_usage::Binding> {
+        Some(crate::session_usage::Binding::new(
+            self.client.as_ref()?.local_pairing_id().to_owned(),
+            self.scope.clone()?,
+            self.owner()?.to_owned(),
+        ))
+    }
+
+    fn linked_workers_current(&self) -> bool {
+        self.linked_workers_owner
+            .as_ref()
+            .is_some_and(|binding| self.worker_binding().as_ref() == Some(binding))
+    }
+
+    fn local_workers(&self) -> impl Iterator<Item = &ThreadRow> {
+        let active = self.store().zip(self.scope.as_ref()).zip(self.owner());
+        active
+            .filter(|((store, scope), _)| {
+                store.state() == &Connection::Ready
+                    && store.profile().project == scope.project
+                    && store.profile().route == scope.route
+            })
+            .into_iter()
+            .flat_map(|((store, scope), parent)| {
+                store.threads().iter().filter(move |row| {
+                    !row.id.is_empty()
+                        && row.id != parent
+                        && row.cwd == scope.project
+                        && store.has_capability(&row.id, "open")
+                        && (store
+                            .origin(&row.id)
+                            .is_some_and(|origin| origin.is_local_worker_of(scope, parent))
+                            || (row.parent_thread_id.as_deref() == Some(parent)
+                                && store.origin(&row.id).is_none_or(|origin| {
+                                    origin.relation != ox_desk_core::origin::Relation::Handoff
+                                        && origin.handoff.is_none()
+                                })))
+                })
+            })
+    }
+
+    /// Host-local workers for this conversation running in another checkout or
+    /// billing route on the same paired host, discovered via the live catalog.
+    fn host_workers(&self) -> Vec<catalog::HostChild> {
+        let (Some(scope), Some(owner)) = (self.scope.as_ref(), self.owner()) else {
+            return Vec::new();
+        };
+        let local_ids: std::collections::HashSet<&str> =
+            self.local_workers().map(|row| row.id.as_str()).collect();
+        self.catalog
+            .host_children_of(scope, owner)
+            .into_iter()
+            .filter(|child| !(child.scope == *scope && local_ids.contains(child.id.as_str())))
+            .collect()
+    }
+
+    /// The active conversation's linked-worker roster. It comes only from the
+    /// signed `linked_workers` host mark of the thread selected in the store,
+    /// and entries this build cannot decode are skipped.
+    fn linked_workers(&self) -> Vec<LinkedWorkerSummary> {
+        let Some(owner) = self.owner() else {
+            return Vec::new();
+        };
+        self.store()
+            .filter(|store| store.state() == &Connection::Ready)
+            .and_then(|store| store.session_mark(owner, "linked_workers"))
+            .map(linked_worker_roster)
+            .unwrap_or_default()
+    }
+
+    /// Open workers already on this host and show summaries from linked hosts.
+    fn linked_workers_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let view = scroll("linked-workers");
+        let Some(binding) = self
+            .linked_workers_owner
+            .as_ref()
+            .filter(|_| self.linked_workers_current())
+        else {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This conversation changed. Open Workers again.",
+                cx,
+            ));
+        };
+        let Some(store) = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "OFFLINE",
+                "Reconnect to the host to see workers.",
+                cx,
+            ));
+        };
+        let lead_title = self
+            .owner()
+            .and_then(|id| store.catalog_row(id))
+            .map(|row| row.title().to_owned())
+            .unwrap_or_else(|| "Lead conversation".into());
+        let workers = self.linked_workers();
+        let local = self.local_workers().collect::<Vec<_>>();
+        let host_other = self.host_workers();
+        if workers.is_empty() && local.is_empty() && host_other.is_empty() {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "NO WORKERS",
+                "This conversation has no available workers.",
+                cx,
+            ));
+        }
+        view.child(
+            arcade::card(palette)
+                .child(arcade::eyebrow(
+                    palette,
+                    Tone::Accent,
+                    "WORKERS UNDER LEAD",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(lead_title),
+                ),
+        )
+        .when(!local.is_empty() || !host_other.is_empty(), |view| {
+            view.child(arcade::section_rule(palette, "THIS HOST", cx))
+                .children(local.into_iter().map(|row| {
+                    let id = row.id.clone();
+                    let open_id = id.clone();
+                    let binding = binding.clone();
+                    let title = row.title().to_owned();
+                    let role = session_tree::classify_thread(row, store.origin(&row.id));
+                    let waiting = store
+                        .asks()
+                        .iter()
+                        .any(|ask| ask.thread.as_deref() == Some(id.as_str()));
+                    let live = !waiting
+                        && (store
+                            .transcript(&id)
+                            .is_some_and(|t| t.active_turn().is_some())
+                            || row
+                                .status
+                                .as_ref()
+                                .is_some_and(|status| status.kind == "active"));
+                    let eyebrow = role.eyebrow().unwrap_or_else(|| "WORKER".into());
+                    let tone = if waiting {
+                        Tone::Warning
+                    } else if live {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    };
+                    arcade::tappable_card(
+                        SharedString::from(format!("local-worker-{id}")),
+                        palette,
+                        false,
+                    )
+                    .bg(rgb(arcade::mix(palette.bg, palette.panel, 55)))
+                    .border_color(rgb(if waiting {
+                        palette.warning
+                    } else if live {
+                        palette.success
+                    } else {
+                        palette.line
+                    }))
+                    .justify_center()
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.screen == Screen::LinkedWorkers
+                            && app.worker_binding().as_ref() == Some(&binding)
+                            && app.local_workers().any(|row| row.id == open_id)
+                        {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_thread(open_id.clone(), window, cx);
+                        }
+                    }))
+                    .child(arcade::eyebrow(palette, tone, eyebrow, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(
+                                palette,
+                                ox_desk_core::cartridge::Cartridge::Worker,
+                                waiting || live,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(title),
+                            )
+                            .when(waiting, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    Tone::Warning,
+                                    "NEEDS YOU",
+                                    cx,
+                                ))
+                            })
+                            .when(live, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("›"),
+                            ),
+                    )
+                }))
+                .children(host_other.into_iter().enumerate().map(|(idx, child)| {
+                    let scope = child.scope.clone();
+                    let id = child.id.clone();
+                    let binding = binding.clone();
+                    let live = !child.waiting && child.status == "running";
+                    let eyebrow = child.role.eyebrow().unwrap_or_else(|| "WORKER".into());
+                    let tone = if child.waiting {
+                        Tone::Warning
+                    } else if live {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    };
+                    let project = child
+                        .scope
+                        .project
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| child.scope.project.display().to_string());
+                    let meta = format!("{project} · {}", child.scope.route.label());
+                    arcade::tappable_card(
+                        SharedString::from(format!("host-worker-{idx}-{}", child.id)),
+                        palette,
+                        false,
+                    )
+                    .bg(rgb(arcade::mix(palette.bg, palette.panel, 55)))
+                    .border_color(rgb(if child.waiting {
+                        palette.warning
+                    } else if live {
+                        palette.success
+                    } else {
+                        palette.line
+                    }))
+                    .justify_center()
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.screen == Screen::LinkedWorkers
+                            && app.worker_binding().as_ref() == Some(&binding)
+                        {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_host_session(
+                                scope.clone(),
+                                id.clone(),
+                                Screen::LinkedWorkers,
+                                true,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child(arcade::eyebrow(palette, tone, eyebrow, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(
+                                palette,
+                                ox_desk_core::cartridge::Cartridge::Worker,
+                                child.waiting || live,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(child.title),
+                            )
+                            .when(child.waiting, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    Tone::Warning,
+                                    "NEEDS YOU",
+                                    cx,
+                                ))
+                            })
+                            .when(live, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("›"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(22.))
+                            .min_w_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(palette.muted))
+                            .child(meta),
+                    )
+                }))
+        })
+        .when(!workers.is_empty(), |view| {
+            view.child(arcade::section_rule(palette, "LINKED HOSTS", cx))
+        })
+        .children(workers.iter().map(|worker| {
+            let title = worker
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("Worker");
+            let title = match worker.name.trim() {
+                "" => title.to_owned(),
+                host => format!("{title} on {host}"),
+            };
+            let (route_title, route_sub) = route_picker::compact_route_parts(&worker.route);
+            let meta = format!("{} · {route_title} · {route_sub}", worker.status_label());
+            arcade::card(palette)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(arcade::cartridge(
+                            palette,
+                            arcade::cartridge_for_route(&worker.route),
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl(px(22.))
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(meta),
+                )
+                .children(self.linked_worker_action(worker, cx))
+        }))
+    }
+
+    fn worker_count(&self) -> usize {
+        let revision = self.catalog.data_revision();
+        if let Some((cached_revision, count)) = self.conversation_worker_count.get()
+            && cached_revision == revision
+        {
+            return count;
+        }
+        let count =
+            self.linked_workers().len() + self.local_workers().count() + self.host_workers().len();
+        self.conversation_worker_count.set(Some((revision, count)));
+        count
+    }
+
+    fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store();
+        let owner = self.owner();
+        let transcript = owner.and_then(|id| store?.transcript(id));
+        let worker_count = self.worker_count();
+        let current_row = owner.and_then(|id| store?.catalog_row(id));
+        let current_origin = owner.and_then(|id| store?.origin(id));
+        let current_role = current_row.map_or(Role::Lead, |row| {
+            session_tree::classify_thread(row, current_origin)
+        });
+        let parent_dest = if current_role.is_subordinate() {
+            self.scope.as_ref().and_then(|scope| {
+                session_tree::parent_destination(
+                    scope,
+                    current_origin,
+                    current_row.and_then(|row| row.parent_thread_id.as_deref()),
+                    |pid| {
+                        store
+                            .and_then(|s| s.threads().iter().find(|t| t.id == pid))
+                            .map(|t| t.title().to_owned())
+                    },
+                    |sc, pid| self.catalog.title_for(sc, pid),
+                )
+            })
+        } else {
+            None
+        };
+        #[cfg(target_os = "android")]
+        let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
+        #[cfg(target_os = "android")]
+        let can_send = self.can_submit()
+            && store.is_some_and(|store| {
+                native_transcript::has_draft_input(
+                    store.draft(owner),
+                    store.draft_images(owner).len(),
+                )
+            });
+        #[cfg(target_os = "android")]
+        let suggestions = {
+            let input = self.composer.read(cx);
+            let range = input.selected_range();
+            self.suggestion_rows(&input.value(), range.is_empty().then_some(range.start))
+        };
+        let older = owner
+            .filter(|_| {
+                transcript
+                    .is_some_and(|transcript| transcript.has_older() && !transcript.is_loading())
+            })
+            .map(str::to_owned);
+        let weak = cx.weak_entity();
+        let live_activity = self.live_activity_control(cx);
+        // Only the opened thread's signed detail projection is read, and only the
+        // labels it already carries. A missing or malformed entry leaves the rest
+        // of the conversation untouched.
+        let session_messages = owner.and_then(|id| store?.session_mark(id, "session_messages"));
+        let memory_activity = owner.and_then(|id| {
+            let labels = ox_desk_core::memory::recent_activity_labels(
+                store?.session_mark(id, "memory_activity")?,
+                3,
+            );
+            (!labels.is_empty()).then_some(labels)
+        });
+
+        let palette = Palette::get(cx);
+        let route_cartridge = self
+            .scope
+            .as_ref()
+            .map(|scope| arcade::cartridge_for_route(&scope.route))
+            .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
+        let compact = window.viewport_size().width < px(380.)
+            && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
+        let has_session_actions = self.session_actions_available();
+        let usage_btn = usage::entry(self, compact, cx);
+        let model_btn = model_picker::entry(self, cx);
+        let session_details_btn = session_details::entry(self, cx);
+        let has_tools = has_session_actions
+            || usage_btn.is_some()
+            || session_details_btn.is_some()
+            || live_activity.is_some()
+            || memory_activity.is_some()
+            || (owner.is_some() && !self.creating)
+            || (self.scope.is_some() && owner.is_some())
+            || self.can_start_worker();
+        let tools_open = self.conversation_tools_open && has_tools;
+        let has_transcript = transcript.is_some_and(|transcript| !transcript.is_empty());
+        let route_control = self.route_control(model_btn.is_some(), cx);
+        let project_label = self
+            .scope
+            .as_ref()
+            .map(|scope| compact_project_path(std::path::Path::new(&scope.project)));
+        let header_cartridge = if current_role.is_subordinate() {
+            ox_desk_core::cartridge::Cartridge::Worker
+        } else {
+            route_cartridge
+        };
+        let worker_eyebrow = current_role.eyebrow();
+        let back_to_lead_disabled = self.busy || self.catalog.pending().is_some();
+        let has_ask = self.ask().is_some();
+        let active_turn = transcript.and_then(Transcript::active_turn).is_some();
+        let last_result = owner.and_then(|id| store?.last_result(id));
+        let ended = scene::turn_ended(
+            last_result,
+            transcript.is_some_and(|t| t.error().is_some() || t.interrupted()),
+        ) || store.is_some_and(|store| {
+            matches!(
+                store.state(),
+                Connection::Closed(_) | Connection::SignInRequired
+            )
+        });
+        let status = scene::status_label(has_ask, active_turn, ended);
+        let status_tone = match status {
+            "NEEDS YOU" => Tone::Warning,
+            "LIVE" => Tone::Success,
+            "ENDED" => Tone::Error,
+            _ => Tone::Muted,
+        };
+        // Tools stays outside the scrolling middle controls so a 375 pt phone
+        // can never push it off the right edge of the header.
+        let tools_button = has_tools.then(|| {
+            button(
+                "conversation-tools",
+                if tools_open { "Close" } else { "Tools" },
+            )
+            .selected(tools_open)
+            .on_click(cx.listener(|app, _, window, cx| {
+                window.blur(cx);
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.conversation_tools_open = !app.conversation_tools_open;
+                if app.conversation_tools_open {
+                    app.session_actions.close();
+                    app.access_picker.close();
+                }
+                cx.notify();
+            }))
+        });
+        let header_controls = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .when_some(model_btn.or(route_control), |row, model| row.child(model))
+            .when_some(self.access_picker_button(cx), |row, permissions| {
+                row.child(permissions)
+            })
+            .when(worker_count > 0, |row| {
+                row.child(
+                    button("linked-workers", format!("Workers ({worker_count})")).on_click(
+                        cx.listener(|app, _, window, cx| {
+                            if let Some(binding) = app.worker_binding()
+                                && (!app.linked_workers().is_empty()
+                                    || app.local_workers().next().is_some()
+                                    || !app.host_workers().is_empty())
+                            {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.linked_workers_owner = Some(binding);
+                                app.navigate(Screen::LinkedWorkers, window, cx);
+                            }
+                        }),
+                    ),
+                )
+            })
+            // The id comes after the scrollbar wrapper, which otherwise owns
+            // the element id and draws its bar over the 44 pt controls.
+            .overflow_x_scrollbar()
+            .id("conversation-header-controls");
+        let header_card = arcade::card(palette)
+            .flex_shrink_0()
+            .py(px(6.))
+            .when(current_role.is_subordinate(), |card| {
+                card.border_color(rgb(palette.accent))
+            })
+            .when_some(worker_eyebrow, |card, eyebrow| {
+                let caption = parent_dest
+                    .as_ref()
+                    .and_then(ParentDestination::linked_caption);
+                card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(arcade::eyebrow(palette, Tone::Accent, eyebrow, cx))
+                        .when_some(caption, |row, caption| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(caption),
+                            )
+                        }),
+                )
+            })
+            .when_some(
+                parent_dest
+                    .clone()
+                    .and_then(|dest| dest.button_label().map(|label| (dest, label))),
+                |card, (dest, label)| {
+                    card.child(
+                        arcade::tappable_card("back-to-lead", palette, true)
+                            .py(px(8.))
+                            .justify_center()
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if back_to_lead_disabled {
+                                    return;
+                                }
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                match &dest {
+                                    ParentDestination::SameScope { id, .. } => {
+                                        if let Some(scope) = app.scope.clone() {
+                                            app.open_host_session(
+                                                scope,
+                                                id.clone(),
+                                                Screen::Conversation,
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    ParentDestination::HostScope { scope, id, .. } => {
+                                        app.open_host_session(
+                                            scope.clone(),
+                                            id.clone(),
+                                            Screen::Conversation,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    ParentDestination::LinkedHost { .. } => {}
+                                }
+                            }))
+                            .child(
+                                div().flex().items_center().gap(px(8.)).min_w_0().child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.accent))
+                                        .child(label),
+                                ),
+                            ),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(palette, header_cartridge, true))
+                    .child(arcade::status_pill(palette, status_tone, status, cx))
+                    .child(header_controls)
+                    .when_some(tools_button, |row, tools| row.child(tools)),
+            );
+        let tools_drawer = tools_open.then(|| {
+            // Keep space for the composer while a long tool list scrolls.
+            let mut drawer =
+                arcade::card(palette)
+                    .id("conversation-tools-drawer")
+                    .min_h_0()
+                    .max_h(relative(0.45))
+                    .overflow_y_scroll()
+                    .border_color(rgb(palette.line_strong))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(arcade::section_rule(palette, "SESSION", cx)),
+                            )
+                            .child(button("conversation-tools-close", "Close").on_click(
+                                cx.listener(|app, _, _, cx| {
+                                    app.conversation_tools_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+            let edit_rows = self.session_edit_rows(cx);
+            let terminal_row = self.session_terminal_row(cx);
+            if has_transcript {
+                drawer = drawer.child(button("find-transcript", "Find").w_full().on_click(
+                    cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.conversation_tools_open = false;
+                        app.open_find_transcript(window, cx);
+                    }),
+                ));
+            }
+            // The drawer already carries Rename, Fork, Archive and the session
+            // terminal, so the old "Actions" entry would duplicate them.
+            let workers_section = terminal_row.is_some()
+                || self.can_start_worker()
+                || (owner.is_some() && !self.creating);
+            let workspace_section =
+                (self.scope.is_some() && owner.is_some()) || live_activity.is_some();
+            drawer = drawer
+                .children(edit_rows)
+                .when_some(usage_btn.map(|usage| usage.w_full()), |drawer, usage| {
+                    drawer.child(usage)
+                })
+                .when_some(
+                    session_details_btn.map(|details| details.w_full()),
+                    |drawer, details| drawer.child(details),
+                )
+                .when(workspace_section, |drawer| {
+                    drawer
+                        .child(arcade::section_rule(palette, "WORKSPACE", cx))
+                        .when(self.scope.is_some() && owner.is_some(), |drawer| {
+                            drawer.child(button("project-memory", "OX Memory").w_full().on_click(
+                                cx.listener(|app, _, window, cx| {
+                                    app.conversation_tools_open = false;
+                                    app.open_project_memory(window, cx)
+                                }),
+                            ))
+                        })
+                        .when_some(live_activity, |drawer, control| drawer.child(control))
+                })
+                .when(workers_section, |drawer| {
+                    drawer
+                        .child(arcade::section_rule(palette, "WORKERS & TERMINAL", cx))
+                        .children(terminal_row)
+                        .when(self.can_start_worker(), |drawer| {
+                            drawer.child(
+                                button("open-worker-launch", "Start worker")
+                                    .w_full()
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.conversation_tools_open = false;
+                                        app.open_worker_form(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(owner.is_some() && !self.creating, |drawer| {
+                            drawer
+                                .when(self.can_review_move_destinations(), |drawer| {
+                                    drawer.child(
+                                        button("review-move-destinations", "Review destinations")
+                                            .w_full()
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                app.conversation_tools_open = false;
+                                                app.open_move_destinations(window, cx)
+                                            })),
+                                    )
+                                })
+                                .child(button("continue-in", "Continue in…").w_full().on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        app.conversation_tools_open = false;
+                                        app.open_handoff(window, cx)
+                                    }),
+                                ))
+                        })
+                })
+                .when_some(memory_activity, |drawer, labels| {
+                    drawer
+                        .child(arcade::section_rule(palette, "RECENT MEMORY", cx))
+                        .children(labels.into_iter().map(|label| {
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(label.to_owned())
+                        }))
+                });
+            drawer
+        });
+
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(header_card)
+            .when_some(self.find_match_bar(cx), |view, bar| view.child(bar))
+            .when_some(tools_drawer, |view, drawer| view.child(drawer))
+            .when_some(session_messages, |view, messages| {
+                view.child(
+                    column()
+                        .id("sent-session-messages")
+                        .flex_shrink_0()
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .gap(px(4.))
+                        .children(
+                            ox_desk_core::session_message::recorded(messages)
+                                .into_iter()
+                                .map(|message| {
+                                    arcade::card(palette)
+                                        .child(arcade::eyebrow(
+                                            palette,
+                                            Tone::Accent,
+                                            message.to_label(),
+                                            cx,
+                                        ))
+                                        .child(
+                                            div().text_color(rgb(palette.fg)).child(message.text),
+                                        )
+                                }),
+                        ),
+                )
+            })
+            .when(!self.recovery.in_progress(), |view| {
+                view.child(self.connection(&cx.entity(), window, cx))
+            })
+            .when_some(self.move_progress(), |view, move_progress| {
+                view.child(
+                    arcade::card(palette)
+                        .flex_shrink_0()
+                        .border_color(rgb(palette.accent))
+                        .child(arcade::eyebrow(palette, Tone::Accent, "MOVE PROGRESS", cx))
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(move_progress.title),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child(move_progress.detail),
+                        )
+                        .when_some(self.move_control_buttons(cx), |card, buttons| {
+                            card.child(buttons)
+                        })
+                        .when_some(
+                            self.move_offer.as_ref().and_then(|(source, saved)| {
+                                saved.as_ref()?;
+                                (self.move_source().as_ref() == Some(source))
+                                    .then_some(source.receipt.name.as_str())
+                            }),
+                            |progress, name| {
+                                let generation = self.move_offer_generation;
+                                progress.child(
+                                    arcade::primary_keycap(
+                                        button(
+                                            "open-moved-conversation",
+                                            format!("Open on {name}"),
+                                        ),
+                                        palette,
+                                    )
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(
+                                        move |app, _, window, cx| {
+                                            app.open_moved(generation, window, cx)
+                                        },
+                                    )),
+                                )
+                            },
+                        ),
+                )
+            })
+            .when_some(self.session_actions_sheet(cx), |view, sheet| {
+                view.child(sheet)
+            })
+            .when_some(self.access_picker_sheet(cx), |view, sheet| {
+                view.child(sheet)
+            })
+            .when_some(store.and_then(Store::notice), |view, notice| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "HOST NOTICE",
+                    notice.to_owned(),
+                    cx,
+                ))
+            })
+            .when_some(
+                transcript.and_then(|transcript| transcript.error()),
+                |view, error| {
+                    view.child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "TRANSCRIPT ERROR",
+                        error.to_owned(),
+                        cx,
+                    ))
+                },
+            )
+            .when_some(older, |view, thread| {
+                view.child(button("older", "Load older messages").on_click(cx.listener(
+                    move |app, _, window, cx| {
+                        app.action(Action::LoadOlder(thread.clone()), window, cx);
+                    },
+                )))
+            })
+            .when(!has_transcript, |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .py(px(16.))
+                        .child(
+                            arcade::card(palette)
+                                .w_full()
+                                .items_center()
+                                .py(px(20.))
+                                .gap(px(8.))
+                                .child(arcade::ox(palette, 0, 2.5))
+                                .child(arcade::eyebrow(
+                                    palette,
+                                    Tone::Accent,
+                                    "READY · PLAYER 1",
+                                    cx,
+                                ))
+                                .when_some(project_label.clone(), |card, folder| {
+                                    card.child(
+                                        div()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(rgb(palette.muted))
+                                            .child(folder),
+                                    )
+                                })
+                                .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                                    "Type a message, / for commands, or @ to mention files.",
+                                )),
+                        ),
+                )
+            })
+            .when(has_transcript, |view| {
+                view.child(mobile_list(self.list.clone(), move |index, window, cx| {
+                    weak.upgrade().map_or_else(
+                        || div().into_any_element(),
+                        |app| {
+                            let view = app.read(cx);
+                            view.message_row(index, &app, window, cx)
+                        },
+                    )
+                }))
+            })
+            .when_some(self.ask(), |view, ask| {
+                view.child(self.approval(ask, window, cx))
+            })
+            .children({
+                let controls: Vec<AnyElement> = self
+                    .attachment_controls(cx)
+                    .map(IntoElement::into_any_element)
+                    .into_iter()
+                    .collect();
+                #[cfg(target_os = "android")]
+                let mut controls = controls;
+                #[cfg(target_os = "android")]
+                if !suggestions.is_empty() {
+                    controls.push(self.suggestion_list(suggestions, cx).into_any_element());
+                }
+                #[cfg(target_os = "android")]
+                controls.push(
+                    column()
+                        .flex_shrink_0()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(arcade::CARD_RADIUS))
+                        .bg(rgb(palette.nav))
+                        .border_1()
+                        .border_color(rgb(palette.line))
+                        .child(keyboard_on_tap(
+                            Textarea::new(&self.composer),
+                            self.composer.read(cx).focus_handle(cx),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .when(self.can_attach_from_composer(), |row| {
+                                    row.child(
+                                        button("attach-image", "+ Photo")
+                                            .accessibility_label("Attach photo")
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.pick_image(window, cx);
+                                            })),
+                                    )
+                                })
+                                .when_some(
+                                    owner.filter(|_| running).map(str::to_owned),
+                                    |row, id| {
+                                        row.child(button("stop", "Stop").danger().on_click(
+                                            cx.listener(move |app, _, window, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Medium,
+                                                );
+                                                app.action(Action::Stop(id.clone()), window, cx);
+                                            }),
+                                        ))
+                                    },
+                                )
+                                .child(
+                                    arcade::primary_keycap(
+                                        button("send", if running { "Steer" } else { "Send" }),
+                                        palette,
+                                    )
+                                    .disabled(!can_send)
+                                    .on_click(
+                                        cx.listener(|app, _, window, cx| app.submit(window, cx)),
+                                    ),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+                controls
+            })
+    }
+
+    /// A bounded vertical list directly above the composer: rows are easier to
+    /// read at thumb width than wrapped chips, and the height stays bounded while
+    /// the list scrolls.
+    #[cfg(target_os = "android")]
+    fn suggestion_list(
+        &self,
+        rows: Vec<SuggestionRow>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let mut list = arcade::card(palette)
+            .id("composer-suggestions")
+            .p(px(6.))
+            .gap(px(4.))
+            .max_h(px(224.))
+            .overflow_y_scroll();
+        for (index, row) in rows.into_iter().enumerate() {
+            let title = row.title().to_owned();
+            let label = row.label().to_owned();
+            let accessible = row.accessibility_label();
+            let chosen = row.clone();
+            list = list.child(
+                arcade::tappable_card(("composer-suggestion", index), palette, false)
+                    .w_full()
+                    .py(px(6.))
+                    .px(px(10.))
+                    .gap(px(2.))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.choose_suggestion(chosen.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.accent))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(if label.is_empty() { accessible } else { label }),
+                    ),
+            );
+        }
+        list
+    }
+
+    fn approval(
+        &self,
+        ask: &ox_desk_core::asks::Ask,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let review = self.reviewed_ask(&ask.id);
+        let asks = self.store().map(|store| store.asks()).unwrap_or_default();
+        let total = asks.len();
+        let index = asks.iter().position(|pending| pending.id == ask.id);
+        let position = index.map_or(1, |index| index + 1);
+        let label = if total > 1 {
+            format!("NEEDS YOU · {position} OF {total}")
+        } else {
+            "NEEDS YOU · INSERT COIN".to_owned()
+        };
+        // Rotate after the current ask and wrap through the ones before it, so
+        // three waiting threads cycle A → B → C → A instead of bouncing
+        // between the first two forever.
+        let next_thread = index.and_then(|index| {
+            crate::rotation::next_index(asks.len(), index, |candidate| {
+                asks[candidate].thread.as_deref() != ask.thread.as_deref()
+            })
+            .and_then(|next| asks[next].thread.clone())
+        });
+        let mut content = column()
+            .flex_1()
+            .min_w_0()
+            .pl(px(9.))
+            .pr(px(12.))
+            .py(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(arcade::status_pill(palette, Tone::Warning, label, cx)),
+            )
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(ask.title().to_owned()),
+            )
+            .when(!ask.detail.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child(ask.detail.clone()),
+                )
+            });
+        if let Some(command) = &ask.command {
+            let cmd_text = command.command.clone();
+            let ask_id = ask.id.clone();
+            let copied = self.copied_ask_id.as_ref() == Some(&ask.id);
+            content = content
+                .child(arcade::mono_well(palette, cx).child(command.command.clone()))
+                .child(
+                    div().flex().justify_end().child(
+                        button(
+                            "copy-ask-command",
+                            if copied { "Copied" } else { "Copy command" },
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let ok = turn_review::write_clipboard(&cmd_text);
+                            #[cfg(target_os = "android")]
+                            if ok {
+                                cx.write_to_clipboard(ClipboardItem::new_string(cmd_text.clone()));
+                            }
+                            if ok {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.copied_ask_id = Some(ask_id.clone());
+                                cx.notify();
+                            }
+                        })),
+                    ),
+                );
+        }
+        let primary_allow_index = ask.decisions().iter().position(|d| {
+            arcade::haptics::approval_haptic(&d.label) == arcade::haptics::Haptic::Success
+        });
+        let decisions = column()
+            .gap_2()
+            .children(ask.decisions().iter().enumerate().map(|(index, decision)| {
+                let review = review.clone();
+                let haptic = arcade::haptics::approval_haptic(&decision.label);
+                let is_negative = haptic == arcade::haptics::Haptic::Warning;
+                let is_primary = primary_allow_index == Some(index);
+                let label = match &decision.detail {
+                    Some(detail) => format!("{}. {detail}", decision.label),
+                    None => decision.label.clone(),
+                };
+                let base = button(("decision", index), decision.label.clone()).w_full();
+                let decision_btn = if is_primary {
+                    arcade::primary_keycap(base, palette)
+                } else if is_negative {
+                    base.danger().h(px(arcade::PRIMARY_HEIGHT))
+                } else {
+                    base.h(px(arcade::PRIMARY_HEIGHT))
+                };
+                column()
+                    .when_some(decision.detail.as_ref(), |choice, detail| {
+                        choice.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(detail.clone()),
+                        )
+                    })
+                    .child(
+                        decision_btn
+                            .accessibility_label(label)
+                            .disabled(review.is_none())
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if let Some(review) = &review
+                                    && app.review_is_current(review, cx)
+                                {
+                                    arcade::haptics::trigger(haptic);
+                                    app.action(
+                                        Action::AnswerAsk(review.id.clone(), index),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+            }));
+        let mut answers_footer = None;
+        if let Some((form_review, fields)) = self
+            .question_fields
+            .as_ref()
+            .filter(|(form_review, _)| Some(form_review) == review.as_ref())
+        {
+            let form_review = form_review.clone();
+            let ready = fields
+                .iter()
+                .all(|field| !field.read(cx).value().trim().is_empty());
+            content = content.children(ask.questions.iter().zip(fields).enumerate().map(
+                |(index, (question, field))| {
+                    let choices = question.options.as_deref().unwrap_or_default();
+                    column()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(question.question.clone()),
+                        )
+                        .children(choices.iter().enumerate().map(|(item, choice)| {
+                            let field = field.clone();
+                            let label = choice.label.clone();
+                            let multi = question.multi_select;
+                            let selected = choice_selected(&field.read(cx).value(), &label, multi);
+                            button(("question-choice", index * 100 + item), label.clone())
+                                .selected(selected)
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    field.update(cx, |input, cx| {
+                                        let answer = toggle_choice(&input.value(), &label, multi);
+                                        input.set_value(answer, window, cx)
+                                    });
+                                    cx.notify();
+                                }))
+                        }))
+                        .when(choices.is_empty() || question.is_other, |row| {
+                            row.child(keyboard_on_tap(
+                                Input::new(field),
+                                field.read(cx).focus_handle(cx),
+                            ))
+                        })
+                },
+            ));
+            // Pinned below the scrolling detail so the keyboard never hides it.
+            answers_footer = Some(
+                arcade::primary_keycap(
+                    button("answer-questions", "Send answers").w_full(),
+                    palette,
+                )
+                .disabled(!ready)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if !app.review_is_current(&form_review, cx) {
+                        return;
+                    }
+                    if let Some((_, fields)) = app
+                        .question_fields
+                        .as_ref()
+                        .filter(|(review, _)| review == &form_review)
+                    {
+                        let values = fields
+                            .iter()
+                            .map(|field| field.read(cx).value().to_string())
+                            .collect();
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                        app.action(
+                            Action::AnswerQuestions(form_review.id.clone(), values),
+                            window,
+                            cx,
+                        );
+                    }
+                }))
+                .into_any_element(),
+            );
+        }
+        let pane = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(arcade::CARD_RADIUS))
+            .bg(rgb(palette.panel))
+            .border_1()
+            .border_color(rgb(palette.line_strong))
+            .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.warning)))
+            .child(content);
+        // Shrink the detail first to keep ordinary decisions pinned. If the
+        // controls alone exceed the available space, scroll the whole pane.
+        let detail_cap = px((window.viewport_size().height.as_f32() * 0.36).clamp(120., 280.));
+        column()
+            .id("approval")
+            .flex_shrink_1()
+            .max_h(relative(0.55))
+            .overflow_y_scroll()
+            .gap_2()
+            .child(
+                div()
+                    .id("approval-detail")
+                    .flex_shrink_1()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .max_h(detail_cap)
+                    .overflow_y_scroll()
+                    .child(pane),
+            )
+            .when_some(answers_footer, |view, answers| view.child(answers))
+            .when(!ask.decisions().is_empty(), |view| {
+                view.child(arcade::card(palette).child(decisions))
+            })
+            .when_some(next_thread, |view, thread| {
+                view.child(
+                    button("next-waiting", "Next waiting ›")
+                        .w_full()
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_thread(thread.clone(), window, cx);
+                        })),
+                )
+            })
+    }
+
+    fn find_binding(&self) -> Option<crate::session_usage::Binding> {
+        Some(crate::session_usage::Binding::new(
+            self.client.as_ref()?.local_pairing_id().to_owned(),
+            self.scope.clone()?,
+            self.owner()?.to_owned(),
+        ))
+    }
+
+    fn open_find_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != Screen::Conversation {
+            return;
+        }
+        let Some(binding) = self.find_binding() else {
+            return;
+        };
+        self.interrupt_tap();
+        self.find_owner = Some(binding);
+        self.navigate(Screen::FindTranscript, window, cx);
+        self.find_input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// The compact, dismissible `MATCH n/m` stepper shown in the conversation
+    /// after jumping to a Find result.
+    fn find_match_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let jump = self.find_jump.as_ref()?;
+        if self.find_binding().as_ref() != Some(&jump.binding) || jump.matches.is_empty() {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        let total = jump.matches.len();
+        let label = format!("MATCH {}/{}", jump.at + 1, total);
+        let multiple = total > 1;
+        Some(
+            arcade::card(palette)
+                .flex_shrink_0()
+                .border_color(rgb(palette.accent))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(arcade::eyebrow(palette, Tone::Accent, label, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    button("find-match-prev", "↑ Older")
+                                        .disabled(!multiple)
+                                        .accessibility_label(
+                                            "Previous match, older in the transcript",
+                                        )
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.step_find_match(1, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button("find-match-next", "↓ Newer")
+                                        .disabled(!multiple)
+                                        .accessibility_label("Next match, newer in the transcript")
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.step_find_match(-1, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button("find-match-dismiss", "×")
+                                        .accessibility_label("Dismiss match bar")
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.find_jump = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Move the conversation to the previous or next Find match and highlight it.
+    fn step_find_match(&mut self, direction: i32, _window: &mut Window, cx: &mut Context<Self>) {
+        use crate::transcript_find::matches;
+        let Some(jump) = self.find_jump.as_ref() else {
+            return;
+        };
+        let binding = jump.binding.clone();
+        let needle = jump.needle.clone();
+        let current = jump.matches.get(jump.at).cloned();
+        let (all, next, index) = {
+            let Some(transcript) = self
+                .store()
+                .and_then(|store| store.transcript(binding.thread()))
+            else {
+                return;
+            };
+            let all: Vec<ItemKey> = matches(transcript, &needle)
+                .map(|found| found.key.clone())
+                .collect();
+            if all.is_empty() {
+                return;
+            }
+            let at = current
+                .and_then(|key| all.iter().position(|item| *item == key))
+                .unwrap_or(0);
+            let next = crate::transcript_find::step(at, all.len(), direction);
+            let index = transcript.row_index(&all[next]);
+            (all, next, index)
+        };
+        if let Some(jump) = self.find_jump.as_mut() {
+            jump.matches = all;
+            jump.at = next;
+        }
+        if let Some(index) = index {
+            self.list.scroll_to(gpui::ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
+    fn find_highlight(&self, key: &ItemKey) -> bool {
+        self.find_jump
+            .as_ref()
+            .is_some_and(|jump| jump.matches.get(jump.at) == Some(key))
+    }
+
+    fn find_transcript_screen(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::transcript_find::{matches, query};
+
+        let palette = Palette::get(cx);
+        let view = column().flex_1();
+        let Some(binding) = self
+            .find_owner
+            .as_ref()
+            .filter(|binding| self.find_binding().as_ref() == Some(binding))
+        else {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This conversation changed. Go back and open Find again.",
+                cx,
+            ));
+        };
+        let Some(transcript) = self
+            .store()
+            .and_then(|store| store.transcript(binding.thread()))
+        else {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "UNAVAILABLE",
+                "The transcript is unavailable.",
+                cx,
+            ));
+        };
+        let has_query = !self.find_input.read(cx).value().is_empty();
+        let view =
+            view.child(
+                arcade::card(palette).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(keyboard_on_tap(
+                            Input::new(&self.find_input),
+                            self.find_input.read(cx).focus_handle(cx),
+                        )))
+                        .when(has_query, |row| {
+                            row.child(button("clear-find-transcript", "Clear").on_click(
+                                cx.listener(|app, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.find_input
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    app.find_results = None;
+                                    app.find_list.replace(Vec::new());
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                ),
+            );
+        if self.find_results.is_none() {
+            let needle = query(self.find_input.read(cx).value().as_ref());
+            if needle.is_empty() {
+                return view;
+            }
+            let mut matches = matches(transcript, &needle);
+            let rows: Vec<_> = matches
+                .by_ref()
+                .take(self.find_limit)
+                .map(|found| {
+                    (
+                        found.key.clone(),
+                        format!("{} · {}", found.label, found.preview),
+                    )
+                })
+                .collect();
+            let more = matches.next().is_some();
+            drop(matches);
+            self.find_list
+                .replace(rows.iter().map(|(key, _)| key.clone()).collect());
+            self.find_results = Some((rows, more));
+        }
+        if let Some((rows, more)) = self.find_results.as_ref() {
+            if rows.is_empty() {
+                return view.child(arcade::banner(
+                    palette,
+                    Tone::Muted,
+                    "NO MATCHES",
+                    "No matches in loaded transcript.",
+                    cx,
+                ));
+            }
+            let heading = if *more {
+                format!("MATCHES · {}+", rows.len())
+            } else {
+                format!("MATCHES · {}", rows.len())
+            };
+            let view_handle = cx.weak_entity();
+            return view
+                .child(arcade::section_rule(palette, heading, cx))
+                .child(mobile_list(
+                    self.find_list.list.clone(),
+                    move |index, window, cx| {
+                        let Some(entity) = view_handle.upgrade() else {
+                            return div().into_any_element();
+                        };
+                        entity.read(cx).find_result_row(index, &entity, window, cx)
+                    },
+                ));
+        }
+        view
+    }
+
+    fn select_find_result(
+        &mut self,
+        binding: &crate::session_usage::Binding,
+        key: &ItemKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen != Screen::FindTranscript
+            || self.find_binding().as_ref() != Some(binding)
+            || self.find_owner.as_ref() != Some(binding)
+        {
+            return;
+        }
+        use crate::transcript_find::{matches, query};
+        let needle = query(self.find_input.read(cx).value().as_ref());
+        let jump = self
+            .store()
+            .and_then(|store| store.transcript(binding.thread()))
+            .and_then(|current| {
+                let index = current.row_index(key)?;
+                let all: Vec<ItemKey> = matches(current, &needle)
+                    .map(|found| found.key.clone())
+                    .collect();
+                let at = all.iter().position(|item| item == key)?;
+                Some((index, all, at))
+            });
+        let Some((index, all, at)) = jump else { return };
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.navigate(Screen::Conversation, window, cx);
+        self.find_jump = Some(FindJump {
+            binding: binding.clone(),
+            needle,
+            matches: all,
+            at,
+        });
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
+    fn find_result_row(
+        &self,
+        index: usize,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let palette = Palette::get(cx);
+        let Some((rows, more)) = &self.find_results else {
+            return div().into_any_element();
+        };
+        let Some(index) = index.checked_sub(1) else {
+            return div().into_any_element();
+        };
+        if let Some((key, text)) = rows.get(index) {
+            let key = key.clone();
+            let binding = self.find_owner.clone();
+            let (role, preview) = text.split_once(" · ").unwrap_or(("MATCH", text.as_str()));
+            return column()
+                .pb_2()
+                .child(
+                    arcade::tappable_card(
+                        SharedString::from(format!("transcript-result-{}-{}", key.turn, key.item)),
+                        palette,
+                        false,
+                    )
+                    .child(arcade::eyebrow(
+                        palette,
+                        Tone::Accent,
+                        role.to_uppercase(),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(rgb(palette.fg))
+                            .child(preview.to_owned()),
+                    )
+                    .on_click(window.listener_for(
+                        entity,
+                        move |app, _, window, cx| {
+                            if let Some(binding) = binding.as_ref() {
+                                app.select_find_result(binding, &key, window, cx);
+                            }
+                        },
+                    )),
+                )
+                .into_any_element();
+        }
+        if *more {
+            return button("more-transcript-results", "Show older matches")
+                .w_full()
+                .on_click(window.listener_for(entity, |app, _, _, cx| {
+                    if app.screen == Screen::FindTranscript {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.find_limit = app
+                            .find_limit
+                            .saturating_add(crate::transcript_find::RESULTS_PER_PAGE);
+                        app.find_results = None;
+                        cx.notify();
+                    }
+                }))
+                .into_any_element();
+        }
+        div().into_any_element()
+    }
+
+    fn message_row(
+        &self,
+        index: usize,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+            return div().into_any_element();
+        };
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        scroll_test::record_row(index);
+        let element = match transcript.row(index) {
+            Some(Row::Message(key)) => transcript
+                .entry(key)
+                .map(|entry| self.message(index, key, entry, transcript, entity, window, cx))
+                .unwrap_or_else(|| div().into_any_element()),
+            Some(Row::Tools(keys)) => column()
+                .children(keys.iter().filter_map(|key| {
+                    transcript.entry(key).map(|entry| {
+                        self.message(index, key, entry, transcript, entity, window, cx)
+                    })
+                }))
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
+        let matched = match transcript.row(index) {
+            Some(Row::Message(key)) => self.find_highlight(key),
+            Some(Row::Tools(keys)) => keys.iter().any(|key| self.find_highlight(key)),
+            None => false,
+        };
+        if matched {
+            let palette = Palette::get(cx);
+            let highlight = div()
+                .rounded(px(arcade::CARD_RADIUS))
+                .border_1()
+                .border_color(rgb(palette.accent))
+                .bg(rgb(arcade::mix(palette.panel, palette.accent, 14)))
+                .child(element);
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            let highlight = scroll_test::find::observe_highlight(index, highlight);
+            highlight.into_any_element()
+        } else {
+            element
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn message(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        entry: &Entry,
+        transcript: &Transcript,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let palette = Palette::get(cx);
+        let Item::FileChange { status, changes } = &entry.item else {
+            return match &entry.item {
+                Item::UserMessage { content } => {
+                    let text = content
+                        .iter()
+                        .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if let Some(message) = ox_desk_core::session_message::received(&text) {
+                        return arcade::card(palette)
+                            .child(arcade::eyebrow(
+                                palette,
+                                Tone::Accent,
+                                message.from_label(),
+                                cx,
+                            ))
+                            .child(div().text_color(rgb(palette.fg)).child(message.text))
+                            .into_any_element();
+                    }
+                    div()
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .rounded(px(arcade::CARD_RADIUS))
+                                .bg(rgb(palette.panel))
+                                .border_1()
+                                .border_color(rgb(palette.line))
+                                .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.accent)))
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(4.))
+                                        .pl(px(9.))
+                                        .pr(px(12.))
+                                        .py(px(10.))
+                                        .child(arcade::eyebrow(palette, Tone::Accent, "YOU", cx))
+                                        .child(div().text_color(rgb(palette.fg)).child(text)),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                Item::AgentMessage { text, is_update } => column()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap(px(4.))
+                    .child(arcade::eyebrow(
+                        palette,
+                        Tone::Accent,
+                        if *is_update { "PROGRESS" } else { "AGENT" },
+                        cx,
+                    ))
+                    .child(conversation_markdown(key, text.clone()))
+                    .into_any_element(),
+                Item::Plan { text } => div()
+                    .py(px(6.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Success, "PLAN", cx))
+                            .child(conversation_markdown(key, text.clone())),
+                    )
+                    .into_any_element(),
+                Item::Reasoning { summary } => column()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .gap(px(4.))
+                    .child(arcade::eyebrow(
+                        palette,
+                        Tone::Muted,
+                        "REASONING SUMMARY",
+                        cx,
+                    ))
+                    .child(conversation_markdown(
+                        key,
+                        reasoning_parts(summary).collect::<Vec<_>>().join("\n\n"),
+                    ))
+                    .into_any_element(),
+                Item::CommandExecution {
+                    command,
+                    status,
+                    aggregated_output,
+                    exit_code,
+                    ..
+                } => {
+                    let open = self.open_command.as_ref() == Some(key);
+                    let (state, tone) = if let Some(code) = exit_code.filter(|code| *code != 0) {
+                        (format!("EXIT {code}"), Tone::Error)
+                    } else if patch_pending(status) {
+                        ("RUNNING".into(), Tone::Accent)
+                    } else {
+                        match status.as_str() {
+                            "completed" => ("DONE".into(), Tone::Success),
+                            "failed" => ("FAILED".into(), Tone::Error),
+                            "declined" => ("DECLINED".into(), Tone::Warning),
+                            status => (status.to_uppercase(), Tone::Muted),
+                        }
+                    };
+                    let preview = command
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let key = key.clone();
+                    column()
+                        .py(px(3.))
+                        .gap(px(4.))
+                        .child(
+                            arcade::tappable_card(
+                                SharedString::from(format!("command-{}", key.item)),
+                                palette,
+                                open,
+                            )
+                            .py(px(8.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(rgb(palette.muted))
+                                            .child(if open { "▾" } else { "▸" }),
+                                    )
+                                    .child(arcade::eyebrow(palette, Tone::Muted, "CMD", cx))
+                                    .when(!preview.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(rgb(palette.fg))
+                                                .child(preview),
+                                        )
+                                    })
+                                    .when(!state.is_empty(), |row| {
+                                        row.child(arcade::status_pill(palette, tone, state, cx))
+                                    }),
+                            )
+                            .on_click(window.listener_for(
+                                entity,
+                                move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.toggle_command(&key, cx);
+                                },
+                            )),
+                        )
+                        .when(open, |row| {
+                            let output = excerpt(if entry.output.is_empty() {
+                                aggregated_output.as_deref().unwrap_or_default()
+                            } else {
+                                entry.output.as_str()
+                            });
+                            row.child(arcade::mono_well(palette, cx).child(command.clone()).when(
+                                !output.is_empty(),
+                                |well| {
+                                    well.child(div().text_color(rgb(palette.muted)).child(output))
+                                },
+                            ))
+                        })
+                        .into_any_element()
+                }
+                Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
+                    div()
+                        .py(px(4.))
+                        .child(
+                            arcade::card(palette)
+                                .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{tool} · {status}")),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                Item::McpToolCall {
+                    tool,
+                    server,
+                    status,
+                } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg))
+                                    .child(format!("{server}/{tool} · {status}")),
+                            ),
+                    )
+                    .into_any_element(),
+                Item::WebSearch { query } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Accent, "SEARCH", cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.fg))
+                                    .child(query.clone()),
+                            ),
+                    )
+                    .into_any_element(),
+                Item::Unknown { kind, status } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Muted, "ACTIVITY", cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child(format!("{kind} · {status}")),
+                            ),
+                    )
+                    .into_any_element(),
+                Item::FileChange { .. } => unreachable!("handled above"),
+            };
+        };
+        self.file_change_message(index, key, status, changes, transcript, entity, window, cx)
+    }
+
+    fn toggle_command(&mut self, key: &ItemKey, cx: &mut Context<Self>) {
+        let previous = self.open_command.take();
+        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+            return;
+        };
+        let Some(index) = transcript.row_index(key) else {
+            return;
+        };
+        if previous.as_ref() != Some(key) {
+            let old_index = previous.and_then(|previous| transcript.row_index(&previous));
+            self.open_command = Some(key.clone());
+            if let Some(old_index) = old_index
+                && old_index != index
+            {
+                self.list.remeasure_items(old_index..old_index + 1);
+            }
+        }
+        self.list.remeasure_items(index..index + 1);
+        cx.notify();
+    }
+
+    /// A file edit already projected into the signed transcript. Opening a row
+    /// lays out a bounded page of the exact patch text; it never reads the path,
+    /// runs a command, follows a link or copies anything.
+    #[allow(clippy::too_many_arguments)]
+    fn file_change_message(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        status: &str,
+        changes: &[FileChange],
+        transcript: &Transcript,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let palette = Palette::get(cx);
+        let pending = patch_pending(status);
+        let count = match changes.len() {
+            0 => "No files".to_owned(),
+            1 => "1 file".to_owned(),
+            count => format!("{count} files"),
+        };
+        let status = status.trim();
+        let mut card = arcade::card(palette).my(px(4.)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(arcade::eyebrow(palette, Tone::Accent, "FILES", cx))
+                .child(arcade::status_pill(
+                    palette,
+                    if pending {
+                        Tone::Warning
+                    } else {
+                        Tone::Success
+                    },
+                    if status.is_empty() {
+                        count.clone()
+                    } else {
+                        format!("{status} · {count}")
+                    },
+                    cx,
+                )),
+        );
+        if changes.is_empty() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if pending {
+                        "No file changes reported yet."
+                    } else {
+                        "No file changes in this item."
+                    }),
+            );
+            return card.into_any_element();
+        }
+
+        // The turn review is already in this transcript. It is only consulted
+        // when the item itself carries no patch for a path.
+        let turn_patches = if changes
+            .iter()
+            .all(|change| file_change::has_text(change.diff.as_ref()))
+        {
+            Vec::new()
+        } else {
+            transcript
+                .reviews
+                .get(&key.turn)
+                .map(|review| review.file_groups())
+                .unwrap_or_default()
+        };
+        if let Some(binding) =
+            self.scope
+                .clone()
+                .zip(self.owner().map(str::to_owned))
+                .map(|(scope, thread)| turn_review::Binding {
+                    scope,
+                    thread,
+                    origin: self.origin.clone(),
+                    turn: key.turn.clone(),
+                })
+        {
+            card = card.child(
+                button(
+                    SharedString::from(format!("review-turn-{}", key.item)),
+                    "Review this turn",
+                )
+                .w_full()
+                .accessibility_label("Review changed files in this turn")
+                .on_click(window.listener_for(
+                    entity,
+                    move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.turn_review = Some(turn_review::State::new(binding.clone()));
+                        app.navigate(Screen::TurnReview, window, cx);
+                    },
+                )),
+            );
+        }
+
+        for (file_index, change) in changes.iter().enumerate() {
+            let use_turn_patch = !file_change::has_text(change.diff.as_ref());
+            let patches: Vec<&FileChange> = if use_turn_patch {
+                turn_patches
+                    .iter()
+                    .filter(|(path, _)| *path == change.path.as_str())
+                    .flat_map(|(_, patches)| patches.iter().copied())
+                    .filter(|patch| file_change::has_text(patch.diff.as_ref()))
+                    .collect()
+            } else {
+                vec![change]
+            };
+            let path = if change.path.is_empty() {
+                "Patch"
+            } else {
+                change.path.as_str()
+            };
+            if patches.is_empty() {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_1()
+                        .child(div().text_sm().child(path.to_owned()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if pending {
+                                    "Patch not available yet."
+                                } else {
+                                    "Diff unavailable in this transcript."
+                                }),
+                        ),
+                );
+                continue;
+            }
+
+            let patch_key = (key.turn.clone(), key.item.clone(), file_index);
+            let shown = self
+                .file_patch
+                .as_ref()
+                .filter(|(key, _)| key == &patch_key)
+                .map(|(_, offset)| *offset);
+            let open = shown.is_some();
+            let toggle_key = patch_key.clone();
+            let mut file = column().gap_1().child(
+                arcade::tappable_card(
+                    SharedString::from(format!("file-patch-{}-{file_index}", key.item)),
+                    palette,
+                    open,
+                )
+                .py(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(if open { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .child(path.to_owned()),
+                        ),
+                )
+                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    let previous = app.file_patch.take();
+                    if let Some(((turn, item, _), _)) = &previous
+                        && let Some(old_index) = app
+                            .owner()
+                            .and_then(|id| app.store()?.transcript(id))
+                            .and_then(|transcript| {
+                                transcript.row_index(&ItemKey {
+                                    turn: turn.clone(),
+                                    item: item.clone(),
+                                })
+                            })
+                        && old_index != index
+                    {
+                        app.list.remeasure_items(old_index..old_index + 1);
+                    }
+                    if previous.is_none_or(|(key, _)| key != toggle_key) {
+                        app.file_patch = Some((toggle_key.clone(), 0));
+                    }
+                    app.list.remeasure_items(index..index + 1);
+                    cx.notify();
+                })),
+            );
+
+            if let Some(shown) = shown {
+                if use_turn_patch {
+                    file = file.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("From this turn's transcript patch."),
+                    );
+                }
+                let page = patch_page(&patches, shown);
+                let more = page.more;
+                let scroll_id = SharedString::from(format!(
+                    "inline-patch-scroll-{}-{file_index}-{shown}",
+                    key.item
+                ));
+                let mut block = Self::patch_block(scroll_id, page, cx);
+                let controls = div().flex().gap_2().children(
+                    [
+                        (
+                            "Previous",
+                            (shown > 0).then_some(shown.saturating_sub(file_change::PAGE_LINES)),
+                        ),
+                        (
+                            "Next",
+                            more.then_some(shown.saturating_add(file_change::PAGE_LINES)),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, offset)| offset.map(|offset| (label, offset)))
+                    .map(|(label, offset)| {
+                        let key = patch_key.clone();
+                        button(
+                            SharedString::from(format!(
+                                "file-patch-{label}-{}-{file_index}",
+                                key.1
+                            )),
+                            label,
+                        )
+                        .on_click(window.listener_for(
+                            entity,
+                            move |app, _, _, cx| {
+                                if let Some((current, displayed)) = app.file_patch.as_mut()
+                                    && *current == key
+                                {
+                                    *displayed = offset;
+                                    app.list.remeasure_items(index..index + 1);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    }),
+                );
+                block = block.child(controls);
+                file = file.child(block);
+            }
+            card = card.child(file);
+        }
+        card.into_any_element()
+    }
+
+    /// One bounded page of exact patch text, shared by the inline preview and
+    /// the turn review. Only display rows are capped; the text is unchanged.
+    fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
+        let rows = page
+            .lines
+            .into_iter()
+            .map(|line| Self::patch_text_row(line, cx).into_any_element());
+        Self::patch_rows_block(id, rows, cx)
+    }
+
+    fn patch_text_row(line: file_change::Line, cx: &App) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let (color, background) = match line.kind {
+            file_change::Kind::Added => (
+                palette.success,
+                Some(arcade::mix(palette.nav, palette.success, 14)),
+            ),
+            file_change::Kind::Removed => (
+                palette.error,
+                Some(arcade::mix(palette.nav, palette.error, 14)),
+            ),
+            file_change::Kind::Hunk => (palette.muted, None),
+            file_change::Kind::Other => (palette.fg, None),
+        };
+        div()
+            .whitespace_nowrap()
+            .px(px(4.))
+            .text_color(rgb(color))
+            .when_some(background, |row, background| row.bg(rgb(background)))
+            .child(line.text)
+    }
+
+    fn patch_rows_block(
+        id: SharedString,
+        rows: impl IntoIterator<Item = AnyElement>,
+        cx: &App,
+    ) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let lines = column()
+            .gap_1()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_sm()
+            .children(rows);
+        arcade::mono_well(palette, cx)
+            .w_full()
+            .min_w_0()
+            .child(lines.overflow_x_scrollbar().id(id).w_full().min_w_0())
+    }
+
+    fn review_patch_block(
+        id: SharedString,
+        page: file_change::Page,
+        state: &turn_review::State,
+        target: Option<&turn_review::CopyTarget>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Some(target) = target.filter(|_| state.picking_line()) else {
+            return Self::patch_block(id, page, cx);
+        };
+        let page = std::sync::Arc::new(page);
+        let selected = state.selected_line(&page).map(|line| line.rows.clone());
+        let rows: Vec<_> = page
+            .lines
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, line)| {
+                let is_selected = selected.as_ref().is_some_and(|rows| rows.contains(&index));
+                let marker = if is_selected {
+                    cx.theme().primary
+                } else {
+                    gpui::transparent_black()
+                };
+                let target = target.clone();
+                let shown = page.clone();
+                Self::patch_text_row(line, cx)
+                    .id(("select-patch-line", index))
+                    .flex()
+                    .items_center()
+                    .min_h(px(44.))
+                    .pl_1()
+                    .border_l_2()
+                    .border_color(marker)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let current = app
+                            .current_review_page(&target)
+                            .and_then(|page| page.visible_line(index));
+                        if let Some(line) = current
+                            && shown.visible_line(index).as_ref() == Some(&line)
+                            && let Some(state) = app.turn_review.as_mut()
+                        {
+                            state.select_line(line);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Self::patch_rows_block(id, rows, cx)
+    }
+
+    fn review_line_controls(
+        state: &turn_review::State,
+        target: &turn_review::CopyTarget,
+        page: &file_change::Page,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let toggle = target.clone();
+        let selected = state.selected_line(page).cloned();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                button(
+                    "patch-line-selection",
+                    if state.picking_line() {
+                        "Done selecting"
+                    } else {
+                        "Select line"
+                    },
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if app.current_review_patches(&toggle).is_some()
+                        && let Some(state) = app.turn_review.as_mut()
+                    {
+                        state.toggle_line_selection();
+                        cx.notify();
+                    }
+                })),
+            )
+            .when(state.picking_line() && selected.is_none(), |view| {
+                view.child(div().text_sm().child("Tap a patch line."))
+            })
+            .when_some(selected, |view, selected| {
+                let target = target.clone();
+                view.child(
+                    button(
+                        "copy-selected-patch-line",
+                        if state.copied(turn_review::CopyKind::Line) {
+                            "Copied"
+                        } else if selected.partial {
+                            "Copy fragment"
+                        } else {
+                            "Copy line"
+                        },
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let still_selected = app.current_review_page(&target).is_some_and(|page| {
+                            app.turn_review
+                                .as_ref()
+                                .and_then(|state| state.selected_line(&page))
+                                == Some(&selected)
+                        });
+                        if still_selected {
+                            app.copy_review_patch(&selected.text, turn_review::CopyKind::Line, cx);
+                        }
+                    })),
+                )
+            })
+    }
+
+    /// A review of the changed files already projected for the turn the
+    /// person opened. Copy is local and requires an explicit tap.
+    fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let view = scroll("turn-review");
+        let Some(state) = self.turn_review.as_ref() else {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "TURN REVIEW",
+                "Open a turn review from a file edit in the conversation.",
+                cx,
+            ));
+        };
+        if !state
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin)
+        {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This review belongs to a conversation that is no longer selected. Go back and open Review this turn again.",
+                cx,
+            ));
+        }
+        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "UNAVAILABLE",
+                "The transcript is not available yet. Go back and try again.",
+                cx,
+            ));
+        };
+        let Some(files) = turn_review::changed_files(&transcript.reviews, &state.binding.turn)
+        else {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "WAITING",
+                "No changed files reported for this turn yet. This page updates when the host sends the patch.",
+                cx,
+            ));
+        };
+        if files.is_empty() {
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "NO FILES",
+                "No changed files in this turn.",
+                cx,
+            ));
+        }
+
+        let mut view = view.child(arcade::section_rule(
+            palette,
+            format!("CHANGED FILES · {}", files.len()),
+            cx,
+        ));
+
+        for (index, (path, patches)) in files.into_iter().enumerate() {
+            let label = if path.is_empty() {
+                "Unnamed file"
+            } else {
+                path
+            };
+            let (added, removed) =
+                turn_review::diff_stats(patches.iter().map(|patch| &*patch.diff));
+            let shown = state.shown(path);
+            if !patches
+                .iter()
+                .any(|patch| file_change::has_text(patch.diff.as_ref()))
+            {
+                view = view.child(
+                    arcade::card(palette)
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .child(label.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child("No patch text in this transcript."),
+                        ),
+                );
+                continue;
+            }
+
+            let open = shown.is_some();
+            let toggle_path = path.to_owned();
+            view = view.child(
+                arcade::tappable_card(
+                    SharedString::from(format!("review-file-{index}")),
+                    palette,
+                    open,
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(if open { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .child(label.to_owned()),
+                        )
+                        .when(added > 0 || removed > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .gap(px(3.))
+                                    .flex()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(palette.success))
+                                            .child(format!("+{added}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(palette.error))
+                                            .child(format!("−{removed}")),
+                                    ),
+                            )
+                        }),
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    if let Some(state) = app.turn_review.as_mut() {
+                        state.toggle(&toggle_path);
+                    }
+                    cx.notify();
+                })),
+            );
+
+            let Some(offset) = shown else {
+                continue;
+            };
+            let whole_patch = turn_review::whole_file_patch(&patches, turn_review::FILE_COPY_LIMIT);
+            let patches: Vec<&FileChange> = patches
+                .into_iter()
+                .filter(|patch| file_change::has_text(patch.diff.as_ref()))
+                .collect();
+            let page = patch_page(&patches, offset);
+            let more = page.more;
+            let copy_target =
+                self.pairing
+                    .as_deref()
+                    .zip(self.client.as_ref())
+                    .map(|(pairing, client)| {
+                        state.copy_target(path, offset, pairing, client.local_pairing_id())
+                    });
+            let copy = page.plain().zip(copy_target.clone()).map(|(text, target)| {
+                button(
+                    SharedString::from(format!("review-copy-{index}-{offset}")),
+                    if state.copied(turn_review::CopyKind::Page) {
+                        "Copied"
+                    } else {
+                        "Copy page"
+                    },
+                )
+                .accessibility_label(if state.copied(turn_review::CopyKind::Page) {
+                    format!("Page copied for {label}. Copy again")
+                } else {
+                    format!("Copy visible patch page for {label}")
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let current = app
+                        .current_review_page(&target)
+                        .and_then(|page| page.plain());
+                    if current.as_deref() == Some(text.as_str()) {
+                        app.copy_review_patch(&text, turn_review::CopyKind::Page, cx);
+                    }
+                }))
+            });
+            let file_copy = whole_patch
+                .filter(|text| turn_review::file_spans_pages(text, &page, offset))
+                .cloned()
+                .zip(copy_target.clone())
+                .map(|(text, target)| {
+                    button(
+                        SharedString::from(format!("review-copy-file-{index}")),
+                        if state.copied(turn_review::CopyKind::File) {
+                            "File patch copied"
+                        } else {
+                            "Copy file patch"
+                        },
+                    )
+                    .accessibility_label(if state.copied(turn_review::CopyKind::File) {
+                        format!("File patch copied for {label}. Copy again")
+                    } else {
+                        format!("Copy full patch for {label}")
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app.current_review_patches(&target).is_some_and(|patches| {
+                            turn_review::whole_file_patch(&patches, turn_review::FILE_COPY_LIMIT)
+                                .is_some_and(|current| current == &text)
+                        }) {
+                            app.copy_review_patch(&text, turn_review::CopyKind::File, cx);
+                        }
+                    }))
+                });
+            let controls = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
+                )
+                .children(copy)
+                .children(file_copy)
+                .children(
+                    [
+                        (
+                            "Earlier lines",
+                            (offset > 0).then_some(offset.saturating_sub(file_change::PAGE_LINES)),
+                        ),
+                        (
+                            "More lines",
+                            more.then_some(offset.saturating_add(file_change::PAGE_LINES)),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, next)| next.map(|next| (label, next)))
+                    .map(|(label, next)| {
+                        let key = path.to_owned();
+                        button(
+                            SharedString::from(format!("review-page-{index}-{next}")),
+                            label,
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.set_offset(&key, next);
+                            }
+                            cx.notify();
+                        }))
+                    }),
+                );
+            let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
+            let block = column()
+                .flex_shrink_0()
+                .child(controls)
+                .children(
+                    copy_target
+                        .as_ref()
+                        .map(|target| Self::review_line_controls(state, target, &page, cx)),
+                )
+                .when(state.copy_failed(), |block| {
+                    block.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().warning)
+                            .child("Could not copy the patch. Try again."),
+                    )
+                })
+                .child(Self::review_patch_block(
+                    scroll_id,
+                    page,
+                    state,
+                    copy_target.as_ref(),
+                    cx,
+                ));
+            view = view.child(block);
+        }
+        view
+    }
+
+    fn copy_review_patch(
+        &mut self,
+        text: &str,
+        kind: turn_review::CopyKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.turn_review.as_mut() else {
+            return;
+        };
+        let succeeded = turn_review::write_clipboard(text);
+        if succeeded {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        }
+        // GPUI's Android editor reads its own clipboard store for in-app paste.
+        #[cfg(target_os = "android")]
+        if succeeded {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        }
+        state.record_copy(kind, succeeded);
+        cx.notify();
+    }
+
+    fn current_review_patches(&self, target: &turn_review::CopyTarget) -> Option<Vec<&FileChange>> {
+        let state = self.turn_review.as_ref()?;
+        let client = self.client.as_ref()?;
+        if self.screen != Screen::TurnReview
+            || !target
+                .binding
+                .is_current(self.scope.as_ref(), self.owner(), &self.origin)
+        {
+            return None;
+        }
+        let transcript = self.store()?.transcript(self.owner()?)?;
+        target.patches(
+            state,
+            self.pairing.as_deref()?,
+            client.local_pairing_id(),
+            &transcript.reviews,
+        )
+    }
+
+    fn current_review_page(&self, target: &turn_review::CopyTarget) -> Option<file_change::Page> {
+        let mut patches = self.current_review_patches(target)?;
+        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+        Some(patch_page(&patches, target.offset))
+    }
+}
+
+fn compact_project_path(path: &std::path::Path) -> String {
+    crate::defined_projects::compact_path(path)
+}
+
+fn patch_page(patches: &[&FileChange], offset: usize) -> file_change::Page {
+    file_change::page(
+        patches.iter().map(|patch| patch.diff.as_ref()),
+        offset,
+        file_change::PAGE_LINES,
+    )
+}
+
+fn patch_pending(status: &str) -> bool {
+    matches!(
+        status,
+        "inProgress" | "in_progress" | "running" | "pending" | "started"
+    )
+}
+
+fn conversation_markdown(key: &ItemKey, text: String) -> TextView {
+    TextView::markdown(
+        SharedString::from(format!("reply-{}-{}", key.turn, key.item)),
+        text,
+    )
+    .w_full()
+    .min_w_0()
+    .whitespace_normal()
+}
+
+fn excerpt(text: &str) -> String {
+    match text.char_indices().nth(4_000) {
+        Some((end, _)) => format!("{}\n…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+mod access_picker;
+mod model_picker;
+mod session_actions;
+mod session_details;
+mod usage;
+
+mod move_controls;
+
+#[cfg(test)]
+mod route_back_tests {
+    use super::{RoutePick, Screen, routes_back};
+
+    #[test]
+    fn routes_back_returns_to_the_screen_that_opened_the_picker() {
+        for origin in [
+            Screen::Model,
+            Screen::Sessions,
+            Screen::Project,
+            Screen::Conversation,
+        ] {
+            assert_eq!(
+                routes_back(Some(origin), RoutePick::Folder),
+                origin,
+                "the recorded origin wins over the picker kind"
+            );
+        }
+        // Without a recorded origin the historical destination still applies.
+        assert_eq!(routes_back(None, RoutePick::Folder), Screen::Projects);
+        assert_eq!(routes_back(None, RoutePick::Draft), Screen::Conversation);
+        assert_eq!(routes_back(None, RoutePick::Default), Screen::Settings);
+    }
+}

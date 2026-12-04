@@ -1,0 +1,1744 @@
+use super::*;
+use crate::appearance::Step;
+use crate::kit::field;
+use crate::views::worker_sheet::LaunchKind;
+use gpui_component::input::{Input, InputEvent, InputState};
+use ox_desk_core::cartridge::Cartridge;
+use ox_desk_core::keys::Command;
+use std::collections::{HashMap, HashSet};
+
+mod search;
+
+/// The arcade sections a palette result falls into, in draw order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Section {
+    NeedsYou,
+    Threads,
+    Projects,
+    Settings,
+    Commands,
+}
+
+impl Section {
+    const ALL: [Self; 5] = [
+        Self::NeedsYou,
+        Self::Threads,
+        Self::Projects,
+        Self::Settings,
+        Self::Commands,
+    ];
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::NeedsYou => 0,
+            Self::Threads => 1,
+            Self::Projects => 2,
+            Self::Settings => 3,
+            Self::Commands => 4,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "NEEDS YOU",
+            Self::Threads => "THREADS",
+            Self::Projects => "PROJECTS",
+            Self::Settings => "SETTINGS",
+            Self::Commands => "COMMANDS",
+        }
+    }
+}
+
+fn cartridge_for(route: &Route) -> Cartridge {
+    if route.is_api() {
+        return Cartridge::Api;
+    }
+    match route.runtime {
+        Runtime::Codex => Cartridge::Codex,
+        Runtime::Claude => Cartridge::Claude,
+        Runtime::Antigravity => Cartridge::Antigravity,
+        Runtime::OpenCode => Cartridge::Api,
+    }
+}
+
+/// The keycap shown for a shortcut, e.g. `⌘B` on macOS or `Ctrl B` elsewhere.
+fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl {key}")
+    }
+}
+
+fn keycap(p: Palette, label: &str) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(p.line_strong))
+        .bg(rgb(p.nav))
+        .font_family(crate::appearance::LABEL_FONT)
+        .text_size(p.text(Step::Label))
+        .text_color(rgb(p.muted))
+        .child(shortcut_label(label))
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Target {
+    Fleet(crate::app::fleet::Destination),
+    Thread(usize, String),
+    Saved(PathBuf, Scope, String),
+    TypedLaunch {
+        pane: usize,
+        owner: String,
+        text: String,
+    },
+    Refresh,
+    /// A thread in a folder the host makes for it, outside every project.
+    NewThread,
+    /// A new thread on a route chosen here instead of the default.
+    NewThreadOn(Route),
+    NewProject,
+    RepairProjects,
+    LocalTerminal,
+    Memory,
+    Project(PathBuf, Route),
+    Route(PathBuf, Route),
+    Command {
+        pane: usize,
+        owner: Option<String>,
+        text: String,
+    },
+    /// Open the "Continue in…" sheet for the selected session.
+    Handoff {
+        pane: usize,
+        owner: String,
+    },
+    /// Open the "Start worker" sheet for the selected session.
+    Worker {
+        pane: usize,
+        owner: String,
+    },
+    /// End the selected session's live process; the thread stays and resumes on select.
+    EndSession {
+        pane: usize,
+        owner: String,
+    },
+    More,
+    /// Open Settings on its first page.
+    Settings,
+    /// Open one Settings page directly.
+    SettingsPage(crate::preferences::Page),
+    /// View and session actions.
+    ToggleSidebar,
+    ToggleChanges,
+    FindInTranscript,
+    ChooseModel,
+    /// Thread actions for the open thread.
+    RenameThread,
+    ArchiveThread,
+    /// A non-selectable arcade section header.
+    Section(Section),
+}
+
+impl Target {
+    fn section(&self) -> Section {
+        match self {
+            Self::Fleet(_) | Self::Thread(..) | Self::Saved(..) => Section::Threads,
+            Self::Project(..) | Self::Route(..) | Self::NewProject => Section::Projects,
+            Self::Settings | Self::SettingsPage(_) | Self::Memory => Section::Settings,
+            Self::Section(section) => *section,
+            _ => Section::Commands,
+        }
+    }
+
+    fn cartridge(&self) -> Option<Cartridge> {
+        match self {
+            Self::Project(_, route) | Self::Route(_, route) | Self::NewThreadOn(route) => {
+                Some(cartridge_for(route))
+            }
+            Self::Fleet(destination) => destination
+                .scope
+                .as_ref()
+                .map(|scope| cartridge_for(&scope.route)),
+            _ => None,
+        }
+    }
+
+    fn shortcut(&self) -> Option<&'static str> {
+        match self {
+            // ⌘, opens Settings; a page target is reached by moving inside it,
+            // so the keycap is not repeated on every subpage.
+            Self::Settings => Some(","),
+            Self::ToggleSidebar => Some("B"),
+            Self::ToggleChanges => Some("⇧D"),
+            Self::FindInTranscript => Some("F"),
+            _ => None,
+        }
+    }
+
+    fn selectable(&self) -> bool {
+        !matches!(self, Self::Section(_))
+    }
+}
+
+#[derive(Clone)]
+struct Item {
+    title: String,
+    context: String,
+    target: Target,
+    online: bool,
+    section: Section,
+    icon: Option<Cartridge>,
+    shortcut: Option<&'static str>,
+}
+
+impl Item {
+    fn new(title: String, context: String, target: Target, online: bool) -> Self {
+        let section = target.section();
+        let icon = target.cartridge();
+        let shortcut = target.shortcut();
+        Self {
+            title,
+            context,
+            target,
+            online,
+            section,
+            icon,
+            shortcut,
+        }
+    }
+
+    fn header(section: Section) -> Self {
+        Self {
+            title: section.title().into(),
+            context: String::new(),
+            target: Target::Section(section),
+            online: false,
+            section,
+            icon: None,
+            shortcut: None,
+        }
+    }
+
+    fn selectable(&self) -> bool {
+        self.online && self.target.selectable()
+    }
+}
+
+/// The next selectable row in `direction` (`1` down, `-1` up), staying put at
+/// either end. Section headers are skipped so the keyboard never lands on one.
+fn step(rows: &[Item], cursor: usize, direction: i32) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let mut at = cursor.min(rows.len() - 1);
+    for _ in 0..rows.len() {
+        let next = at as i64 + direction as i64;
+        if next < 0 || next >= rows.len() as i64 {
+            return cursor.min(rows.len() - 1);
+        }
+        at = next as usize;
+        if rows[at].selectable() {
+            return at;
+        }
+    }
+    cursor
+}
+
+fn first_selectable(rows: &[Item]) -> usize {
+    rows.iter().position(Item::selectable).unwrap_or_default()
+}
+
+/// Rows per section when the palette opens with no query. Every cabinet stays
+/// visible in the modal instead of one list pushing the rest out of reach.
+const EMPTY_SECTION_CAP: usize = 4;
+
+/// Insert an arcade section header before the first row of every group.
+///
+/// While searching, sections are ordered by their best match so an exact
+/// `Settings` or command beats a weak fuzzy thread hit. Without a query, or
+/// with `is:waiting`, the fixed order keeps NEEDS YOU first.
+fn grouped(matches: Vec<(i64, Item)>, searched: bool, needs_you_first: bool) -> Vec<Item> {
+    let mut matches = matches;
+    let mut best: HashMap<Section, i64> = HashMap::new();
+    if searched && !needs_you_first {
+        for (score, item) in &matches {
+            if item.target.selectable() {
+                best.entry(item.section)
+                    .and_modify(|best| *best = (*best).max(*score))
+                    .or_insert(*score);
+            }
+        }
+    }
+    matches.sort_by(|a, b| {
+        let by_section = if searched && !needs_you_first {
+            best.get(&b.1.section)
+                .copied()
+                .unwrap_or(i64::MIN)
+                .cmp(&best.get(&a.1.section).copied().unwrap_or(i64::MIN))
+                .then_with(|| a.1.section.rank().cmp(&b.1.section.rank()))
+        } else {
+            a.1.section.rank().cmp(&b.1.section.rank())
+        };
+        by_section.then_with(|| b.0.cmp(&a.0))
+    });
+    if !searched {
+        let mut seen: HashMap<Section, usize> = HashMap::new();
+        matches.retain(|(_, item)| {
+            let count = seen.entry(item.section).or_default();
+            *count += 1;
+            *count <= EMPTY_SECTION_CAP
+        });
+    }
+    let mut rows = Vec::with_capacity(matches.len() + Section::ALL.len());
+    let mut current = None;
+    for (_, item) in matches {
+        if current != Some(item.section) {
+            rows.push(Item::header(item.section));
+            current = Some(item.section);
+        }
+        rows.push(item);
+    }
+    rows
+}
+
+/// Settings itself and the pages the command palette can jump straight to.
+/// Pages that only exist on this computer are omitted while a remote host is
+/// in view, so every row the palette offers can actually open.
+fn settings_targets(remote: bool, new_threads: bool) -> Vec<(String, Target)> {
+    use crate::preferences::Page;
+    let mut targets = vec![
+        ("Open Settings".into(), Target::Settings),
+        (
+            "Settings · Accounts".into(),
+            Target::SettingsPage(Page::Accounts),
+        ),
+        ("Settings · Hosts".into(), Target::SettingsPage(Page::Hosts)),
+        (
+            "Settings · Providers & models".into(),
+            Target::SettingsPage(Page::Providers),
+        ),
+        (
+            "Settings · API keys".into(),
+            Target::SettingsPage(Page::Credentials),
+        ),
+        (
+            "Settings · Starred models".into(),
+            Target::SettingsPage(Page::Favorites),
+        ),
+        (
+            "Settings · Notifications".into(),
+            Target::SettingsPage(Page::Notifications),
+        ),
+    ];
+    if new_threads {
+        targets.push((
+            "Settings · New threads".into(),
+            Target::SettingsPage(Page::NewThreads),
+        ));
+    }
+    targets.push((
+        "Settings · Advanced configuration".into(),
+        Target::SettingsPage(Page::Advanced),
+    ));
+    if !remote {
+        targets.extend([
+            (
+                "Settings · Remote access".into(),
+                Target::SettingsPage(Page::Remote),
+            ),
+            (
+                "Settings · Appearance & input".into(),
+                Target::SettingsPage(Page::Behavior),
+            ),
+            (
+                "Settings · Sessions".into(),
+                Target::SettingsPage(Page::Sessions),
+            ),
+            (
+                "Settings · Memory".into(),
+                Target::SettingsPage(Page::Memory),
+            ),
+        ]);
+    }
+    targets
+}
+#[derive(Default, PartialEq)]
+struct Sources {
+    query: String,
+    catalogs: Vec<Option<(u64, usize, bool)>>,
+    commands: Vec<String>,
+    owner: Option<String>,
+    routes: Vec<String>,
+    provider: Option<String>,
+    discovery_revision: usize,
+    fleet_revision: u64,
+    discovering: bool,
+}
+pub(super) struct State {
+    sources: Option<Sources>,
+    requested: Option<String>,
+    input: Entity<InputState>,
+    previous_focus: Option<FocusHandle>,
+    rows: Vec<Item>,
+    cursor: usize,
+    scroll: UniformListScrollHandle,
+    debounce: Option<Task<()>>,
+    _input_events: Subscription,
+    _command_updates: Subscription,
+}
+
+impl Host {
+    pub(super) fn palette_keys(window: &Window, cx: &mut Context<Self>) -> Subscription {
+        let id = window.window_handle().window_id();
+        let view = cx.weak_entity();
+        let bindings = crate::keymap::bindings(cx);
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != id || window.default_prevented() {
+                return;
+            }
+            let key = &event.keystroke;
+            let binding = bindings
+                .iter()
+                .find(|(k, _)| k.modifiers == key.modifiers && k.key == key.key)
+                .map(|(_, action)| *action);
+            let toggle = binding == Some(ox_desk_core::keys::Command::Palette);
+            let reverse_tab = key.modifiers == Modifiers::shift() && key.key == "tab";
+            if binding.is_none()
+                && !reverse_tab
+                && (key.modifiers != Modifiers::default()
+                    || !matches!(key.key.as_str(), "enter" | "escape" | "up" | "down" | "tab"))
+            {
+                return;
+            }
+            let _ = view.update(cx, |host, cx| {
+                if let Some(workspace) = host.workspace.as_ref().and_then(WeakEntity::upgrade)
+                    && workspace.read(cx).visible_host().map(Entity::entity_id)
+                        != Some(cx.entity_id())
+                {
+                    return;
+                }
+                if toggle {
+                    if host.palette.is_some() {
+                        host.close_palette(window, cx);
+                    } else {
+                        host.show_palette(window, cx);
+                    }
+                } else if let Some(state) = &mut host.palette {
+                    if state.input.update(cx, |field, cx| {
+                        field.marked_text_range(window, cx).is_some()
+                    }) {
+                        return;
+                    }
+                    if binding.is_some() {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    match key.key.as_str() {
+                        "escape" => host.close_palette(window, cx),
+                        "enter" => host.choose_palette(window, cx),
+                        _ => {
+                            let backwards = key.key == "up" || reverse_tab;
+                            state.cursor =
+                                step(&state.rows, state.cursor, if backwards { -1 } else { 1 });
+                            state
+                                .scroll
+                                .scroll_to_item(state.cursor, ScrollStrategy::Center);
+                            cx.notify();
+                        }
+                    }
+                } else if key.key == "escape"
+                    && key.modifiers == Modifiers::default()
+                    && host.panes[host.active].update(cx, |pane, cx| pane.close_find(window, cx))
+                {
+                    // Esc closed the transcript Find bar and returned focus.
+                } else if host.sidebar_edit.is_some()
+                    && key.key == "escape"
+                    && key.modifiers == Modifiers::default()
+                {
+                    host.sidebar_edit = None;
+                    window.focus(&host.list_focus, cx);
+                    cx.notify();
+                } else if host.drawer_open
+                    && key.key == "escape"
+                    && key.modifiers == Modifiers::default()
+                {
+                    host.close_drawer(window, cx);
+                } else if !host.drawer_open
+                    && binding.is_none()
+                    && key.modifiers == Modifiers::default()
+                    && matches!(key.key.as_str(), "up" | "down" | "tab")
+                    && host.preferences.is_none()
+                    && host.panes[host.active]
+                        .update(cx, |pane, cx| pane.mention_key(&key.key, window, cx))
+                {
+                    // The composer consumed the key while its file list was open.
+                } else if let Some(action) = binding {
+                    if !host.shortcut(action, window, cx) {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            });
+        })
+    }
+    pub(super) fn palette_button(&self, cx: &mut Context<Self>) -> gpui_component::button::Button {
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl K"
+        };
+        let p = Palette::get(cx);
+        crate::kit::icon_button(
+            p,
+            "command-palette",
+            ">_",
+            format!("Commands · {shortcut}"),
+            cx.listener(|s, _, window, cx| s.show_palette(window, cx)),
+        )
+        .text_color(rgb(p.fg))
+        .font_family(crate::appearance::LABEL_FONT)
+    }
+    fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_drawer(window, cx);
+        if self.palette.is_some() {
+            return;
+        }
+        self.panes[self.active].update(cx, |pane, _| pane.focus_editor_for = None);
+        let previous_focus = window.focused(cx);
+        let input = field(
+            "",
+            "Find threads, projects, routes or commands · @host",
+            false,
+            window,
+            cx,
+        );
+        let events = cx.subscribe(&input, |s, input, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let query = input.read(cx).value().trim().to_owned();
+            s.reset_palette_search(cx);
+            let Some(state) = s.palette.as_mut() else {
+                return;
+            };
+            state.cursor = 0;
+            state.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            let scoped = crate::app::fleet::Query::parse(&query.to_lowercase()).scoped();
+            if !query.is_empty() && !query.starts_with('/') {
+                cx.emit(crate::app::fleet::EnsureInventory {
+                    query: query.to_lowercase(),
+                });
+            }
+            if !scoped && !query.is_empty() && !query.starts_with('/') {
+                state.debounce = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(140))
+                        .await;
+                    let _ = this.update(cx, |s, cx| s.start_palette_search(&query, cx));
+                }));
+            }
+            cx.notify();
+        });
+        let pane = self.panes[self.active].clone();
+        let updates = cx.observe(&pane, |s, _, cx| {
+            if s.palette.is_some() {
+                cx.notify();
+            }
+        });
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        let focus = input.read(cx).focus_handle(cx);
+        let view = cx.weak_entity();
+        window.on_next_frame(move |w, cx| {
+            if view.upgrade().is_some_and(|h| h.read(cx).palette.is_some()) {
+                focus.focus(w, cx);
+            }
+        });
+        self.palette = Some(State {
+            input,
+            sources: None,
+            requested: None,
+            previous_focus,
+            rows: vec![],
+            cursor: 0,
+            scroll: Default::default(),
+            debounce: None,
+            _input_events: events,
+            _command_updates: updates,
+        });
+        cx.notify();
+    }
+    fn reset_palette_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.palette {
+            state.debounce = None;
+            state.requested = None;
+        }
+        for pane in &self.panes {
+            pane.update(cx, |p, _| {
+                if let Some(store) = &mut p.store {
+                    let _ = store.palette_search("");
+                }
+            });
+        }
+    }
+    pub(super) fn refresh_palette_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(query) = self
+            .palette
+            .as_ref()
+            .and_then(|state| state.requested.clone())
+        {
+            self.start_palette_search(&query, cx);
+        }
+    }
+    fn start_palette_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self
+            .palette
+            .as_ref()
+            .is_none_or(|s| s.input.read(cx).value().trim() != query)
+        {
+            return;
+        }
+        self.palette.as_mut().unwrap().requested = Some(query.into());
+        let mut profiles = HashSet::new();
+        for pane in &self.panes {
+            let p = pane.read(cx);
+            let Some(store) = &p.store else {
+                continue;
+            };
+            if !matches!(
+                store.state(),
+                Connection::Ready | Connection::SignInRequired
+            ) || !profiles.insert((p.project.clone(), p.route.runtime, p.route.is_api()))
+            {
+                continue;
+            }
+            if store.palette_query() == query {
+                continue;
+            }
+            pane.update(cx, |p, _| {
+                if let Err(e) = p.store.as_mut().unwrap().palette_search(query) {
+                    self.message = Some(e.to_string());
+                }
+                let _ = p.wake.try_send(());
+            });
+        }
+        cx.notify();
+    }
+    pub(crate) fn hide_palette(&mut self, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            self.reset_palette_search(cx);
+            cx.notify();
+        }
+    }
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.palette.take() else {
+            return;
+        };
+        if let Some(focus) = state.previous_focus {
+            window.focus(&focus, cx);
+        }
+        self.reset_palette_search(cx);
+        cx.notify();
+    }
+    fn open_launch_sheet(
+        &mut self,
+        pane: usize,
+        owner: String,
+        kind: LaunchKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active == pane {
+            self.switch(pane, window, cx);
+            self.panes[pane].update(cx, |p, cx| {
+                if p.store.as_ref().and_then(|s| s.selected()) == Some(owner.as_str()) {
+                    p.request_launch(kind, cx);
+                }
+            });
+        }
+    }
+    fn palette_items(&self, query: &str, cx: &App) -> Vec<Item> {
+        let active = self.panes[self.active].read(cx);
+        let project = &active.project;
+        let mut items = Vec::new();
+        let mut add = |title: String, context: String, target: Target| {
+            items.push(Item::new(title, context, target, true));
+            items.len() - 1
+        };
+        let mut overrides: Vec<(usize, Option<&'static str>, Option<Route>)> = Vec::new();
+        add(
+            "Open project terminal".into(),
+            format!("Local shell · {}", project.display()),
+            Target::LocalTerminal,
+        );
+        for (title, target) in settings_targets(
+            self.link.remote().is_some(),
+            self.discovery
+                .defined
+                .as_ref()
+                .is_some_and(|d| d.thread_default),
+        ) {
+            add(title, "Settings".into(), target);
+        }
+        if self.link.remote().is_none() {
+            add(
+                "Open OX Memory".into(),
+                "Review saved project preferences and memories on this computer".into(),
+                Target::Memory,
+            );
+        }
+        if let Some(defined) = &self.discovery.defined {
+            if defined.scratch {
+                add(
+                    "New thread".into(),
+                    "Start a session without a project or folder".into(),
+                    Target::NewThread,
+                );
+                for (route, default) in crate::defined::thread_routes(defined) {
+                    add(
+                        format!("New thread with {}", route.label()),
+                        if default {
+                            "The default for new threads".into()
+                        } else {
+                            "Start a session without a project, on this route".into()
+                        },
+                        Target::NewThreadOn(route),
+                    );
+                }
+            }
+            add(
+                "New project".into(),
+                "Define a project: a name, a repository and its folders".into(),
+                Target::NewProject,
+            );
+            if defined.error.is_some() && defined.repair {
+                add(
+                    "Repair projects file".into(),
+                    crate::defined::REPAIR_COPY.into(),
+                    Target::RepairProjects,
+                );
+            }
+        }
+        add(
+            "Toggle sidebar".into(),
+            "View · Show or hide the project sidebar".into(),
+            Target::ToggleSidebar,
+        );
+        add(
+            "Toggle Changes & plan".into(),
+            "View · Show or hide the current thread's changes and plan".into(),
+            Target::ToggleChanges,
+        );
+        add(
+            "Find in transcript".into(),
+            "View · Find text in the current transcript".into(),
+            Target::FindInTranscript,
+        );
+        add(
+            "Choose model / harness".into(),
+            "View · Pick the agent, model or billing route for the composer".into(),
+            Target::ChooseModel,
+        );
+        if self.discovery.pending == 0 {
+            add(
+                "Refresh sessions".into(),
+                "Find saved sessions from the native CLIs".into(),
+                Target::Refresh,
+            );
+        }
+        if let Some(store) = &active.store
+            && let Some(owner) = store.selected()
+            && store.state() == &Connection::Ready
+            && !store.in_terminal(owner)
+        {
+            if let Some(result) =
+                crate::views::compose::typed_launch(owner, query, active.route.runtime)
+            {
+                let pane = self.active;
+                let target = match query {
+                    "/worker" => Target::Worker {
+                        pane,
+                        owner: owner.into(),
+                    },
+                    "/handoff" => Target::Handoff {
+                        pane,
+                        owner: owner.into(),
+                    },
+                    _ => Target::TypedLaunch {
+                        pane,
+                        owner: owner.into(),
+                        text: query.to_owned(),
+                    },
+                };
+                let (title, context, online) = match target {
+                    Target::Worker { .. } => (
+                        "Start worker…".into(),
+                        active.route.label().to_string(),
+                        true,
+                    ),
+                    Target::Handoff { .. } => (
+                        "Continue in…".into(),
+                        active.route.label().to_string(),
+                        true,
+                    ),
+                    _ => match result {
+                        Ok(_) => (
+                            query.to_owned(),
+                            format!("Run from {} · {}", project.display(), active.route.label()),
+                            true,
+                        ),
+                        Err(e) => (query.to_owned(), e, false),
+                    },
+                };
+                return vec![Item::new(title, context, target, online)];
+            }
+            if active.route.runtime.supports_workers() {
+                add(
+                    "Start worker…".into(),
+                    "Run a task in a worker under this session · /worker [@host] codex[:<model>] [--mode <mode>] [--goal] <task>".into(),
+                    Target::Worker {
+                        pane: self.active,
+                        owner: owner.to_owned(),
+                    },
+                );
+            }
+            add(
+                "Continue in…".into(),
+                "Hand off this conversation to another runtime, billing route or model · /handoff <codex|claude|antigravity> [--mode <mode>] <request>".into(),
+                Target::Handoff {
+                    pane: self.active,
+                    owner: owner.to_owned(),
+                },
+            );
+        }
+        if let Some(store) = &active.store
+            && let Some(owner) = store.selected()
+            && store.can_end_session(owner)
+        {
+            add(
+                "End session".into(),
+                "Stop this thread's live process. It stays in the list and resumes when selected"
+                    .into(),
+                Target::EndSession {
+                    pane: self.active,
+                    owner: owner.to_owned(),
+                },
+            );
+        }
+        if let Some(store) = &active.store
+            && store.selected().is_some()
+        {
+            add(
+                "Rename thread".into(),
+                "Name this thread across every client".into(),
+                Target::RenameThread,
+            );
+            add(
+                "Archive thread".into(),
+                "Archive this thread once it is safe to".into(),
+                Target::ArchiveThread,
+            );
+        }
+        if let Some(store) = &active.store
+            && store.state() == &Connection::Ready
+            && active.route.runtime != ox_desk_core::runtime::Runtime::Antigravity
+            && !store.selected().is_some_and(|id| store.in_terminal(id))
+        {
+            for (cmd, hint) in store.command_caps(store.selected()).choices() {
+                let text = if query.split_whitespace().next() == Some(cmd.as_str()) {
+                    query
+                } else {
+                    cmd.as_str()
+                };
+                add(
+                    text.into(),
+                    format!(
+                        "{} command · {} · {hint}",
+                        store.runtime_name(),
+                        active.route.label()
+                    ),
+                    Target::Command {
+                        pane: self.active,
+                        owner: store.selected().map(str::to_owned),
+                        text: text.into(),
+                    },
+                );
+            }
+        }
+        let search_query = query;
+        let query = query.to_lowercase();
+        let selection = crate::app::fleet::Query::parse(&query);
+        let scoped = !query.starts_with('/') && selection.scoped();
+        let fleet: Vec<_> = if !query.is_empty() && !query.starts_with('/') {
+            self.workspace
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .map(|w| {
+                    w.read(cx).palette_rows(
+                        &selection,
+                        Some((self.link.remote().map(|h| h.id.as_str()), &self.sidebar)),
+                        cx,
+                    )
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| {
+                    let mut item = Item::new(r.title, r.context, Target::Fleet(r.target), r.online);
+                    // Both live tokens may be in the query; each row keeps the
+                    // section its own state earns.
+                    item.section = if r.needs_you {
+                        Section::NeedsYou
+                    } else {
+                        Section::Threads
+                    };
+                    Some((
+                        search::rank(&selection.text, &item.title, &item.context)?,
+                        item,
+                    ))
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        if scoped {
+            let needs_you_first = selection.waiting;
+            return grouped(fleet, true, needs_you_first);
+        }
+        let mut preview_matches = HashMap::new();
+        let mut threads = HashSet::new();
+        let mut projects = HashSet::new();
+        for (i, pane) in self.panes.iter().enumerate() {
+            let p = pane.read(cx);
+            if projects.insert(p.project.clone()) {
+                let route = self.recent.route(&p.project);
+                let label = p
+                    .project
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                add(
+                    label,
+                    format!("Project · {} · {}", p.project.display(), route.label()),
+                    Target::Project(p.project.clone(), route),
+                );
+            }
+            if let Some(store) = &p.store {
+                for r in store.threads().iter().chain(store.palette_rows()) {
+                    let scope = Scope {
+                        runtime: p.route.runtime,
+                        api: r.saved_claude_api().unwrap_or(p.route.is_api()),
+                    };
+                    let mkey = crate::sidebar_state::ThreadMetaKey::new(
+                        p.project.clone(),
+                        scope.runtime,
+                        r.id.clone(),
+                    );
+                    let meta = self.sidebar.thread(&mkey);
+                    if meta.is_some_and(|m| m.hidden) {
+                        continue;
+                    }
+                    if self.archived(&p.project, scope, &r.id, cx)
+                        || !threads.insert((&p.project, scope, &r.id))
+                    {
+                        continue;
+                    }
+                    let target = Target::Thread(i, r.id.clone());
+                    if let Some(score) = search::preview_rank(&query, &r.preview) {
+                        preview_matches.insert(target.clone(), score);
+                    }
+                    if let Some(score) = search::preview_rank(&query, r.title()) {
+                        preview_matches
+                            .entry(target.clone())
+                            .and_modify(|s| *s = (*s).max(score))
+                            .or_insert(score);
+                    }
+                    let (owner_route, status) = self.project_row_state(&p.project, r, scope, cx);
+                    let route = owner_route.as_ref().map(Route::label).unwrap_or_else(|| {
+                        format!(
+                            "{} · {}",
+                            r.model_provider,
+                            r.model.as_deref().unwrap_or("Choose model")
+                        )
+                    });
+                    let title = meta
+                        .and_then(|m| m.custom_title.clone())
+                        .unwrap_or_else(|| r.title().to_owned());
+                    let role = if r.worker
+                        || store.origin(&r.id).is_some_and(|o| {
+                            o.relation != ox_desk_core::origin::Relation::Handoff
+                                && o.handoff.is_none()
+                        }) {
+                        self.workers
+                            .read(cx)
+                            .parents
+                            .get(&(p.project.clone(), r.id.clone()))
+                            .and_then(|link| link.title.as_deref())
+                            .map_or_else(
+                                || "Worker".to_owned(),
+                                |lead| format!("Worker under {lead}"),
+                            )
+                    } else if r.parent_thread_id.is_some() {
+                        self.workers
+                            .read(cx)
+                            .parents
+                            .get(&(p.project.clone(), r.id.clone()))
+                            .and_then(|link| link.title.as_deref())
+                            .map_or_else(
+                                || "Subagent".to_owned(),
+                                |lead| format!("Subagent under {lead}"),
+                            )
+                    } else {
+                        "Lead".to_owned()
+                    };
+                    let index = add(
+                        title,
+                        format!("{role} · {} · {route}", p.project.display()),
+                        target,
+                    );
+                    overrides.push((index, status, owner_route));
+                }
+            }
+        }
+        for saved in self.discovery.all() {
+            let r = &saved.row;
+            let mkey = crate::sidebar_state::ThreadMetaKey::new(
+                r.cwd.clone(),
+                saved.scope.runtime,
+                r.id.clone(),
+            );
+            let meta = self.sidebar.thread(&mkey);
+            if meta.is_some_and(|m| m.hidden) {
+                continue;
+            }
+            if self.archived(&r.cwd, saved.scope, &r.id, cx)
+                || !threads.insert((&r.cwd, saved.scope, &r.id))
+            {
+                continue;
+            }
+            let target = Target::Saved(r.cwd.clone(), saved.scope, r.id.clone());
+            if let Some(score) = search::preview_rank(&query, &r.preview) {
+                preview_matches.insert(target.clone(), score);
+            }
+            if let Some(score) = search::preview_rank(&query, r.title()) {
+                preview_matches
+                    .entry(target.clone())
+                    .and_modify(|s| *s = (*s).max(score))
+                    .or_insert(score);
+            }
+            let (owner_route, status) = self.project_row_state(&r.cwd, r, saved.scope, cx);
+            let route = owner_route;
+            let label = route
+                .as_ref()
+                .map(Route::label)
+                .unwrap_or_else(|| r.model_provider.clone());
+            let title = meta
+                .and_then(|m| m.custom_title.clone())
+                .unwrap_or_else(|| r.title().to_owned());
+            let role = if r.worker {
+                self.workers
+                    .read(cx)
+                    .parents
+                    .get(&(r.cwd.clone(), r.id.clone()))
+                    .and_then(|link| link.title.as_deref())
+                    .map_or_else(
+                        || "Worker".to_owned(),
+                        |lead| format!("Worker under {lead}"),
+                    )
+            } else if r.parent_thread_id.is_some() {
+                self.workers
+                    .read(cx)
+                    .parents
+                    .get(&(r.cwd.clone(), r.id.clone()))
+                    .and_then(|link| link.title.as_deref())
+                    .map_or_else(
+                        || "Subagent".to_owned(),
+                        |lead| format!("Subagent under {lead}"),
+                    )
+            } else {
+                "Lead".to_owned()
+            };
+            let index = add(
+                title,
+                format!("{role} · {} · {label}", r.cwd.display()),
+                target,
+            );
+            overrides.push((index, status, route.clone()));
+            if let Some(route) = route
+                && projects.insert(r.cwd.clone())
+            {
+                add(
+                    r.cwd
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    format!("Project · {} · {label}", r.cwd.display()),
+                    Target::Project(r.cwd.clone(), route),
+                );
+            }
+        }
+        for recent in &self.recent.recent {
+            if projects.insert(recent.project.clone()) {
+                let route = self.recent.route(&recent.project);
+                let label = recent
+                    .project
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                add(
+                    label,
+                    format!("Project · {} · {}", recent.project.display(), route.label()),
+                    Target::Project(recent.project.clone(), route),
+                );
+            }
+        }
+        for route in ox_desk_core::runtime::Runtime::routes(self.models.read(cx)) {
+            add(
+                route.label(),
+                format!("Billing route · {}", project.display()),
+                Target::Route(project.clone(), route),
+            );
+        }
+        for (index, status, route) in overrides {
+            if let Some(item) = items.get_mut(index) {
+                item.section = if status == Some("Needs you") {
+                    Section::NeedsYou
+                } else {
+                    Section::Threads
+                };
+                item.icon = route.as_ref().map(cartridge_for);
+            }
+        }
+        let mut matches: Vec<_> = items
+            .into_iter()
+            .filter_map(|item| {
+                let score = search::rank(&query, &item.title, &item.context)
+                    .max(preview_matches.get(&item.target).copied())
+                    .or_else(|| {
+                        let Target::Thread(pane, ref id) = item.target else {
+                            return None;
+                        };
+                        let project = &self.panes[pane].read(cx).project;
+                        self.panes
+                            .iter()
+                            .any(|pane| {
+                                let p = pane.read(cx);
+                                p.project == *project
+                                    && p.store.as_ref().is_some_and(|s| s.palette_contains(id))
+                            })
+                            .then_some(-1000)
+                    })?;
+                Some((score, item))
+            })
+            .collect();
+        matches.extend(fleet);
+        if self.panes.iter().any(|pane| {
+            pane.read(cx)
+                .store
+                .as_ref()
+                .is_some_and(|store| store.palette_has_more_for(search_query))
+        }) {
+            let mut more = Item::new(
+                "More matching threads".into(),
+                "Search older sessions".into(),
+                Target::More,
+                true,
+            );
+            more.section = Section::Threads;
+            matches.push((-5000, more));
+        }
+        let needs_you_first = query.is_empty() || selection.waiting;
+        grouped(matches, !query.is_empty(), needs_you_first)
+    }
+    fn choose_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = &self.palette else {
+            return;
+        };
+        let input = state.input.read(cx).value();
+        let query = input.trim();
+        let target = if state.sources.as_ref().is_some_and(|s| s.query == query) {
+            state
+                .rows
+                .get(state.cursor)
+                .filter(|row| row.selectable())
+                .map(|row| row.target.clone())
+        } else {
+            self.palette_items(query, cx)
+                .into_iter()
+                .find(Item::selectable)
+                .map(|row| row.target)
+        };
+        let Some(target) = target else { return };
+        match target {
+            Target::Fleet(destination) => {
+                let online = self
+                    .workspace
+                    .as_ref()
+                    .and_then(WeakEntity::upgrade)
+                    .is_some_and(|w| w.read(cx).reachable(&destination, cx));
+                if online {
+                    self.close_palette(window, cx);
+                    cx.emit(destination);
+                }
+            }
+            Target::More => {
+                for pane in &self.panes {
+                    pane.update(cx, |p, _| {
+                        if let Some(store) = &mut p.store
+                            && store.palette_has_more_for(query)
+                        {
+                            if let Err(e) = store.palette_more() {
+                                self.message = Some(e.to_string());
+                            }
+                            let _ = p.wake.try_send(());
+                        }
+                    });
+                }
+                cx.notify();
+            }
+            Target::Section(_) => {}
+            Target::Settings => {
+                self.close_palette(window, cx);
+                // Settings stays open when it is already up; ⌘K is a way to
+                // reach it, not a toggle that closes it.
+                if self.preferences.is_some() {
+                    if let Some(view) = &self.preferences {
+                        view.update(cx, |view, cx| view.focus_window(window, cx));
+                    }
+                    cx.notify();
+                } else {
+                    self.show_settings(window, cx);
+                }
+            }
+            Target::SettingsPage(page) => {
+                self.close_palette(window, cx);
+                self.show_settings_page(page, window, cx);
+            }
+            Target::ToggleSidebar => {
+                self.close_palette(window, cx);
+                self.shortcut(Command::Sidebar, window, cx);
+            }
+            Target::ToggleChanges => {
+                self.close_palette(window, cx);
+                self.shortcut(Command::Changes, window, cx);
+            }
+            Target::FindInTranscript => {
+                self.close_palette(window, cx);
+                self.shortcut(Command::Find, window, cx);
+            }
+            Target::ChooseModel => {
+                self.close_palette(window, cx);
+                self.open_agent_picker(window, cx);
+            }
+            Target::RenameThread => {
+                let details = self.panes[self.active]
+                    .read(cx)
+                    .store
+                    .as_ref()
+                    .and_then(|s| {
+                        let id = s.selected()?;
+                        let row = s.catalog_row(id)?.clone();
+                        Some((id.to_owned(), row))
+                    });
+                self.close_palette(window, cx);
+                if let Some((id, row)) = details {
+                    let project = self.panes[self.active].read(cx).project.clone();
+                    let route = self.panes[self.active].read(cx).route.clone();
+                    let scope = Scope {
+                        runtime: route.runtime,
+                        api: row.saved_claude_api().unwrap_or_else(|| route.is_api()),
+                    };
+                    let key = crate::sidebar_state::ThreadMetaKey::new(project, scope.runtime, id);
+                    // The inline rename field lives in the sidebar row; reveal
+                    // it (and the drawer on a compact window) first.
+                    self.reveal_sidebar(window, cx);
+                    self.begin_row_rename(key, scope, row, window, cx);
+                }
+            }
+            Target::ArchiveThread => {
+                let id = self.panes[self.active]
+                    .read(cx)
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.selected())
+                    .map(str::to_owned);
+                self.close_palette(window, cx);
+                if let Some(id) = id {
+                    self.panes[self.active].update(cx, |pane, cx| pane.request_archive(id, cx));
+                }
+            }
+            Target::Thread(i, id) => {
+                let row = self.panes[i]
+                    .read(cx)
+                    .store
+                    .as_ref()
+                    .and_then(|s| {
+                        s.catalog_row(&id)
+                            .or_else(|| s.palette_rows().iter().find(|r| r.id == id))
+                    })
+                    .cloned();
+                self.close_palette(window, cx);
+                if let Some(row) = row {
+                    let p = self.panes[i].read(cx);
+                    let project = p.project.clone();
+                    let scope = Scope {
+                        runtime: p.route.runtime,
+                        api: row.saved_claude_api().unwrap_or(p.route.is_api()),
+                    };
+                    self.activate_row(project, scope, row, window, cx);
+                }
+            }
+            Target::LocalTerminal => {
+                let project = self.panes[self.active].read(cx).project.clone();
+                self.close_palette(window, cx);
+                if let Err(error) = self.link.open_shell(project, cx) {
+                    self.message = Some(error);
+                    cx.notify();
+                }
+            }
+            Target::Memory => {
+                self.close_palette(window, cx);
+                self.show_memory_settings(window, cx);
+            }
+            Target::Refresh => {
+                self.close_palette(window, cx);
+                self.start_discovery(cx);
+            }
+            Target::NewThread => {
+                self.close_palette(window, cx);
+                self.new_thread(window, cx);
+            }
+            Target::NewThreadOn(route) => {
+                self.close_palette(window, cx);
+                self.new_thread_in(None, Some(route), window, cx);
+            }
+            Target::NewProject => {
+                self.close_palette(window, cx);
+                self.open_project_editor(None, Vec::new(), cx);
+            }
+            Target::RepairProjects => {
+                self.close_palette(window, cx);
+                self.repair_projects(cx);
+            }
+            Target::Saved(project, scope, id) => {
+                self.close_palette(window, cx);
+                let saved = self
+                    .discovery
+                    .all()
+                    .find(|s| s.scope == scope && s.row.cwd == project && s.row.id == id)
+                    .map(|s| s.row.clone());
+                if let Some(row) = saved {
+                    self.activate_row(project, scope, row, window, cx);
+                }
+            }
+            Target::Project(project, route) | Target::Route(project, route) => {
+                self.close_palette(window, cx);
+                self.with_project_dir(project, true, window, cx, move |s, path, window, cx| {
+                    s.open(path, route, window, cx)
+                });
+            }
+            Target::TypedLaunch { pane, owner, text } => {
+                if let Some(store) = self.panes.get(pane).and_then(|p| p.read(cx).store.as_ref())
+                    && store.selected() == Some(&owner)
+                    && !store.in_terminal(&owner)
+                    && store.state() == &Connection::Ready
+                    && let Some(Ok(action)) = crate::views::compose::typed_launch(
+                        &owner,
+                        &text,
+                        store.profile().route.runtime,
+                    )
+                {
+                    self.close_palette(window, cx);
+                    self.panes[pane].update(cx, |p, cx| p.action(cx, action));
+                }
+            }
+            Target::Handoff { pane, owner } => {
+                self.close_palette(window, cx);
+                self.open_launch_sheet(pane, owner, LaunchKind::Handoff, window, cx);
+            }
+            Target::Worker { pane, owner } => {
+                self.close_palette(window, cx);
+                self.open_launch_sheet(pane, owner, LaunchKind::Worker, window, cx);
+            }
+            Target::EndSession { pane, owner } => {
+                self.close_palette(window, cx);
+                self.panes[pane].update(cx, |p, cx| p.request_end(owner, cx));
+            }
+            Target::Command { pane, owner, text } => {
+                if text == "/rename" {
+                    state
+                        .input
+                        .update(cx, |s, cx| s.set_value("/rename ", window, cx));
+                    return;
+                }
+                self.close_palette(window, cx);
+                if self.active == pane {
+                    self.switch(pane, window, cx);
+                    self.panes[pane].update(cx, |p, cx| {
+                        p.action(cx, DeskAction::PaletteCommand(owner, text))
+                    });
+                }
+            }
+        }
+    }
+    pub(super) fn palette_overlay(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.palette.as_ref()?;
+        let query = state.input.read(cx).value().trim().to_owned();
+        let pane = self.panes[self.active].read(cx);
+        let store = pane.store.as_ref();
+        let sources = Sources {
+            query: query.clone(),
+            commands: store
+                .map(|s| {
+                    s.command_caps(s.selected())
+                        .choices()
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            owner: store.and_then(|s| s.selected().map(str::to_owned)),
+            catalogs: self
+                .panes
+                .iter()
+                .map(|p| {
+                    p.read(cx).store.as_ref().map(|s| {
+                        (
+                            s.catalog_revision(),
+                            s.palette_rows().len(),
+                            s.palette_has_more_for(&query),
+                        )
+                    })
+                })
+                .collect(),
+            routes: self.models.read(cx).clone(),
+            provider: self.api_provider.clone(),
+            discovery_revision: self.discovery.revision,
+            fleet_revision: if query.is_empty() || query.starts_with('/') {
+                0
+            } else {
+                self.workspace
+                    .as_ref()
+                    .and_then(WeakEntity::upgrade)
+                    .map_or(0, |w| w.read(cx).navigation_revision())
+            },
+            discovering: self.discovery.pending > 0,
+        };
+        if state.sources.as_ref() != Some(&sources) {
+            let rows = self.palette_items(&query, cx);
+            let state = self.palette.as_mut().unwrap();
+            let keep = state.sources.as_ref().is_some_and(|old| old.query == query);
+            state.cursor = if keep {
+                state
+                    .rows
+                    .get(state.cursor)
+                    .and_then(|old| rows.iter().position(|new| new.target == old.target))
+                    .filter(|index| rows.get(*index).is_some_and(Item::selectable))
+                    .unwrap_or_else(|| first_selectable(&rows))
+            } else {
+                first_selectable(&rows)
+            };
+            state.rows = rows;
+            state.sources = Some(sources);
+        }
+        let p = Palette::get(cx);
+        let state = self.palette.as_ref().unwrap();
+        let count = state.rows.len();
+        let lower = query.to_lowercase();
+        let loading = count == 0
+            && !query.starts_with('/')
+            && self
+                .workspace
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some_and(|w| {
+                    w.read(cx)
+                        .loading_results(&crate::app::fleet::Query::parse(&lower), cx)
+                });
+        let errors = self
+            .panes
+            .iter()
+            .filter_map(|p| p.read(cx).store.as_ref()?.palette_search_error())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::black().opacity(0.58))
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(32.))
+                .px_2()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, window, cx| s.close_palette(window, cx)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .max_w(px(600.))
+                        .p_3()
+                        .gap_2()
+                        .bg(rgb(p.panel))
+                        .border_1()
+                        .border_color(rgb(p.line_strong))
+                        .rounded(px(crate::kit::OVERLAY_RADIUS))
+                        .shadow_lg()
+                        // The card itself must not dismiss the palette when clicked.
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            row()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .child(crate::kit::micro_label(p, "COMMAND CABINET"))
+                                .child(small(p, "↑ ↓   Select     Enter   Open     Esc   Close")),
+                        )
+                        .child(Input::new(&state.input))
+                        .when(!errors.is_empty(), |d| d.child(small(p, errors)))
+                        .when(count == 0, |d| {
+                            d.child(small(
+                                p,
+                                if loading {
+                                    "Loading sessions…"
+                                } else {
+                                    "No matches"
+                                },
+                            ))
+                        })
+                        .when(count > 0, |d| {
+                            d.child(
+                                uniform_list(
+                                    "palette-results",
+                                    count,
+                                    cx.processor(move |s, range: Range<usize>, _, cx| {
+                                        let Some(state) = &s.palette else {
+                                            return vec![];
+                                        };
+                                        range
+                                            .filter_map(|i| {
+                                                let item = state.rows.get(i)?;
+                                                if let Target::Section(section) = &item.target {
+                                                    return Some(
+                                                        div()
+                                                            .id(("palette-section", i))
+                                                            .h(px(44.))
+                                                            .px_2()
+                                                            .pt(px(14.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(12.))
+                                                                    .h(px(2.))
+                                                                    .rounded_full()
+                                                                    .bg(rgb(p.accent)),
+                                                            )
+                                                            .child(crate::kit::micro_label(
+                                                                p,
+                                                                section.title(),
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .h(px(1.))
+                                                                    .bg(rgb(p.line_strong)),
+                                                            )
+                                                            .into_any_element(),
+                                                    );
+                                                }
+                                                let mut line = row()
+                                                    .id(("palette-result", i))
+                                                    .h(px(44.))
+                                                    .px_2()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .rounded_sm()
+                                                    .when(item.online, |d| d.cursor_pointer())
+                                                    .when(!item.online, |d| d.opacity(0.55))
+                                                    .when(state.cursor == i, |d| d.bg(rgb(p.hover)))
+                                                    .hover(|d| d.bg(rgb(p.hover)));
+                                                if let Some(icon) = item.icon {
+                                                    line = line.child(crate::activity::cartridge(
+                                                        p, icon, true,
+                                                    ));
+                                                }
+                                                let shortcut = item.shortcut;
+                                                Some(
+                                                    line.child(
+                                                        col()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(p.text(Step::Ui))
+                                                                    .truncate()
+                                                                    .child(item.title.clone()),
+                                                            )
+                                                            .child(
+                                                                small(p, item.context.clone())
+                                                                    .truncate(),
+                                                            ),
+                                                    )
+                                                    .when_some(shortcut, |row, key| {
+                                                        row.child(keycap(p, key))
+                                                    })
+                                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                                        if let Some(state) = &mut s.palette {
+                                                            state.cursor = i;
+                                                        }
+                                                        s.choose_palette(w, cx);
+                                                    }))
+                                                    .into_any_element(),
+                                                )
+                                            })
+                                            .collect()
+                                    }),
+                                )
+                                .track_scroll(&state.scroll)
+                                .h(px((count.min(7) * 44) as f32)),
+                            )
+                        }),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EMPTY_SECTION_CAP, Item, Section, Target, grouped};
+
+    fn thread_item(title: &str) -> Item {
+        Item::new(
+            title.into(),
+            "Thread".into(),
+            Target::Thread(0, title.into()),
+            true,
+        )
+    }
+
+    fn needs_you(title: &str) -> Item {
+        let mut item = thread_item(title);
+        item.section = Section::NeedsYou;
+        item
+    }
+
+    #[test]
+    fn an_empty_query_caps_each_section_so_every_cabinet_is_visible() {
+        let mut matches: Vec<_> = (0..10)
+            .map(|i| (0, thread_item(&format!("thread {i}"))))
+            .collect();
+        matches.push((0, needs_you("approval")));
+        matches.push((
+            0,
+            Item::new("Settings".into(), "Settings".into(), Target::Settings, true),
+        ));
+        matches.push((
+            0,
+            Item::new(
+                "New project".into(),
+                "Project".into(),
+                Target::NewProject,
+                true,
+            ),
+        ));
+        matches.push((
+            0,
+            Item::new(
+                "command".into(),
+                "Command".into(),
+                Target::Command {
+                    pane: 0,
+                    owner: None,
+                    text: "/help".into(),
+                },
+                true,
+            ),
+        ));
+        let rows = grouped(matches, false, true);
+        let titles: Vec<_> = rows
+            .iter()
+            .filter(|item| item.selectable())
+            .map(|item| item.title.as_str())
+            .collect();
+        assert_eq!(
+            titles
+                .iter()
+                .filter(|title| title.starts_with("thread"))
+                .count(),
+            EMPTY_SECTION_CAP,
+            "one long section cannot push the rest out of reach"
+        );
+        for title in ["approval", "Settings", "command"] {
+            assert!(titles.contains(&title), "{title} stays discoverable");
+        }
+        let sections: Vec<_> = rows
+            .iter()
+            .filter_map(|item| match item.target {
+                Target::Section(section) => Some(section),
+                _ => None,
+            })
+            .collect();
+        for section in [
+            Section::NeedsYou,
+            Section::Threads,
+            Section::Projects,
+            Section::Settings,
+            Section::Commands,
+        ] {
+            assert!(sections.contains(&section), "{section:?} has a header");
+        }
+    }
+
+    #[test]
+    fn a_strong_settings_match_leads_a_weak_thread_hit() {
+        let settings = Item::new(
+            "Settings · Memory".into(),
+            "Settings".into(),
+            Target::SettingsPage(crate::preferences::Page::Memory),
+            true,
+        );
+        let rows = grouped(
+            vec![(10, thread_item("seamstress")), (700, settings)],
+            true,
+            false,
+        );
+        assert!(matches!(
+            rows.iter().find(|item| item.selectable()).unwrap().target,
+            Target::SettingsPage(_)
+        ));
+    }
+
+    #[test]
+    fn is_waiting_keeps_needs_you_on_top() {
+        let rows = grouped(
+            vec![
+                (900, thread_item("running now")),
+                (100, needs_you("approve me")),
+            ],
+            true,
+            true,
+        );
+        assert!(matches!(
+            rows.iter().find(|item| item.selectable()).unwrap().target,
+            Target::Thread(..)
+        ));
+        assert_eq!(
+            rows.iter().find(|item| item.selectable()).unwrap().section,
+            Section::NeedsYou
+        );
+    }
+}

@@ -216,7 +216,7 @@ fn optional_desktop_installs_launches_and_preserves_existing_profile() {
     for file in ["dev.ox.desktop.desktop", "ox-desktop.png"] {
         fs::copy(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("desktop/packaging")
+                .join("app/packaging")
                 .join(file),
             source.join(file),
         )

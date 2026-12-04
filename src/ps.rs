@@ -1,6 +1,6 @@
 //! `ox ps` and `ox end`: the terminal view of the session host's live processes.
 //!
-//! The host (`desktop/ox-host`) listens on a per-user unix socket and speaks
+//! The host (`app/ox-host`) listens on a per-user unix socket and speaks
 //! newline-delimited JSON, one frame per line, with `"type"` as the tag. A client
 //! sends `hello` first, then `list_processes` (answered by `processes`). To end a
 //! session it sends `subscribe` with a null scope once, then `act` with the row's

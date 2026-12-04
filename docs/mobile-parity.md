@@ -13,9 +13,9 @@ review decisions and the capabilities in the repository. The original
 table was unavailable in the spike branch, issue threads and prerequisite
 PRs. Map its rows here if the handoff becomes available.
 
-- The browser phone client lives in `desktop/ox-host-web/assets`.
+- The browser phone client lives in `app/ox-host-web/assets`.
 - The native client and its shared transport are wired through
-  `desktop/ox-mobile`.
+  `app/ox-mobile`.
 
 The gates below track device verification and release evidence.
 
@@ -41,7 +41,7 @@ memory, 6 advanced configuration.
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
 | P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link, or a code. iPhone and Android scan invitation QR codes (#101, #124). An unreachable host shows Tailscale and host-start guidance (#160). Android has opt-in native accessible pairing controls (#142). |
-| P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `desktop/ox-host/src/pairing.rs`. | native · 1 | `partial` - paste the invitation or scan the printed QR code on iPhone or Android (#101, #124). `ox host pair --window` needs no code. The operator can review and approve headless pairing requests at the host CLI. |
+| P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `app/ox-host/src/pairing.rs`. | native · 1 | `partial` - paste the invitation or scan the printed QR code on iPhone or Android (#101, #124). `ox host pair --window` needs no code. The operator can review and approve headless pairing requests at the host CLI. |
 | P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `present` - **Host settings** offers reviewed ChatGPT device-code sign-in (#110), Claude Code sign-in (#120), and Antigravity sign-in (#188). Antigravity opens the complete OAuth URL reported by the host. The host reports ChatGPT and Claude account status. |
 | P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `partial`. **Host settings → Providers** adds a custom endpoint with a static model and leaves discovery off. Compatible signed host presets prefill the draft (#246). **Add static model** adds another model to a saved provider (#229). The display name and context window can be edited (#211). A saved provider’s visible endpoint can be changed through the same signed registry edit, with a warning before saving the new destination. **Test connection** contacts the saved endpoint at the displayed registry revision (#225, #292). Hosts distinguish unset input types from private and custom values (#241). Static models can choose provider default, text only, or text and images on compatible hosts (#250). **Model catalog** displays the saved endpoint for review before an explicit discovery request (#278, #285). The phone can remove one saved static model (#276) or a saved provider and its static models (#281). The combined flow passed in an Android emulator. Physical-device verification remains open. |
 | P5 | Add, rotate and remove API keys, and see whether one is configured. `settings.js` `credentials()`. | native · 1 | `partial` - **Provider API keys** shows which supported provider keys are configured and accepts a new value in a masked native prompt (#104). The phone can remove a saved host key after confirmation (#158). Environment-provided credentials are managed on the host. |
@@ -196,26 +196,26 @@ Once the device gates above are closed, make the cutover in small releases:
    reaches the migration page. Keep the small page and replacement worker
    available so installs that skipped the migration release can still update.
 3. Remove legacy Web Push code and any remaining browser-only assets and tests.
-   Remove the [shell revision build hook](../desktop/ox-host-web/build.rs) when
+   Remove the [shell revision build hook](../app/ox-host-web/build.rs) when
    deleting the assets it reads. Keep the signed HTTP and WebSocket endpoints
    used by native apps and linked hosts, together with their Tailscale checks.
    Preserve the ability to read existing host state and verify that upgrading
    a host leaves existing native pairings usable. Keep the
-   [signed native integration suite](../desktop/ox-host-web/tests/native_client.py)
+   [signed native integration suite](../app/ox-host-web/tests/native_client.py)
    in CI as the browser-only checks are removed.
 
 ### Prepared stage 2 cutover
 
-[`desktop/ox-host-web/cutover/`](../desktop/ox-host-web/cutover/) holds the
+[`app/ox-host-web/cutover/`](../app/ox-host-web/cutover/) holds the
 stage 2 migration page and replacement worker. Nothing in `server.rs` serves
 them yet, so the current PWA routes, shell revision and checks are unchanged.
 The stage 2 patch serves the migration page at `/`, its same-origin stylesheet
 at `/mobile-migration.css`, and the retiring worker at `/sw.js`. Stage 3 removes
 the legacy assets.
 
-`python3 desktop/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
+`python3 app/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
 loopback-only Chromium profile and also runs in the
-[browser acceptance suite](../desktop/ox-host-web/tests/browser.py).
+[browser acceptance suite](../app/ox-host-web/tests/browser.py).
 It installs the genuine current `assets/sw.js` shell, leaves a tab open, stops
 the listener to prove the offline shell still loads, then serves the candidate
 files at the same URLs. It checks that only `ox-remote-shell-*` CacheStorage
@@ -228,11 +228,11 @@ The page links only to the TestFlight invitation confirmed in
 the host operator's Google Play internal-testing invitation; the Android link
 is validated when the cutover merge runs, not by this rehearsal.
 
-The browser [assets directory](../desktop/ox-host-web/assets/) contains about
+The browser [assets directory](../app/ox-host-web/assets/) contains about
 676 KiB of uncompressed assets as of `fdd084e`. The host embeds most of them in
 the executable and serves them on demand. The macOS and Linux desktop packages
 include that host executable. The iPhone and Android apps already exclude these
-server assets. The [stylesheet](../desktop/ox-host-web/src/cartridges.rs)
+server assets. The [stylesheet](../app/ox-host-web/src/cartridges.rs)
 allocates its generated CSS on the first stylesheet request. Measure the
 `ox-host` executable, desktop package, and idle host memory before and after
 removal with matching release builds. The raw asset total measures source bytes.

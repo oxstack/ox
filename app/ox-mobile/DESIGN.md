@@ -1,0 +1,72 @@
+# OX Mobile Design System (OX Arcade)
+
+Every screen and native surface in `app/ox-mobile` follows the shared
+**OX Arcade Design System** ([docs/design-system.md](../../docs/design-system.md)),
+covering unified Desktop + Mobile button grammar, the 4-group Settings
+architecture, and headless-host mobile-only parity. This file documents the
+mobile-specific `crate::arcade` primitives and iOS/Android layout rules.
+
+**Core principle:** *The cabinet is pixel, the screen is clean.*
+Chrome, navigation, status, and identity use the 80s arcade palette and pixel
+sprites. Transcripts, markdown, code, diffs, and forms stay calm, structured,
+and highly legible at every text size.
+
+## 1. Never hard-code ad hoc styles — use `crate::arcade`
+
+All GPUI views in `app/ox-mobile/src/` should read `let palette = crate::arcade::Palette::get(cx);`
+and build surfaces with the shared primitives in `src/arcade.rs`:
+
+| Primitive | When to use |
+| --- | --- |
+| `arcade::card(palette)` | Every grouped panel, row card, or form block (`panel` fill, `1px` `line` border, `8pt` radius, `12pt` padding). Do not hand-roll `div().p_2().rounded_md().bg(cx.theme().secondary)`. |
+| `arcade::selectable_card(palette, selected)` | Tappable list rows, route/model choices, and harness cards (`12pt` horizontal padding, `44pt` min height, left-aligned title + `22pt`-indented subtitle under a `14pt` cartridge; highlights with `raised` fill and `accent` border when selected). Prefer `arcade::tappable_card(id, palette, selected)` for interactive rows so touch-down (`.active`) feedback stays consistent. |
+| `arcade::tab_icon(palette, TabIcon::*, active)` | Crisp 7×7 pixel navigation icons (`Home`, `Activity`, `Settings`) for the bottom tab bar. |
+| `arcade::section_rule(palette, "SECTION", cx)` | Every section heading (12px accent dash, uppercase monospaced label, crisp hairline). |
+| `arcade::status_pill(palette, Tone::*, "LABEL", cx)` | Every status indicator (`LIVE`, `RUNNING`, `READY`, `NEEDS YOU`, `PENDING`, `APPLIED`, `ACTIVE`, `CLOSED`). |
+| `arcade::banner(palette, Tone::*, "LABEL", msg, cx)` | Errors, warnings, notices, and recovery prompts (`3px` semantic left stripe on a bordered `panel` card). |
+| `arcade::primary_keycap(button(...), palette)` | At most **one** primary CTA per screen (`48pt` tall, `accent` fill, `3pt` `accent_dim` bottom key-cap bevel). The one exception is Home's start row, **New thread** and **New project**, in a wrapping row. Never style destructive actions as primary. |
+| `arcade::mono_well(palette, cx)` | Shell commands, PTY screens, paths, patches, and raw config (`nav` recessed fill, `1px` `line` border, `mono_font_family`). |
+| `arcade::eyebrow(palette, Tone::*, "LABEL", cx)` | Uppercase monospaced role/card eyebrow (`YOU`, `AGENT`, `PLAN`, `COMMAND`, `FILES`, `PROJECT`). |
+| `arcade::cartridge(palette, kind, vivid)` | 7×7 provider/worker icon (`arcade::cartridge_for_route(&route)` or `Cartridge::Worker`). |
+| `arcade::marquee(palette, hot, compact)` | Pixel OX cabinet marquee — root headers (`Home`) and the `Pair` hero only; never duplicate on the same screen. |
+| `arcade::runner::Runner` | Animated 8-fps desktop pixel scenes (Pong, lightbulb, reading, building, testing, `INSERT COIN`, `HIGH SCORE`, UFO tap easter egg). Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
+
+## 2. Semantic color roles (Dark & Light)
+
+`arcade::apply_theme(cx, dark, font_size)` configures every `gpui_component::Theme`
+token automatically in both **OX Arcade Dark** and **OX Arcade Light**:
+
+| Token | Role | Dark | Light |
+| --- | --- | --- | --- |
+| `bg` | Page canvas | `#191a29` | `#f5f5fa` |
+| `nav` | Safe areas, cabinet header, composer dock, terminal wells | `#12131f` | `#ffffff` |
+| `panel` | Cards, editor surface, banners | `#222538` | `#eceef8` |
+| `raised` | Default buttons, active tabs | `#2d3149` | `#e3e6f4` |
+| `line` / `line_strong` | Card hairlines / input & bezel borders | `#3d415a` / `#494c6c` | `#a9b0c7` / `#6875a6` |
+| `fg` / `muted` | Primary / secondary ink (WCAG AA >= 4.5:1) | `#f0eff8` / `#b4b7ce` | `#191d32` / `#47516d` |
+| `accent` / `accent_dim` | Selection, primary CTA / 3pt key-cap bevel | `#a6b9ff` / `#6b81c8` | `#465d9c` / `#2f4274` |
+| `warning` | Needs you / approval / pending / YOLO | `#f3bc80` | `#935119` |
+| `success` | Connected / running / live / applied | `#92d9bc` | `#216747` |
+| `error` | Failed / destructive / closed | `#f3a598` | `#a82f35` |
+
+Color always carries meaning: never use `warning`, `success`, or `error` decoratively,
+and always pair color with visible text.
+
+## 3. Apple HIG & Android layout rules
+
+- **Touch targets:** Every interactive control is at least `44pt` tall (`arcade::TOUCH_TARGET`),
+  and primary CTAs / approval decisions are `48pt` (`arcade::PRIMARY_HEIGHT`).
+- **List alignment:** Use `mobile_list` for virtual lists. Headers, cards, and section rules share the viewport’s horizontal margins. Chips can keep their natural widths inside a wrapping row.
+- **Dynamic Type / Large text:** Never clip controls horizontally. Use `.min_w_0().truncate()`
+  on single-line titles/paths, and `.flex_wrap()` on horizontal action/chip rows so
+  small screens (320pt) at `Largest` text size stay usable.
+- **Safe areas & keyboards:** Native iOS chrome (`App.m`, `Composer.m`, `QRScanner.m`)
+  must use dynamic `UIColor colorWithDynamicProvider:` with the exact OX Arcade Dark/Light
+  hex values and constrain to `safeAreaLayoutGuide` / `keyboardLayoutGuide`.
+- **Reduce Motion:** Rust animation reads `Palette::motion`, which combines the phone's
+  setting with this app's `preferences::ReduceMotion` choice. The app follows the phone
+  by default and can ask for reduced motion. The same choice sets GPUI's motion flag
+  for component transitions. Objective-C uses `UIAccessibilityIsReduceMotionEnabled()`.
+  Use a crisp still frame or non-animated transition when motion is reduced.
+- **Restraint:** No scanlines, glow, gradients over content, blurred drop shadows, or
+  sentence-length pixel labels. Keep uppercase monospaced labels to 1–4 words.
