@@ -35,7 +35,9 @@ public final class OXSessionLiveActivityBridge {
     private let authorization = ActivityAuthorizationInfo()
     private let tokens = OXSessionLiveActivityTokenStore.shared
     private var coordinator = OXSessionLiveActivityGenerationCoordinator()
-    private var trackedActivity: Activity<OXSessionActivityAttributes>?
+    // Keep the identity on the main actor. ActivityKit's async update and end
+    // cannot take a non-Sendable Activity retained in actor state.
+    private var trackedActivityID: String?
     private var tokenTask: Task<Void, Never>?
     private var stateTask: Task<Void, Never>?
 
@@ -102,8 +104,7 @@ public final class OXSessionLiveActivityBridge {
             state: snapshot,
             staleDate: Date().addingTimeInterval(Self.staleAfter)
         )
-        let activities = Activity<OXSessionActivityAttributes>.activities
-        let hasTrackedActivity = coordinator.trackedGeneration == generation && trackedActivity != nil
+        let hasTrackedActivity = coordinator.trackedGeneration == generation && trackedActivityID != nil
 
         switch coordinator.plan(
             generation: generation,
@@ -115,23 +116,34 @@ public final class OXSessionLiveActivityBridge {
         case .endAll:
             return await end()
         case .reuseCurrent:
-            guard let primary = trackedActivity else {
+            guard let activityID = trackedActivityID,
+                  await Self.updateTrackedActivity(id: activityID, content: content) else {
                 return ignoreCurrentGeneration(generation)
             }
-            // A fresh status may renew a stale activity. An ended or
-            // dismissed activity cannot be renewed.
-            switch primary.activityState {
-            case .active, .stale:
-                break
-            default:
-                return ignoreCurrentGeneration(generation)
-            }
-            await primary.update(content)
             return record(.updated)
         case .endCurrentAndStart:
-            return await startGeneration(generation, content: content, existing: activities)
+            return await startGeneration(generation, content: content)
         case .ignoreCurrentGeneration:
             return ignoreCurrentGeneration(generation)
+        }
+    }
+
+    // ActivityKit owns the reference. Resolve it on the same executor as
+    // update so only the ID and the new content cross from the main actor.
+    @concurrent
+    private nonisolated static func updateTrackedActivity(
+        id: String,
+        content: ActivityContent<OXSessionActivitySnapshot>
+    ) async -> Bool {
+        guard let activity = Activity<OXSessionActivityAttributes>.activities.first(where: { $0.id == id }) else {
+            return false
+        }
+        switch activity.activityState {
+        case .active, .stale:
+            await activity.update(content)
+            return true
+        default:
+            return false
         }
     }
 
@@ -140,7 +152,7 @@ public final class OXSessionLiveActivityBridge {
     @discardableResult
     public func end() async -> OXSessionLiveActivityOutcome {
         cancelObservations()
-        trackedActivity = nil
+        trackedActivityID = nil
         coordinator.close(generation: coordinator.trackedGeneration)
         tokens.clear()
         let finalContent = ActivityContent(state: OXSessionActivitySnapshot.ended(), staleDate: nil)
@@ -193,14 +205,13 @@ public final class OXSessionLiveActivityBridge {
     /// longer clear the new turn's state.
     private func startGeneration(
         _ generation: UInt64,
-        content: ActivityContent<OXSessionActivitySnapshot>,
-        existing: [Activity<OXSessionActivityAttributes>]
+        content: ActivityContent<OXSessionActivitySnapshot>
     ) async -> OXSessionLiveActivityOutcome {
         adoptGeneration(generation)
         tokens.begin(generation: generation)
         cancelObservations()
-        trackedActivity = nil
-        for activity in existing {
+        trackedActivityID = nil
+        for activity in Activity<OXSessionActivityAttributes>.activities {
             await activity.end(nil, dismissalPolicy: .immediate)
         }
 
@@ -210,18 +221,18 @@ public final class OXSessionLiveActivityBridge {
                 content: content,
                 pushType: .token
             )
-            trackedActivity = activity
+            trackedActivityID = activity.id
             observe(activity: activity, generation: generation)
             return record(.started)
         } catch {
             // Some hosts and configurations refuse token updates. Keep the local
             // behavior: show the activity without a token.
             do {
-                trackedActivity = try Activity.request(
+                trackedActivityID = try Activity.request(
                     attributes: OXSessionActivityAttributes(),
                     content: content,
                     pushType: nil
-                )
+                ).id
                 // No listener, so the store stays empty for this generation and
                 // the C query reports 0.
                 return record(.started)
@@ -274,7 +285,7 @@ public final class OXSessionLiveActivityBridge {
             return
         }
         coordinator.close(generation: generation)
-        trackedActivity = nil
+        trackedActivityID = nil
         tokens.clear()
         cancelObservations()
     }
@@ -285,7 +296,7 @@ public final class OXSessionLiveActivityBridge {
     private func ignoreCurrentGeneration(_ generation: UInt64) -> OXSessionLiveActivityOutcome {
         cancelObservations()
         coordinator.close(generation: generation)
-        trackedActivity = nil
+        trackedActivityID = nil
         tokens.clear()
         return record(.unavailable)
     }
