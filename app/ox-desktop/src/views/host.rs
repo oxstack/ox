@@ -179,6 +179,13 @@ pub struct Host {
     _palette_keys: Subscription,
     /// The searchable all-models picker, opened from the route menu.
     model_picker: Option<(Entity<ModelPicker>, Subscription)>,
+    /// Lazy Pocket Cabinet overlay (zero entities and zero timers when closed).
+    cabinet: Option<(Entity<activity::cabinet::PocketCabinet>, Subscription)>,
+    /// Paused Pocket Cabinet game (< 256 bytes, zero timers) stashed to review an approval.
+    stashed_cabinet: Option<ox_desk_core::pocket_arcade::PocketGame>,
+    cabinet_seed: u32,
+    marquee_egg: activity::cabinet::MarqueeEasterEgg,
+    marquee_shimmer_task: Option<Task<()>>,
     /// The open picker is the AGENT picker (the composer's choices), not the all-models list.
     agent_picker: bool,
     /// Runtime the all-models picker routes to. Claude Code is offered only when aliases exist,
@@ -337,6 +344,11 @@ impl Host {
             sidebar_edit: None,
             _palette_keys: Self::palette_keys(window, cx),
             model_picker: None,
+            cabinet: None,
+            stashed_cabinet: None,
+            cabinet_seed: 1,
+            marquee_egg: activity::cabinet::MarqueeEasterEgg::default(),
+            marquee_shimmer_task: None,
             agent_picker: false,
             model_runtime: Runtime::Codex,
             filter,
@@ -1184,6 +1196,14 @@ impl Host {
             window,
             |s, _, _: &super::workbench::OpenMemory, window, cx| {
                 s.show_memory_settings(window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            pane,
+            window,
+            |s, _, event: &super::workbench::OpenArcade, window, cx| {
+                s.open_cabinet(event.0, window, cx);
             },
         )
         .detach();
@@ -4027,6 +4047,15 @@ impl Host {
         let sidebar_leading = owns_top_chrome
             .then(|| crate::chrome::leading_controls(p, window, cx))
             .flatten();
+        let marquee_hot = hot || self.marquee_egg.is_shimmering(std::time::Instant::now());
+        if let Some((cabinet, _)) = &self.cabinet {
+            let status = self
+                .panes
+                .get(self.active)
+                .map(|pane| pane.read(cx).arcade_turn_status())
+                .unwrap_or_default();
+            cabinet.update(cx, |c, cx| c.sync_turn_status(status, cx));
+        }
         let sidebar_header = if let Some(leading) = sidebar_leading {
             // Continuous edge-to-edge Living Sky with native traffic lights (macOS) or
             // left-side Linux CSD buttons floating cleanly in the upper 40 px drag band.
@@ -4054,7 +4083,13 @@ impl Host {
                         .px(gutter)
                         .gap(px(SPACE_S))
                         .justify_between()
-                        .child(activity::marquee(p, hot, false))
+                        .child(
+                            div()
+                                .id("sidebar-marquee-chrome")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
+                                .child(activity::marquee(p, marquee_hot, false)),
+                        )
                         .child(row().gap(px(SPACE_XS)).child(self.palette_button(cx)).when(
                             compact,
                             |bar| {
@@ -4089,7 +4124,13 @@ impl Host {
                 .gap(px(SPACE_S))
                 .justify_between()
                 .child(activity::horizon(p, &crate::sky::now(cx)))
-                .child(activity::marquee(p, hot, false))
+                .child(
+                    div()
+                        .id("sidebar-marquee-plain")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
+                        .child(activity::marquee(p, marquee_hot, false)),
+                )
                 .child(div().flex_1())
                 .child(
                     row()
@@ -4455,7 +4496,13 @@ impl Host {
                                 })
                                 .child(activity::horizon(p, &crate::sky::now(cx)))
                                 .children(leading)
-                                .child(activity::marquee(p, hot, true))
+                                .child(
+                                    div()
+                                        .id("compact-marquee")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
+                                        .child(activity::marquee(p, marquee_hot, true)),
+                                )
                                 .child(
                                     crate::kit::toolbar_button(
                                         p,
@@ -4485,6 +4532,84 @@ impl Host {
             .children(drawer)
             .children(self.palette_overlay(cx))
             .children(self.model_overlay(cx))
+            .children(self.cabinet_overlay(cx))
+    }
+}
+
+impl Host {
+    fn open_cabinet(
+        &mut self,
+        kind: ox_desk_core::pocket_arcade::CartridgeGame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cabinet.is_some() {
+            self.cabinet = None;
+            cx.notify();
+            return;
+        }
+        let status = self
+            .panes
+            .get(self.active)
+            .map(|pane| pane.read(cx).arcade_turn_status())
+            .unwrap_or_default();
+        let game = if let Some(mut saved) = self.stashed_cabinet.take() {
+            saved.resume();
+            saved
+        } else {
+            self.cabinet_seed = self.cabinet_seed.wrapping_add(1);
+            ox_desk_core::pocket_arcade::PocketGame::new(kind, self.cabinet_seed)
+        };
+        let entity = cx.new(|cx| activity::cabinet::PocketCabinet::new(game, status, cx));
+        let focus = entity.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        let sub = cx.subscribe(
+            &entity,
+            |s, _, event: &activity::cabinet::CabinetEvent, cx| match event {
+                activity::cabinet::CabinetEvent::Close => {
+                    s.cabinet = None;
+                    cx.notify();
+                }
+                activity::cabinet::CabinetEvent::StashForApproval(paused) => {
+                    s.stashed_cabinet = Some(*paused);
+                    s.cabinet = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.cabinet = Some((entity, sub));
+        cx.notify();
+    }
+
+    fn click_marquee(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let unlocked = self.marquee_egg.tap(std::time::Instant::now());
+        self.marquee_shimmer_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(950))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.marquee_egg
+                    .clear_shimmer_if_done(std::time::Instant::now())
+                {
+                    cx.notify();
+                }
+            });
+        }));
+        if unlocked {
+            self.open_cabinet(
+                ox_desk_core::pocket_arcade::CartridgeGame::Breakout,
+                window,
+                cx,
+            );
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn cabinet_overlay(&self, _: &Context<Self>) -> Option<AnyElement> {
+        self.cabinet
+            .as_ref()
+            .map(|(entity, _)| entity.clone().into_any_element())
     }
 }
 

@@ -1,6 +1,9 @@
 //! What the agent is doing, as a scene: the pure mapping from a live transcript item to a
 //! scene, its plain-words label and its pixel sprite. Nothing here touches the window.
-use ox_desk_core::transcript::item::Item;
+use ox_desk_core::{
+    pocket_arcade::{CartridgeGame, cartridge_for_thinking_variant},
+    transcript::item::Item,
+};
 
 /// Sprites are drawn on a 20 by 11 grid of two-pixel cells.
 pub const GRID: (i32, i32) = (20, 11);
@@ -228,13 +231,24 @@ pub fn seed(thread: &str, turn: &str) -> u64 {
         })
 }
 
-pub const THINKING_VARIANTS: u64 = 5;
+pub const THINKING_VARIANTS: u64 = 6;
+#[allow(dead_code)]
 pub const BONUS_KINDS: u8 = 3;
 const VARIANT_SECONDS: u64 = 12;
 
 /// Which thinking sprite to show: the turn picks the first, the clock moves on every 12 s.
 pub fn thinking_variant(seed: u64, seconds: u64) -> u8 {
     ((seed % THINKING_VARIANTS + seconds / VARIANT_SECONDS) % THINKING_VARIANTS) as u8
+}
+
+/// Choose the playable Pocket Cabinet cartridge that matches the clicked sprite.
+pub const fn cartridge_for_scene(scene: Scene, thinking_variant: u8) -> CartridgeGame {
+    match scene {
+        Scene::Thinking => cartridge_for_thinking_variant(thinking_variant),
+        Scene::Shipping | Scene::Web | Scene::Review => CartridgeGame::Invaders,
+        Scene::Building | Scene::Reading | Scene::Memory => CartridgeGame::Snake,
+        _ => CartridgeGame::OxJump,
+    }
 }
 
 /// The front-facing mini ox: seven wide, from two above `y` to four below.
@@ -328,7 +342,7 @@ pub fn draw(scene: Scene, variant: u8, frame: u8, r: &mut impl FnMut(i32, i32, i
                 }
             }
             // Breakout: paddle bounces a ball into arcade bricks.
-            _ => {
+            4 => {
                 const BALL: [(i32, i32); 8] = [
                     (5, 8),
                     (7, 6),
@@ -356,6 +370,39 @@ pub fn draw(scene: Scene, variant: u8, frame: u8, r: &mut impl FnMut(i32, i32, i
                 let paddle = (bx - 2).clamp(2, 14);
                 r(paddle, 9, 4, 1, Fg);
                 r(bx, by, 1, 1, Warning);
+            }
+            // Mini-Snake slithering toward a glowing arcade pellet.
+            _ => {
+                const PATH: [(i32, i32); 11] = [
+                    (2, 7),
+                    (4, 7),
+                    (6, 7),
+                    (8, 7),
+                    (10, 7),
+                    (10, 5),
+                    (10, 3),
+                    (12, 3),
+                    (14, 3),
+                    (16, 3),
+                    (16, 5),
+                ];
+                r(1, 1, 18, 1, Line);
+                r(1, 9, 18, 1, Line);
+                let head = (b as usize + 3).min(PATH.len() - 1);
+                for seg in 0..4 {
+                    let (sx, sy) = PATH[head - seg];
+                    let ink = if seg == 0 {
+                        Fg
+                    } else if seg % 2 == 1 {
+                        Success
+                    } else {
+                        Accent
+                    };
+                    r(sx, sy, 2, 2, ink);
+                }
+                if b < 6 {
+                    r(16, 5, 2, 2, Warning);
+                }
             }
         },
         Scene::Typing | Scene::Tool => {

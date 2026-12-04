@@ -300,6 +300,7 @@ pub struct Workbench {
     /// A just-ended turn's one-shot scene, kept until it has been seen once.
     finale: Option<(String, activity::Scene)>,
     finale_watch: Option<Subscription>,
+    runner_play: Option<Subscription>,
     pub(super) transcript_views: HashMap<String, super::transcript::TranscriptView>,
     _pump: Task<()>,
 }
@@ -322,6 +323,9 @@ impl EventEmitter<OpenOnPhone> for Workbench {}
 
 pub(super) struct OpenMemory;
 impl EventEmitter<OpenMemory> for Workbench {}
+
+pub(super) struct OpenArcade(pub ox_desk_core::pocket_arcade::CartridgeGame);
+impl EventEmitter<OpenArcade> for Workbench {}
 
 #[derive(Default)]
 pub(super) struct Stats {
@@ -497,6 +501,7 @@ impl Workbench {
             last_turn: None,
             finale: None,
             finale_watch: None,
+            runner_play: None,
             fire: None,
             focused_ask: None,
             mascot_frame: 0,
@@ -1167,6 +1172,41 @@ impl Workbench {
         .detach();
     }
     /// What the activity slot shows: the live scene, or the finale of a turn that just ended.
+    pub(super) fn arcade_turn_status(&self) -> activity::cabinet::TurnStatus {
+        use activity::Scene;
+        use activity::cabinet::TurnStatus;
+        let Some(store) = self.store.as_ref() else {
+            return TurnStatus::Idle;
+        };
+        if let Some((scene, _, _)) = current_activity(store, false) {
+            return match scene {
+                Scene::Waiting => TurnStatus::NeedsApproval,
+                Scene::Done => TurnStatus::Done,
+                Scene::GameOver | Scene::Stopped => TurnStatus::Failed,
+                other => TurnStatus::Running(other.label()),
+            };
+        }
+        if let Some((thread, scene)) = &self.finale
+            && store.selected() == Some(thread.as_str())
+        {
+            return match scene {
+                Scene::Done => TurnStatus::Done,
+                Scene::GameOver | Scene::Stopped => TurnStatus::Failed,
+                _ => TurnStatus::Idle,
+            };
+        }
+        if let Some(id) = store.selected()
+            && let Some(result) = store.last_result(id)
+        {
+            return match result.outcome {
+                ox_desk_core::host_protocol::SessionOutcome::Completed => TurnStatus::Done,
+                ox_desk_core::host_protocol::SessionOutcome::Failed
+                | ox_desk_core::host_protocol::SessionOutcome::Stopped => TurnStatus::Failed,
+            };
+        }
+        TurnStatus::Idle
+    }
+
     fn activity_scene(&mut self) -> Option<(activity::Scene, u64, Option<String>)> {
         use activity::Scene;
         let store = self.store.as_ref()?;
@@ -1353,13 +1393,21 @@ impl Workbench {
                     cx.subscribe(&runner, |s, _, _: &activity::Finished, cx| {
                         s.finale = None;
                         s.runner = None;
+                        s.runner_play = None;
                         cx.notify();
                     })
                 });
+                self.runner_play = Some(cx.subscribe(
+                    &runner,
+                    |_, _, event: &activity::PlayRequested, cx| {
+                        cx.emit(OpenArcade(event.game));
+                    },
+                ));
                 self.runner = Some(runner);
             }
         } else {
             self.runner = None;
+            self.runner_play = None;
         }
         let activity_status = live
             .filter(|(scene, _, _)| *scene != activity::Scene::Loading)
@@ -1368,7 +1416,21 @@ impl Workbench {
                     .runner
                     .as_ref()
                     .map(|r| r.clone().into_any_element())
-                    .unwrap_or_else(|| scene.still(p, seed));
+                    .unwrap_or_else(|| {
+                        let game = activity::cartridge_for_scene(scene, 0);
+                        div()
+                            .id("arcade-sprite-still")
+                            .cursor_pointer()
+                            .tooltip(|window, cx| {
+                                gpui_component::tooltip::Tooltip::new("Play Pocket Arcade")
+                                    .build(window, cx)
+                            })
+                            .child(scene.still(p, seed))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(OpenArcade(game));
+                            }))
+                            .into_any_element()
+                    });
                 let text = match detail {
                     Some(d) => format!("{} · {d}", scene.label()),
                     None => scene.label().to_owned(),
