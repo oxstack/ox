@@ -51,7 +51,7 @@ fn tool_turn(index: usize) -> impl Iterator<Item = TimelineItem> {
     })
 }
 
-fn activity_items() -> [TimelineItem; 6] {
+fn activity_items() -> [TimelineItem; 8] {
     let command = format!(
         "/usr/bin/bash -lc '{}'",
         "cargo test --locked --workspace && ".repeat(16) + "cargo fmt --all -- --check"
@@ -81,6 +81,18 @@ fn activity_items() -> [TimelineItem; 6] {
             "assistant",
             "I found the layout problem and am checking the fix.",
             json!({"update": true}),
+        ),
+        active_item(
+            "read",
+            "tool",
+            "Read file",
+            json!({"item": {"ToolCall": {"tool": "Read file", "status": "completed"}}}),
+        ),
+        active_item(
+            "search",
+            "tool",
+            "Search files",
+            json!({"item": {"ToolCall": {"tool": "Search files", "status": "failed"}}}),
         ),
         active_item(
             "command",
@@ -159,7 +171,7 @@ pub(super) fn observe_active_row(index: usize, row: Div) -> Div {
             }
             1 => assert!(height > px(0.), "missing reasoning summary"),
             2 => assert!(height > px(0.), "missing progress message"),
-            3 => assert!(height < px(88.), "command details are open by default"),
+            3 => assert!(height < px(88.), "a tool group expanded without user input"),
             4 => {
                 assert!(
                     height > active.short_height + px(32.),
