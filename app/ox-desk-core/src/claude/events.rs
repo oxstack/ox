@@ -252,6 +252,7 @@ impl Permission {
         }
         .validate(decisions.len(), self.questions.len());
         Ask {
+            reply_as_message: false,
             command: (self.tool == "Bash")
                 .then(|| self.input["command"].as_str())
                 .flatten()

@@ -1,6 +1,8 @@
 package dev.ox.mobile;
 
 import android.app.Activity;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.net.Uri;
@@ -42,26 +44,29 @@ public final class OXImagePickerActivity extends Activity {
     private static final class Request {
         final long id;
         final int budget;
+        final boolean allFiles;
+        String name;
         WeakReference<OXImagePickerActivity> activity = new WeakReference<>(null);
         boolean launched;
         boolean reading;
 
-        Request(long id, int budget) {
+        Request(long id, int budget, boolean allFiles) {
             this.id = id;
             this.budget = budget;
+            this.allFiles = allFiles;
         }
     }
 
-    private static native void nativeResult(long request, int status, byte[] bytes);
+    private static native void nativeResult(long request, int status, byte[] bytes, String name);
 
-    public static void open(Activity activity, long id, int budget) {
+    public static void open(Activity activity, long id, int budget, boolean allFiles) {
         activity.runOnUiThread(() -> {
             if (id == 0 || budget <= 0 || budget > MAX_BYTES || pending != null
                     || activity.isFinishing() || activity.isDestroyed()) {
-                nativeResult(id, FAILED, null);
+                nativeResult(id, FAILED, null, null);
                 return;
             }
-            Request opened = new Request(id, budget);
+            Request opened = new Request(id, budget, allFiles);
             pending = opened;
             try {
                 Intent intent = new Intent(activity, OXImagePickerActivity.class);
@@ -88,8 +93,10 @@ public final class OXImagePickerActivity extends Activity {
         request.launched = true;
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("image/*")
-                .putExtra(Intent.EXTRA_MIME_TYPES, IMAGE_TYPES);
+                .setType(request.allFiles ? "*/*" : "image/*");
+        if (!request.allFiles) {
+            picker.putExtra(Intent.EXTRA_MIME_TYPES, IMAGE_TYPES);
+        }
         try {
             startActivityForResult(picker, PICK_IMAGE);
         } catch (RuntimeException error) {
@@ -129,6 +136,14 @@ public final class OXImagePickerActivity extends Activity {
                 MAIN.post(() -> complete(selected, FAILED, null));
                 return;
             }
+            if (selected.allFiles) {
+                selected.name = "attachment";
+                try (Cursor row = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                    if (row != null && row.moveToFirst() && !row.isNull(0)) {
+                        selected.name = row.getString(0);
+                    }
+                }
+            }
             byte[] chunk = new byte[65536];
             ByteArrayOutputStream output = new ByteArrayOutputStream(
                     Math.min(selected.budget, chunk.length));
@@ -166,7 +181,7 @@ public final class OXImagePickerActivity extends Activity {
         if (activity != null && !activity.isFinishing()) {
             activity.finish();
         }
-        nativeResult(selected.id, status, bytes);
+        nativeResult(selected.id, status, bytes, selected.name);
     }
 
     @Override

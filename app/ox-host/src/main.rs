@@ -1,3 +1,4 @@
+mod attachments;
 mod control;
 mod doctor;
 mod durable;

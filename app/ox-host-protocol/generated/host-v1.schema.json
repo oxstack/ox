@@ -2211,6 +2211,31 @@
             "clipboard"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A file picked on a paired device. Only the host assigns its storage path.",
+          "properties": {
+            "document": {
+              "properties": {
+                "data": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "data"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "document"
+          ],
+          "type": "object"
         }
       ]
     },

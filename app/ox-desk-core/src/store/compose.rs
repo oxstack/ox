@@ -29,6 +29,20 @@ enum InputDelivery {
 }
 
 impl Draft {
+    pub(super) fn has_inline_image(&self) -> bool {
+        self.images
+            .iter()
+            .any(|image| matches!(image, crate::mentions::ImageInput::Clipboard(..)))
+    }
+
+    pub(super) fn with_input(text: String, images: Vec<crate::mentions::ImageInput>) -> Self {
+        Self {
+            text,
+            images,
+            ..Self::default()
+        }
+    }
+
     /// Text a relaunched client may put back in the composer. A submitted draft
     /// lives in the transport's pending list instead, and an unconfirmed send is
     /// filtered by `Store::unsent_drafts`. A draft with an attachment is left out
@@ -53,7 +67,8 @@ impl Draft {
             .iter()
             .map(|i| match i {
                 crate::mentions::ImageInput::File(p) => Some(p.to_string_lossy().into_owned()),
-                crate::mentions::ImageInput::Clipboard(..) => None,
+                crate::mentions::ImageInput::Clipboard(..)
+                | crate::mentions::ImageInput::Document { .. } => None,
             })
             .collect();
         (self.text.trim().to_owned(), images)
@@ -71,11 +86,12 @@ impl Draft {
 enum SentInput {
     Draft(String, Vec<crate::mentions::ImageInput>),
     PaletteCommand,
+    Question(Box<crate::asks::Ask>, String),
 }
 impl SentInput {
     fn text(&self) -> Option<&str> {
         match self {
-            Self::Draft(text, _) => Some(text),
+            Self::Draft(text, _) | Self::Question(_, text) => Some(text),
             Self::PaletteCommand => None,
         }
     }
@@ -259,7 +275,11 @@ impl Store {
             .map_or("", |d| d.text.as_str())
     }
     pub fn image_model_warning(&self, id: Option<&str>) -> Option<&'static str> {
-        if self.draft_images(id).is_empty() {
+        if self
+            .draft_images(id)
+            .iter()
+            .all(|input| matches!(input, crate::mentions::ImageInput::Document { .. }))
+        {
             return None;
         }
         let chosen = self.options(id);
@@ -490,14 +510,9 @@ impl Store {
         if self.sending(owner.as_deref()) {
             return Err(io::Error::other("A message is already being submitted"));
         }
-        let previous = self.drafts.insert(
-            owner.clone(),
-            Draft {
-                text,
-                images,
-                ..Draft::default()
-            },
-        );
+        let previous = self
+            .drafts
+            .insert(owner.clone(), Draft::with_input(text, images));
         match self.submit(owner.as_deref()) {
             Ok(()) => {
                 // A peer message may wake a session while its user is writing.
@@ -604,6 +619,26 @@ impl Store {
                 },
             )
         });
+        self.submit_prepared(id, command)
+    }
+
+    pub(super) fn send_async_answer(
+        &mut self,
+        ask: crate::asks::Ask,
+        thread: &str,
+        text: String,
+    ) -> io::Result<()> {
+        self.drafts.entry(Some(thread.into())).or_default().sent =
+            Some(SentInput::Question(Box::new(ask), text));
+        self.submit_prepared(Some(thread), None)
+    }
+
+    fn submit_prepared(
+        &mut self,
+        id: Option<&str>,
+        command: Option<ThreadCommand>,
+    ) -> io::Result<()> {
+        let owner = id.map(str::to_owned);
         let (context, memory_attachment) = if id.is_none() {
             self.first_turn_context()
         } else {
@@ -708,22 +743,27 @@ impl Store {
             .expect("pending draft")
             .to_owned();
         let images = match &self.drafts[&submit.owner].sent {
-            Some(SentInput::Draft(_, images)) => images.clone(),
-            _ => vec![],
+            Some(SentInput::Draft(_, images)) => images.as_slice(),
+            _ => &[],
+        };
+        let input = match crate::mentions::turn_input(text, images) {
+            Ok(input) => input,
+            Err(error) => {
+                self.compose_failed(Operation::Send(submit), error.to_string());
+                return Err(error);
+            }
         };
         let call = match &submit.expected_turn {
             Some(turn) => Call::Steer {
-                images,
+                input,
                 thread: id.into(),
                 turn: turn.clone(),
-                text,
                 context: submit.context.clone(),
             },
             None => Call::Start {
                 options: submit.options.clone(),
-                images,
+                input,
                 thread: id.into(),
-                text,
                 context: submit.context.clone(),
             },
         };
@@ -805,6 +845,7 @@ impl Store {
         }
         self.cancel_held_resume(id);
         self.cancel_tracked_codex_input(id);
+        self.retire_async_questions(id);
         if let Some(access) = self.applied_access(Some(id)) {
             self.resume_access.insert(id.into(), access);
         }
@@ -828,7 +869,10 @@ impl Store {
         if !self
             .drafts
             .get(&Some(thread.to_owned()))
-            .is_some_and(|draft| matches!(draft.delivery, InputDelivery::Waiting))
+            .is_some_and(|draft| {
+                matches!(draft.delivery, InputDelivery::Waiting)
+                    || matches!(draft.sent, Some(SentInput::Question(..)))
+            })
         {
             return;
         }
@@ -990,25 +1034,37 @@ impl Store {
             | Operation::Send(s)
             | Operation::Inject(s) => {
                 if let Some(d) = self.drafts.get_mut(&s.owner)
-                    && let Some(SentInput::Draft(mut sent, mut images)) = d.sent.take()
-                    && s.worker_notice.is_none()
+                    && let Some(sent) = d.sent.take()
                 {
-                    if matches!(d.delivery, InputDelivery::Waiting) {
-                        // The replica keeps its submitted draft and receives the
-                        // private result. Do not restore it to the shared host store
-                        // or project a native error that may echo its content.
-                        d.complete_delivery(Err(reason));
-                        return;
-                    }
-                    images.append(&mut d.images);
-                    d.images = images;
-                    if !d.text.is_empty() {
-                        if !sent.is_empty() {
-                            sent.push('\n');
+                    if let SentInput::Question(ask, _) = sent {
+                        if self
+                            .transcripts
+                            .get(s.owner.as_deref().expect("question thread"))
+                            .is_some_and(|t| t.verified && t.ready)
+                        {
+                            self.asks.push(*ask);
+                            self.changed.mark(Changed::ASK);
                         }
-                        sent.push_str(&d.text);
+                    } else if let SentInput::Draft(mut sent, mut images) = sent
+                        && s.worker_notice.is_none()
+                    {
+                        if matches!(d.delivery, InputDelivery::Waiting) {
+                            // The replica keeps its submitted draft and receives the
+                            // private result. Do not restore it to the shared host store
+                            // or project a native error that may echo its content.
+                            d.complete_delivery(Err(reason));
+                            return;
+                        }
+                        images.append(&mut d.images);
+                        d.images = images;
+                        if !d.text.is_empty() {
+                            if !sent.is_empty() {
+                                sent.push('\n');
+                            }
+                            sent.push_str(&d.text);
+                        }
+                        d.text = sent;
                     }
-                    d.text = sent;
                 }
                 s.owner
             }
@@ -1227,6 +1283,90 @@ mod tests {
         .unwrap();
         store.state = Connection::Ready;
         store
+    }
+
+    #[test]
+    fn live_async_question_alerts_once_and_its_answer_keeps_the_draft() {
+        use crate::host_protocol::{Change, NotificationKind, Scope};
+
+        let mut store = ready();
+        store.profile.route = Route::codex_api("fixture".into());
+        let scope = Scope {
+            project: store.profile.project.clone(),
+            route: store.profile.route.clone(),
+        };
+        let thread = "chat";
+        let t = store.transcripts.entry(thread.into()).or_default();
+        t.ready = true;
+        t.verified = true;
+        t.active_turn = Some("turn".into());
+        let mut state = store.host_snapshot(&scope);
+        let message = |event: &str, delivery: &str| {
+            let params = serde_json::json!({
+                "threadId":thread,"turnId":"turn","item":{"id":"call-1","type":"agentMessage",
+                "phase":"final_answer","delivery":delivery,"text":"Which file?","questions":[
+                    {"title":"Which file?","options":["Photo","PDF"]},{"title":"Any detail?"}
+                ]}
+            });
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"method":event,"params":params})).unwrap();
+            LinkEvent::Frame(Frame::decode(&bytes, |_| None).unwrap())
+        };
+        store.apply(message("item/started", "async"));
+        store.apply(message("item/completed", "ordinary"));
+        assert!(store.asks().is_empty());
+        store.apply(message("item/completed", "async"));
+        store.apply(message("item/completed", "async"));
+        let changes = store.host_project(&scope, &store.changed, &mut state);
+        assert!(
+            changes
+                .iter()
+                .any(|change| matches!(change, Change::Notification {
+            event: NotificationKind::Question, detail, ..
+        } if detail == "Which file?"))
+        );
+        assert_eq!(state.asks.len(), 1);
+        let form = &state.asks[0];
+        assert_eq!(form.questions[0].options.as_ref().unwrap()[1].label, "PDF");
+        assert!(form.questions.iter().all(|q| q.is_other));
+        let id = form.id.clone();
+        store.edit(Some(thread), "another task".into());
+        store.attach_image(Some(thread), ImageInput::File("unrelated.png".into()));
+        assert!(store.answer_questions(&id, &["PDF".into()]).is_err());
+        let values = ["PDF".into(), "Also include my notes".into()];
+        store.answer_questions(&id, &values).unwrap();
+        assert!(store.asks.is_empty());
+        let draft = &store.drafts[&Some(thread.into())];
+        assert_eq!(
+            draft.sent.as_ref().unwrap().text(),
+            Some("> Which file?\n\nPDF\n\n> Any detail?\n\nAlso include my notes")
+        );
+        assert_eq!(store.draft(Some(thread)), "another task");
+        assert_eq!(store.draft_images(Some(thread)).len(), 1);
+        assert!(store.answer_questions(&id, &values).is_err());
+
+        store.apply(LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(store.seq),
+            result: Err(RpcError {
+                invalid_reply: false,
+                code: -1,
+                message: "refused".into(),
+                data: None,
+            }),
+        }));
+        assert_eq!(store.asks[0].id, id, "a refused answer is retryable");
+        store.answer_questions(&id, &values).unwrap();
+        store.apply(LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(store.seq),
+            result: Ok(Reply::Steered("turn".into())),
+        }));
+        store.apply(message("item/completed", "async"));
+        assert!(
+            store.asks.is_empty(),
+            "an answered form must stay closed on redelivery"
+        );
+        assert_eq!(store.draft(Some(thread)), "another task");
+        assert_eq!(store.draft_images(Some(thread)).len(), 1);
     }
 
     #[test]

@@ -4,6 +4,7 @@ Usage: python3 app/tests/host_antigravity_session.py OX_HOST OX [LINUX_AGY]
 The optional official binary exercises the signed-out service in an isolated home.
 """
 from contextlib import closing
+import base64
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,9 @@ REQUEST = "Continue this plan in Antigravity."
 FIRST_REPLY = "The plan is ready for review."
 REOPEN_REPLY = "Continuing the same Antigravity session."
 PINNED_MEMORY = "The first Antigravity turn should receive this pinned fact."
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII="
+UPLOAD = {"clipboard": ["image/png", "data:image/png;base64," + PNG]}
+ACP_IMAGE = {"type": "image", "mimeType": "image/png", "data": PNG}
 LOCAL_MEMORY = "This pinned local-only fact must stay in OX."
 
 
@@ -180,7 +184,7 @@ def run(root, host, helper, log):
     with session_host(binary, root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as target:
         state = snapshot(target, target_scope)
         assert any(row["id"] == session for row in state["sessions"]), state
-        target.act(target_scope, "continue", {"send_text": [session, "Continue after reopening"]})
+        target.act(target_scope, "continue", {"send_images": [session, "Continue after reopening", [UPLOAD]]})
         finished(target, session)
         resumed = snapshot(target, target_scope)
         timeline = resumed["transcripts"][session]
@@ -195,6 +199,7 @@ def run(root, host, helper, log):
     assert first.startswith("<ox-handoff>\n") and first.endswith("</ox-handoff>\n\n" + REQUEST), first
     assert SOURCE_PLAN in first and "read_ox_thread" not in first, first
     frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
+    assert frames[-1]["params"]["prompt"][-1] == ACP_IMAGE
     methods = [frame["method"] for frame in frames if "method" in frame]
     assert methods == ["initialize", "session/new", "session/set_config_option", "session/prompt",
                        "session/set_config_option", "session/prompt", "session/cancel", "initialize",
@@ -242,14 +247,15 @@ def yolo_with_memory(root, host, helper, log):
                        stdout=subprocess.DEVNULL, check=True, timeout=8)
 
     target_scope = scope(root, "antigravity")
-    first, follow_up = "Start in explicit YOLO", "Follow up in explicit YOLO"
+    first = "Start in explicit YOLO"
     with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as target:
         target.send(type="surface", surface="desktop")
         ready(target, target_scope)
         target.act(target_scope, "choose-yolo", {"set_next_access": "yolo"})
         response(target, "choose-yolo", {"ack"})
         assert not frames_path.exists(), "Changing a draft mode started an agent"
-        target.act(target_scope, "new-thread", {"send_text": [None, first]})
+        assert "attach_image" in snapshot(target, target_scope)["capabilities"]
+        target.act(target_scope, "new-thread", {"send_images": [None, first, [UPLOAD]]})
         session = response(target, "new-thread", {"opened"})["thread"]
         state = snapshot(target, target_scope)
         if state["transcripts"][session]["detail"]["active"] is not None:
@@ -262,21 +268,67 @@ def yolo_with_memory(root, host, helper, log):
             "from_parent_host": False,
         }, row
         assert texts(state["transcripts"][session], "user") == [first], state["transcripts"][session]
-        target.act(target_scope, "follow-up", {"send_text": [session, follow_up]})
+        assert "attach_image" in row["capabilities"], row
+        assert row["detail"]["image_result"] == {"request": "new-thread", "accepted": True}, row
+        target.act(target_scope, "follow-up", {"send_images": [session, "", [UPLOAD]]})
         finished(target, session)
+        timeline = snapshot(target, target_scope)["transcripts"][session]
+        last = [item for item in timeline["items"] if item["role"] == "user"][-1]
+        assert last["detail"]["UserMessage"]["content"] == [{"text": None, "path": None}], last
 
     frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
     methods = [frame["method"] for frame in frames if "method" in frame]
     assert methods == ["initialize", "session/new", "session/prompt", "session/prompt"], methods
     before, after = [frame["params"]["prompt"] for frame in frames if frame.get("method") == "session/prompt"]
-    assert [part["type"] for part in before] == ["resource", "text"], before
+    assert [part["type"] for part in before] == ["resource", "text", "image"], before
     assert before[0]["annotations"]["audience"] == ["assistant"], before
     resource = before[0]["resource"]["text"]
     assert "OX Desktop" in resource and PINNED_MEMORY in resource and LOCAL_MEMORY not in resource, resource
-    assert before[-1] == {"type": "text", "text": first}, before
-    assert after[-1] == {"type": "text", "text": follow_up}, after
+    assert before[1:] == [{"type": "text", "text": first}, ACP_IMAGE], before
+    assert [part for part in after if part["type"] != "resource"] == [ACP_IMAGE], after
     assert PINNED_MEMORY not in json.dumps(after) and LOCAL_MEMORY not in json.dumps(after), after
-    print("PASS: an explicit YOLO draft uses Google's launch flag and sends eligible memory in the first turn only")
+    print("PASS: Antigravity receives first-turn memory, mixed text and image input and an image-only follow-up using YOLO")
+
+
+def document_upload(root, host, helper, log):
+    env = setup(root, host, helper)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    target_scope = scope(root, "antigravity")
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as target:
+        ready(target, target_scope)
+        assert "attach_file" in snapshot(target, target_scope)["capabilities"]
+        upload = {"document": {"name": "Review notes.pdf", "data": base64.b64encode(b"%PDF-1.7\nfixture").decode()}}
+        action = {"send_images": [None, "", [upload]]}
+        target.act(target_scope, "upload", action)
+        session = response(target, "upload", {"opened"})["thread"]
+        state = snapshot(target, target_scope)
+        if state["transcripts"][session]["detail"]["active"] is not None:
+            finished(target, session)
+            state = snapshot(target, target_scope)
+        assert "Read Review notes.pdf" in texts(state["transcripts"][session], "assistant"), state
+        # A retry after a lost reply must match the original bytes, not a new staging path.
+        target.act(target_scope, "upload", action)
+        assert response(target, "upload", {"opened"})["thread"] == session
+        staged = Path(env["OX_HOST_STATE_DIR"]) / "uploads"
+        assert len(list(staged.glob("turn-*/*/Review notes.pdf"))) == 1
+    print("PASS: the ACP subprocess reads the named phone document from host storage")
+
+
+def text_only(root, host, helper, log):
+    env = setup(root, host, helper)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    (root / "text-only").touch()
+    target_scope = scope(root, "antigravity")
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as target:
+        ready(target, target_scope)
+        target.act(target_scope, "image", {"send_images": [None, "", [UPLOAD]]})
+        error = response(target, "image", {"error"})
+        assert "does not accept images" in error["message"], error
+        state = snapshot(target, target_scope)
+        assert "attach_image" not in state["capabilities"] and state["sessions"] == [], state
+    frames = [json.loads(line) for line in (root / "agy.jsonl").read_text().splitlines()]
+    assert [frame["method"] for frame in frames] == ["initialize"], frames
+    print("PASS: a text-only ACP server reports the attachment error before creating a session")
 
 
 def check(test, *paths):
@@ -300,6 +352,8 @@ if __name__ == "__main__":
     paths = [Path(value).resolve(strict=True) for value in sys.argv[1:]]
     check(run, *paths[:2])
     check(yolo_with_memory, *paths[:2])
+    check(text_only, *paths[:2])
+    check(document_upload, *paths[:2])
     check(signed_out, *paths[:2], None)
     if len(paths) == 3:
         check(signed_out, *paths)

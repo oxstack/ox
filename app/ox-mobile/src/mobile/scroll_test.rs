@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 
 const SESSIONS: usize = 1_000;
-const TOOLS: usize = 1_000;
+const TOOL_TURNS: usize = 1_000;
 const THREAD: &str = "fixture-0";
 const ACTIVE_TURN: &str = "active-turn";
 
@@ -31,7 +31,27 @@ fn active_item(id: &str, role: &str, text: &str, detail: Value) -> TimelineItem 
     }
 }
 
-fn activity_items() -> [TimelineItem; 6] {
+// Retain a thousand virtual rows and exercise Find in a group longer than one page.
+fn tool_turn(index: usize) -> impl Iterator<Item = TimelineItem> {
+    let helpers = if index == 500 { 16 } else { 0 };
+    (0..=helpers).map(move |offset| {
+        let (id, tool) = if offset == helpers {
+            (format!("tool-{index}"), format!("Tool {index}"))
+        } else {
+            (format!("helper-{offset}"), format!("Helper {offset}"))
+        };
+        TimelineItem {
+            turn: format!("tool-turn-{index}"),
+            id,
+            role: "tool".into(),
+            detail: json!({"item": {"ToolCall": {"tool": tool, "status": if offset == 1 { "failed" } else { "complete" }}}}),
+            text: tool,
+            revision: 1,
+        }
+    })
+}
+
+fn activity_items() -> [TimelineItem; 8] {
     let command = format!(
         "/usr/bin/bash -lc '{}'",
         "cargo test --locked --workspace && ".repeat(16) + "cargo fmt --all -- --check"
@@ -61,6 +81,18 @@ fn activity_items() -> [TimelineItem; 6] {
             "assistant",
             "I found the layout problem and am checking the fix.",
             json!({"update": true}),
+        ),
+        active_item(
+            "read",
+            "tool",
+            "Read file",
+            json!({"item": {"ToolCall": {"tool": "Read file", "status": "completed"}}}),
+        ),
+        active_item(
+            "search",
+            "tool",
+            "Search files",
+            json!({"item": {"ToolCall": {"tool": "Search files", "status": "failed"}}}),
         ),
         active_item(
             "command",
@@ -132,14 +164,14 @@ pub(super) fn observe_active_row(index: usize, row: Div) -> Div {
             return;
         };
         let height = children[0].size.height;
-        match index - TOOLS {
+        match index - TOOL_TURNS {
             0 => {
                 assert!(height > px(0.), "missing short Markdown reply");
                 active.short_height = height;
             }
             1 => assert!(height > px(0.), "missing reasoning summary"),
             2 => assert!(height > px(0.), "missing progress message"),
-            3 => assert!(height < px(88.), "command details are open by default"),
+            3 => assert!(height < px(88.), "a tool group expanded without user input"),
             4 => {
                 assert!(
                     height > active.short_height + px(32.),
@@ -189,7 +221,7 @@ impl Mobile {
                         parent: None,
                         status: "idle".into(),
                         updated_at: index as i64,
-                        capabilities: vec!["open".into(), "model_options".into()],
+                        capabilities: vec!["open".into(), "model_options".into(), "steer".into(), "attach_image".into(), "attach_file".into()],
                         detail: serde_json::json!({
                             "command_caps": (if index == 0 { Some(find::fixture_models()) } else { None }),
                             "row": {
@@ -205,16 +237,7 @@ impl Mobile {
                 asks: vec![],
                 transcripts: [(THREAD.into(), Timeline {
                     detail: json!({"ready": true, "active": ACTIVE_TURN}),
-                    items: (0..TOOLS).map(|index| TimelineItem {
-                        turn: "tool-heavy-turn".into(),
-                        id: format!("tool-{index}"),
-                        role: "tool".into(),
-                        text: format!("Tool {index}"),
-                        revision: 1,
-                        detail: serde_json::json!({
-                            "item": {"ToolCall": {"tool": format!("Tool {index}"), "status": "complete"}}
-                        }),
-                    }).chain(activity_items()).collect(),
+                    items: (0..TOOL_TURNS).flat_map(tool_turn).chain(activity_items()).collect(),
                     ..Default::default()
                 })].into(),
                 detail: serde_json::json!({"ready": true}),
@@ -222,7 +245,10 @@ impl Mobile {
         })));
         assert_eq!(store.threads().len(), SESSIONS);
         let transcript = store.transcript(THREAD).unwrap();
-        assert_eq!(transcript.len(), TOOLS + 5);
+        assert_eq!(transcript.len(), TOOL_TURNS + 5);
+        assert!(
+            matches!(transcript.row(500), Some(ox_desk_core::transcript::Row::Tools(keys)) if keys.len() == 17)
+        );
         for (offset, id) in ["short-reply", "summary", "progress", "command", "reply"]
             .into_iter()
             .enumerate()
@@ -232,7 +258,7 @@ impl Mobile {
                     turn: ACTIVE_TURN.into(),
                     item: id.into()
                 }),
-                Some(TOOLS + offset),
+                Some(TOOL_TURNS + offset),
             );
         }
         store.dispatch(Action::SelectThread(THREAD.into())).unwrap();
@@ -242,6 +268,10 @@ impl Mobile {
 
     pub(super) fn run_session_scroll_test(&mut self, window: &Window, cx: &Context<Self>) {
         self.prepare_scroll_fixture();
+        self.store_mut().unwrap().edit(
+            Some(THREAD),
+            "Please review the screenshots.\nStart with the active conversation.".into(),
+        );
         self.screen = Screen::Sessions;
         BUILT.with(|built| built.set(Some((0, 0))));
 
@@ -314,7 +344,7 @@ impl Mobile {
                         );
                         assert_eq!(app.worker_count(), 1, "catalog-only arrival stayed hidden");
                         app.list.scroll_to(ListOffset {
-                            item_ix: TOOLS / 2,
+                            item_ix: TOOL_TURNS / 2,
                             offset_in_item: px(0.),
                         });
                         cx.notify();
@@ -323,17 +353,17 @@ impl Mobile {
                     window.on_next_frame(move |window, cx| {
                         let (count, furthest) = BUILT.with(|built| built.take().unwrap());
                         assert!(
-                            (1..TOOLS / 4).contains(&count),
+                            (1..TOOL_TURNS / 4).contains(&count),
                             "transcript layout built {count} rows"
                         );
                         assert!(
-                            furthest >= TOOLS / 2,
+                            furthest >= TOOL_TURNS / 2,
                             "the middle of the transcript never rendered"
                         );
                         let list = view.upgrade().unwrap().read(cx).list.clone();
                         ActiveRow {
                             list,
-                            index: TOOLS,
+                            index: TOOL_TURNS,
                             short_height: px(0.),
                         }
                         .scroll_to(window);

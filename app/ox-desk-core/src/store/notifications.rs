@@ -331,7 +331,11 @@ impl Store {
                 if let Some(row) = self.catalog.get_mut(&id) {
                     row.status = None;
                 }
-                for ask in self.asks.iter().filter(|a| a.thread.as_ref() == Some(&id)) {
+                for ask in self
+                    .asks
+                    .iter()
+                    .filter(|a| a.thread.as_ref() == Some(&id) && !a.reply_as_message)
+                {
                     self.link
                         .codex()?
                         .reject(ask.id.clone(), -32000, "Thread closed")?;

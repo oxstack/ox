@@ -147,7 +147,8 @@ impl Paths {
 /// desktop recognises it to offer a one-click fix, so keep it stable.
 pub const UNSAFE_FOLDER: &str = "OX state folder has unsafe permissions";
 
-fn private_directory(path: &Path) -> io::Result<()> {
+/// Create or verify a private host state directory owned by this user.
+pub fn private_directory(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     let m = fs::symlink_metadata(path)?;
     if m.is_dir() && m.uid() == uid() && m.mode() & 0o077 != 0 {

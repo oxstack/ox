@@ -60,7 +60,11 @@ pub(crate) async fn line(
 }
 // Attach only bytes supplied by this device. Local paths refer to files on the host.
 fn valid_upload(image: &ox_desk_core::mentions::ImageInput) -> bool {
-    let ox_desk_core::mentions::ImageInput::Clipboard(mime, data) = image else {
+    use ox_desk_core::mentions::{ImageInput, upload_bytes, valid_upload_name};
+    if let ImageInput::Document { name, data } = image {
+        return valid_upload_name(name) && upload_bytes(data).is_some();
+    }
+    let ImageInput::Clipboard(mime, data) = image else {
         return false;
     };
     matches!(
@@ -237,10 +241,11 @@ impl Access {
             }
             Action::SendImages(_, text, images) => {
                 if text.len() > 128 * 1024 {
-                    "This message is too long to send with images. Shorten it and try again.".into()
+                    "This message is too long to send with attachments. Shorten it and try again."
+                        .into()
                 } else if images.is_empty() || images.len() > 4 || !images.iter().all(valid_upload)
                 {
-                    "Attach up to 4 images pasted from this device, then send again.".into()
+                    "Choose up to four files or images from this device, then send again.".into()
                 } else {
                     return None;
                 }
@@ -817,7 +822,15 @@ mod tests {
                 "data:image/png;base64,AAAA".into(),
             )
         };
+        let document = |name: &str| ox_desk_core::mentions::ImageInput::Document {
+            name: name.into(),
+            data: "YQ==".into(),
+        };
         let refused = [
+            act(
+                Action::SendImages(None, "".into(), vec![document("../notes.pdf")]),
+                None,
+            ),
             act(
                 Action::SendImages(None, "x".repeat(128 * 1024 + 1), vec![image()]),
                 None,
@@ -857,6 +870,13 @@ mod tests {
             assert_eq!(frame["id"], "request");
         }
 
+        // Files picked on the device use the same authenticated action as an inline image.
+        let mixed = act(
+            Action::SendImages(None, "hi".into(), vec![document("Trip.pdf"), image()]),
+            None,
+        );
+        assert!(a.permit(&app, &mixed));
+        assert!(a.invalid(&app, &mixed).is_none());
         // Content that passes is not answered as a refusal.
         assert!(a.permit(
             &app,

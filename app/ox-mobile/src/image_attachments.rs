@@ -1,38 +1,46 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ox_desk_core::mentions::ImageInput;
 
-pub(crate) const MAX_IMAGES: usize = 4;
-pub(crate) const MAX_BYTES: usize = 6 * 1024 * 1024;
+pub(crate) use ox_desk_core::mentions::{
+    MAX_UPLOAD_BYTES as MAX_BYTES, MAX_UPLOAD_FILES as MAX_IMAGES,
+};
 
 pub(crate) fn remaining(images: &[ImageInput]) -> usize {
     if images.len() >= MAX_IMAGES {
         return 0;
     }
     images.iter().fold(MAX_BYTES, |left, image| {
-        let used = match image {
-            ImageInput::Clipboard(_, data) => data.split_once(',').map_or(MAX_BYTES, |(_, b64)| {
-                (b64.len() / 4 * 3).saturating_sub(
-                    b64.bytes()
-                        .rev()
-                        .take_while(|&byte| byte == b'=')
-                        .count()
-                        .min(2),
-                )
-            }),
-            ImageInput::File(_) => MAX_BYTES,
+        let payload = match image {
+            ImageInput::Clipboard(_, url) => url.split_once(',').map(|(_, data)| data),
+            ImageInput::Document { data, .. } => Some(data.as_ref()),
+            ImageInput::File(_) => None,
         };
+        let used = payload.map_or(MAX_BYTES, |data| {
+            (data.len() / 4 * 3).saturating_sub(
+                data.bytes()
+                    .rev()
+                    .take(2)
+                    .take_while(|b| *b == b'=')
+                    .count(),
+            )
+        });
         left.saturating_sub(used)
     })
 }
 
-pub(crate) fn encode(bytes: &[u8], budget: usize) -> Result<ImageInput, &'static str> {
+pub(crate) fn encode(
+    bytes: &[u8],
+    budget: usize,
+    document_name: Option<&str>,
+    inline_images: bool,
+) -> Result<ImageInput, &'static str> {
     if bytes.len() > budget.min(MAX_BYTES) {
-        return Err("Choose up to four images totaling 6 MiB or less.");
+        return Err("Choose up to four attachments totaling 6 MiB or less.");
     }
     let mime = match bytes {
-        [137, b'P', b'N', b'G', 13, 10, 26, 10, ..] => "image/png",
-        [255, 216, 255, ..] => "image/jpeg",
-        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+        [137, b'P', b'N', b'G', 13, 10, 26, 10, ..] => Some("image/png"),
+        [255, 216, 255, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
         [
             b'R',
             b'I',
@@ -47,8 +55,18 @@ pub(crate) fn encode(bytes: &[u8], budget: usize) -> Result<ImageInput, &'static
             b'B',
             b'P',
             ..,
-        ] => "image/webp",
-        _ => return Err("Choose a PNG, JPEG, GIF, or WebP image."),
+        ] => Some("image/webp"),
+        _ => None,
+    };
+    let Some(mime) = mime.filter(|_| inline_images) else {
+        let name = document_name.ok_or("Choose a PNG, JPEG, GIF, or WebP image.")?;
+        if !ox_desk_core::mentions::valid_upload_name(name) {
+            return Err("Rename this file and choose it again.");
+        }
+        return Ok(ImageInput::Document {
+            name: name.into(),
+            data: STANDARD.encode(bytes).into(),
+        });
     };
     let mut url = format!("data:{mime};base64,");
     STANDARD.encode_string(bytes, &mut url);
@@ -60,13 +78,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn files_keep_their_name_and_share_the_image_budget() {
+        let data = b"%PDF-1.7";
+        let doc = encode(data, data.len(), Some("Plan.pdf"), true).unwrap();
+        assert_eq!(
+            remaining(std::slice::from_ref(&doc)),
+            MAX_BYTES - data.len()
+        );
+        assert!(
+            matches!(doc, ImageInput::Document { name, data: encoded } if name == "Plan.pdf" && encoded.as_ref() == STANDARD.encode(data))
+        );
+    }
+
+    #[test]
     fn attachments_are_bounded_and_carry_only_device_bytes() {
         let png = b"\x89PNG\r\n\x1a\nfixture";
-        assert!(encode(png, png.len() - 1).is_err());
-        assert!(encode(b"<svg>image</svg>", MAX_BYTES).is_err());
-        let image = encode(png, png.len()).unwrap();
+        assert!(encode(png, png.len() - 1, None, true).is_err());
+        assert!(encode(b"<svg>image</svg>", MAX_BYTES, None, true).is_err());
+        let image = encode(png, png.len(), None, true).unwrap();
         let expected = format!("data:image/png;base64,{}", STANDARD.encode(png));
-        assert_eq!(image.wire()["url"], expected);
+        assert!(
+            matches!(&image, ImageInput::Clipboard(mime, url) if mime == "image/png" && url.as_ref() == expected)
+        );
         assert_eq!(
             remaining(std::slice::from_ref(&image)),
             MAX_BYTES - png.len()

@@ -66,18 +66,16 @@ pub enum Call {
         model: Option<String>,
     },
     Start {
-        images: Vec<crate::mentions::ImageInput>,
+        input: Vec<crate::mentions::TurnInput>,
         options: Option<crate::store::routes_thread::Options>,
         thread: String,
-        text: String,
         /// OX's sender statement, sent as an `additionalContext` application entry.
         context: Option<String>,
     },
     Steer {
-        images: Vec<crate::mentions::ImageInput>,
+        input: Vec<crate::mentions::TurnInput>,
         thread: String,
         turn: String,
-        text: String,
         context: Option<String>,
     },
     Stop {
@@ -262,13 +260,11 @@ impl Call {
             }
             Self::Start {
                 thread,
-                text,
-                images,
+                input,
                 options,
                 context,
             } => {
-                let mut params =
-                    json!({"threadId":thread,"input":crate::mentions::turn_input(text,images)});
+                let mut params = json!({"threadId":thread,"input":input});
                 if let Some(settings) = options {
                     params["model"] = settings.model.into();
                     params["effort"] = json!(settings.effort);
@@ -282,11 +278,10 @@ impl Call {
             Self::Steer {
                 thread,
                 turn,
-                text,
-                images,
+                input,
                 context,
             } => {
-                let mut params = json!({"threadId":thread,"expectedTurnId":turn,"input":crate::mentions::turn_input(text,images)});
+                let mut params = json!({"threadId":thread,"expectedTurnId":turn,"input":input});
                 if let Some(context) = context {
                     params["additionalContext"] = crate::surface::codex_context(&context);
                 }
@@ -377,10 +372,9 @@ mod tests {
     #[test]
     fn start_and_steer_send_the_sender_as_one_application_entry() {
         let start = Call::Start {
-            images: vec![],
             options: None,
             thread: "t".into(),
-            text: "exact text".into(),
+            input: crate::mentions::turn_input("exact text".into(), &[]).unwrap(),
             context: Some("from OX Desktop".into()),
         }
         .params();
@@ -390,10 +384,9 @@ mod tests {
         );
         assert_eq!(start["input"][0]["text"], "exact text");
         let steer = Call::Steer {
-            images: vec![],
             thread: "t".into(),
             turn: "u".into(),
-            text: "more".into(),
+            input: crate::mentions::turn_input("more".into(), &[]).unwrap(),
             context: Some("from the OX phone app".into()),
         }
         .params();
@@ -403,10 +396,9 @@ mod tests {
         );
         assert_eq!(steer["expectedTurnId"], "u");
         let plain = Call::Steer {
-            images: vec![],
             thread: "t".into(),
             turn: "u".into(),
-            text: "more".into(),
+            input: crate::mentions::turn_input("more".into(), &[]).unwrap(),
             context: None,
         }
         .params();

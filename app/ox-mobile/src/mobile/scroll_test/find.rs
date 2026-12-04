@@ -1,5 +1,5 @@
 //! Simulator checks for the Model return route, transcript Find, and Project Hub.
-use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD, TOOLS};
+use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD, TOOL_TURNS};
 use crate::mobile::{Mobile, Screen, model_picker};
 use gpui::{Context, Div, ListOffset, Pixels, Point, Window, px};
 use ox_desk_core::{
@@ -32,7 +32,7 @@ pub(super) fn fixture_models() -> ox_desk_core::slash::Capabilities {
 
 fn tool_key(index: usize) -> ItemKey {
     ItemKey {
-        turn: "tool-heavy-turn".into(),
+        turn: format!("tool-turn-{index}"),
         item: format!("tool-{index}"),
     }
 }
@@ -85,8 +85,7 @@ impl Mobile {
         assert!(self.screen == Screen::Conversation && self.model_open.is_none());
 
         self.open_find_transcript(window, cx);
-        // Tool 50, Tool 500 ... Tool 509 belong to one turn. Older from 500
-        // must cross hundreds of offscreen tools to reach 50.
+        // Jump to the last call of a folded group, then across hundreds of rows.
         self.find_input
             .update(cx, |field, cx| field.set_value("Tool 50", window, cx));
         self.select_find_result(&binding, &tool_key(500), window, cx);
@@ -267,6 +266,7 @@ impl Mobile {
                     .expect("selected tool was laid out");
                 assert!(app.list.viewport_bounds().contains(&bounds.center()));
                 if index == 500 {
+                    assert_eq!(app.tool_page.as_ref(), Some(&tool_key(500)));
                     app.step_find_match(1, window, cx);
                     app.check_tool_frame(50, window, cx);
                 } else {

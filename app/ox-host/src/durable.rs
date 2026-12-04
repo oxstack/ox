@@ -254,9 +254,18 @@ impl SavedScope {
                         status: if s.active { "interrupted" } else { "idle" }.into(),
                         // No process is open, so the thread shows Ended and a send reopens it.
                         capabilities: {
-                            let mut caps = vec!["open".into(), "send".into(), "ended".into()];
+                            let mut caps = vec![
+                                "open".into(),
+                                "send".into(),
+                                "ended".into(),
+                                "attach_file".into(),
+                            ];
                             // Images stay attachable to a thread a send reopens.
-                            if self.scope.route.runtime == ox_desk_core::runtime::Runtime::Codex {
+                            if matches!(
+                                self.scope.route.runtime,
+                                ox_desk_core::runtime::Runtime::Codex
+                                    | ox_desk_core::runtime::Runtime::Antigravity
+                            ) {
                                 caps.push("attach_image".into());
                             }
                             caps
@@ -885,7 +894,7 @@ mod tests {
         // thread keeps accepting image attachments for that send.
         assert_eq!(
             restored.sessions[0].capabilities,
-            ["open", "send", "ended", "attach_image"]
+            ["open", "send", "ended", "attach_file", "attach_image"]
         );
         assert!(restored.asks.is_empty());
         assert!(restored.transcripts.is_empty());
