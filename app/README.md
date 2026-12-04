@@ -62,9 +62,9 @@ Terminal processes keep the stock client configuration directories (`CODEX_HOME`
 
 To use the laptop terminal from the desktop, open the command palette and choose **Open project terminal**. A suggested shell command can also offer **Review in terminal**. Check the command and directory, then explicitly start it. A native approval handoff first declines the original tool action so it runs only once. Input and output belong to the terminal window.
 
-### Browser fallback
+### Migrating from the browser app
 
-If you cannot install OX Mobile, open the private HTTPS Serve address on your phone. On iPhone, use Safari’s **Share → Add to Home Screen** and enable **Open as Web App** if shown. Open the installed web app, choose **Scan pairing QR**, and scan a fresh invitation. Its pairing is separate from Safari and OX Mobile. For browser push, open **Settings → Notifications → Enable on this device**. On iPhone, browser push requires an installed Home Screen app and iOS 16.4 or later. [Apple’s Home Screen instructions](https://support.apple.com/guide/iphone/iphea86e5236/ios) · [WebKit Web Push guide](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)
+If you used OX in your browser or from a Home Screen shortcut, reopen that private address online to see the migration page. Install [OX Mobile](ox-mobile/README.md#try-a-live-conversation) and pair it with a fresh invitation for the same host. Your sessions are saved on the host. Enable notifications again in OX Mobile if you want alerts from that host.
 
 ## Appearance and controls
 

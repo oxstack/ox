@@ -8,7 +8,7 @@ import shutil
 import socket
 import subprocess
 
-from tailnet_fixture import admin, wait, managed_server
+from tailnet_fixture import admin, admin_socket, wait, managed_server
 from native_client import session_host
 
 
@@ -87,7 +87,7 @@ def parent_restart(root, project, target, tls_env, restart_target):
     def start(stack):
         stack.enter_context(session_host(wrapper, root, env))
         state = Path(env["OX_HOST_STATE_DIR"])
-        wait(lambda: (state / "remote-admin.sock").exists())
+        wait(lambda: admin_socket(state).exists())
         return state
 
     with ExitStack() as first:
