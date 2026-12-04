@@ -689,8 +689,30 @@ def streaming(f):
                timing_ok=end["draw_p95_ns"] <= limits["stream_frame_p95_ms"]*1e6,
                simultaneous_threads=cohort, message_bytes=200000, deltas_per_second_per_thread=200,
                draw_p95_ms=end["draw_p95_ns"]/1e6, dirty_to_present_p95_ms=end["dirty_to_present_p95_ns"]/1e6,
+               dirty_to_present_p50_ms=end["dirty_to_present_p50_ns"]/1e6,
                present_interval_p95_ms=end["present_interval_p95_ns"]/1e6,
                drains=end["drains"]-start["drains"], frames=end["frames_drawn"], typed_draft_visible=typed)
+    if "output" in selected:
+        # One command prints 1 MiB into the selected thread. The host and the window
+        # must do work in proportion to what arrived, not to everything printed so far.
+        # G7 streamed into four threads, which reorders the sidebar: read the row again.
+        if f.stats()["selected_thread"] != "desk-0000":
+            f.click(wait(lambda: f.words().get("0000")))
+            wait(lambda: f.stats()["selected_thread"] == "desk-0000")
+        tick = os.sysconf("SC_CLK_TCK")
+        start, usage = f.stats(reset=True), f.sample()
+        f.admin("output")
+        wait(lambda: f.events("output-start"))
+        began = time.monotonic()
+        wait(lambda: f.events("output-end"), 60)
+        wait(lambda: not f.stats()["visible_turn"])
+        seconds = time.monotonic() - began
+        end, after = f.stats(), f.sample()
+        printed = int(f.events("output-end")[-1]["id"])
+        record("output", printed >= 900_000 and end["frames_drawn"] > 0, output_bytes=printed,
+               seconds=seconds, host_cpu_ms=(after["host"]["cpu_ticks"] - usage["host"]["cpu_ticks"]) * 1000 / tick,
+               gui_cpu_ms=(after["app"]["cpu_ticks"] - usage["app"]["cpu_ticks"]) * 1000 / tick,
+               draw_p95_ms=end["draw_p95_ns"]/1e6, drains=end["drains"]-start["drains"], frames=end["frames_drawn"])
     if "G10" in selected:
         # With text in the composer the submit slot is Send; it turns into Stop only for an
         # empty draft. G7 leaves its typed draft behind, so clear it first.
@@ -1241,7 +1263,7 @@ def run():
                 f.start(5000, 1)
                 scroll_catalog(f)
                 f.stop()
-            if selected & {"G7", "G8", "G10"}:
+            if selected & {"G7", "G8", "G10", "output"}:
                 f.start(5000, 2000)
                 streaming(f)
             if "navigation" in selected:

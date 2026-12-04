@@ -29,43 +29,18 @@ pub(crate) fn seed(thread: &str, turn: &str) -> u64 {
     scene::seed(thread, turn)
 }
 
-/// Draw one frame of a scene on the 20x11 pixel grid (or the UFO easter egg).
-fn cabinet(p: Palette, scene: Scene, variant: u8, frame: u8, bonus: bool) -> impl IntoElement {
+/// Draw one frame of a scene on the 20x11 pixel grid (or one of the tap easter eggs).
+fn cabinet(
+    p: Palette,
+    scene: Scene,
+    variant: u8,
+    frame: u8,
+    bonus: Option<u8>,
+) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let mut rect = |x: i32, y: i32, w: i32, h: i32, color: u32| {
-                let at = bounds.origin + point(px(x as f32 * 2.), px(y as f32 * 2.));
-                window.paint_quad(fill(
-                    Bounds::new(at, size(px(w as f32 * 2.), px(h as f32 * 2.))),
-                    rgb(color),
-                ));
-            };
-            if bonus {
-                // Tap easter egg: an arcade saucer hovers in and drops a shot.
-                let beat = i32::from(frame);
-                let lift = i32::from((2..6).contains(&frame));
-                rect(8, 1 + lift, 4, 1, p.fg);
-                rect(6, 2 + lift, 8, 2, p.accent);
-                rect(3, 4 + lift, 14, 2, p.fg);
-                rect(5, 6 + lift, 10, 1, p.accent);
-                for i in 0..3 {
-                    rect(
-                        6 + i * 3,
-                        5 + lift,
-                        1,
-                        1,
-                        if (beat / 2) % 3 == i {
-                            p.warning
-                        } else {
-                            p.line
-                        },
-                    );
-                }
-                rect(7 + beat % 6, 8, 1, 2, p.warning);
-                return;
-            }
-            scene::draw(scene, variant, frame, &mut |x, y, w, h, ink| {
+            let mut paint = |x: i32, y: i32, w: i32, h: i32, ink: scene::Ink| {
                 let color = match ink {
                     scene::Ink::Fg => p.fg,
                     scene::Ink::Accent => p.accent,
@@ -76,8 +51,17 @@ fn cabinet(p: Palette, scene: Scene, variant: u8, frame: u8, bonus: bool) -> imp
                     scene::Ink::Line => p.line,
                     scene::Ink::Panel => p.panel,
                 };
-                rect(x, y, w, h, color);
-            });
+                let at = bounds.origin + point(px(x as f32 * 2.), px(y as f32 * 2.));
+                window.paint_quad(fill(
+                    Bounds::new(at, size(px(w as f32 * 2.), px(h as f32 * 2.))),
+                    rgb(color),
+                ));
+            };
+            if let Some(kind) = bonus {
+                scene::draw_bonus(kind, frame, &mut paint);
+                return;
+            }
+            scene::draw(scene, variant, frame, &mut paint);
         },
     )
     .w(px(scene::GRID.0 as f32 * 2.))
@@ -93,7 +77,7 @@ fn sprite_for(scene: Scene, p: Palette, seed: u64, frame: u8, motion: bool) -> A
             // A redraw for unrelated content must not rotate the still scene.
             let seconds = if !motion { 0 } else { uptime() };
             let variant = scene::thinking_variant(seed, seconds);
-            cabinet(p, scene, variant, frame, false).into_any_element()
+            cabinet(p, scene, variant, frame, None).into_any_element()
         }
     }
 }
@@ -102,8 +86,8 @@ fn sprite_for(scene: Scene, p: Palette, seed: u64, frame: u8, motion: bool) -> A
 #[allow(dead_code)]
 pub(crate) struct Finished;
 
-/// Animated sprite entity. Tapping plays the UFO saucer easter egg when motion
-/// is enabled, just like OX Desktop.
+/// Animated sprite entity. Tapping cycles through arcade cameo easter eggs when
+/// motion is enabled, matching OX Desktop.
 pub(crate) struct Runner {
     id: u64,
     pub(crate) scene: Scene,
@@ -112,6 +96,7 @@ pub(crate) struct Runner {
     left: Option<u8>,
     tick: Option<Task<()>>,
     bonus_frames: u8,
+    bonus_kind: u8,
 }
 
 impl EventEmitter<Finished> for Runner {}
@@ -126,6 +111,7 @@ impl Runner {
             left: scene.one_shot(),
             tick: None,
             bonus_frames: 0,
+            bonus_kind: scene::BONUS_KINDS - 1,
         }
     }
 
@@ -185,7 +171,7 @@ impl Render for Runner {
         let sprite = if !motion {
             sprite_for(self.scene, p, self.seed, self.scene.key_frame(), false)
         } else if self.bonus_frames > 0 {
-            cabinet(p, self.scene, 0, self.frame, true).into_any_element()
+            cabinet(p, self.scene, 0, self.frame, Some(self.bonus_kind)).into_any_element()
         } else {
             sprite_for(self.scene, p, self.seed, self.frame, true)
         };
@@ -197,6 +183,7 @@ impl Render for Runner {
             .child(sprite)
             .on_click(cx.listener(|runner, _, _, cx| {
                 super::haptics::trigger(super::haptics::Haptic::Light);
+                runner.bonus_kind = (runner.bonus_kind + 1) % scene::BONUS_KINDS;
                 runner.bonus_frames = 16;
                 cx.notify();
             }))

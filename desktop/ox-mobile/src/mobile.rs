@@ -1160,6 +1160,9 @@ impl Mobile {
                 app.sync_platform_appearance(cx);
                 app.recovery.activated();
                 cx.notify();
+            } else {
+                #[cfg(target_os = "android")]
+                app.flush_drafts();
             }
         });
         app._subscriptions.push(appearance_changed);
@@ -4902,7 +4905,7 @@ impl Mobile {
                             // pairing confirms the explicit notification opt-in.
                             let preference = if intent != AlertIntent::Default {
                                 client
-                                    .settings(serde_json::json!({"action": "native_push_approval_actions"}))
+                                    .settings(crate::alert_settings::approval_actions_request(None))
                                     .await
                                     .ok()
                             } else {

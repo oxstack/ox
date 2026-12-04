@@ -82,7 +82,8 @@ PYMANIFEST
 # The normal no-config build and the emulator check stay in place.
 grep -Fq 'build-android.sh x86_64-linux-android' .github/workflows/mobile.yml || die "the Android CI build step is missing"
 grep -Fq 'OXMobile-debug.apk' .github/workflows/mobile.yml || die "the Android emulator install step is missing"
-grep -Fq 'pidof dev.ox.mobile' .github/workflows/mobile.yml || die "the Android launch check is missing"
+grep -Fq 'desktop/ox-mobile/check-android-relaunch.sh' .github/workflows/mobile.yml || die "the Android relaunch check is missing"
+bash -n "$mobile/check-android-relaunch.sh" || die "the Android relaunch check has invalid shell syntax"
 grep -Fq 'check-android-fcm.sh' .github/workflows/mobile.yml || die "the Firebase static check is not in Android CI"
 grep -Fq '"$tools/zipalign" -f -P 16 4' "$mobile/build-android.sh" || die "the normal APK lost 16 KiB zip alignment"
 grep -Fq -- '--min-sdk-version 28' "$mobile/build-android.sh" || die "the normal APK lost minSdk 28"
@@ -241,13 +242,14 @@ fi
 fcm_java="$pilot/java/dev/ox/mobile"
 for source in OXCloudMessaging.java OXCloudMessagingService.java \
     OXNotificationPermission.java OXNotificationPermissionActivity.java \
-    OXApprovalIntents.java OXApprovalNotice.java OXAlertActivity.java; do
+    OXApprovalIntents.java OXApprovalNotice.java OXAlertActivity.java OXApprovalNotification.java; do
     [[ -f "$fcm_java/$source" ]] || die "the pilot bridge is missing $source"
 done
 for source in "$fcm_java"/*.java; do
     case "$(basename "$source")" in
         OXCloudMessaging.java|OXCloudMessagingService.java|OXNotificationPermission.java|\
-        OXNotificationPermissionActivity.java|OXApprovalIntents.java|OXApprovalNotice.java|OXAlertActivity.java) ;;
+        OXNotificationPermissionActivity.java|OXApprovalIntents.java|OXApprovalNotice.java|\
+        OXAlertActivity.java|OXApprovalNotification.java) ;;
         *) die "unexpected pilot Java source: $(basename "$source")" ;;
     esac
 done
@@ -264,9 +266,12 @@ grep -Fq 'void onRegistered(String installationId)' "$fcm_java/OXCloudMessagingS
 grep -Fq 'nativeOnRegistered(long operation, String installationId)' "$fcm_java/OXCloudMessagingService.java" || die "the registered callback does not carry the operation id"
 grep -Fq 'nativeOnRegistrationHint()' "$fcm_java/OXCloudMessagingService.java" || die "the untagged SDK callback is not a hint"
 grep -Fq 'nativeOnResult(long operation, int result)' "$fcm_java/OXNotificationPermission.java" || die "the permission result does not carry the operation id"
-if grep -Fq 'onMessageReceived' "$fcm_java"/*.java; then
-    die "notification display and approval handling are a follow-up, not this slice"
-fi
+grep -Fq 'if (message.getNotification() == null)' "$fcm_java/OXCloudMessagingService.java" ||
+    die "the pilot must leave FCM tray messages to the SDK"
+grep -Fq 'FORMAT = "ox_approval_review_v1"' "$fcm_java/OXApprovalNotification.java" ||
+    die "the pilot must recognize the explicit review format"
+grep -Fq 'PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT' "$fcm_java/OXApprovalNotification.java" ||
+    die "a review notification must use an immutable, one-shot intent"
 grep -Fq 'Build.VERSION_CODES.TIRAMISU' "$fcm_java/OXNotificationPermission.java" || die "the Android 13 permission gate is missing"
 grep -Fq 'Manifest.permission.POST_NOTIFICATIONS' "$fcm_java/OXNotificationPermission.java" || die "the notification permission request is missing"
 grep -Fq 'requestPermissions' "$fcm_java/OXNotificationPermissionActivity.java" || die "the permission prompt Activity is missing"

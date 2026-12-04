@@ -167,6 +167,7 @@ impl Mobile {
                             "item": {"ToolCall": {"tool": format!("Tool {index}"), "status": "complete"}}
                         }),
                     }).chain(activity_items()).collect(),
+                    ..Default::default()
                 })].into(),
                 detail: serde_json::json!({"ready": true}),
             }],

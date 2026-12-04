@@ -218,6 +218,7 @@ mod tests {
                             item("last", "assistant", "The last needle", serde_json::Value::Null),
                         ],
                         detail: serde_json::Value::Null,
+                        ..Default::default()
                     },
                 )]
                 .into(),

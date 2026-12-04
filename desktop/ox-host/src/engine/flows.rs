@@ -1455,6 +1455,7 @@ mod tests {
                 })
                 .collect(),
             detail: Value::Null,
+            ..Default::default()
         }
     }
 

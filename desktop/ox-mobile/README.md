@@ -57,7 +57,12 @@ goal reached, failed), and can turn the host's push service on when it is off.
 The setting shows **On** after the host confirms enrollment. If permission is
 off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
 saves your choice on the phone and updates the current host. Use **Check
-again** after reconnecting if an update could not reach the host.
+again** after reconnecting if an update could not reach the host. Once alerts
+are on, **Approval actions** lets this phone show **Allow once** and **Deny**
+on eligible approval alerts. It is off by default. The switch appears when the
+paired host supports it and sends through the built-in OX relay. This first
+release does not verify approval-action delivery for a self-operated relay or
+a relay with a host credential, so the switch stays hidden there.
 
 ## Home and projects
 
@@ -333,10 +338,14 @@ desktop/ox-mobile/build-android.sh x86_64-linux-android
 For an ARM64 device use `aarch64-linux-android` in the target paths and
 arguments. This is a debug APK for testing the native flow.
 
-The Android 15 x86_64 emulator smoke test covered app launch, touch
-scrolling, emoji rendering, and multiline typing with the software
-keyboard. The composer stayed above the system bars and the keyboard
-reopened on tap after dismissal. Live host testing on a phone is pending.
+The Android 15 x86_64 emulator smoke test runs
+[`check-android-relaunch.sh`](check-android-relaunch.sh): it launches the app,
+presses ordinary Back at the unpaired root, and requires the first process to
+end before relaunching as a different, resumed process with no app crash. The
+smoke test also covered app launch, touch scrolling, emoji rendering, and
+multiline typing with the software keyboard. The composer stayed above the
+system bars and the keyboard reopened on tap after dismissal. Live host
+testing on a phone is pending.
 
 ### Build and sign an Android APK for direct distribution
 
@@ -652,9 +661,14 @@ In a launch intent, a session alert is a `session_ref` with a known `kind`
 (`finished`, `failed` or `goal_reached`) and its exact `pairing_hint`; it
 cannot also carry `approval_ref`, and a session without that hint is refused
 rather than falling back to legacy unpaired routing. Only that valid explicit
-launch reaches the shared signed follow-tap session branch. Received data
-messages and background messages are not read, and no display or tap action
-happens for them. Session alert delivery from the relay and its Android
+launch reaches the shared signed follow-tap session branch.
+
+On Android 12 or later, the Firebase service can display a review notification
+from a data-only message with exactly `ox_format: ox_approval_review_v1`,
+`approval_ref` and `pairing_hint`. Both routing values must be canonical.
+The notification uses fixed text and expires with the FCM message. Tapping
+it opens the same signed review. The relay continues to send the existing
+system tray format. Session alert delivery from the relay and its Android
 settings remain follow-ups.
 
 ### Opt-in approval alerts in Android Settings

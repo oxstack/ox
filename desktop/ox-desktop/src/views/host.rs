@@ -585,7 +585,7 @@ impl Host {
             "draft":active.map(|s|s.draft(s.selected())),
             "voluntary_switches":ox_desk_core::perf::voluntary_switches(),
             "frames_drawn":frames.draw_duration_histogram.len(),"draw_p95_ns":frames.draw_duration_histogram.value_at_quantile(0.95),
-            "dirty_to_present_p95_ns":frames.dirty_to_present_histogram.value_at_quantile(0.95),"present_interval_p95_ns":frames.present_interval_histogram.value_at_quantile(0.95),
+            "dirty_to_present_p95_ns":frames.dirty_to_present_histogram.value_at_quantile(0.95),"dirty_to_present_p50_ns":frames.dirty_to_present_histogram.value_at_quantile(0.5),"present_interval_p95_ns":frames.present_interval_histogram.value_at_quantile(0.95),
             "drains":drains,"notifications":notifications,"rows":rows,"list_rows":self.list_rows,"max_list_range":self.max_range,"furthest_row":self.furthest_row,
             "spawns":spawns,"unknown":unknown,"stop_ns":stop_ns,"tail_ns":tail_ns,"visible":window.is_visible(),"measured_items":measured_items,"uniform_row_budget":uniform_row_budget,
         }).to_string()

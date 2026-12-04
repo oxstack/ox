@@ -10,9 +10,12 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub const IDLE_UPDATE: &str = "idle_update";
 pub const LOCAL_OPENCODE_AVAILABLE: &str = "local_opencode_available";
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const MIN_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
+/// From this version a client applies a suffix to a command's output and a page
+/// of earlier items. An older client is sent the whole item or timeline instead.
+pub const INCREMENTAL_TIMELINE_VERSION: u32 = 4;
 
 /// The hello advertises a maximum. Clients check the selected version against
 /// their own floor before sending any actions. Features are capability gated.
@@ -778,6 +781,11 @@ pub struct AskView {
     pub detail: String,
     pub choices: Vec<String>,
     pub questions: Vec<Question>,
+    /// True while the host is giving the parent agent time to answer this
+    /// worker request before alerting the operator. Clients list the request
+    /// and may answer it, but do not alert for it yet. Absent on older hosts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_for_parent: bool,
     /// The exact allow-once and deny decision indices a lock-screen action may
     /// send, when the host proved that pair. Absent on older hosts and for
     /// every approval that is not the stock two-decision form.
@@ -789,6 +797,26 @@ pub struct AskView {
 pub struct Timeline {
     pub items: Vec<TimelineItem>,
     pub detail: Value,
+    /// What the host's copy was last compared with. Never sent.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub synced: Synced,
+}
+/// The stamps of the transcript content a host timeline was built from, so the
+/// next projection can tell what cannot have changed without comparing it. Zero
+/// means unknown: a timeline read from the wire or from disk has no stamps. Two
+/// timelines with the same content are equal whatever their stamps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Synced {
+    pub reviews: u64,
+    pub items: u64,
+    /// How many items of an archived source come before the thread's own.
+    pub prior: usize,
+}
+impl PartialEq for Synced {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -838,12 +866,20 @@ pub enum Change {
         thread: String,
         items: Vec<TimelineItem>,
     },
+    /// More text for an item the client already has.
     Append {
         thread: String,
         turn: String,
         id: String,
         text: String,
         revision: u64,
+        #[serde(default, skip_serializing_if = "AppendTarget::is_reply")]
+        target: AppendTarget,
+    },
+    /// Items that come before everything the client has for this thread, oldest first.
+    Earlier {
+        thread: String,
+        items: Vec<TimelineItem>,
     },
     TimelineState {
         thread: String,
@@ -857,6 +893,94 @@ pub enum Change {
     Retired {
         thread: String,
     },
+}
+
+/// What an [`Change::Append`] extends.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AppendTarget {
+    /// The text of an assistant message.
+    #[default]
+    Reply,
+    /// What a running command has printed.
+    Output,
+}
+impl AppendTarget {
+    fn is_reply(&self) -> bool {
+        *self == Self::Reply
+    }
+}
+
+/// Whether a client has to speak [`INCREMENTAL_TIMELINE_VERSION`] to apply these.
+pub fn needs_incremental_timeline(changes: &[Change]) -> bool {
+    changes.iter().any(|change| {
+        matches!(
+            change,
+            Change::Earlier { .. }
+                | Change::Append {
+                    target: AppendTarget::Output,
+                    ..
+                }
+        )
+    })
+}
+
+/// The same changes for a client that negotiated a version before
+/// [`INCREMENTAL_TIMELINE_VERSION`]: each change it cannot apply becomes the whole
+/// item or timeline, read from `state` as it stands after those changes.
+/// `None` when every change is already one it understands.
+pub fn changes_before_incremental_timeline(
+    changes: &[Change],
+    state: &ScopeState,
+) -> Option<Vec<Change>> {
+    if !needs_incremental_timeline(changes) {
+        return None;
+    }
+    let timeline = |thread: &str| state.transcripts.get(thread);
+    let mut whole = Vec::<&str>::new();
+    let mut out = Vec::with_capacity(changes.len());
+    for change in changes {
+        match change {
+            Change::Earlier { thread, .. } => {
+                if let Some(timeline) = timeline(thread) {
+                    whole.push(thread);
+                    out.push(Change::Transcript {
+                        thread: thread.clone(),
+                        timeline: timeline.clone(),
+                    });
+                }
+            }
+            Change::Append {
+                thread,
+                turn,
+                id,
+                target: AppendTarget::Output,
+                ..
+            } => {
+                if let Some(item) = timeline(thread).and_then(|timeline| {
+                    timeline
+                        .items
+                        .iter()
+                        .rfind(|item| item.turn == *turn && item.id == *id)
+                }) {
+                    out.push(Change::Items {
+                        thread: thread.clone(),
+                        items: vec![item.clone()],
+                    });
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    // The whole timeline already holds what the same batch says about its thread.
+    out.retain(|change| match change {
+        Change::Items { thread, .. } | Change::Append { thread, .. } => {
+            !whole.contains(&thread.as_str())
+        }
+        _ => true,
+    });
+    Some(out)
 }
 
 /// The approval an alert answers: the host's request id and the exact decision
@@ -961,6 +1085,36 @@ fn approval_is_additive_to_the_notification_change() {
             ..
         }
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn held_for_parent_is_additive_to_the_v1_ask() {
+    #[derive(Deserialize)]
+    struct LegacyAsk {
+        token: String,
+    }
+    let legacy = serde_json::json!({
+        "id": 1,
+        "token": "0a",
+        "thread": "t",
+        "turn": null,
+        "item": null,
+        "choice_details": [null, null],
+        "title": "Run command",
+        "detail": "cargo test",
+        "choices": ["Allow", "Decline"],
+        "questions": [],
+    });
+    let parsed: AskView = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!parsed.held_for_parent);
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+    let mut held = parsed.clone();
+    held.held_for_parent = true;
+    let next = serde_json::to_value(&held).unwrap();
+    assert_eq!(next["held_for_parent"], true);
+    let LegacyAsk { token } = serde_json::from_value(next).unwrap();
+    assert_eq!(token, "0a");
 }
 
 #[cfg(test)]
@@ -1328,6 +1482,7 @@ mod project_discovery_tests {
             choices: vec!["Allow once".into(), "Deny".into()],
             questions: Vec::new(),
             lock_screen: None,
+            held_for_parent: false,
         };
         let old = serde_json::to_value(&view).unwrap();
         assert!(

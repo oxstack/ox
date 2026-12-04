@@ -6,6 +6,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub struct Reviews {
     order: VecDeque<String>,
     turns: HashMap<String, TurnReview>,
+    /// Identifies this content within the process: zero for the empty default, and
+    /// a number no other value has had after any change. Two equal stamps mean equal
+    /// reviews, so a reader can tell "unchanged" without comparing every diff.
+    #[serde(skip, default = "fresh_stamp")]
+    stamp: u64,
+}
+
+fn fresh_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -25,7 +35,13 @@ pub struct TurnReview {
 }
 
 impl Reviews {
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
     pub(crate) fn turn(&mut self, id: &str, history: bool) -> &mut TurnReview {
+        // The caller can change the turn through the reference.
+        self.stamp = fresh_stamp();
         self.turns.entry(id.to_owned()).or_insert_with(|| {
             if history {
                 self.order.push_back(id.to_owned());
@@ -43,6 +59,7 @@ impl Reviews {
         // Live notifications can mention an older turn while the first page is in flight.
         // History establishes their relative order. Newly streamed turns absent from it stay first.
         let included: HashSet<&str> = page.clone().collect();
+        self.stamp = fresh_stamp();
         self.order.retain(|id| !included.contains(id.as_str()));
         self.order.extend(page.map(str::to_owned));
     }

@@ -266,6 +266,13 @@ fn android_main(app: android_activity::AndroidApp) {
     gpui::Application::with_platform(platform.into_rc())
         .with_assets(gpui_kit_assets::Assets)
         .run(launch);
+    // The Android GPUI platform and its native activity are process-scoped.
+    // Once its event loop has shut down, let Android start a new process for
+    // the next activity, including an activity recreated after a locale change.
+    log::info!("OX Mobile Android activity loop ended; releasing the process");
+    // SAFETY: we own this process and the native event loop has unwound. Skip
+    // C exit handlers while platform-wide renderer and worker threads remain.
+    unsafe { libc::_exit(0) };
 }
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]

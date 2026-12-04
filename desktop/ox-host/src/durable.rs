@@ -843,6 +843,7 @@ mod tests {
             detail: "sensitive command".into(),
             choices: vec![],
             questions: vec![],
+            held_for_parent: false,
             lock_screen: None,
         };
         let timeline = Timeline {
@@ -855,6 +856,7 @@ mod tests {
                 detail: serde_json::Value::Null,
             }],
             detail: serde_json::Value::Null,
+            ..Default::default()
         };
         let view = ScopeState {
             scope,
