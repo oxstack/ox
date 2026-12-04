@@ -165,6 +165,12 @@ An APK generated with a fixture signing key cold-launched to the pairing screen
 on Android 16 with 16 KiB pages. This bundle uses the standard build without
 Firebase. Play delivery is tracked in [#389](https://github.com/oxstack/ox/pull/389).
 
+The ARM64 Firebase test bundle built from the #434 merge candidate at
+`209d55b` passed bundletool validation with a synthetic Firebase project.
+An APK generated with a test signing key passed signature and 16 KiB ZIP
+alignment checks. Its manifest includes the private notification action
+activity. Play installation and live FCM delivery remain open.
+
 ## Retirement checklist
 
 Do not remove the browser client until all of these are true and recorded
