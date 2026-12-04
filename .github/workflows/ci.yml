@@ -561,6 +561,10 @@ jobs:
     needs: version
     name: Release binaries (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
+    # macOS Intel reports on a pull request and a merge candidate and does not
+    # decide them: its hosted runner is lost mid-build often enough to hold the
+    # queue. main still requires it for a release.
+    continue-on-error: ${{ matrix.runner == 'macos-26-intel' && contains(fromJSON('["pull_request","merge_group"]'), github.event_name) }}
     timeout-minutes: 45
     strategy:
       # Report every platform instead of cancelling the matrix on one failure.
@@ -835,6 +839,10 @@ jobs:
       matrix:
         runner: [ubuntu-24.04-arm, macos-26, macos-26-intel]
     runs-on: ${{ matrix.runner }}
+    # macOS Intel reports on a pull request and a merge candidate and does not
+    # decide them: its hosted runner is lost mid-build often enough to hold the
+    # queue. main still requires it for a release.
+    continue-on-error: ${{ matrix.runner == 'macos-26-intel' && contains(fromJSON('["pull_request","merge_group"]'), github.event_name) }}
     timeout-minutes: 20
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/target
@@ -1068,7 +1076,28 @@ jobs:
           # files come from the build jobs' artifacts.
           gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --pattern 'ox-*' --dir dist
           test -f install.sh
-          desktop/ci/release-assets.sh --unsigned dist "${VERSION}"
+          # A pull request and a merge candidate do not wait for macOS Intel.
+          # Its files are left out only when one of its two build jobs in this
+          # run did not succeed; a renamed Intel file from a build that passed
+          # still fails here. If the job list cannot be read, require them.
+          intel=()
+          if [ "${GITHUB_EVENT_NAME}" = pull_request ] || [ "${GITHUB_EVENT_NAME}" = merge_group ]; then
+            for attempt in 1 2 3; do
+              if failed="$(gh api --paginate \
+                  "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+                  --jq '.jobs[] | select(.name == "Release binaries (macos-x86_64)" or
+                    .name == "Build matching desktop packages / package (macos-26-intel)") |
+                    select(.conclusion != "success") | "\(.name): \(.conclusion)"')"; then
+                if [ -n "${failed}" ]; then
+                  echo "::warning title=macOS Intel is not in this candidate::${failed//$'\n'/; }"
+                  intel=(--without-intel)
+                fi
+                break
+              fi
+              sleep $((attempt * 10))
+            done
+          fi
+          desktop/ci/release-assets.sh --unsigned "${intel[@]}" dist "${VERSION}"
 
   # main fast-forwards to the commit the merge queue already built and
   # tested, then builds it again. Before anything is released from the

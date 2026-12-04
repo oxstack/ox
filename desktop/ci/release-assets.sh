@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: release-assets.sh [--unsigned] <artifacts> <version>
+# Usage: release-assets.sh [--unsigned [--without-intel]] <artifacts> <version>
 #
 # Verifies that <artifacts>, this run's downloaded `ox-*` artifacts (one
 # directory per artifact), holds every file a release of <version> uploads and
@@ -13,15 +13,25 @@
 # sign-macos in desktop.yml and sign-cli in ci.yml), never the ad hoc ones the
 # build jobs tested. A pull request cannot sign, so --unsigned looks for the
 # same files in the artifacts the build jobs upload.
+#
+# --without-intel leaves out the macOS Intel files. A pull request or a merge
+# candidate passes it when an Intel build job of that run did not succeed,
+# because Intel does not decide a merge. It needs --unsigned: a release never
+# drops a platform this way.
 set -euo pipefail
 
 signed="signed-"
+intel=1
 if [ "${1:-}" = "--unsigned" ]; then
     signed=""
     shift
+    if [ "${1:-}" = "--without-intel" ]; then
+        intel=0
+        shift
+    fi
 fi
 if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
-    echo "usage: release-assets.sh [--unsigned] <artifacts> <version>" >&2
+    echo "usage: release-assets.sh [--unsigned [--without-intel]] <artifacts> <version>" >&2
     exit 2
 fi
 artifacts="$1"
@@ -53,9 +63,11 @@ for entry in \
     "${signed}macos-26-intel:macos-x86_64.dmg" \
     "${signed}macos-26:macos-arm64.zip" \
     "${signed}macos-26-intel:macos-x86_64.zip"; do
+    if [ "$intel" -eq 0 ] && [[ "$entry" == macos-26-intel:* ]]; then continue; fi
     append "ox-desktop-${entry%%:*}" "ox-desktop-${entry#*:}"
 done
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+    if [ "$intel" -eq 0 ] && [ "$target" = x86_64-apple-darwin ]; then continue; fi
     artifact="ox-$target"
     if [[ "$target" == *-apple-darwin ]]; then artifact="ox-$signed$target"; fi
     append "$artifact" "ox-$version-$target" "ox-$version-$target.tar.gz" "ox-$target.tar.gz"
