@@ -18,6 +18,8 @@ pub(super) struct Find {
     pub(super) selected: Option<ItemKey>,
     result: String,
     pub(super) paging: bool,
+    /// Where focus returns when the bar closes.
+    previous_focus: Option<FocusHandle>,
     /// Lowercased searchable text per item with a cheap size signature, so a keystroke does not
     /// rebuild and re-lowercase every output.
     lowered: HashMap<ItemKey, (usize, String)>,
@@ -170,15 +172,48 @@ impl Workbench {
         });
         let focus = input.read(cx).focus_handle(cx);
         window.on_next_frame(move |w, cx| focus.focus(w, cx));
+        let previous_focus = window.focused(cx);
         view.find = Some(Find {
             input,
             selected: None,
             result: String::new(),
             paging: false,
+            previous_focus,
             lowered: HashMap::new(),
             _events: events,
         });
         cx.notify();
+    }
+
+    /// Close the open Find bar and return focus where it came from. Returns
+    /// whether a bar was open, so Esc can fall through to other handlers.
+    pub(in crate::views) fn close_find(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Only the selected thread's Find bar. Other threads keep theirs, so
+        // switching back finds the bar where it was left.
+        let Some(owner) = self
+            .store
+            .as_ref()
+            .and_then(|store| store.selected())
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        let Some(find) = self
+            .transcript_views
+            .get_mut(&owner)
+            .and_then(|view| view.find.take())
+        else {
+            return false;
+        };
+        if let Some(focus) = find.previous_focus {
+            focus.focus(window, cx);
+        }
+        cx.notify();
+        true
     }
 
     pub(super) fn search_transcript(&mut self, direction: i32, cx: &mut Context<Self>) {
@@ -218,7 +253,7 @@ impl Workbench {
                 _ => 0,
             };
             let (index, key) = &hits[cursor];
-            find.result = format!("{} of {}", cursor + 1, hits.len());
+            find.result = format!("{} / {}", cursor + 1, hits.len());
             find.selected = Some(key.clone());
             if matches!(t.row(*index), Some(Row::Tools(_))) {
                 if view.all_expanded {
@@ -262,26 +297,25 @@ pub(super) fn find_bar(
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
     let find = view.find.as_ref()?;
-    let id = owner.to_owned();
     Some(
         row()
             .gap_1()
+            .items_center()
+            .child(crate::kit::micro_label(p, "FIND"))
             .child(div().flex_1().child(Input::new(&find.input)))
             .child(crate::kit::small(p, find.result.clone()))
-            .child(button(
+            .child(crate::kit::icon_button(
                 p,
                 "find-prev",
-                "Previous",
-                false,
-                true,
+                "‹",
+                "Previous match",
                 cx.listener(|s, _, _, cx| s.search_transcript(-1, cx)),
             ))
-            .child(button(
+            .child(crate::kit::icon_button(
                 p,
                 "find-next",
-                "Next",
-                false,
-                true,
+                "›",
+                "Next match",
                 cx.listener(|s, _, _, cx| s.search_transcript(1, cx)),
             ))
             .when_some(find.selected.clone(), |r, k| {
@@ -302,19 +336,18 @@ pub(super) fn find_bar(
                     ),
                 )
             })
-            .child(button(
+            .child(crate::kit::icon_button(
                 p,
                 "find-close",
-                "Close",
-                false,
-                true,
-                cx.listener(move |s, _, _, cx| {
-                    if let Some(v) = s.transcript_views.get_mut(&id) {
-                        v.find = None;
-                        cx.notify();
-                    }
+                "×",
+                "Close find",
+                // Close through the shared path so focus returns where it came
+                // from, exactly like Esc.
+                cx.listener(|s, _, window, cx| {
+                    s.close_find(window, cx);
                 }),
-            )),
+            ))
+            .child(crate::kit::small(p, "Esc")),
     )
 }
 

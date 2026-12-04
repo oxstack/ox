@@ -63,7 +63,10 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
             capabilities: Vec::new(),
             detail: serde_json::Value::Null,
         }).collect();
-    app.catalog.seed_alignment_rows(scope, rows, cx);
+    app.catalog.receive_fixture_event(
+        ox_desk_core::live_catalog::LiveCatalogEvent::Replace(scope, rows),
+        cx,
+    );
     LAST_FIXTURE_ROW.set(Some(last));
     true
 }

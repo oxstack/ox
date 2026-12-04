@@ -40,6 +40,130 @@ fn plain_status(message: &str) -> String {
     }
 }
 
+/// The one-word state beside the thread title. It answers "is this session
+/// live, waiting for me, quiet or over?" without reading the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderState {
+    Live,
+    NeedsYou,
+    Connecting,
+    Idle,
+    Ended,
+}
+
+impl HeaderState {
+    fn of(store: Option<&Store>, connecting: bool) -> Self {
+        let Some(store) = store else {
+            return if connecting {
+                Self::Connecting
+            } else {
+                Self::Idle
+            };
+        };
+        let selected = store.selected();
+        let active_turn = selected
+            .and_then(|id| store.transcript(id))
+            .is_some_and(|transcript| transcript.active_turn().is_some());
+        let needs_you = selected.is_some_and(|selected| {
+            store
+                .asks()
+                .iter()
+                .any(|ask| ask.thread.as_deref() == Some(selected))
+        });
+        let status = selected
+            .and_then(|id| store.catalog_row(id))
+            .and_then(|row| row.status.as_ref())
+            .and_then(|status| status.label());
+        Self::classify(
+            store.state(),
+            connecting,
+            selected.is_some(),
+            active_turn,
+            needs_you,
+            status,
+        )
+    }
+
+    /// The one decision, kept pure so a header test can prove every state.
+    fn classify(
+        connection: &Connection,
+        connecting: bool,
+        has_selection: bool,
+        active_turn: bool,
+        needs_you: bool,
+        status: Option<&str>,
+    ) -> Self {
+        // A reconnect in flight outranks the last known state: the pill must not
+        // say IDLE or ENDED while the host is being reached.
+        if connecting || matches!(connection, Connection::Connecting) {
+            return Self::Connecting;
+        }
+        match connection {
+            Connection::Closed(_) | Connection::SignInRequired => return Self::Ended,
+            Connection::Ready => {}
+            Connection::Connecting => return Self::Connecting,
+        }
+        if !has_selection {
+            return Self::Idle;
+        }
+        if needs_you {
+            return Self::NeedsYou;
+        }
+        // The catalog can lag the transcript by an event; a streaming turn is
+        // never IDLE while the ■ Stop control is showing.
+        if active_turn {
+            return Self::Live;
+        }
+        match status {
+            Some("Needs you") => Self::NeedsYou,
+            Some("Running") => Self::Live,
+            Some("Error") => Self::Ended,
+            _ => Self::Idle,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Live => "LIVE",
+            Self::NeedsYou => "NEEDS YOU",
+            Self::Connecting => "CONNECTING",
+            Self::Idle => "IDLE",
+            Self::Ended => "ENDED",
+        }
+    }
+
+    fn color(self, p: Palette) -> u32 {
+        match self {
+            Self::Live => p.success,
+            Self::NeedsYou => p.warning,
+            Self::Connecting => p.accent,
+            Self::Idle => p.muted,
+            Self::Ended => p.error,
+        }
+    }
+}
+
+fn header_pill(p: Palette, state: HeaderState) -> Div {
+    let color = state.color(p);
+    row()
+        .flex_shrink_0()
+        .gap(px(4.))
+        .h(px(18.))
+        .px(px(6.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(crate::appearance::mix(p.panel, color, 45)))
+        .bg(rgb(crate::appearance::mix(p.panel, color, 16)))
+        .child(div().size(px(5.)).rounded(px(1.)).bg(rgb(color)))
+        .child(
+            div()
+                .font_family(crate::appearance::LABEL_FONT)
+                .text_size(p.text(Step::Label) * 0.84)
+                .text_color(rgb(color))
+                .child(state.label()),
+        )
+}
+
 fn current_activity(
     store: &Store,
     show_reasoning: bool,
@@ -148,6 +272,9 @@ pub struct Workbench {
     pending_draft: Option<(String, Vec<ox_desk_core::mentions::ImageInput>)>,
     pub(super) store: Option<Store>,
     pub(super) launch_error: Option<String>,
+    /// A non-error outcome to report ("Paste the command…"), kept apart from
+    /// `launch_error` so a success never turns the header into a failure.
+    pub(super) launch_notice: Option<String>,
     pub(super) mention_index: usize,
     pub(super) mention_task: Option<Task<()>>,
     pub(super) file_hover: Option<(Option<String>, Vec<PathBuf>)>,
@@ -352,6 +479,7 @@ impl Workbench {
             route,
             store: None,
             launch_error: None,
+            launch_notice: None,
             pending_local_command: None,
             mention_index: 0,
             mention_task: None,
@@ -1015,7 +1143,7 @@ impl Workbench {
                         {
                             store.edit(handoff.thread.as_deref(), String::new());
                         }
-                        s.launch_error = Some(if copy {
+                        s.launch_notice = Some(if copy {
                             format!("Paste the command in stock {}.", s.route.runtime.name())
                         } else {
                             format!(
@@ -1357,6 +1485,7 @@ impl Workbench {
             .then(|| crate::chrome::trailing_controls(p, window, cx))
             .flatten();
         let narrow_header = self.pane_width < px(500.);
+        let header_state = HeaderState::of(self.store.as_ref(), self.connecting);
         let header_row = if self.top_chrome {
             crate::chrome::drag_strip("workbench-titlebar", window, cx)
         } else {
@@ -1402,6 +1531,7 @@ impl Workbench {
                                     .build(window, cx)
                             }),
                     )
+                    .child(header_pill(p, header_state))
             })
             .when_some(self.host_caption.as_ref(), |view, host| {
                 let route = match &self.route.billing {
@@ -1420,9 +1550,6 @@ impl Workbench {
                     &label,
                     false,
                 ))
-            })
-            .when(status != "Connected", |view| {
-                view.child(crate::small(p, status.clone()))
             })
             .when_some(
                 self.store.as_ref().and_then(|store| {
@@ -1518,6 +1645,83 @@ impl Workbench {
                         .child(tools),
                 )
             });
+        let mut notices: Vec<AnyElement> = Vec::new();
+        if let Some(error) = self.launch_error.clone() {
+            notices.push(
+                crate::kit::banner(
+                    p,
+                    "workbench-launch-error",
+                    "workbench-launch-error-dismiss",
+                    error,
+                    cx.listener(|s, _, _, cx| {
+                        s.launch_error = None;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(notice) = self.launch_notice.clone() {
+            notices.push(
+                crate::kit::banner_tone_dismiss(
+                    p,
+                    "workbench-launch-notice",
+                    "workbench-launch-notice-dismiss",
+                    p.accent,
+                    notice,
+                    cx.listener(|s, _, _, cx| {
+                        s.launch_notice = None;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(pending) = self.handoff_pending.clone() {
+            notices.push(
+                crate::kit::banner_tone(p, "workbench-handoff-pending", p.accent, pending)
+                    .into_any_element(),
+            );
+        }
+        if let Some(store) = &self.store {
+            match store.state() {
+                Connection::Closed(message) => notices.push(
+                    crate::kit::banner_tone(
+                        p,
+                        "workbench-connection-error",
+                        p.warning,
+                        plain_status(message),
+                    )
+                    .into_any_element(),
+                ),
+                Connection::SignInRequired => notices.push(
+                    crate::kit::banner_tone(
+                        p,
+                        "workbench-sign-in",
+                        p.warning,
+                        format!("Sign in to {}.", self.route.runtime.account()),
+                    )
+                    .into_any_element(),
+                ),
+                Connection::Connecting | Connection::Ready => {}
+            }
+            if let Some(error) = store
+                .selected()
+                .and_then(|id| store.transcript(id))
+                .and_then(|transcript| transcript.error())
+            {
+                notices.push(
+                    crate::kit::banner_tone(
+                        p,
+                        "workbench-transcript-error",
+                        p.error,
+                        error.to_owned(),
+                    )
+                    .child(crate::kit::copy_message(p, "copy-transcript-error", error))
+                    .into_any_element(),
+                );
+            }
+        }
         let split = row()
             .flex_1()
             .min_h_0()
@@ -1618,28 +1822,38 @@ impl Workbench {
                             self.store.as_ref().and_then(Store::command_notice),
                             |d, message| {
                                 d.child(
-                                    row()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .child(message.to_owned())
-                                        .child(crate::kit::copy_message(
-                                            p,
-                                            "copy-command-notice",
-                                            message,
-                                        ))
-                                        .child(crate::kit::button(
-                                            p,
-                                            "dismiss-notice",
-                                            "Dismiss",
-                                            false,
-                                            true,
-                                            cx.listener(|s, _, _, cx| {
-                                                s.action(cx, DeskAction::DismissNotice)
-                                            }),
-                                        )),
+                                    crate::kit::banner_tone(
+                                        p,
+                                        "workbench-command-notice",
+                                        p.accent,
+                                        message,
+                                    )
+                                    .child(crate::kit::copy_message(
+                                        p,
+                                        "copy-command-notice",
+                                        message,
+                                    ))
+                                    .child(crate::kit::button(
+                                        p,
+                                        "dismiss-notice",
+                                        "Dismiss",
+                                        false,
+                                        true,
+                                        cx.listener(|s, _, _, cx| {
+                                            s.action(cx, DeskAction::DismissNotice)
+                                        }),
+                                    )),
                                 )
                             },
                         )
+                        .when(!notices.is_empty(), |view| {
+                            view.child(
+                                col()
+                                    .w_full()
+                                    .gap(px(crate::kit::SPACE_XS))
+                                    .children(notices),
+                            )
+                        })
                         .children(transcript)
                         .when_some(
                             self.store.as_ref().and_then(|store| {

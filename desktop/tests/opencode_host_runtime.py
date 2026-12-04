@@ -39,10 +39,13 @@ class RuntimeProvider(Provider):
             case = "next"
         if case in ("automatic", "provider error automatic"):
             filename = "automatic.txt"
-        if case == "native child work":
+        # OpenCode 2 puts its own subagent preamble before the delegated prompt.
+        if case.endswith("native child work"):
             filename = "child.txt"
         if case == "read tool":
-            return self.tool("read", {"filePath": str(self.server.read_file)})
+            declared = self.tools["read"]["input_schema"]["properties"]
+            argument = next(name for name in ("filePath", "path") if name in declared)
+            return self.tool("read", {argument: str(self.server.read_file)})
         if case == "native question":
             return self.tool("question", {"questions": [
                 {"question": "Which options?", "header": "Options", "multiple": True,
@@ -52,9 +55,10 @@ class RuntimeProvider(Provider):
                  "options": [{"label": "None", "description": "No details"}]},
             ]})
         if case == "native task":
-            return self.tool("task", {
-                "description": "Run the fixture task", "prompt": "native child work", "subagent_type": "general",
-            })
+            task = {"description": "Run the fixture task", "prompt": "native child work"}
+            if "task" in self.tools:
+                return self.tool("task", {**task, "subagent_type": "general"})
+            return self.tool("subagent", {**task, "agent": "general"})
         return super().stream(case, filename)
 
     def tool(self, name, arguments):

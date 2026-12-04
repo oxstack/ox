@@ -316,7 +316,16 @@ fn reconciles_stock_sessions_approvals_and_restart() {
         .answer_question(&owner, question, &ask.id, &ask.token, Some(&answers))
         .unwrap();
     let reply = event(&mut stream, "question.replied");
-    assert_eq!(reply.properties["answers"], serde_json::json!(answers));
+    // OpenCode 1 echoes every answer in order. OpenCode 2 asks through a form
+    // and echoes the answered fields by key, without the skipped question.
+    if reply.properties["answers"].is_null() {
+        assert_eq!(
+            reply.properties["answer"],
+            serde_json::json!({ "q0": answers[0] })
+        );
+    } else {
+        assert_eq!(reply.properties["answers"], serde_json::json!(answers));
+    }
     assert_eq!(
         terminal(&mut restarted, &owner, question)
             .receipt
@@ -392,16 +401,24 @@ fn reconciles_stock_sessions_approvals_and_restart() {
         restarted.stop(&owner, parent, 1).unwrap().phase,
         Phase::Stopped
     );
-    let child_rejected = event(&mut stream, "permission.replied");
-    assert_eq!(
-        child_rejected.properties["sessionID"],
-        native_child_ask.properties["sessionID"]
-    );
-    assert_eq!(
-        child_rejected.properties["requestID"],
-        native_child_ask.properties["id"]
-    );
-    assert_eq!(child_rejected.properties["reply"], "reject");
+    // OpenCode 1 leaves the child's approval behind and the controller rejects
+    // it. OpenCode 2 discards it when the child is interrupted and reports
+    // only that the child's run ended.
+    let child_ended = loop {
+        let event = stream.read_event().unwrap().expect("event stream ended");
+        if matches!(event.name.as_str(), "permission.replied" | "session.idle")
+            && event.properties["sessionID"] == native_child_ask.properties["sessionID"]
+        {
+            break event;
+        }
+    };
+    if child_ended.name == "permission.replied" {
+        assert_eq!(
+            child_ended.properties["requestID"],
+            native_child_ask.properties["id"]
+        );
+        assert_eq!(child_ended.properties["reply"], "reject");
+    }
     assert!(restarted.read(&owner, parent).unwrap().asks.is_empty());
     assert!(!project.join("child.txt").exists());
     assert!(matches!(

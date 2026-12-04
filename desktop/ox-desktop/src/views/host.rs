@@ -17,7 +17,7 @@ use crate::{
     activity,
     appearance::Palette,
     col,
-    kit::button,
+    kit::{button, choice_button},
     platform, row, settings, small,
     workspace_state::{LastWorkspace, SeenResults},
 };
@@ -375,6 +375,14 @@ impl Host {
             provider_onboarding: None,
         };
         host.restore_layout(layout, window, cx);
+        cx.subscribe_in(
+            &host.running,
+            window,
+            |s, _, event: &super::running::OpenLiveSession, window, cx| {
+                s.open_live_session(event.scope.clone(), event.thread.clone(), window, cx);
+            },
+        )
+        .detach();
         host.start_discovery(cx);
         host.watch_sessions(window, cx);
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
@@ -566,7 +574,7 @@ impl Host {
         let settings = self
             .preferences
             .as_ref()
-            .map(|p| p.read(cx).probe_state(cx));
+            .map(|p| p.read(cx).probe_state(window, cx));
         serde_json::json!({
             "windows": windows, "layout": layout, "settings": settings,
             "saved_sessions":self.discovery.rows.len(),"discovery_pending":self.discovery.pending,
@@ -711,7 +719,7 @@ impl Host {
         let (picker, _) = self.model_picker.as_ref()?;
         let p = Palette::get(cx);
         let runtime = self.model_runtime;
-        let mut runtimes = div().flex().gap_1().child(button(
+        let mut runtimes = div().flex().gap_1().child(choice_button(
             p,
             "model-runtime-codex",
             Runtime::Codex.name(),
@@ -723,7 +731,7 @@ impl Host {
             }),
         ));
         if !self.models.read(cx).is_empty() {
-            runtimes = runtimes.child(button(
+            runtimes = runtimes.child(choice_button(
                 p,
                 "model-runtime-claude",
                 Runtime::Claude.name(),
@@ -739,6 +747,7 @@ impl Host {
             div()
                 .absolute()
                 .inset_0()
+                .bg(gpui::black().opacity(0.54))
                 .occlude()
                 .flex()
                 .justify_center()
@@ -753,6 +762,7 @@ impl Host {
                 .child(
                     div()
                         .w(px(440.))
+                        .rounded(px(crate::kit::OVERLAY_RADIUS))
                         .p_2()
                         .bg(rgb(p.panel))
                         .border_1()
@@ -907,10 +917,14 @@ impl Host {
         } else {
             let project = self.panes[self.active].read(cx).project.clone();
             self.before_settings = window.focused(cx);
+            let host = cx.entity().entity_id();
+            let workspace = self.workspace.clone();
+            let link = self.link.clone();
             let view = cx.new(|cx| {
-                crate::preferences::Preferences::new(self.link.clone(), project, window, cx)
+                crate::preferences::Preferences::new(link, project, host, workspace, window, cx)
             });
             Self::listen_for_settings_continue(&view, window, cx);
+            Self::listen_for_settings_close(&view, window, cx);
             self.preferences = Some(view);
         }
         let front = self.preferences.is_none();
@@ -924,6 +938,24 @@ impl Host {
         if let Some(view) = &self.preferences {
             view.update(cx, |view, cx| view.open_memory(window, cx));
         }
+    }
+
+    /// Open Settings on one page, or move an open Settings there.
+    fn show_settings_page(
+        &mut self,
+        page: crate::preferences::Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.is_none() {
+            self.show_settings(window, cx);
+        } else {
+            self.close_drawer(window, cx);
+        }
+        if let Some(view) = &self.preferences {
+            view.update(cx, |view, cx| view.open_page(page, window, cx));
+        }
+        cx.notify();
     }
 
     /// Open Settings on its Remote access page, or move an open Settings there.
@@ -1261,14 +1293,16 @@ impl Host {
                 let project = owner.read(cx).project.clone();
                 s.before_settings = window.focused(cx);
                 owner.update(cx, |p, cx| p.set_front(false, cx));
-                s.preferences = Some(cx.new(|cx| {
+                let host = cx.entity().entity_id();
+                let workspace = s.workspace.clone();
+                let link = s.link.clone();
+                let view = cx.new(|cx| {
                     crate::preferences::Preferences::worker_hosts(
-                        s.link.clone(),
-                        project,
-                        window,
-                        cx,
+                        link, project, host, workspace, window, cx,
                     )
-                }));
+                });
+                Self::listen_for_settings_close(&view, window, cx);
+                s.preferences = Some(view);
                 cx.notify();
             },
         )
@@ -1352,6 +1386,24 @@ impl Host {
         .detach();
     }
 
+    /// Settings asks to close from its Back control or Escape.
+    fn listen_for_settings_close(
+        view: &Entity<crate::preferences::Preferences>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            view,
+            window,
+            |host, owner, _: &crate::preferences::ClosePreferences, window, cx| {
+                if host.preferences.as_ref() == Some(owner) {
+                    host.show_settings(window, cx);
+                }
+            },
+        )
+        .detach();
+    }
+
     fn open_providers(
         &mut self,
         owner: &Entity<Workbench>,
@@ -1360,10 +1412,14 @@ impl Host {
     ) {
         let project = owner.read(cx).project.clone();
         owner.update(cx, |p, cx| p.set_front(false, cx));
+        let host = cx.entity().entity_id();
+        let workspace = self.workspace.clone();
+        let link = self.link.clone();
         let view = cx.new(|cx| {
-            crate::preferences::Preferences::providers(self.link.clone(), project, window, cx)
+            crate::preferences::Preferences::providers(link, project, host, workspace, window, cx)
         });
         Self::listen_for_settings_continue(&view, window, cx);
+        Self::listen_for_settings_close(&view, window, cx);
         self.preferences = Some(view);
         cx.notify();
     }
@@ -1521,62 +1577,6 @@ impl Host {
             });
         })
         .detach();
-    }
-    /// The status filter as one quiet icon menu in the search row. Each choice sets the
-    /// same `is:` token the search box accepts; "All" clears it.
-    fn filter_menu(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        const CHOICES: [(&str, &str); 5] = [
-            ("", "All"),
-            ("is:running", "Running"),
-            ("is:waiting", "Needs you"),
-            ("is:finished", "Finished"),
-            ("is:pinned", "Pinned"),
-        ];
-        let current = self.filter.read(cx).value().to_string();
-        let active = CHOICES
-            .iter()
-            .skip(1)
-            .find(|(token, _)| current.split_whitespace().any(|word| word == *token))
-            .copied();
-        let label = match active {
-            Some((_, name)) => format!("Filter threads: {name}"),
-            None => "Filter threads".to_owned(),
-        };
-        let filter = self.filter.clone();
-        let host = cx.weak_entity();
-        crate::kit::icon(
-            p,
-            "thread-filter",
-            gpui_component::IconName::Settings2,
-            label,
-            true,
-            |_, _, _| {},
-        )
-        .size(px(24.))
-        .when(active.is_some(), |b| b.text_color(rgb(p.accent)))
-        .dropdown_menu(move |mut menu, _, _| {
-            for (token, name) in CHOICES {
-                let filter = filter.clone();
-                let checked = match active {
-                    Some((current, _)) => current == token,
-                    None => token.is_empty(),
-                };
-                menu = menu.item(crate::kit::menu_item(name).checked(checked).on_click(
-                    move |_, window, cx| {
-                        let value = filter.read(cx).value().to_string();
-                        let next = select_status_filter(&value, token);
-                        filter.update(cx, |field, cx| field.set_value(next, window, cx));
-                    },
-                ));
-            }
-            let host = host.clone();
-            menu.separator()
-                .item(
-                    crate::kit::menu_item("New section…").on_click(move |_, window, cx| {
-                        let _ = host.update(cx, |s, cx| s.begin_new_section(None, window, cx));
-                    }),
-                )
-        })
     }
     fn grouping_control(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         row()
@@ -1860,7 +1860,7 @@ impl Host {
         {
             return;
         }
-        self.request_project_draft(pane.project.clone(), pane.route.clone(), w, cx);
+        self.new_thread_in(Some(pane.project.clone()), None, w, cx);
     }
     pub(crate) fn show_thread(
         &mut self,
@@ -3855,12 +3855,21 @@ impl Host {
             .store
             .as_ref()
             .is_some_and(|s| s.state() == &Connection::Ready);
+        // A host that can make a scratch folder can start a new thread before
+        // the active pane has finished booting. "New session" must not be dead
+        // chrome on a slow or reconnecting host.
+        let scratch_ready = self.discovery.defined.as_ref().is_some_and(|d| d.scratch);
         let count = self.fleet_tree.rows.len()
             + if self.fleet_tree.native {
                 self.catalog.len()
             } else {
                 0
             };
+        let filtering = {
+            let value = self.filter.read(cx).value().to_lowercase();
+            let (status, text) = discovery::split_status_filter(&value);
+            status.is_some() || !text.trim().is_empty()
+        };
         let (running_count, running_open) = {
             let running = self.running.read(cx);
             (running.process_count(), running.open)
@@ -4123,10 +4132,19 @@ impl Host {
                         "new-session",
                         "New session",
                         crate::kit::CONTROL_HEIGHT,
-                        pane_ready,
+                        pane_ready || scratch_ready,
                         cx.listener(|s, _, window, cx| {
                             s.close_drawer(window, cx);
-                            s.request_active_draft(window, cx);
+                            if s.panes[s.active]
+                                .read(cx)
+                                .store
+                                .as_ref()
+                                .is_some_and(|store| store.state() == &Connection::Ready)
+                            {
+                                s.request_active_draft(window, cx);
+                            } else {
+                                s.new_thread(window, cx);
+                            }
                             cx.notify();
                         }),
                     )
@@ -4163,19 +4181,23 @@ impl Host {
                 div().pt(px(SPACE_S)).px(gutter).child(
                     crate::platform::layout_probe::mark_element(
                         div().child(
-                            gpui_component::input::Input::new(&self.filter)
-                                .prefix(
-                                    gpui_component::Icon::new(gpui_component::IconName::Search)
-                                        .size(px(14.))
-                                        .text_color(rgb(p.quiet())),
-                                )
-                                .suffix(self.filter_menu(p, cx)),
+                            gpui_component::input::Input::new(&self.filter).prefix(
+                                gpui_component::Icon::new(gpui_component::IconName::Search)
+                                    .size(px(14.))
+                                    .text_color(rgb(p.quiet())),
+                            ),
                         ),
                         &"thread-search".into(),
                         &"Search threads".into(),
                         true,
                     ),
                 ),
+            )
+            .child(
+                div()
+                    .pt(px(SPACE_XS))
+                    .px(gutter)
+                    .child(self.filter_chips(p, cx)),
             )
             .child(
                 div()
@@ -4282,21 +4304,49 @@ impl Host {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        uniform_list(
-                            "project-threads",
-                            count,
-                            cx.processor(move |s, range, _, cx| {
-                                crate::app::try_draw(cx, |cx| {
-                                    s.navigation_rows(range, sidebar_width, cx)
-                                })
-                                .unwrap_or_default()
-                            }),
+                    .when(count == 0 && filtering, |d| {
+                        d.child(
+                            col()
+                                .flex_1()
+                                .min_h_0()
+                                .px(gutter)
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(crate::kit::micro_label(p, "NO MATCHING THREADS"))
+                                .child(small(p, "No matching threads for this search or filter."))
+                                .child(button(
+                                    p,
+                                    "reset-thread-filters",
+                                    "Reset filters",
+                                    false,
+                                    true,
+                                    cx.listener(|s, _, window, cx| {
+                                        let filter = s.filter.clone();
+                                        filter.update(cx, |field, cx| {
+                                            field.set_value("", window, cx)
+                                        });
+                                    }),
+                                )),
                         )
-                        .track_scroll(&self.list_scroll)
-                        .flex_1()
-                        .min_h_0(),
-                    ),
+                    })
+                    .when(!(count == 0 && filtering), |d| {
+                        d.child(
+                            uniform_list(
+                                "project-threads",
+                                count,
+                                cx.processor(move |s, range, _, cx| {
+                                    crate::app::try_draw(cx, |cx| {
+                                        s.navigation_rows(range, sidebar_width, cx)
+                                    })
+                                    .unwrap_or_default()
+                                }),
+                            )
+                            .track_scroll(&self.list_scroll)
+                            .flex_1()
+                            .min_h_0(),
+                        )
+                    }),
             )
             .child(self.running.clone())
             .child(self.sidebar_footer(p, running_count, running_open, window, cx))
@@ -4495,7 +4545,7 @@ fn picker_row(
 fn select_status_filter(value: &str, token: &str) -> String {
     let mut next: Vec<&str> = value
         .split_whitespace()
-        .filter(|word| !word.starts_with("is:"))
+        .filter(|word| !word.to_lowercase().starts_with("is:"))
         .collect();
     if !token.is_empty() {
         next.push(token);
@@ -4516,6 +4566,11 @@ mod tests {
         );
         assert_eq!(
             select_status_filter("is:running fix", "is:waiting"),
+            "fix is:waiting"
+        );
+        // Upper-case tokens are stripped too, so they cannot pile up.
+        assert_eq!(
+            select_status_filter("IS:Running fix", "is:waiting"),
             "fix is:waiting"
         );
         assert_eq!(select_status_filter("is:running fix", ""), "fix");

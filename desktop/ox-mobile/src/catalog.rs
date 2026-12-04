@@ -352,7 +352,7 @@ impl Catalog {
         out
     }
 
-    fn archived_id(&self, scope: &Scope, id: &str) -> bool {
+    pub(crate) fn archived_id(&self, scope: &Scope, id: &str) -> bool {
         self.archived
             .get(scope)
             .is_some_and(|archived| archived.contains(id))
@@ -516,19 +516,12 @@ impl Catalog {
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
-    pub(crate) fn seed_alignment_rows(
+    pub(crate) fn receive_fixture_event(
         &mut self,
-        scope: Scope,
-        rows: Vec<SessionView>,
+        event: LiveCatalogEvent,
         cx: &mut Context<Mobile>,
     ) {
-        self.receive(
-            self.token,
-            vec![CatalogEvent::Live(Box::new(LiveCatalogEvent::Replace(
-                scope, rows,
-            )))],
-            cx,
-        );
+        self.receive(self.token, vec![CatalogEvent::Live(Box::new(event))], cx);
     }
 
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {
@@ -1238,14 +1231,21 @@ impl Catalog {
                             .map(|name| name.to_string_lossy().into_owned())
                     })
                     .unwrap_or_else(|| project_path.clone());
+                let route = scope.route.label();
                 let waiting = self
                     .waiting
                     .get(scope)
                     .is_some_and(|waiting| waiting.contains(id));
-                let text_matches = needle.is_empty()
-                    || title.to_lowercase().contains(&needle)
-                    || project_path.to_lowercase().contains(&needle)
-                    || project.to_lowercase().contains(&needle);
+                let text_matches = activity_matches(
+                    &needle,
+                    &[
+                        &title,
+                        &project_path,
+                        &project,
+                        &route,
+                        scope.route.runtime.name(),
+                    ],
+                );
                 // The filter reads the same signed status and waiting set the row
                 // draws, never anything this screen inferred.
                 let matched = text_matches && self.filter.keeps(&session.status, waiting);
@@ -1258,7 +1258,7 @@ impl Catalog {
                     id: id.clone(),
                     title: title.clone(),
                     project,
-                    route: scope.route.label(),
+                    route,
                     status: session.status.clone(),
                     updated_at: session.updated_at,
                     waiting,
@@ -1278,6 +1278,42 @@ impl Catalog {
             }
         }
         session_tree::build_tree(inputs, self.sort, filtering, &self.fold)
+    }
+}
+
+/// Multi-word Activity search over a session's title, folder, defined-project
+/// name and route/harness. Every whitespace-separated word must appear in at
+/// least one field, case-insensitively.
+fn activity_matches(needle: &str, fields: &[&str]) -> bool {
+    let fields: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
+    needle.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        fields.iter().any(|field| field.contains(&word))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::activity_matches;
+
+    #[test]
+    fn activity_search_matches_project_names_and_harness_routes() {
+        let fields = [
+            "Fix the flaky test",
+            "/work/studio",
+            "Studio Builder",
+            "Codex · subscription",
+            "Codex",
+        ];
+        // A defined project's display name, which is not in the folder path.
+        assert!(activity_matches("studio builder", &fields));
+        assert!(activity_matches("STUDIO flaky", &fields));
+        // The route label and the harness name.
+        assert!(activity_matches("codex", &fields));
+        assert!(activity_matches("subscription", &fields));
+        assert!(!activity_matches("claude", &fields));
+        // Every word must match somewhere.
+        assert!(!activity_matches("studio claude", &fields));
     }
 }
 

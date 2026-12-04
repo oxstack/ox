@@ -465,6 +465,40 @@ impl Mobile {
         "Uses the Google account signed in on the host.".to_owned()
     }
 
+    /// Structured account facts for the Settings rows. `checking` means the
+    /// host has not answered yet; errors are carried separately from sign-in.
+    pub(super) fn chatgpt_account(&self) -> crate::settings_ui::AccountState {
+        crate::settings_ui::AccountState {
+            signed_in: self.account.loaded && self.account.value.is_some(),
+            checking: !self.account.loaded,
+            error: self.account.error.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn claude_account(&self) -> crate::settings_ui::AccountState {
+        crate::settings_ui::AccountState {
+            signed_in: self.account.loaded && self.account.claude,
+            checking: !self.account.loaded,
+            error: self.account.error.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Antigravity uses the host's Google account; this phone cannot claim it
+    /// is connected on its own, so the row says `HOST ACCOUNT`.
+    pub(super) fn antigravity_account(&self) -> crate::settings_ui::AccountState {
+        crate::settings_ui::AccountState {
+            host_managed: true,
+            error: self.account.error.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn account_error(&self) -> Option<&str> {
+        self.account.error.as_deref()
+    }
+
     fn grant_command(&self) -> String {
         match self
             .terminal

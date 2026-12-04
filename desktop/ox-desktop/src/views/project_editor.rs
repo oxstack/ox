@@ -4,7 +4,7 @@
 use crate::{
     appearance::Palette,
     defined::workers::{Form, YOLO_WARNING, worker_routes},
-    kit::{button, col, danger_button, input, row, small},
+    kit::{button, choice_button, col, danger_button, input, row, small},
     platform::HostLink,
 };
 use gpui::{prelude::*, *};
@@ -338,15 +338,11 @@ impl Editor {
         let mut line = row().flex_wrap().gap_1();
         for (i, (value, label)) in options.into_iter().enumerate() {
             let chosen = value == current;
-            line = line.child(button(
+            line = line.child(choice_button(
                 p,
                 (id, i),
-                if chosen {
-                    format!("✓ {label}")
-                } else {
-                    label
-                },
-                false,
+                label,
+                chosen,
                 !self.busy,
                 cx.listener(move |s, _, _, cx| {
                     set(&mut s.form, value.clone());

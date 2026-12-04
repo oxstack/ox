@@ -106,22 +106,13 @@ impl Hosted {
 pub(super) struct PaneCatalogVersion {
     pub(super) pane: usize,
     revision: u64,
-    waiting: Vec<String>,
 }
 
 impl PaneCatalogVersion {
     fn capture(pane: usize, store: &ox_desk_core::store::Store) -> Self {
-        let mut waiting: Vec<_> = store
-            .asks()
-            .iter()
-            .filter_map(|ask| ask.thread.clone())
-            .collect();
-        waiting.sort_unstable();
-        waiting.dedup();
         Self {
             pane,
             revision: store.catalog_revision(),
-            waiting,
         }
     }
 }
@@ -159,15 +150,24 @@ pub(super) struct Discovery {
     /// The projects this host defines; None for a host without them, which keeps one
     /// header per folder.
     pub defined: Option<crate::defined::Defined>,
+    /// Counts behind the sidebar filter chips, computed over the deduplicated
+    /// catalog before the `is:` status filter narrows it. Cached so switching a
+    /// chip cannot change the other chips' numbers.
+    pub filter_counts: FilterCounts,
     /// Bumped by every listing and edit, so a slower answer cannot replace a newer one.
     pub defined_request: u64,
     /// A repair of the host's projects file from this window, and its notes.
     pub repair: crate::defined::Repair,
-    /// New thread found no usable route and asks for one; holds a default the host no
-    /// longer offers, when that is why.
-    pub thread_ask: Option<Option<Route>>,
+    pub thread_ask: Option<ThreadRouteAsk>,
     /// When the window last asked the host for its defined projects on activation.
     pub defined_refreshed: Option<std::time::Instant>,
+}
+
+/// A route choice for a new thread in an existing folder or a new scratch folder.
+#[derive(Clone, Debug)]
+pub(super) struct ThreadRouteAsk {
+    pub project: Option<PathBuf>,
+    pub unavailable: Option<Route>,
 }
 
 /// What a parent session has under it, counted over all descendants.
@@ -1075,6 +1075,9 @@ impl Host {
             .chain((0..self.discovery.rows.len()).map(Location::Saved))
             .chain((0..self.discovery.pinned_cache.len()).map(Location::PinnedCache));
         let mut entries: HashMap<Key, Indexed> = HashMap::new();
+        // Counts for the filter chips, over the deduplicated rows the text
+        // query leaves, before the `is:` status filter narrows the list.
+        let mut count_keys: HashMap<Key, (Option<&'static str>, bool, bool)> = HashMap::new();
         for loc in locations {
             let Some((r, project, scope)) = self.located(loc, cx) else {
                 continue;
@@ -1095,27 +1098,47 @@ impl Host {
                 continue;
             }
             let custom_title = meta.and_then(|m| m.custom_title.as_deref());
+            let project_path = project.to_string_lossy();
+            let (route, state) = self.project_row_state(project, r, scope, cx);
+            let route = route.map(|route| route.label()).unwrap_or_default();
+            let fields = [
+                r.title(),
+                custom_title.unwrap_or_default(),
+                r.preview.as_str(),
+                project_path.as_ref(),
+                route.as_str(),
+                r.model_provider.as_str(),
+                scope.runtime.name(),
+            ];
             let text_match = query.is_empty()
-                || r.title().to_lowercase().contains(&query)
-                || custom_title.is_some_and(|t| t.to_lowercase().contains(&query))
-                || r.preview.to_lowercase().contains(&query)
-                || project.to_string_lossy().to_lowercase().contains(&query)
+                || matches_all_words(&query, fields)
                 || matches!(loc, Location::Live(i, _) if self.panes[i].read(cx).query.to_lowercase() == query);
             let result = self.result_at(loc, r, cx);
+            let running = matches!(state, Some("Running")) || result.is_some();
+            let needs = matches!(state, Some("Needs you"));
+            if text_match {
+                count_keys
+                    .entry((
+                        project.to_owned(),
+                        scope,
+                        r.id.clone(),
+                        r.model_provider.clone(),
+                    ))
+                    .and_modify(|slot| {
+                        slot.0 = slot.0.or(state);
+                        slot.1 |= running;
+                        slot.2 |= needs;
+                    })
+                    .or_insert((state, running, needs));
+            }
             let status_match = match status_filter {
                 None => true,
-                Some(wanted) => {
-                    let (_, status) = self.project_row_state(project, r, scope, cx);
-                    match (wanted, status) {
-                        (StatusFilter::Running, Some("Running")) => true,
-                        (StatusFilter::Running, _) => result.is_some(),
-                        (StatusFilter::Waiting, Some("Needs you")) => true,
-                        (StatusFilter::Finished, Some("Running" | "Needs you")) => false,
-                        (StatusFilter::Finished, _) => true,
-                        (StatusFilter::Pinned, _) => meta.and_then(|m| m.pinned_at).is_some(),
-                        _ => false,
-                    }
-                }
+                Some(wanted) => match wanted {
+                    StatusFilter::Running => running,
+                    StatusFilter::Waiting => needs,
+                    StatusFilter::Finished => !matches!(state, Some("Running" | "Needs you")),
+                    StatusFilter::Pinned => meta.and_then(|m| m.pinned_at).is_some(),
+                },
             };
             let matched = text_match && status_match;
             let key = (
@@ -1157,6 +1180,27 @@ impl Host {
                 }
             }
         }
+        let mut counts = FilterCounts::default();
+        for (_, running, needs) in count_keys.values() {
+            counts.all += 1;
+            counts.live += usize::from(*running);
+            counts.needs += usize::from(*needs);
+        }
+        // A pinned row outside the text query is not in `count_keys`; count it
+        // through the same metadata the filter reads, over the same rows.
+        counts.pinned = count_keys
+            .keys()
+            .filter(|key| {
+                self.sidebar
+                    .thread(&ThreadMetaKey::new(
+                        key.0.clone(),
+                        key.1.runtime,
+                        key.2.clone(),
+                    ))
+                    .is_some_and(|meta| meta.pinned_at.is_some())
+            })
+            .count();
+        self.discovery.filter_counts = counts;
         let mut all_ordered: Vec<_> = entries.keys().collect();
         all_ordered.sort_unstable_by(|a, b| {
             entries[b]
@@ -1789,11 +1833,11 @@ mod unfold_tests {
         .unwrap();
         store.apply(delta(1, vec![ask]));
         let pending = PaneCatalogVersion::capture(0, &store);
-        assert_eq!(pending.revision, version.revision);
-        assert_eq!(pending.waiting, ["worker"]);
-        assert_ne!(pending, version);
+        assert!(pending.revision > version.revision);
+        assert_eq!(store.asks()[0].thread.as_deref(), Some("worker"));
         store.apply(delta(2, vec![]));
-        assert_eq!(PaneCatalogVersion::capture(0, &store), version);
+        assert!(PaneCatalogVersion::capture(0, &store).revision > pending.revision);
+        assert!(store.asks().is_empty());
     }
 
     #[test]
@@ -2044,6 +2088,108 @@ pub(super) enum StatusFilter {
     Pinned,
 }
 
+/// Live counts behind the sidebar's arcade filter chips.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FilterCounts {
+    pub all: usize,
+    pub live: usize,
+    pub needs: usize,
+    pub pinned: usize,
+}
+
+impl Host {
+    /// Open a live session the person clicked in the LIVE SESSIONS panel.
+    pub(super) fn open_live_session(
+        &mut self,
+        scope: ox_desk_core::host_protocol::Scope,
+        thread: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = PathBuf::from(&scope.project);
+        // The LIVE SESSIONS panel can name a thread the navigation index has
+        // not seen. Close the drawer and jump straight to the exact thread
+        // instead of only opening its folder.
+        self.close_drawer(window, cx);
+        if let Some((row, row_scope)) = self.find_row(&project, &thread, Some(&scope.route), cx) {
+            self.activate_row(project, row_scope, row, window, cx);
+        } else {
+            self.show_thread(scope, Some(thread), None, window, cx);
+        }
+    }
+
+    /// Count the sidebar's threads by live state for the filter chips.
+    pub(super) fn filter_counts(&self, _cx: &App) -> FilterCounts {
+        self.discovery.filter_counts
+    }
+
+    /// The `All / Live / Needs you / Pinned` chips under the search box, each
+    /// setting the same `is:` token the keyboard can type, plus a clear button.
+    pub(super) fn filter_chips(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let value = self.filter.read(cx).value().to_string();
+        let (status, _) = split_status_filter(&value.to_lowercase());
+        let counts = self.filter_counts(cx);
+        let filter = self.filter.clone();
+        let chips = [
+            ("thread-filter-all", "All", "", counts.all, status.is_none()),
+            (
+                "thread-filter-live",
+                "Live",
+                "is:running",
+                counts.live,
+                status == Some(StatusFilter::Running),
+            ),
+            (
+                "thread-filter-needs",
+                "Needs you",
+                "is:waiting",
+                counts.needs,
+                status == Some(StatusFilter::Waiting),
+            ),
+            (
+                "thread-filter-pinned",
+                "Pinned",
+                "is:pinned",
+                counts.pinned,
+                status == Some(StatusFilter::Pinned),
+            ),
+        ];
+        let mut row = row().gap(px(2.)).flex_wrap();
+        for (id, label, token, count, active) in chips {
+            let filter = filter.clone();
+            row = row.child(
+                crate::kit::toolbar_button(
+                    p,
+                    id,
+                    format!("{label} {count}"),
+                    true,
+                    move |_, window, cx| {
+                        let value = filter.read(cx).value().to_string();
+                        let next = select_status_filter(&value, token);
+                        filter.update(cx, |field, cx| field.set_value(next, window, cx));
+                    },
+                )
+                .h(px(crate::kit::CHIP_HEIGHT))
+                .toggled(active)
+                .when(active, |b| b.bg(rgb(p.hover)).text_color(rgb(p.fg))),
+            );
+        }
+        if status.is_some() || !value.trim().is_empty() {
+            let filter = filter.clone();
+            row = row.child(crate::kit::icon_button(
+                p,
+                "thread-filter-clear",
+                "×",
+                "Clear search and filters",
+                move |_, window, cx| {
+                    filter.update(cx, |field, cx| field.set_value("", window, cx));
+                },
+            ));
+        }
+        row
+    }
+}
+
 /// Split a leading or trailing `is:` token from the catalog search text.
 pub(super) fn split_status_filter(query: &str) -> (Option<StatusFilter>, String) {
     let mut filter = None;
@@ -2064,9 +2210,23 @@ pub(super) fn split_status_filter(query: &str) -> (Option<StatusFilter>, String)
     (filter, rest.join(" "))
 }
 
+/// Multi-word sidebar search: every whitespace-separated token must appear,
+/// case-insensitively, in at least one of `fields`. Fields are usually the
+/// title, preview, project path and route.
+pub(super) fn matches_all_words<'a>(
+    query: &str,
+    fields: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let fields: Vec<String> = fields.into_iter().map(str::to_lowercase).collect();
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        fields.iter().any(|field| field.contains(&word))
+    })
+}
+
 #[cfg(test)]
 mod status_filter_tests {
-    use super::{StatusFilter, split_status_filter};
+    use super::{StatusFilter, matches_all_words, split_status_filter};
     #[test]
     fn status_tokens_leave_the_text_query() {
         assert_eq!(
@@ -2082,6 +2242,16 @@ mod status_filter_tests {
             (Some(StatusFilter::Finished), String::new())
         );
         assert_eq!(split_status_filter("plain"), (None, "plain".into()));
+    }
+
+    #[test]
+    fn every_search_word_must_match_a_field() {
+        let fields = ["Fix flaky test", "codex · running", "/work/ox"];
+        assert!(matches_all_words("fix", fields));
+        assert!(matches_all_words("FIX codex", fields));
+        assert!(matches_all_words("flaky /work", fields));
+        assert!(!matches_all_words("fix claude", fields));
+        assert!(matches_all_words("   ", fields));
     }
 }
 

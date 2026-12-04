@@ -25,15 +25,19 @@ struct Project {
 struct CatalogRow {
     title: String,
     native: Option<ThreadRow>,
+    /// The host reported an active turn (`SessionView::status == "running"`).
+    running: bool,
 }
 impl CatalogRow {
     fn live(view: SessionView) -> (String, Self) {
+        let running = view.status == "running";
         let native = replica::row(&view);
         (
             view.id,
             Self {
                 title: view.title,
                 native,
+                running,
             },
         )
     }
@@ -245,6 +249,7 @@ impl Inventory {
                                 CatalogRow {
                                     title: row.title().to_owned(),
                                     native: Some(row),
+                                    running: false,
                                 },
                             );
                         }
@@ -394,6 +399,29 @@ impl Inventory {
         rows.sort_by(|a, b| (&a.0.project, &a.2, &a.1).cmp(&(&b.0.project, &b.2, &b.1)));
         rows
     }
+
+    /// Every non-archived session the host reports as running, for the palette's
+    /// `is:running` token.
+    pub fn running_rows(&self) -> Vec<(Scope, Option<String>, String)> {
+        let mut rows = Vec::new();
+        for (scope, project) in &self.projects {
+            for (id, row) in &project.titles {
+                if row.running && !project.archived.contains(id) {
+                    rows.push((
+                        scope.clone(),
+                        Some(id.clone()),
+                        if row.title.is_empty() {
+                            id.clone()
+                        } else {
+                            row.title.clone()
+                        },
+                    ));
+                }
+            }
+        }
+        rows.sort_by(|a, b| (&a.0.project, &a.2, &a.1).cmp(&(&b.0.project, &b.2, &b.1)));
+        rows
+    }
     fn can_open(&self, scope: Option<&Scope>, thread: Option<&str>) -> bool {
         if !self.online {
             return false;
@@ -453,12 +481,16 @@ pub(crate) struct PaletteRow {
     pub context: String,
     pub target: Destination,
     pub online: bool,
+    /// The row is waiting for an approval, so the palette files it under
+    /// NEEDS YOU even when a running token is also in the query.
+    pub needs_you: bool,
 }
 /// A slash command carries its own arguments, including worker and handoff destinations.
 pub(crate) struct Query<'a> {
     hosts: Vec<&'a str>,
     labels: Vec<&'a str>,
-    waiting: bool,
+    pub waiting: bool,
+    pub running: bool,
     pub text: String,
 }
 impl<'a> Query<'a> {
@@ -467,6 +499,7 @@ impl<'a> Query<'a> {
             hosts: vec![],
             labels: vec![],
             waiting: false,
+            running: false,
             text: String::new(),
         };
         let mut words = Vec::new();
@@ -477,6 +510,8 @@ impl<'a> Query<'a> {
                 query.labels.push(label);
             } else if word == "is:waiting" {
                 query.waiting = true;
+            } else if word == "is:running" {
+                query.running = true;
             } else {
                 words.push(word);
             }
@@ -485,7 +520,7 @@ impl<'a> Query<'a> {
         query
     }
     pub fn scoped(&self) -> bool {
-        self.waiting || !self.hosts.is_empty() || !self.labels.is_empty()
+        self.waiting || self.running || !self.hosts.is_empty() || !self.labels.is_empty()
     }
     fn accepts(&self, inventory: &Inventory, id: &Option<String>) -> bool {
         let name = inventory.display_name().to_lowercase();
@@ -602,7 +637,7 @@ impl super::Workspace {
             } else {
                 name.to_owned()
             };
-            if !query.waiting {
+            if !query.waiting && !query.running {
                 rows.push(PaletteRow {
                     title: name.to_owned(),
                     context: format!("Host · {identity} · {}", catalog.status()),
@@ -613,6 +648,7 @@ impl super::Workspace {
                         thread: None,
                     },
                     online,
+                    needs_you: false,
                 });
             }
             let view = match id {
@@ -626,7 +662,36 @@ impl super::Workspace {
             } else {
                 view.map_or(&catalog.saved_sidebar, |v| v.read(cx).sidebar_state())
             };
-            for (scope, thread, mut title) in catalog.rows(query.waiting) {
+            // Both tokens may be present: `is:waiting is:running` then lists
+            // every session that needs a response or is running a turn, with
+            // each row keeping its own section instead of all reading NEEDS YOU.
+            let mut listed: Vec<(Scope, Option<String>, String, bool)> = Vec::new();
+            let mut seen: HashSet<(Scope, Option<String>)> = HashSet::new();
+            let mut push = |row: (Scope, Option<String>, String), needs_you: bool| {
+                if seen.insert((row.0.clone(), row.1.clone())) {
+                    listed.push((row.0, row.1, row.2, needs_you));
+                }
+            };
+            match (query.waiting, query.running) {
+                (false, false) => {
+                    for row in catalog.rows(false) {
+                        push(row, false);
+                    }
+                }
+                (waiting, running) => {
+                    if waiting {
+                        for row in catalog.rows(true) {
+                            push(row, true);
+                        }
+                    }
+                    if running {
+                        for row in catalog.running_rows() {
+                            push(row, false);
+                        }
+                    }
+                }
+            }
+            for (scope, thread, mut title, needs_you) in listed {
                 if let Some(meta) = thread.as_ref().and_then(|sid| {
                     sidebar.thread(&crate::sidebar_state::ThreadMetaKey::new(
                         scope.project.clone(),
@@ -657,6 +722,7 @@ impl super::Workspace {
                         thread,
                     },
                     online,
+                    needs_you,
                 });
             }
         }
@@ -1024,6 +1090,7 @@ mod tests {
                 CatalogRow {
                     title: title.into(),
                     native: None,
+                    running: false,
                 },
             )])
         };
@@ -1094,5 +1161,42 @@ mod tests {
         );
         hosts[0].receive(CatalogEvent::DraftWaiting(scope, false));
         assert!(hosts[0].rows(true).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn running_rows_follow_the_hosts_signed_session_status() {
+        let scope = Scope {
+            project: "/work/ox".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let view = |id: &str, title: &str, status: &str| SessionView {
+            id: id.into(),
+            title: title.into(),
+            status: status.into(),
+            parent: None,
+            updated_at: 0,
+            capabilities: vec![],
+            detail: Default::default(),
+        };
+        let mut host = Inventory::default();
+        host.receive(CatalogEvent::Replace(
+            scope.clone(),
+            vec![
+                view("running", "Running turn", "running"),
+                view("waiting", "Waiting turn", "needs_input"),
+                view("idle", "Idle turn", "idle"),
+            ],
+        ));
+        assert_eq!(
+            host.running_rows()
+                .into_iter()
+                .map(|(_, id, title)| (id, title))
+                .collect::<Vec<_>>(),
+            vec![(Some("running".into()), "Running turn".into())]
+        );
+        // The palette's `is:running` token is a scoped search of running rows.
+        let query = Query::parse("is:running");
+        assert!(query.running && query.scoped());
+        assert_eq!(query.text, "");
     }
 }
