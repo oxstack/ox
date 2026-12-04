@@ -41,6 +41,30 @@ fn decodes_the_pairing_invitation_the_host_prints() {
 }
 
 #[test]
+fn decodes_a_host_key_invitation_shown_light_on_dark() {
+    // A terminal with a dark theme prints the block characters light on dark.
+    let link = format!("iroh://{}/#pair={}", "a8".repeat(32), "b".repeat(43));
+    let (pixels, width, height) = render(&link, 4, 4);
+    let inverted: Vec<u8> = pixels.iter().map(|value| 255 - value).collect();
+    for frame in [&pixels, &inverted] {
+        match decode_pairing_invitation(frame, width, height) {
+            Decoded::Pairing(text) => assert_eq!(text, link),
+            other => panic!("expected the pairing invitation, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_inverted_code_that_is_not_an_invitation_is_still_refused() {
+    let (pixels, width, height) = render("https://example.com/not-a-pairing-link", 4, 4);
+    let inverted: Vec<u8> = pixels.iter().map(|value| 255 - value).collect();
+    assert_eq!(
+        decode_pairing_invitation(&inverted, width, height),
+        Decoded::NotPairing
+    );
+}
+
+#[test]
 fn rejects_a_qr_code_that_is_not_a_pairing_invitation() {
     let (pixels, width, height) = render("https://example.com/not-a-pairing-link", 4, 4);
     assert_eq!(
