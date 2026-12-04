@@ -37,7 +37,7 @@ mod credentials;
 mod credentials_store;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod defined_projects;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod device_invitation;
