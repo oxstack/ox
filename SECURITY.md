@@ -51,6 +51,10 @@ without the user having chosen it:
   expiry, deduplication or rate limits. Report any notification path that
   grants approval access or acts on a stale request without verification by
   the paired host. See the [native relay threat model](docs/threat-model.md#native-approval-push-relay).
+- **Crosses the Live Activity boundary.** A Live Activity send can outlive
+  its opt-in or uses an unrelated turn, carries session content, or exposes
+  an ActivityKit token beyond its host and authorized relay. See the
+  [Live Activity threat model](docs/threat-model.md#live-activity-completion).
 - **Merges unreviewed code.** A pull request merges by itself without a
   finished review of its head commit from the reviewer app: on another
   account's comment, on a later commit, or after a lookup that failed.
