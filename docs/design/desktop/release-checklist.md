@@ -8,7 +8,7 @@ Run this before tagging a release. CI covers most of it. The manual section cove
 | --- | --- | --- |
 | Fast feedback | fmt, clippy, unit tests, Linux workbench, stock-client protocol on baseline and latest | `fast.yml`, on the proposed merge commit and before publishing |
 | Native portability | Core, host and CLI tests on Linux ARM64, Apple silicon and Intel macOS | Native changes on PRs, main and releases |
-| Focused desktop checks | macOS desktop crate tests and Linux Chromium acceptance for the web host | Changes to the relevant application, fixtures, shared dependencies or build configuration |
+| Focused desktop checks | macOS desktop crate tests and signed host API checks | Changes to the relevant application, fixtures, shared dependencies or build configuration |
 | Packages and windows | Packaged app, window tests, stock sessions and clean-account installation | Packaging or window-test changes, `full-ci`, main, nightly and tags |
 | Install as a new account | install, `ox host install`, doctor, restart, crash restart, reinstall restarts the host, uninstall keeps state, `--purge` removes it and leaves Codex and Claude Code data | `app/tests/host_clean_account.sh` (Linux systemd, macOS launchd) |
 | Upgrade mid-turn | turn keeps running during the drain, new turns refused with the reason, new host under a new epoch, client reconnects, session idle and continues | `app/tests/host_upgrade_session.py`, Claude floor and latest |
