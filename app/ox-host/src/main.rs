@@ -189,14 +189,11 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   status                    show whether the host and its login service run
   stop                      stop the host now; running turns are interrupted
   restart [--timeout SECS]  finish running turns (default bound 600s), then start the installed host
-  pair [--terminal] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-                            print a QR code, address and code for a device invitation
-  pair --worker-host [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-                            invite another OX host to launch workers here
-  pair --window [--for LOGIN] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-                            wait five minutes for any device on the tailnet to pair
-  pair --iroh [--terminal | --worker-host | --window]
-                            pair by this host's own key, without Tailscale
+  pair [--terminal] [--worker-host]
+                            print a QR code, address and code for an invitation by this host's key;
+                            --terminal adds terminal access, --worker-host lets another OX host
+                            launch workers here with the same invitation
+  pair --window             wait five minutes for a device with this host's address to ask to pair
   iroh [on|off]             show, start or stop remote access by this host's own key
   update [setting]          install when idle or set automatic, download, manual, stable or dev
   name [NAME]               show or set the name shown to clients
@@ -211,7 +208,7 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   pending                   list devices waiting to pair through a window
   approve <request-id>      accept one of them, registering the device
   deny <request-id>         refuse it
-  doctor [--errors N]       check the host, Tailscale Serve, paired devices and stock clients
+  doctor [--errors N]       check the host, remote access by its key, paired devices and stock clients
   uninstall [--purge]       remove the login service; --purge also deletes OX host state
                             (session ledger, pairings, push keys). Codex and Claude Code data is never touched.";
 fn entry() -> io::Result<()> {
@@ -265,16 +262,12 @@ fn entry() -> io::Result<()> {
                     &ox_host_web::admin::Request::Status,
                 )
             {
-                match (reply.enabled, reply.origin) {
-                    (true, Some(origin)) if reply.port > 0 => {
-                        println!("Remote access: {origin} → 127.0.0.1:{}", reply.port);
-                    }
-                    (true, Some(origin)) => println!("Remote access: {origin}"),
-                    _ if reply.iroh.is_none() => println!("Remote access: off"),
-                    _ => (),
+                match reply.iroh {
+                    Some(origin) => println!("Remote access by host key: {origin}"),
+                    None => println!("Remote access: off"),
                 }
-                if let Some(origin) = reply.iroh {
-                    println!("Remote access by host key: {origin}");
+                for line in pairing::legacy_lines(&reply.legacy_tailscale) {
+                    println!("{line}");
                 }
             }
             Ok(())
