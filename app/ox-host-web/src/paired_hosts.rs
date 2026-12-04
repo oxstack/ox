@@ -173,7 +173,9 @@ impl SavedHost {
     }
     pub(crate) fn save_name_at(&self, registry: &Path, name: &str) -> io::Result<bool> {
         let name = name.trim();
-        if name.is_empty() || name.chars().count() > 128 || name == self.name {
+        // Compare with the registry, not this snapshot: the desktop keeps the
+        // snapshot it opened with, so a rename back to its name must still land.
+        if name.is_empty() || name.chars().count() > 128 {
             return Ok(false);
         }
         let mut changed = false;
@@ -615,6 +617,9 @@ mod tests {
             .map(|h| h.name)
             .collect();
         assert_eq!(names, ["Big studio", "Laptop"]);
+        // Renamed back while this snapshot still says "Studio".
+        assert!(studio.save_name_at(&registry, "Studio").unwrap());
+        assert_eq!(read_hosts(&registry).unwrap()[0].name, "Studio");
     }
     #[test]
     fn an_invitation_link_is_never_mistaken_for_a_waiting_host() {
