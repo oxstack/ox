@@ -325,7 +325,7 @@ mod tests {
                                 }}}),
                             ),
                         ],
-                        detail: serde_json::Value::Null,
+                        ..Timeline::default()
                     },
                 )]
                 .into(),
@@ -402,7 +402,7 @@ mod tests {
                             tool("first-tool", "needle-one"),
                             tool("second-tool", "needle-two"),
                         ],
-                        detail: serde_json::Value::Null,
+                        ..Timeline::default()
                     },
                 )]
                 .into(),
