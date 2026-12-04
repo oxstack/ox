@@ -251,7 +251,7 @@ impl Catalog {
         out
     }
 
-    fn archived_id(&self, scope: &Scope, id: &str) -> bool {
+    pub(crate) fn archived_id(&self, scope: &Scope, id: &str) -> bool {
         self.archived
             .get(scope)
             .is_some_and(|archived| archived.contains(id))
@@ -413,19 +413,12 @@ impl Catalog {
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
-    pub(crate) fn seed_alignment_rows(
+    pub(crate) fn receive_fixture_event(
         &mut self,
-        scope: Scope,
-        rows: Vec<SessionView>,
+        event: LiveCatalogEvent,
         cx: &mut Context<Mobile>,
     ) {
-        self.receive(
-            self.token,
-            vec![CatalogEvent::Live(Box::new(LiveCatalogEvent::Replace(
-                scope, rows,
-            )))],
-            cx,
-        );
+        self.receive(self.token, vec![CatalogEvent::Live(Box::new(event))], cx);
     }
 
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {

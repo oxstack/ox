@@ -367,9 +367,16 @@ impl Mobile {
         }));
     }
 
+    fn visible_history(&self) -> impl Iterator<Item = &(Scope, SessionView)> {
+        self.projects_ui
+            .history
+            .iter()
+            .filter(|(scope, row)| !self.catalog.archived_id(scope, &row.id))
+    }
+
     /// Recent threads outside every project: live ones and the host's history.
     fn recent_unassigned(&self) -> Vec<Recent> {
-        let history = self.projects_ui.history.iter().map(|(scope, row)| Recent {
+        let history = self.visible_history().map(|(scope, row)| Recent {
             scope: scope.clone(),
             id: row.id.clone(),
             title: if row.title.is_empty() {
@@ -1639,7 +1646,7 @@ impl Mobile {
     /// folders, newest first. The live catalog's row wins over history.
     fn project_threads(&self, project: &Project) -> Vec<Recent> {
         let defined = self.defined();
-        let history = self.projects_ui.history.iter().map(|(scope, row)| Recent {
+        let history = self.visible_history().map(|(scope, row)| Recent {
             scope: scope.clone(),
             id: row.id.clone(),
             title: if row.title.is_empty() {

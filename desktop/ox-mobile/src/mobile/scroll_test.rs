@@ -338,6 +338,7 @@ impl Mobile {
         let list = self.projects_ui.scroll_fixture_history(history);
         BUILT.with(|built| built.set(Some((0, 0))));
         self.open_project_screen(project.into(), window, cx);
+        let view = cx.weak_entity();
         window.on_next_frame(move |window, _| {
             window.on_next_frame(move |window, _| {
                 let (count, furthest) = BUILT.with(|built| built.replace(Some((0, 0))).unwrap());
@@ -350,7 +351,7 @@ impl Mobile {
                     offset_in_item: px(0.),
                 });
                 window.refresh();
-                window.on_next_frame(move |_, _| {
+                window.on_next_frame(move |window, cx| {
                     let (middle, furthest) = BUILT.with(|built| built.take().unwrap());
                     assert!(
                         (1..SESSIONS / 4).contains(&middle) && furthest >= SESSIONS / 2,
@@ -358,8 +359,45 @@ impl Mobile {
                     );
                     assert!(list.bounds_for_item(SESSIONS / 2).is_some());
                     eprintln!("OX Mobile Project Hub built {count} initial rows and {middle} midpoint rows for {SESSIONS} historical sessions");
-                    eprintln!("OX Mobile virtual Sessions and transcript rendered and scrolled");
+                    view.upgrade().unwrap().update(cx, |app, cx| {
+                        app.check_hub_archive(scope, list, window, cx);
+                    });
                 });
+            });
+        });
+    }
+
+    fn check_hub_archive(
+        &mut self,
+        scope: Scope,
+        list: gpui::ListState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use ox_desk_core::live_catalog::LiveCatalogEvent::Archived;
+        let before = list.item_count();
+        let archived = ["history-500".to_string()].into_iter().collect();
+        self.catalog
+            .receive_fixture_event(Archived(scope.clone(), archived), cx);
+        let view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            assert_eq!(
+                list.item_count(),
+                before - 1,
+                "archived history row stayed visible"
+            );
+            view.upgrade().unwrap().update(cx, |app, cx| {
+                app.catalog
+                    .receive_fixture_event(Archived(scope, Default::default()), cx);
+            });
+            window.on_next_frame(move |_, _| {
+                assert_eq!(
+                    list.item_count(),
+                    before,
+                    "unarchived history row stayed hidden"
+                );
+                eprintln!("OX Mobile Project Hub applied archive and restore to cached history");
+                eprintln!("OX Mobile virtual Sessions and transcript rendered and scrolled");
             });
         });
     }
