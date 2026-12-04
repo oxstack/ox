@@ -1,4 +1,4 @@
-// Stage 2 retirement worker. It is served at /sw.js once the device gates close.
+// Retirement worker served at /sw.js after the browser client is removed.
 // It answers no requests and stores nothing: after this worker releases the
 // registration, the migration page is fetched from the host like any other page.
 self.addEventListener("install", (event) => {

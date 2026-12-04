@@ -119,9 +119,9 @@ device is still a live paired phone. For a credentialed relay, the alert carries
 short expiry (two minutes, or the relay client's shorter bound). A title,
 prompt, path, thread name or provider routing token stays out of the credentialed relay’s enqueue body. Its bearer credential authenticates the HTTP request.
 
-Each alert follows the phone's own notification preferences, the same ones
-Web Push uses: the master switch and the approval and question choices. A
-phone that turned approvals off gets no approval alert.
+Each alert follows the phone's notification preferences, including the master
+switch and the approval and question choices. A phone that turned approvals
+off gets no approval alert.
 
 With the stateless worker the host also sends a finished or failed session,
 and a reached goal in place of the finished alert for a phone that asked for

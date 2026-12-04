@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 from native_client import certificate, session_host
-from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
+from tailnet_fixture import Forward, ThreadedTCP, admin, admin_socket, managed_server, wait
 
 SOURCE = "laptop.fixture.ts.net"
 DESTINATION = "build.fixture.ts.net"
@@ -138,7 +138,7 @@ def run(host, cli, harness, host_harness):
         destination_state = Path(destination_env["XDG_STATE_HOME"]) / "ox/host"
         stack.enter_context(
             session_host(destination_bin / "ox-host", destination_root, destination_env))
-        wait(lambda: (destination_state / "remote-admin.sock").exists())
+        wait(lambda: admin_socket(destination_state).exists())
         destination_public, destination_port = expose(stack, destination_root, DESTINATION)
         destination_origin = f"https://{DESTINATION}:{destination_port}"
         destination_public.backend = admin(
@@ -185,7 +185,7 @@ def run(host, cli, harness, host_harness):
         source_env["PATH"] = str(tools) + ":" + source_env["PATH"]
         source_state = Path(source_env["XDG_STATE_HOME"]) / "ox/host"
         stack.enter_context(session_host(wrapper, source_root, source_env))
-        wait(lambda: (source_state / "remote-admin.sock").exists())
+        wait(lambda: admin_socket(source_state).exists())
         source_public, source_port = expose(stack, source_root, SOURCE)
         source_origin = f"https://{SOURCE}:{source_port}"
         source_public.backend = admin(

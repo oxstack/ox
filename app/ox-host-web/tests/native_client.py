@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
+from tailnet_fixture import Forward, ThreadedTCP, admin, admin_socket, managed_server, wait
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from host_fixture import session_host
 
@@ -72,7 +72,7 @@ def paired_host(host_state, root, stack, terminal=False):
     root = Path(root)
     if not state_dir.is_dir():
         raise AssertionError("Expected a running disposable session host")
-    wait(lambda: (state_dir / "remote-admin.sock").exists())
+    wait(lambda: admin_socket(state_dir).exists())
     if admin(state_dir, {"type": "status"})["devices"]:
         raise AssertionError("Expected a fresh disposable remote state")
     root.mkdir(parents=True, exist_ok=True)
@@ -280,7 +280,7 @@ def run(host, cli, harness, stock=None):
         assert host_cli("policy", "set", "follow-interface") == "Follow interface"
         stack.enter_context(session_host(package / "ox-host", root, env))
         host_state = Path(env["OX_HOST_STATE_DIR"])
-        wait(lambda: (host_state / "remote-admin.sock").exists())
+        wait(lambda: admin_socket(host_state).exists())
         parent_inventory(env, root, (host_state / "host-id").read_text().strip())
         assert host_cli("name", "Studio") == host_cli("name") == "Studio"
         assert host_cli("labels", "set", "build") == host_cli("labels") == "build"
@@ -353,7 +353,10 @@ def check_pairing_restart(previous_host, host, cli, harness):
             device, = admin(state, {"type": "status"})["devices"]
         (root / "code").unlink()
 
-        shutil.copy2(host, executable)
+        # Replace the installed binary atomically, as an upgrade does.
+        replacement = executable.with_name("ox-host.next")
+        shutil.copy2(host, replacement)
+        replacement.replace(executable)
         with session_host(executable, root, env):
             status = wait(lambda: admin(state, {"type": "status"}))
             assert status["enabled"] and status["origin"] == origin, status

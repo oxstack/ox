@@ -19,10 +19,9 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
-from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
+from tailnet_fixture import Forward, ThreadedTCP, admin, admin_socket, managed_server, wait
+from webdriver import browser
 
 
 def build_report_items():
@@ -340,17 +339,6 @@ class Host(socketserver.StreamRequestHandler):
             pass
 
 
-def browser(port, method, path, data=None):
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}" + path,
-        method=method,
-        data=None if data is None else json.dumps(data).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=14) as resp:
-        return json.load(resp)["value"]
-
-
 def camera_movie(path, foreign, local):
     # Feed the browser's native fake camera with the actual host-generated QR symbols.
     # A blank period allows cancellation before either QR is accepted.
@@ -599,7 +587,7 @@ def answer_from_phone(host_socket, state_dir, thread_id, env):
         raise AssertionError(
             "Disposable host state does not match the supplied fixture"
         )
-    wait(lambda: (state_dir / "remote-admin.sock").exists())
+    wait(lambda: admin_socket(state_dir).exists())
     if admin(state_dir, {"type": "status"})["devices"]:
         raise AssertionError("Expected a fresh disposable remote state")
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -848,7 +836,7 @@ def run(harness, screenshot=None):
         )
         stack.callback(service.wait, 5)
         stack.callback(service.terminate)
-        wait(lambda: (d / "remote-admin.sock").exists())
+        wait(lambda: admin_socket(d).exists())
         js, port, base = paired_browser(d, d, stack, camera=True)
         wait(lambda: js("""return !location.hash && document.cookie==='' &&
             document.querySelector('[data-view=recent]').ariaPressed==='true' &&

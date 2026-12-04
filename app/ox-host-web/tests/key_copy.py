@@ -16,7 +16,7 @@ def repo(path, origin):
 
 def receiver(d, stack):
     from native_client import certificate, session_host
-    from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
+    from tailnet_fixture import Forward, ThreadedTCP, admin, admin_socket, managed_server, wait
     root = d / "receiver"
     root.mkdir()
     home = root / "home"
@@ -57,7 +57,7 @@ def receiver(d, stack):
     process=stack.enter_context(ExitStack())
     process.enter_context(session_host(package / "ox-host", root, env))
     state = Path(env["OX_HOST_STATE_DIR"])
-    wait(lambda: (state / "remote-admin.sock").exists())
+    wait(lambda: admin_socket(state).exists())
     listed = subprocess.check_output([package / "ox", "host", "project", "add", project], env=env, text=True)
     assert listed.strip() == str(project)
     assert not (home / "state/ox/desktop/workspace.json").exists()
