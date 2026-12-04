@@ -238,11 +238,12 @@ alerts on.
   request to the paired host. The host checks the live turn and keeps the
   token and exact scope, thread, and turn in memory. This is separate from
   the phone’s notification enrollment.
-- The host can request one completion for that exact turn. It rechecks the
-  active pairing and the configured OX relay before sending. The worker gets
-  only that activity’s token and a short expiry. It sends an APNs `end` event
-  with the fixed ended state and no conversation address. The activity token
-  can end the paired display and does not authorize a session action.
+- The host can send a confirmed running or approval phase for that exact turn
+  and one completion when it ends. It rechecks the active pairing and the
+  configured OX relay before sending. The worker gets only that activity’s
+  token, a short expiry and the phase on an update. The APNs payload carries no
+  conversation address. The token can update or end the display and grants no
+  session or approval access.
 - Stopping the activity ends it locally and clears its matching host binding,
   including authorization for a queued completion. A request already handed
   to the relay can still finish. A host restart discards in-memory bindings.

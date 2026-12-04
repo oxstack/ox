@@ -4,6 +4,7 @@ import { test } from 'node:test';
 
 import {
   buildActivityEndPayload,
+  buildActivityUpdatePayload,
   buildApnsPayload,
   COPY,
   NOTIFICATION_BODY,
@@ -66,6 +67,16 @@ function post(body, path = '/v2/push') {
 
 function endBody(extra = {}) {
   return { routingToken: TOKEN, expiresAt: NOW + 60_000, ...extra };
+}
+
+function updateBody(extra = {}) {
+  return {
+    routingToken: TOKEN,
+    expiresAt: NOW + 60_000,
+    phase: 'running',
+    startedAt: NOW / 1000 - 60,
+    ...extra,
+  };
 }
 
 function apns(status = 200, body = '') {
@@ -454,6 +465,249 @@ test('an activity end is POST only and does not exist on the alert path', async 
   // The alert endpoint refuses the end shape, as the end endpoint refuses its.
   assert.deepEqual(
     await run(post(endBody()), env(), provider),
+    { status: 400, body: { status: 'invalid_request' } },
+  );
+  assert.equal(provider.calls.length, 0);
+});
+
+test('an activity update is signed and forwarded as one fixed Live Activity push', async () => {
+  const provider = apns();
+  const environment = env();
+  const result = await run(post(updateBody(), '/v2/activity-update'), environment, provider);
+  assert.deepEqual(result, { status: 200, body: { status: 'delivered' } });
+
+  assert.equal(provider.calls.length, 1);
+  const { url, init } = provider.calls[0];
+  assert.equal(url, `https://api.push.apple.com/3/device/${TOKEN}`);
+  assert.equal(init.method, 'POST');
+  assert.equal(init.redirect, 'manual');
+  // The fixed Live Activity topic and push type, at Apple's lower priority
+  // because this is a routine phase update rather than the final end.
+  assert.equal(init.headers['apns-topic'], 'dev.ox.mobile.push-type.liveactivity');
+  assert.equal(init.headers['apns-push-type'], 'liveactivity');
+  assert.equal(init.headers['apns-priority'], '5');
+  assert.equal(init.headers['apns-expiration'], String((NOW + 60_000) / 1000));
+  assert.equal('apns-collapse-id' in init.headers, false);
+  assert.equal(init.headers['content-type'], 'application/json');
+
+  const payload = JSON.parse(init.body);
+  // Exactly Apple's update payload for `OXSessionActivitySnapshot`. The timer
+  // anchor is shifted to Foundation's 2001 reference date, which is what the
+  // Swift `Date` coding expects. There is no alert, id, URL or dismissal.
+  assert.deepEqual(payload, {
+    aps: {
+      timestamp: NOW / 1000,
+      event: 'update',
+      'content-state': {
+        phase: 'running',
+        startedAt: NOW / 1000 - 60 - 978_307_200,
+      },
+      'stale-date': NOW / 1000 + 180,
+    },
+  });
+  assert.deepEqual(Object.keys(payload), ['aps']);
+  assert.deepEqual(Object.keys(payload.aps), ['timestamp', 'event', 'content-state', 'stale-date']);
+  assert.deepEqual(Object.keys(payload.aps['content-state']), ['phase', 'startedAt']);
+  assert.deepEqual(
+    buildActivityUpdatePayload('running', NOW / 1000 - 60, NOW / 1000),
+    payload,
+  );
+  assert.equal('alert' in payload.aps, false);
+  assert.equal('ox' in payload, false);
+  assert.equal('dismissal-date' in payload.aps, false);
+
+  // Same provider token discipline as an alert.
+  const [head, claims, signature] = init.headers.authorization.replace(/^bearer /, '').split('.');
+  assert.deepEqual(JSON.parse(Buffer.from(head, 'base64url')), { alg: 'ES256', kid: environment.APNS_KEY_ID });
+  assert.deepEqual(JSON.parse(Buffer.from(claims, 'base64url')), { iss: 'TEAM123456', iat: NOW / 1000 });
+  assert.ok(
+    verify(
+      'sha256',
+      Buffer.from(`${head}.${claims}`),
+      { key: publicKey, dsaEncoding: 'ieee-p1363' },
+      Buffer.from(signature, 'base64url'),
+    ),
+  );
+});
+
+test('an activity update carries only the exact phase and an optional running anchor', async () => {
+  const cases = [
+    [{ phase: 'running', startedAt: undefined }, { phase: 'running' }],
+    [{ phase: 'running', startedAt: 978_307_200 }, { phase: 'running', startedAt: 0 }],
+    [{ phase: 'running', startedAt: NOW / 1000 }, { phase: 'running', startedAt: NOW / 1000 - 978_307_200 }],
+    [{ phase: 'needs_approval', startedAt: undefined }, { phase: 'needs_approval' }],
+  ];
+  for (const [fields, contentState] of cases) {
+    const provider = apns();
+    const result = await run(post(updateBody(fields), '/v2/activity-update'), env(), provider);
+    assert.equal(result.body.status, 'delivered', JSON.stringify(fields));
+    assert.equal(provider.calls[0].init.headers['apns-priority'], '5', JSON.stringify(fields));
+    assert.deepEqual(JSON.parse(provider.calls[0].init.body), {
+      aps: {
+        timestamp: NOW / 1000,
+        event: 'update',
+        'content-state': contentState,
+        'stale-date': NOW / 1000 + 180,
+      },
+    }, JSON.stringify(fields));
+  }
+});
+
+test('an activity update refuses anything but the exact four fields', async () => {
+  const bad = [
+    'not json',
+    '[]',
+    'null',
+    '{}',
+    // Neither the alert nor the end shape is the update shape.
+    alert(),
+    endBody(),
+    updateBody({ provider: 'apns' }),
+    updateBody({ eventRef: EVENT_REF }),
+    updateBody({ kind: 'failed' }),
+    updateBody({ pairingHint: HINT }),
+    updateBody({ approvalActions: true }),
+    updateBody({ title: 'caller text' }),
+    updateBody({ category: 'OX_APPROVAL_ACTIONS' }),
+    // The routing token is the same strict lower-case hex capability.
+    updateBody({ routingToken: 'AB'.repeat(32) }),
+    updateBody({ routingToken: TOKEN.slice(0, 63) }),
+    updateBody({ routingToken: 'ab'.repeat(101) }),
+    updateBody({ routingToken: `${TOKEN}/../x` }),
+    // The deadline is the same safe millisecond integer.
+    updateBody({ expiresAt: '1' }),
+    updateBody({ expiresAt: null }),
+    updateBody({ expiresAt: NOW + 0.5 }),
+    updateBody({ expiresAt: Number.MAX_SAFE_INTEGER + 1 }),
+    updateBody({ expiresAt: NOW + 121_000 }),
+    // Only the two generic non-ended phases are accepted, with no default.
+    updateBody({ phase: undefined }),
+    updateBody({ phase: 'ended' }),
+    updateBody({ phase: 'paused' }),
+    updateBody({ phase: 'Running' }),
+    updateBody({ phase: 'toString' }),
+    updateBody({ phase: 5 }),
+    updateBody({ phase: null }),
+    // The anchor exists only for running, and is a whole Unix second inside
+    // Foundation's range and not later than the relay's wall clock.
+    updateBody({ phase: 'needs_approval', startedAt: NOW / 1000 - 60 }),
+    updateBody({ phase: 'needs_approval', startedAt: 978_307_200 }),
+    updateBody({ startedAt: 978_307_199 }),
+    updateBody({ startedAt: NOW / 1000 + 1 }),
+    updateBody({ startedAt: NOW / 1000 - 0.5 }),
+    updateBody({ startedAt: '1' }),
+    updateBody({ startedAt: null }),
+    updateBody({ startedAt: Number.MAX_SAFE_INTEGER }),
+    'x'.repeat(5000),
+  ];
+  for (const body of bad) {
+    const provider = apns();
+    const result = await run(post(body, '/v2/activity-update'), env(), provider);
+    assert.deepEqual(result, { status: 400, body: { status: 'invalid_request' } }, JSON.stringify(body));
+    assert.equal(provider.calls.length, 0, JSON.stringify(body));
+  }
+});
+
+test('an activity update expires and its deadline is bounded to two minutes', async () => {
+  const provider = apns();
+  const environment = env();
+  assert.deepEqual(
+    await run(post(updateBody({ expiresAt: NOW }), '/v2/activity-update'), environment, provider),
+    { status: 422, body: { status: 'expired' } },
+  );
+  assert.deepEqual(
+    await run(post(updateBody({ expiresAt: NOW - 1 }), '/v2/activity-update'), environment, provider),
+    { status: 422, body: { status: 'expired' } },
+  );
+  assert.equal(provider.calls.length, 0);
+
+  assert.deepEqual(
+    await run(post(updateBody({ expiresAt: NOW + 120_000 }), '/v2/activity-update'), environment, provider),
+    { status: 200, body: { status: 'delivered' } },
+  );
+  assert.equal(provider.calls.length, 1);
+});
+
+test('an activity update shares the rate limit, size limit, config and provider answers', async () => {
+  const keys = [];
+  const RATE_LIMIT = { limit: async ({ key }) => (keys.push(key), { success: false }) };
+  const limited = post(updateBody(), '/v2/activity-update');
+  limited.headers.set('cf-connecting-ip', '203.0.113.9');
+  const provider = apns();
+  assert.deepEqual(
+    await run(limited, env({ RATE_LIMIT }), provider),
+    { status: 429, body: { status: 'rate_limited' } },
+  );
+  assert.deepEqual(keys, ['203.0.113.9']);
+  assert.equal(provider.calls.length, 0);
+
+  assert.deepEqual(
+    await run(post(updateBody(), '/v2/activity-update'), env({ APNS_KEY_P8: undefined }), provider),
+    { status: 503, body: { status: 'not_configured' } },
+  );
+
+  const answers = [
+    [400, '{"reason":"BadDeviceToken"}', 410, { status: 'invalid_token', reason: 'BadDeviceToken' }],
+    [410, '{"reason":"Unregistered"}', 410, { status: 'invalid_token', reason: 'Unregistered' }],
+    [403, '{"reason":"InvalidProviderToken"}', 503, { status: 'provider_auth', reason: 'InvalidProviderToken' }],
+    [429, '{"reason":"TooManyRequests"}', 503, { status: 'transient', reason: 'provider_unavailable' }],
+    [500, 'oops', 503, { status: 'transient', reason: 'provider_unavailable' }],
+    [400, '{"reason":"caller text"}', 502, { status: 'provider_rejected', reason: 'bad_request' }],
+  ];
+  for (const [status, body, expected, json] of answers) {
+    assert.deepEqual(
+      await run(post(updateBody(), '/v2/activity-update'), env(), apns(status, body)),
+      { status: expected, body: json },
+      body,
+    );
+  }
+
+  const network = await run(
+    post(updateBody(), '/v2/activity-update'),
+    env(),
+    { fetch: async () => { throw new TypeError('connection lost'); } },
+  );
+  assert.deepEqual(network, { status: 503, body: { status: 'transient', reason: 'provider_unreachable' } });
+
+  const oversized = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(1024).fill(0x20));
+    },
+  });
+  const unsized = new Request('https://push.example/v2/activity-update', {
+    method: 'POST',
+    body: oversized,
+    duplex: 'half',
+  });
+  assert.deepEqual(
+    await run(unsized, env(), provider),
+    { status: 400, body: { status: 'invalid_request' } },
+  );
+  assert.equal(provider.calls.length, 0);
+});
+
+test('an activity update is POST only and does not exist on the other paths', async () => {
+  const provider = apns();
+  assert.equal(
+    (await run(new Request('https://push.example/v2/activity-update'), env(), provider)).status,
+    405,
+  );
+  assert.equal((await run(post(updateBody(), '/v1/activity-update'), env(), provider)).status, 404);
+  // Each endpoint refuses the shape that belongs to another.
+  assert.deepEqual(
+    await run(post(updateBody()), env(), provider),
+    { status: 400, body: { status: 'invalid_request' } },
+  );
+  assert.deepEqual(
+    await run(post(updateBody(), '/v2/activity-end'), env(), provider),
+    { status: 400, body: { status: 'invalid_request' } },
+  );
+  assert.deepEqual(
+    await run(post(endBody(), '/v2/activity-update'), env(), provider),
+    { status: 400, body: { status: 'invalid_request' } },
+  );
+  assert.deepEqual(
+    await run(post(alert(), '/v2/activity-update'), env(), provider),
     { status: 400, body: { status: 'invalid_request' } },
   );
   assert.equal(provider.calls.length, 0);

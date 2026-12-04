@@ -1,5 +1,10 @@
 //! A signed phone reads one generic phase from the live host projection.
-use crate::{admin::DeviceClass, bridge, push_relay::RoutingToken, server::App};
+use crate::{
+    admin::DeviceClass,
+    bridge,
+    push_relay::{LiveActivityPhase, RoutingToken},
+    server::App,
+};
 use ox_desk_core::host_protocol::{
     Change, Client, LIVE_ACTIVITY_STATUS, LiveActivityStatus, Scope, Server, SessionView, VERSION,
     supported,
@@ -73,7 +78,13 @@ const LEASE_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_DEVICES: usize = 64;
 const STOP_LIFETIME: Duration = Duration::from_secs(120);
 const MAX_STOPS: usize = 128;
+const PERIODIC_PHASE_CHECK: Duration = Duration::from_secs(60);
+const PHASE_DEBOUNCE: Duration = Duration::from_secs(3);
+const PHASE_RENEWAL: Duration = Duration::from_secs(90);
+// APNs orders ActivityKit updates at whole-second resolution.
+const END_AFTER_UPDATE: Duration = Duration::from_secs(2);
 
+#[derive(Clone)]
 struct Lease {
     id: String,
     scope: Scope,
@@ -81,6 +92,8 @@ struct Lease {
     turn: String,
     token: RoutingToken,
     expires: Instant,
+    last_phase: Option<(LiveActivityPhase, Instant, Option<i64>)>,
+    started_at: Option<i64>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -88,6 +101,7 @@ struct Completion {
     device: String,
     id: String,
     token: RoutingToken,
+    not_before: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -147,12 +161,14 @@ pub(crate) async fn track(
             turn,
             token,
             expires: Instant::now() + LEASE_LIFETIME,
+            last_phase: None,
+            started_at: None,
         },
     )
 }
 
 impl Leases {
-    fn set(&self, device: &str, lease: Lease) -> bool {
+    fn set(&self, device: &str, mut lease: Lease) -> bool {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         state.devices.retain(|_, entry| entry.expires > now);
@@ -183,9 +199,26 @@ impl Leases {
             if previous.token == lease.token {
                 return true;
             }
+            lease.started_at = previous.started_at;
         }
         state.devices.insert(device.to_owned(), lease);
         self.changed.notify_one();
+        true
+    }
+
+    pub(crate) fn set_anchor(&self, device: &str, id: &str, started_at: i64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(lease) = state
+            .devices
+            .get_mut(device)
+            .filter(|lease| lease.id == id && lease.expires > Instant::now())
+        else {
+            return false;
+        };
+        if lease.started_at != Some(started_at) {
+            lease.started_at = Some(started_at);
+            self.changed.notify_one();
+        }
         true
     }
 
@@ -224,6 +257,56 @@ impl Leases {
         !state.devices.is_empty()
     }
 
+    fn has_scope(&self, scope: &Scope) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .values()
+            .any(|lease| &lease.scope == scope)
+    }
+
+    fn probes(&self) -> Vec<(String, Lease)> {
+        let state = self.state.lock().unwrap();
+        state
+            .devices
+            .iter()
+            .map(|(device, lease)| (device.clone(), lease.clone()))
+            .collect()
+    }
+
+    fn still_current(&self, device: &str, probe: &Lease) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .get(device)
+            .is_some_and(|lease| {
+                lease.id == probe.id && lease.token == probe.token && lease.expires > Instant::now()
+            })
+    }
+
+    fn discard_token(&self, device: &str, probe: &Lease) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .devices
+            .get(device)
+            .is_some_and(|lease| lease.id == probe.id && lease.token == probe.token)
+        {
+            state.devices.remove(device);
+        }
+    }
+
+    fn record_phase(&self, device: &str, probe: &Lease, phase: LiveActivityPhase) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(lease) = state.devices.get_mut(device)
+            && lease.id == probe.id
+            && lease.token == probe.token
+        {
+            lease.last_phase = Some((phase, Instant::now(), probe.started_at));
+        }
+    }
+
     fn completed(&self, scope: &Scope, rows: &[SessionView]) -> Vec<Completion> {
         let mut state = self.state.lock().unwrap();
         let mut completed = Vec::new();
@@ -244,6 +327,7 @@ impl Leases {
                     device: device.clone(),
                     id: lease.id.clone(),
                     token: lease.token.clone(),
+                    not_before: lease.last_phase.map(|(_, sent, _)| sent + END_AFTER_UPDATE),
                 });
                 return false;
             }
@@ -314,16 +398,17 @@ async fn watch_catalog(app: &App, leases: &Leases) -> io::Result<()> {
         return Err(io::Error::other("Incompatible host catalog"));
     }
     bridge::write(&mut writer, &Client::WatchCatalog).await?;
-    let mut prune = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
+    let mut next_phase = tokio::time::Instant::now() + PHASE_DEBOUNCE;
     while leases.pending(app) {
         let bytes = tokio::select! {
             // Refresh the snapshot after a new registration, but only while
             // reading. A drained completion owns its send until it settles.
             _ = leases.changed.notified() => return Ok(()),
-            _ = prune.tick() => continue,
+            _ = tokio::time::sleep_until(next_phase) => {
+                refresh_phases(app, leases).await;
+                next_phase = tokio::time::Instant::now() + PERIODIC_PHASE_CHECK;
+                continue;
+            }
             frame = bridge::line(&mut reader, &mut buf) => frame?,
         };
         let mut matches = Vec::new();
@@ -334,6 +419,15 @@ async fn watch_catalog(app: &App, leases: &Leases) -> io::Result<()> {
                 }
             }
             Server::Delta { scope, changes, .. } => {
+                // The catalog emits a state frame when pending asks change.
+                // Only wake early if this scope has an opted-in activity.
+                if changes
+                    .iter()
+                    .any(|change| matches!(change, Change::State { .. }))
+                    && leases.has_scope(&scope)
+                {
+                    next_phase = next_phase.min(tokio::time::Instant::now() + PHASE_DEBOUNCE);
+                }
                 for change in changes {
                     let rows = match &change {
                         Change::Sessions { sessions } => sessions.as_slice(),
@@ -356,6 +450,66 @@ async fn watch_catalog(app: &App, leases: &Leases) -> io::Result<()> {
     Ok(())
 }
 
+fn exact_phase(status: LiveActivityStatus, expected: &str) -> Option<LiveActivityPhase> {
+    match status {
+        LiveActivityStatus::Running { turn } if turn == expected => {
+            Some(LiveActivityPhase::Running)
+        }
+        LiveActivityStatus::NeedsApproval { turn: Some(turn) } if turn == expected => {
+            Some(LiveActivityPhase::NeedsApproval)
+        }
+        _ => None,
+    }
+}
+
+async fn refresh_phases(app: &App, leases: &Leases) {
+    use futures_util::{StreamExt, stream};
+
+    let Some(service) = app.push_relay.as_ref() else {
+        return;
+    };
+    let Some(relay) = service
+        .relay()
+        .await
+        .filter(|relay| relay.supports_live_activity())
+    else {
+        return;
+    };
+    stream::iter(leases.probes())
+        .for_each_concurrent(4, |(device, probe)| {
+            let relay = &relay;
+            async move {
+                let Some(phase) =
+                    exact_phase(read(app, &probe.scope, &probe.thread).await, &probe.turn)
+                else {
+                    return;
+                };
+                if probe.last_phase.is_some_and(|(sent, at, anchor)| {
+                    sent == phase && anchor == probe.started_at && at.elapsed() < PHASE_RENEWAL
+                }) {
+                    return;
+                }
+                if live_phone(app, &device)
+                    && service.still_configured_for(relay).await
+                    && live_phone(app, &device)
+                    && leases.still_current(&device, &probe)
+                {
+                    let result = relay
+                        .update_live_activity(&probe.token, phase, probe.started_at)
+                        .await;
+                    if result == Err(crate::push_relay::Error::InvalidToken) {
+                        leases.discard_token(&device, &probe);
+                    } else {
+                        // Rate-limit attempts too. Even a timed-out push may reach
+                        // Apple, so an end must carry a later timestamp.
+                        leases.record_phase(&device, &probe, phase);
+                    }
+                }
+            }
+        })
+        .await;
+}
+
 async fn send_completions(app: &App, leases: &Leases, matches: Vec<Completion>) {
     use futures_util::{StreamExt, stream};
 
@@ -373,6 +527,9 @@ async fn send_completions(app: &App, leases: &Leases, matches: Vec<Completion>) 
         .for_each_concurrent(4, |completion| {
             let relay = &relay;
             async move {
+                if let Some(not_before) = completion.not_before {
+                    tokio::time::sleep_until(not_before.into()).await;
+                }
                 if live_phone(app, &completion.device)
                     && service.still_configured_for(relay).await
                     && live_phone(app, &completion.device)
@@ -407,6 +564,8 @@ mod tests {
             turn: "selected-turn".into(),
             token: RoutingToken::new(&marker.repeat(64)).unwrap(),
             expires: Instant::now() + LEASE_LIFETIME,
+            last_phase: None,
+            started_at: None,
         }
     }
 
@@ -415,6 +574,69 @@ mod tests {
             "id": thread, "title": "", "status": "idle", "updated_at": 2,
             "capabilities": [], "detail": {"last_result":{"turn":turn,"completed_at":2,"outcome":"completed"}},
         })).unwrap()
+    }
+
+    #[test]
+    fn only_an_authoritative_matching_turn_can_keep_the_activity_fresh() {
+        assert_eq!(
+            exact_phase(LiveActivityStatus::Running { turn: "one".into() }, "one"),
+            Some(LiveActivityPhase::Running)
+        );
+        assert_eq!(
+            exact_phase(
+                LiveActivityStatus::NeedsApproval {
+                    turn: Some("one".into())
+                },
+                "one"
+            ),
+            Some(LiveActivityPhase::NeedsApproval)
+        );
+        for status in [
+            LiveActivityStatus::Running {
+                turn: "other".into(),
+            },
+            LiveActivityStatus::NeedsApproval { turn: None },
+            LiveActivityStatus::Idle,
+            LiveActivityStatus::Unknown,
+        ] {
+            assert_eq!(exact_phase(status, "one"), None);
+        }
+    }
+
+    #[test]
+    fn a_phase_from_a_replaced_token_cannot_delay_or_update_the_new_one() {
+        let leases = Leases::default();
+        assert!(leases.set("device", lease("id", "a")));
+        let (_, old) = leases.probes().pop().unwrap();
+        assert!(leases.set("device", lease("id", "b")));
+        assert!(!leases.still_current("device", &old));
+        leases.record_phase("device", &old, LiveActivityPhase::Running);
+        leases.discard_token("device", &old);
+        let (_, live) = leases.probes().pop().unwrap();
+        assert!(live.last_phase.is_none());
+        let before = Instant::now();
+        leases.record_phase("device", &live, LiveActivityPhase::Running);
+        let done = leases.completed(&scope("/fixture"), &[row("exact-thread", "selected-turn")]);
+        assert_eq!(done.len(), 1);
+        assert!(done[0].not_before.unwrap() >= before + END_AFTER_UPDATE);
+    }
+
+    #[test]
+    fn a_late_timer_anchor_is_kept_for_the_exact_activity_and_token_rotation() {
+        let leases = Leases::default();
+        assert!(leases.set("device", lease("activity", "a")));
+        let (_, initial) = leases.probes().pop().unwrap();
+        leases.record_phase("device", &initial, LiveActivityPhase::Running);
+        assert!(!leases.set_anchor("device", "different-activity", 1_700_000_000));
+        assert!(leases.set_anchor("device", "activity", 1_700_000_000));
+        let (_, anchored) = leases.probes().pop().unwrap();
+        assert_eq!(anchored.started_at, Some(1_700_000_000));
+        assert_eq!(anchored.last_phase.unwrap().2, None);
+        assert!(leases.set("device", lease("activity", "b")));
+        assert_eq!(
+            leases.probes().pop().unwrap().1.started_at,
+            Some(1_700_000_000)
+        );
     }
 
     #[test]
@@ -445,6 +667,7 @@ mod tests {
                 device: "device".into(),
                 id: "activity".into(),
                 token: lease("activity", "a").token,
+                not_before: None,
             }]
         );
         assert!(leases.completed(&target, &[finished]).is_empty());
@@ -467,6 +690,7 @@ mod tests {
                 device: "device".into(),
                 id: "new".into(),
                 token: lease("new", "c").token,
+                not_before: None,
             }]
         );
     }

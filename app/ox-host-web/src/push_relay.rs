@@ -60,6 +60,8 @@ const CAPABILITIES: &str = "/v1/capabilities";
 const PUSH: &str = "/v2/push";
 #[cfg(feature = "server")]
 const LIVE_ACTIVITY_END: &str = "/v2/activity-end";
+#[cfg(feature = "server")]
+const LIVE_ACTIVITY_UPDATE: &str = "/v2/activity-update";
 const SESSION_REF_PREFIX: &str = "s1_";
 
 /// Trusted host configuration: one canonical HTTPS origin and, for a
@@ -318,6 +320,15 @@ impl fmt::Debug for InstallationId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("InstallationId(<redacted>)")
     }
+}
+
+/// Active states accepted by the OX worker for an already-started activity.
+#[cfg(feature = "server")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LiveActivityPhase {
+    Running,
+    NeedsApproval,
 }
 
 /// The APNs or FCM routing token a phone gave its host.
@@ -1124,6 +1135,31 @@ impl Client {
     /// The caller passes no thread, turn, or user-defined presentation data.
     #[cfg(feature = "server")]
     pub(crate) async fn end_live_activity(&self, token: &RoutingToken) -> Result<(), Error> {
+        self.send_live_activity(token, None, None).await
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) async fn update_live_activity(
+        &self,
+        token: &RoutingToken,
+        phase: LiveActivityPhase,
+        anchor: Option<i64>,
+    ) -> Result<(), Error> {
+        let started_at = anchor.filter(|value| {
+            phase == LiveActivityPhase::Running
+                && (978_307_200..=unix_ms() / 1_000 - 2).contains(value)
+        });
+        self.send_live_activity(token, Some(phase), started_at)
+            .await
+    }
+
+    #[cfg(feature = "server")]
+    async fn send_live_activity(
+        &self,
+        token: &RoutingToken,
+        phase: Option<LiveActivityPhase>,
+        started_at: Option<i64>,
+    ) -> Result<(), Error> {
         if !self.supports_live_activity() {
             return Err(Error::BadRequest);
         }
@@ -1132,12 +1168,29 @@ impl Client {
             .min(Duration::from_secs(90));
         let expires_at = unix_ms().saturating_add(lifetime.as_millis() as i64);
         self.check_expiry(expires_at)?;
-        let body = serde_json::to_vec(&serde_json::json!({
-            "routingToken": token.0,
-            "expiresAt": expires_at,
-        }))
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            routing_token: &'a str,
+            expires_at: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            phase: Option<LiveActivityPhase>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            started_at: Option<i64>,
+        }
+        let body = serde_json::to_vec(&Body {
+            routing_token: &token.0,
+            expires_at,
+            phase,
+            started_at,
+        })
         .map_err(|_| Error::UnexpectedResponse)?;
-        let result = self.send(Method::POST, LIVE_ACTIVITY_END, body).await?;
+        let path = if phase.is_some() {
+            LIVE_ACTIVITY_UPDATE
+        } else {
+            LIVE_ACTIVITY_END
+        };
+        let result = self.send(Method::POST, path, body).await?;
         match result.status().as_u16() {
             200 => {
                 let body = bounded_body(result).await?;

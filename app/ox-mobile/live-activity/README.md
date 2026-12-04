@@ -48,10 +48,12 @@ ActivityKit attribute type:
 ```swift
 public struct OXSessionActivityAttributes: ActivityAttributes {
     public typealias ContentState = OXSessionActivitySnapshot
+    public let startedAt: Date?
 }
 ```
 
-The attributes are empty. All changing data is the content state:
+The attributes can carry the locally anchored elapsed timer start. The
+changing phase and any updated timer date live in the content state:
 
 ```swift
 public struct OXSessionActivitySnapshot: Codable, Hashable, Sendable {
@@ -83,6 +85,14 @@ is the only token-enabled entry point, described below. Neither path performs
 push-to-start, and there is no action or URL handling.
 
 ### Remote update tokens
+
+The paired host can keep an already started activity current while iOS suspends
+OX Mobile. It confirms the exact active turn before sending `running` or
+`needs_approval` through OX’s built-in APNs relay. Quiet confirmed turns are
+renewed at a low rate and a turn’s completion ends its activity. If the host
+or relay cannot confirm a phase, the display becomes stale. The remote update
+carries no conversation address or approval authority. Physical-device
+verification remains open.
 
 `remoteShow` starts or reuses an app-started activity that requests
 `pushType: .token`, so the host can later send at most remote updates to that
