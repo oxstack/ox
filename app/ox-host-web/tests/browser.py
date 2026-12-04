@@ -15,6 +15,7 @@ import socket
 import socketserver
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1449,3 +1450,7 @@ if __name__ == "__main__":
     parser.add_argument("--screenshot", type=Path)
     args = parser.parse_args()
     run(args.harness.resolve(), args.screenshot)
+    subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("pwa_cutover.py"))],
+        check=True,
+    )

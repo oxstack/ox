@@ -4854,7 +4854,7 @@ impl Mobile {
                             // pairing confirms the explicit notification opt-in.
                             let preference = if intent != AlertIntent::Default {
                                 client
-                                    .settings(serde_json::json!({"action": "native_push_approval_actions"}))
+                                    .settings(crate::alert_settings::approval_actions_request(None))
                                     .await
                                     .ok()
                             } else {
