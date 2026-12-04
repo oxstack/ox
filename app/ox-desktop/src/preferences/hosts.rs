@@ -1,3 +1,4 @@
+mod add;
 mod worker_links;
 use crate::{
     appearance::{Palette, Step},
@@ -17,8 +18,9 @@ pub(crate) struct Hosts {
     worker_address: Entity<InputState>,
     worker_code: Entity<InputState>,
     address: Entity<InputState>,
+    /// Also let this computer's host run workers on the host being added.
+    link_workers: bool,
     profile_fields: Option<(HostProfile, Entity<InputState>, Entity<InputState>)>,
-    code: Entity<InputState>,
     hosts: Vec<SavedHost>,
     selected: Option<SavedHost>,
     policy: Option<HostPolicy>,
@@ -29,6 +31,7 @@ pub(crate) struct Hosts {
     review: Option<KeyReview>,
     busy: bool,
     notice: String,
+    _directory: Subscription,
 }
 impl Hosts {
     pub fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -40,12 +43,22 @@ impl Hosts {
             profile_fields: None,
             address: field(
                 "",
-                "Invitation link, or a host address (https://host.tailnet.ts.net:8443 or iroh://…)",
+                "Invitation link, or the host's iroh:// address",
                 false,
                 w,
                 cx,
             ),
-            code: field("", "Pairing code (when entering a URL)", false, w, cx),
+            link_workers: true,
+            _directory: cx.observe_global::<HostDirectory>(|s, cx| {
+                // Names the hosts report on connect replace the saved ones.
+                let current = &cx.global::<HostDirectory>().0;
+                for host in &mut s.hosts {
+                    if let Some(named) = current.iter().find(|h| h.same_pairing(host)) {
+                        host.name = named.name.clone();
+                    }
+                }
+                cx.notify();
+            }),
             notice: loaded
                 .as_ref()
                 .err()
@@ -283,7 +296,7 @@ impl Hosts {
                 s.profile_fields = None;
                 s.review = None;
                 s.status = None;
-                cx.set_global(HostDirectory(s.hosts.clone()));
+                cx.set_global(HostDirectory::new(s.hosts.clone()));
                 s.notice = if revoke {
                     "This desktop has been revoked."
                 } else {
@@ -294,16 +307,22 @@ impl Hosts {
         );
     }
     fn add(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let address = self.address.read(cx).value().to_string();
-        let code = self.code.read(cx).value().to_string();
+        let entry = add::Entry::parse(&self.address.read(cx).value());
         // An address with no code and no invitation fragment means the other
         // machine is waiting in a pairing window, so nothing is redeemed.
+        if entry.is_window() {
+            let paired = move || {
+                hosts::pair_window(&entry.address, &hosts::device_label()).map(|h| (h, None))
+            };
+            return self.pair(w, cx, paired, true);
+        }
+        let link_workers = self.link_workers && !cx.global::<crate::app::ClientOnly>().0;
         let paired = move || {
-            if hosts::window_address(&address, &code) {
-                hosts::pair_window(&address, &hosts::device_label())
-            } else {
-                hosts::pair(&address, &code, &hosts::device_label())
-            }
+            add::add(
+                link_workers,
+                || hosts::pair_invitation(&entry.address, &entry.code, &hosts::device_label()),
+                || worker_links::link_this_computer(entry.address.clone(), entry.code.clone()),
+            )
         };
         self.pair(w, cx, paired, true);
     }
@@ -311,16 +330,16 @@ impl Hosts {
         &mut self,
         w: &mut Window,
         cx: &mut Context<Self>,
-        paired: impl FnOnce() -> io::Result<SavedHost> + Send + 'static,
+        paired: impl FnOnce() -> io::Result<(SavedHost, Option<String>)> + Send + 'static,
         clear_fields: bool,
     ) {
         let choice = self.pair_policy;
         let task = cx.background_spawn(async move {
-            let host = paired()?;
+            let (host, notice) = paired()?;
             let policy = choice
                 .map(|selected| Self::host_policy(Some(&host), Some(selected)))
                 .transpose();
-            Ok::<_, io::Error>((host, policy))
+            Ok::<_, io::Error>((host, notice, policy))
         });
         self.busy = true;
         self.notice.clear();
@@ -330,26 +349,25 @@ impl Hosts {
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = false;
                 match result {
-                    Ok((host, policy)) => {
+                    Ok((host, notice, policy)) => {
                         s.pair_policy = None;
                         s.choosing_pair_policy = false;
                         if clear_fields {
                             s.address.update(cx, |v, cx| v.set_value("", w, cx));
-                            s.code.update(cx, |v, cx| v.set_value("", w, cx));
                         }
                         s.hosts
                             .retain(|h| h.id != host.id && h.origin != host.origin);
                         s.hosts.push(host.clone());
-                        cx.set_global(HostDirectory(s.hosts.clone()));
+                        cx.set_global(HostDirectory::new(s.hosts.clone()));
                         s.select(Some(host), cx);
+                        let mut notes: Vec<String> = notice.into_iter().collect();
                         match policy {
                             Ok(current) => s.policy = current,
-                            Err(error) => {
-                                s.notice = format!(
-                                    "Host paired. Its mode policy could not be changed: {error}"
-                                )
-                            }
+                            Err(error) => notes.push(format!(
+                                "Host paired. Its mode policy could not be changed: {error}"
+                            )),
                         }
+                        s.notice = notes.join(" ");
                     }
                     Err(e) => s.notice = e.to_string(),
                 }
@@ -359,9 +377,42 @@ impl Hosts {
         .detach()
     }
 }
+/// The paired hosts this desktop can open. Pairings made through Tailscale
+/// are left out: only Settings → Hosts lists them, to be removed.
 #[derive(Default)]
 pub(crate) struct HostDirectory(pub Vec<SavedHost>);
 impl Global for HostDirectory {}
+impl HostDirectory {
+    pub(crate) fn new(mut hosts: Vec<SavedHost>) -> Self {
+        hosts.retain(|host| !host.is_legacy_tailscale());
+        Self(hosts)
+    }
+}
+/// Save the name a paired host reported on connect, so a rename there
+/// reaches every list on this desktop.
+pub(crate) fn host_renamed(host: &SavedHost, name: &str, cx: &mut App) {
+    let name = name.trim();
+    let directory = cx.global::<HostDirectory>();
+    if name.is_empty()
+        || !directory
+            .0
+            .iter()
+            .any(|h| h.same_pairing(host) && h.name != name)
+    {
+        return;
+    }
+    let mut rows = directory.0.clone();
+    for row in rows.iter_mut().filter(|h| h.same_pairing(host)) {
+        row.name = name.to_owned();
+    }
+    cx.set_global(HostDirectory(rows));
+    let host = host.clone();
+    let name = name.to_owned();
+    cx.background_spawn(async move {
+        let _ = host.save_name(&name);
+    })
+    .detach();
+}
 impl Render for Hosts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
@@ -382,14 +433,56 @@ impl Render for Hosts {
         }
         for host in &self.hosts {
             let host = host.clone();
-            list = list.child(button(
-                p,
-                format!("host-{}", host.id),
-                host.name.clone(),
-                self.selected.as_ref().is_some_and(|h| h.id == host.id),
-                !self.busy,
-                cx.listener(move |s, _, _, cx| s.select(Some(host.clone()), cx)),
-            ));
+            let address = ox_host_web::short_address(&host.origin);
+            let origin = host.origin.clone();
+            if host.is_legacy_tailscale() {
+                // An old pairing cannot be opened; it can only be removed.
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(host.name.clone())
+                        .child(
+                            div()
+                                .text_size(p.text(Step::Label))
+                                .text_color(rgb(p.warning))
+                                .child(ox_host_web::LEGACY_TAILSCALE_HELP),
+                        )
+                        .child(button(
+                            p,
+                            format!("remove-legacy-host-{}", host.id),
+                            "Remove",
+                            false,
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| s.remove(host.clone(), false, cx)),
+                        )),
+                );
+                continue;
+            }
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        button(
+                            p,
+                            format!("host-{}", host.id),
+                            host.name.clone(),
+                            self.selected.as_ref().is_some_and(|h| h.id == host.id),
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| s.select(Some(host.clone()), cx)),
+                        )
+                        .tooltip(origin),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Label))
+                            .text_color(rgb(p.muted))
+                            .child(address),
+                    ),
+            );
         }
         if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
             list = list.child(self.worker_controls(p, cx));
@@ -397,50 +490,75 @@ impl Render for Hosts {
         if let Some(host) = self.selected.clone() {
             let revoke = host.clone();
             let forget = host.clone();
-            list = list.child(host.origin.clone()).child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(button(
-                        p,
-                        "review-keys",
-                        "Send API keys…",
-                        false,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| {
-                            let host = host.clone();
-                            s.work(
-                                cx,
-                                move || {
-                                    KeyReview::prepare(
-                                        host,
-                                        crate::settings::load().map_err(io::Error::other)?,
-                                    )
-                                },
-                                |s, r, _| s.review = Some(r),
-                            );
-                        }),
-                    ))
-                    .child(button(
-                        p,
-                        "revoke-desktop",
-                        "Revoke this desktop",
-                        false,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| {
-                            s.remove(revoke.clone(), true, cx);
-                        }),
-                    ))
-                    .child(button(
-                        p,
-                        "forget-host",
-                        "Forget on this desktop",
-                        false,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| s.remove(forget.clone(), false, cx)),
-                    )),
-            );
+            let origin = host.origin.clone();
+            list = list
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(p.text(Step::Label))
+                                .text_color(rgb(p.muted))
+                                .child(host.origin.clone()),
+                        )
+                        .child(button(
+                            p,
+                            "copy-host-address",
+                            "Copy address",
+                            false,
+                            true,
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(origin.clone()))
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(button(
+                            p,
+                            "review-keys",
+                            "Send API keys…",
+                            false,
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| {
+                                let host = host.clone();
+                                s.work(
+                                    cx,
+                                    move || {
+                                        KeyReview::prepare(
+                                            host,
+                                            crate::settings::load().map_err(io::Error::other)?,
+                                        )
+                                    },
+                                    |s, r, _| s.review = Some(r),
+                                );
+                            }),
+                        ))
+                        .child(button(
+                            p,
+                            "revoke-desktop",
+                            "Revoke this desktop",
+                            false,
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| {
+                                s.remove(revoke.clone(), true, cx);
+                            }),
+                        ))
+                        .child(button(
+                            p,
+                            "forget-host",
+                            "Forget on this desktop",
+                            false,
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| s.remove(forget.clone(), false, cx)),
+                        )),
+                );
         }
         if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
             if let Some((_, name, labels)) = &self.profile_fields {
@@ -485,7 +603,7 @@ impl Render for Hosts {
             }
         }
         if let Some(review) = &self.review {
-            list=list.child(div().text_color(rgb(p.warning)).child(format!("Send selected API keys to {} ({}). Anyone with access to that host’s OX key store can use the keys and incur charges. Revoking this desktop later leaves the copies on the host.",review.host.name,review.host.origin)));
+            list=list.child(div().text_color(rgb(p.warning)).child(format!("Send selected API keys to {} ({}). Anyone with access to that host’s OX key store can use the keys and incur charges. Revoking this desktop later leaves the copies on the host.",review.host.name,ox_host_web::short_address(&review.host.origin))));
             for (i, row) in review.rows.iter().enumerate() {
                 let key = &row.key;
                 let status = &row.status;
@@ -702,11 +820,50 @@ impl Render for Hosts {
         }
         list = list
             .child(div().text_size(p.text(Step::Title)).child("Add host"))
-            .child("Run ox host pair on the other machine. Add --terminal to allow shells and subscription sign-in from this desktop. Leave the code empty when that host is waiting in a pairing window.")
-            .child(Input::new(&self.address))
-            .child(Input::new(&self.code))
-            .child(button(p,"pair-mode", format!("Mode policy · {}", self.pair_policy.map_or("Use host setting", HostPolicy::label)), false, !self.busy,
-                cx.listener(|s,_,_,cx| {s.choosing_pair_policy = !s.choosing_pair_policy; cx.notify();})));
+            .child("Run ox host pair on the other machine and paste the invitation here. Add --terminal there to allow shells and subscription sign-in from this desktop, and --worker-host to let this computer run workers on it. Enter only the address when that host is waiting in a pairing window.")
+            .child(Input::new(&self.address));
+        if !cx.global::<crate::app::ClientOnly>().0 {
+            let entry = add::Entry::parse(&self.address.read(cx).value());
+            let window = !entry.address.is_empty() && entry.is_window();
+            let ticked = self.link_workers && !window;
+            list = list.child(button(
+                p,
+                "add-host-workers",
+                format!(
+                    "{} Also let this computer run workers on it",
+                    if ticked { "☑" } else { "☐" }
+                ),
+                false,
+                !self.busy && !window,
+                cx.listener(|s, _, _, cx| {
+                    s.link_workers = !s.link_workers;
+                    cx.notify();
+                }),
+            ));
+            if window {
+                list = list.child(
+                    div()
+                        .text_size(p.text(Step::Label))
+                        .text_color(rgb(p.muted))
+                        .child(format!("{}.", add::WORKER_HINT)),
+                );
+            }
+        }
+        list = list.child(button(
+            p,
+            "pair-mode",
+            format!(
+                "Mode policy · {}",
+                self.pair_policy
+                    .map_or("Use host setting", HostPolicy::label)
+            ),
+            false,
+            !self.busy,
+            cx.listener(|s, _, _, cx| {
+                s.choosing_pair_policy = !s.choosing_pair_policy;
+                cx.notify();
+            }),
+        ));
         if self.choosing_pair_policy {
             let mut modes = div().flex().gap_2().flex_wrap();
             for (index, choice) in std::iter::once(None)

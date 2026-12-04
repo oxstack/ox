@@ -92,6 +92,7 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                 .into_iter()
                 .filter(|h| {
                     h.id != source_id
+                        && !h.is_legacy_tailscale()
                         && Some(&h.origin) != origin.as_ref()
                         && !rows.iter().any(|r| r.id == h.id || r.origin == h.origin)
                 })

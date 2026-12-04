@@ -5,11 +5,18 @@ use crate::{
     platform::remote::{self, Operation, Report},
 };
 use gpui::{prelude::*, *};
+use ox_host_web::{
+    Grants, Role,
+    admin::{Device, DeviceClass, PendingPair},
+};
 use std::{
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// What the page says about the connection, once, under its title.
+const TRANSPORT: &str = "Traffic is end-to-end encrypted to this host's key. It goes directly when possible, otherwise through a relay that cannot read it.";
 
 pub(super) struct Remote {
     report: Option<Report>,
@@ -22,6 +29,9 @@ pub(super) struct Remote {
     expiry: Option<Task<()>>,
     /// Device whose terminal grant awaits a second click.
     confirm_grant: Option<String>,
+    /// What the next invitation adds to a device pairing.
+    terminal: bool,
+    worker_host: bool,
 }
 impl Remote {
     pub fn new(_project: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -34,6 +44,8 @@ impl Remote {
             session: None,
             expiry: None,
             confirm_grant: None,
+            terminal: false,
+            worker_host: false,
         };
         view.submit(Operation::Status, cx);
         view
@@ -57,6 +69,15 @@ impl Remote {
             Err(err) => self.message = Some(err.to_string()),
         }
         cx.notify();
+    }
+    /// The grants the tick boxes choose. A session link opens on a phone, so
+    /// it never adds a worker host.
+    fn grants(&self) -> Grants {
+        Grants {
+            device: true,
+            terminal: self.terminal,
+            worker: self.worker_host && self.session.is_none(),
+        }
     }
     fn submit(&mut self, op: Operation, cx: &mut Context<Self>) {
         self.perform(move || remote::run(op), cx);
@@ -155,6 +176,207 @@ impl Remote {
             cx.listener(move |s, _, _, cx| s.submit(op.clone(), cx)),
         )
     }
+    fn note(p: Palette, text: impl Into<SharedString>) -> Div {
+        div()
+            .text_size(p.text(Step::Label))
+            .text_color(rgb(p.muted))
+            .child(text.into())
+    }
+    fn section(p: Palette, title: &'static str) -> Div {
+        div().text_size(p.text(Step::Title)).child(title)
+    }
+    /// The invitation controls: what it grants, and the button that makes it.
+    fn invitation(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let mut boxes = div().flex().flex_wrap().gap_2().child(button(
+            p,
+            "remote-grant-terminal",
+            format!("{} Terminal access", if self.terminal { "☑" } else { "☐" }),
+            false,
+            !self.busy,
+            cx.listener(|s, _, _, cx| {
+                s.terminal = !s.terminal;
+                cx.notify();
+            }),
+        ));
+        if self.session.is_none() {
+            boxes = boxes.child(button(
+                p,
+                "remote-grant-worker",
+                format!("{} Worker host", if self.worker_host { "☑" } else { "☐" }),
+                false,
+                !self.busy,
+                cx.listener(|s, _, _, cx| {
+                    s.worker_host = !s.worker_host;
+                    cx.notify();
+                }),
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::section(p, "New invitation"))
+            .child(boxes)
+            .child(Self::note(
+                p,
+                "Terminal access lets the device run commands as you on this computer. A worker host lets another OX host run workers here.",
+            ))
+            .child(button(
+                p,
+                "remote-pair",
+                if self.session.is_some() {
+                    "Pair phone and open session"
+                } else {
+                    "Pair a device"
+                },
+                true,
+                !self.busy,
+                cx.listener(|s, _, _, cx| {
+                    let grants = s.grants();
+                    s.submit(Operation::Pair(grants), cx)
+                }),
+            ))
+    }
+    fn pending(&self, p: Palette, index: usize, pending: &PendingPair, cx: &Context<Self>) -> Div {
+        let state = if pending.approved {
+            "accepted, waiting for the device"
+        } else {
+            "waiting for your answer"
+        };
+        let role = match pending.role {
+            Role::Device => kind(pending.class),
+            Role::Worker => "Worker host",
+        };
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(format!("{} · {role} · {state}", pending.label));
+        // Accepting registered the device; there is nothing left to decline.
+        if !pending.approved {
+            let accept = pending.id.clone();
+            let deny = pending.id.clone();
+            row = row
+                .child(button(
+                    p,
+                    ("pending-accept", index),
+                    "Accept",
+                    false,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.submit(Operation::ApprovePending { id: accept.clone() }, cx)
+                    }),
+                ))
+                .child(button(
+                    p,
+                    ("pending-deny", index),
+                    "Decline",
+                    false,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.submit(Operation::DenyPending { id: deny.clone() }, cx)
+                    }),
+                ));
+        }
+        row
+    }
+    fn device(&self, p: Palette, device: &Device, cx: &Context<Self>) -> Div {
+        let id = device.id.clone();
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(format!("{} · {}", device.label, kind(device.class)))
+            .child(button(
+                p,
+                format!("revoke-{}", device.id),
+                "Revoke",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| s.submit(Operation::Revoke(id.clone()), cx)),
+            ));
+        let mut line = div().flex().flex_col().gap_1();
+        if device.class != DeviceClass::Host {
+            let grant = device.id.clone();
+            let enable = !device.terminal;
+            let confirming = enable && self.confirm_grant.as_deref() == Some(device.id.as_str());
+            let label = if !enable {
+                "Disable terminal access"
+            } else if confirming {
+                "Yes, allow commands as me"
+            } else {
+                "Allow terminal access"
+            };
+            row = row.child(if enable {
+                crate::kit::danger_button(
+                    p,
+                    format!("terminal-grant-{}", device.id),
+                    label,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        if s.confirm_grant.as_deref() == Some(grant.as_str()) {
+                            s.confirm_grant = None;
+                            s.submit(Operation::TerminalGrant(grant.clone(), true), cx)
+                        } else {
+                            s.confirm_grant = Some(grant.clone());
+                            cx.notify();
+                        }
+                    }),
+                )
+            } else {
+                button(
+                    p,
+                    format!("terminal-grant-{}", device.id),
+                    label,
+                    false,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.submit(Operation::TerminalGrant(grant.clone(), false), cx)
+                    }),
+                )
+            });
+            line = line.child(row);
+            if enable {
+                line = line.child(
+                    div()
+                        .text_size(p.text(Step::Label))
+                        .text_color(rgb(if confirming { p.error } else { p.muted }))
+                        .child(if confirming {
+                            "Click again to confirm. This device will run commands as you on this computer."
+                        } else {
+                            "Lets this device run commands as you on this computer."
+                        }),
+                );
+            }
+            return line;
+        }
+        line.child(row)
+    }
+}
+/// How a paired device or a pending request is listed.
+fn kind(class: DeviceClass) -> &'static str {
+    match class {
+        DeviceClass::Phone => "Phone",
+        DeviceClass::Desktop => "Desktop",
+        DeviceClass::Host => "Worker host",
+    }
+}
+/// What an invitation lets its holder become, in words.
+fn granted(grants: Grants) -> String {
+    let mut parts = Vec::new();
+    if grants.device {
+        parts.push(if grants.terminal {
+            "a device with terminal access"
+        } else {
+            "a device"
+        });
+    }
+    if grants.worker {
+        parts.push("a worker host");
+    }
+    format!("This invitation adds {}.", parts.join(" and "))
 }
 impl Render for Remote {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -163,7 +385,8 @@ impl Render for Remote {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_size(p.text(Step::Title)).child("Remote access"));
+            .child(div().text_size(p.text(Step::Title)).child("Remote access"))
+            .child(Self::note(p, TRANSPORT));
         if let Some(msg) = self.message.as_ref() {
             let text = msg.clone();
             view = view
@@ -190,250 +413,180 @@ impl Render for Remote {
                 .child(title.clone())
                 .child("Open OX on your phone, then scan a pairing code to go directly to this session.");
         }
-        let mut buttons = div().flex().flex_wrap().gap_2();
-        buttons = buttons.child(self.action(p, "remote-refresh", "Refresh", Operation::Status, cx));
-        if let Some(report) = &self.report {
-            // Stage 2 rewrites this page for remote access by host key.
-            if !report.access.host.legacy_tailscale.is_empty() {
-                view = view.child(ox_host_web::LEGACY_TAILSCALE_HELP);
-            }
-            {
-                if let Some(origin) = report
-                    .access
-                    .host
-                    .iroh
-                    .clone()
-                    .filter(|_| report.access.host.enabled)
-                {
-                    view = view.child(origin.clone());
-                    buttons = buttons.child(self.action(
-                        p,
-                        "remote-pair",
-                        if self.session.is_some() {
-                            "Pair phone and open session"
-                        } else {
-                            "Pair a device"
-                        },
-                        Operation::Pair(ox_host_web::Grants::DEVICE),
-                        cx,
-                    ));
-                    if let Some((_, target)) = &self.session
-                        && let Ok(url) = ox_host_web::phone_link::session_url(&origin, target)
-                    {
-                        buttons = buttons.child(button(
-                            p,
-                            "remote-copy-session-link",
-                            "Copy session link for a paired phone",
-                            false,
-                            true,
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
-                            },
-                        ));
-                    }
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs() as i64);
-                    match report
-                        .access
-                        .host
-                        .window
-                        .as_ref()
-                        .filter(|w| w.expires_at > now)
-                    {
-                        Some(window) => {
-                            let minutes = (window.expires_at - now + 59) / 60;
-                            view = view.child(format!(
-                                "Waiting for another device · {minutes} min left · {} connected. On the other machine, choose this host under Add host.",
-                                window.paired
-                            ));
-                            buttons = buttons.child(self.action(
-                                p,
-                                "remote-window-close",
-                                "Stop waiting",
-                                Operation::CloseWindow,
-                                cx,
-                            ));
-                        }
-                        None => {
-                            view = view.child(
-                                "Waiting lets another device connect from its own Add host without a code. Its request appears here for you to accept. It lasts five minutes.",
-                            );
-                            buttons = buttons.child(self.action(
-                                p,
-                                "remote-window-open",
-                                "Wait for another device",
-                                Operation::OpenWindow,
-                                cx,
-                            ));
-                        }
-                    }
-                    for (index, pending) in report.access.host.pending.iter().enumerate() {
-                        let accept = pending.id.clone();
-                        let deny = pending.id.clone();
-                        let state = if pending.approved {
-                            "accepted, waiting for the device"
-                        } else {
-                            "waiting for your answer"
-                        };
-                        let mut row = div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .child(format!("{} · {:?} · {state}", pending.label, pending.role));
-                        if !pending.approved {
-                            row = row.child(button(
-                                p,
-                                ("pending-accept", index),
-                                "Accept",
-                                true,
-                                !self.busy,
-                                cx.listener(move |s, _, _, cx| {
-                                    s.submit(Operation::ApprovePending { id: accept.clone() }, cx)
-                                }),
-                            ));
-                        }
-                        // Accepting registered the device; there is nothing
-                        // left to decline, and pretending otherwise would be
-                        // wrong.
-                        if !pending.approved {
-                            row = row.child(button(
-                                p,
-                                ("pending-deny", index),
-                                "Decline",
-                                false,
-                                !self.busy,
-                                cx.listener(move |s, _, _, cx| {
-                                    s.submit(Operation::DenyPending { id: deny.clone() }, cx)
-                                }),
-                            ));
-                        }
-                        view = view.child(row);
-                    }
-                } else {
-                    buttons = buttons.child(self.action(
-                        p,
-                        "remote-enable",
-                        "Turn on remote access",
-                        Operation::Iroh(true),
-                        cx,
-                    ));
-                }
-            }
-            if report.access.host.enabled {
-                buttons = buttons.child(self.action(
-                    p,
-                    "remote-disable",
-                    "Disable remote access",
-                    Operation::Iroh(false),
-                    cx,
-                ));
-            }
-            if let (Some(image), Some(pair)) = (&self.qr, &report.access.host.pairing) {
-                let url = pair.url.clone();
-                if self.session.is_none()
-                    && let Some(code) = &pair.short_code
-                {
-                    view = view.child(format!("Desktop pairing code · {code}"));
-                }
-                view = view
-                    .child(if self.session.is_some() {
-                        "Scan in OX on your phone to pair and open this session."
-                    } else {
-                        "Scan on your phone or paste the pairing link in Add host on your desktop."
-                    })
-                    .child(img(image.clone()).size(px(224.)).bg(white()))
+        let Some(report) = &self.report else {
+            return view.child(self.action(p, "remote-refresh", "Refresh", Operation::Status, cx));
+        };
+        let host = &report.access.host;
+        if !host.legacy_tailscale.is_empty() {
+            let names = host
+                .legacy_tailscale
+                .iter()
+                .map(|old| old.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            view = view.child(
+                div()
+                    .text_color(rgb(p.warning))
+                    .child(format!("{names}: {}", ox_host_web::LEGACY_TAILSCALE_HELP)),
+            );
+        }
+        let address = host.iroh.clone().filter(|_| host.enabled);
+        let mut toggle = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(format!(
+                "Remote access by host key · {}",
+                if host.enabled { "On" } else { "Off" }
+            ));
+        toggle = if host.enabled {
+            toggle.child(self.action(
+                p,
+                "remote-disable",
+                "Disable remote access",
+                Operation::Iroh(false),
+                cx,
+            ))
+        } else {
+            toggle.child(self.action(
+                p,
+                "remote-enable",
+                "Enable remote access",
+                Operation::Iroh(true),
+                cx,
+            ))
+        };
+        toggle = toggle.child(self.action(p, "remote-refresh", "Refresh", Operation::Status, cx));
+        view = view.child(toggle);
+        if let Some(origin) = address.clone() {
+            let copy = origin.clone();
+            view = view.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Label))
+                            .text_color(rgb(p.muted))
+                            .child(origin.clone()),
+                    )
                     .child(button(
                         p,
-                        "remote-copy-link",
-                        "Copy pairing link",
+                        "remote-copy-address",
+                        "Copy address",
                         false,
                         true,
                         move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                         },
-                    ));
-            }
-            if !report.access.host.devices.is_empty() {
-                view = view.child(div().text_size(p.text(Step::Title)).child("Paired devices"));
-            }
-            for device in &report.access.host.devices {
-                let id = device.id.clone();
-                let grant = id.clone();
-                let enable = !device.terminal;
-                let confirming =
-                    enable && self.confirm_grant.as_deref() == Some(device.id.as_str());
-                let ask = device.id.clone();
-                let label = if !enable {
-                    "Disable terminal access"
-                } else if confirming {
-                    "Yes, allow commands as me"
-                } else {
-                    "Allow terminal access"
-                };
-                let grant_button = if enable {
-                    crate::kit::danger_button(
-                        p,
-                        format!("terminal-grant-{}", device.id),
-                        label,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| {
-                            if s.confirm_grant.as_deref() == Some(grant.as_str()) {
-                                s.confirm_grant = None;
-                                s.submit(Operation::TerminalGrant(grant.clone(), true), cx)
-                            } else {
-                                s.confirm_grant = Some(ask.clone());
-                                cx.notify();
-                            }
-                        }),
-                    )
-                } else {
-                    button(
-                        p,
-                        format!("terminal-grant-{}", device.id),
-                        label,
-                        false,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| {
-                            s.submit(Operation::TerminalGrant(grant.clone(), false), cx)
-                        }),
-                    )
-                };
-                let mut line = div().flex().flex_col().gap_1().child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child(device.label.clone())
-                        .child(grant_button)
-                        .child(button(
-                            p,
-                            format!("revoke-{}", device.id),
-                            "Revoke",
-                            false,
-                            !self.busy,
-                            cx.listener(move |s, _, _, cx| {
-                                s.submit(Operation::Revoke(id.clone()), cx)
-                            }),
-                        )),
-                );
-                if enable {
-                    line = line.child(
-                        div()
-                            .text_size(p.text(Step::Label))
-                            .text_color(rgb(if confirming { p.error } else { p.muted }))
-                            .child(if confirming {
-                                "Click again to confirm. This device will run commands as you on this computer."
-                            } else {
-                                "Lets this device run commands as you on this computer."
-                            }),
-                    );
-                }
-                view = view.child(line);
+                    )),
+            );
+            if let Some((_, target)) = &self.session
+                && let Ok(url) = ox_host_web::phone_link::session_url(&origin, target)
+            {
+                view = view.child(button(
+                    p,
+                    "remote-copy-session-link",
+                    "Copy session link for a paired phone",
+                    false,
+                    true,
+                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
+                ));
             }
         }
-        view.child(buttons)
+        // An invitation turns remote access on, so it is offered either way.
+        view = view.child(self.invitation(p, cx));
+        if let (Some(image), Some(pair)) = (&self.qr, &host.pairing) {
+            let url = pair.url.clone();
+            view = view.child(Self::note(p, granted(pair.grants)));
+            if self.session.is_none()
+                && let Some(code) = &pair.short_code
+            {
+                view = view.child(format!("Desktop pairing code · {code}"));
+            }
+            view = view
+                .child(if self.session.is_some() {
+                    "Scan in OX on your phone to pair and open this session."
+                } else {
+                    "Scan on your phone or paste the link in Add host on your desktop. It works once for each role and expires in five minutes."
+                })
+                .child(img(image.clone()).size(px(224.)).bg(white()))
+                .child(button(
+                    p,
+                    "remote-copy-link",
+                    "Copy invitation link",
+                    false,
+                    true,
+                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
+                ));
+        }
+        if address.is_some() {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            view = view.child(Self::section(p, "Waiting for a device"));
+            match host.window.as_ref().filter(|w| w.expires_at > now) {
+                Some(window) => {
+                    let minutes = (window.expires_at - now + 59) / 60;
+                    view = view
+                        .child(format!(
+                            "Waiting · {minutes} min left · {} connected. On the other device, enter this host's address under Add host.",
+                            window.paired
+                        ))
+                        .child(self.action(
+                            p,
+                            "remote-window-close",
+                            "Stop waiting",
+                            Operation::CloseWindow,
+                            cx,
+                        ));
+                }
+                None => {
+                    view = view
+                        .child(Self::note(
+                            p,
+                            "Lets another device ask to join with only this host's address. Each request appears here for you to accept. It lasts five minutes.",
+                        ))
+                        .child(self.action(
+                            p,
+                            "remote-window-open",
+                            "Wait for another device",
+                            Operation::OpenWindow,
+                            cx,
+                        ));
+                }
+            }
+            for (index, pending) in host.pending.iter().enumerate() {
+                view = view.child(self.pending(p, index, pending, cx));
+            }
+        }
+        if !host.devices.is_empty() {
+            view = view.child(Self::section(p, "Paired devices"));
+        }
+        for device in &host.devices {
+            view = view.child(self.device(p, device, cx));
+        }
+        view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn an_invitation_says_what_it_grants() {
+        assert_eq!(granted(Grants::DEVICE), "This invitation adds a device.");
+        assert_eq!(
+            granted(Grants {
+                device: true,
+                terminal: true,
+                worker: true
+            }),
+            "This invitation adds a device with terminal access and a worker host."
+        );
     }
 }

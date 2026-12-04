@@ -82,6 +82,23 @@ pub fn iroh_origin(input: &str) -> Option<String> {
     .then(|| format!("{IROH_SCHEME}{key}"))
 }
 
+/// Whether a saved host address is a pairing made through Tailscale, which
+/// OX no longer uses: every such pairing has an `https://` origin. Lists show
+/// [`LEGACY_TAILSCALE_HELP`] and a way to remove it instead of opening it.
+pub fn is_legacy_tailscale(origin: &str) -> bool {
+    origin.starts_with("https://")
+}
+
+/// A host address short enough for a secondary line under the host's name:
+/// the scheme and the first eight characters of the key. Anything else is
+/// returned unchanged.
+pub fn short_address(origin: &str) -> String {
+    match iroh_origin(origin) {
+        Some(origin) => format!("{}…", &origin[..IROH_SCHEME.len() + 8]),
+        None => origin.to_owned(),
+    }
+}
+
 /// Every address a paired client may hold for a host: its key.
 pub fn host_origin(input: &str) -> Option<String> {
     iroh_origin(input)
@@ -135,4 +152,22 @@ pub fn session_url(input: &str, thread: &str) -> Option<String> {
         .finish();
     url.set_fragment(Some(&fragment));
     Some(url.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_address_is_shortened_to_its_first_key_characters() {
+        let origin = format!("iroh://{}", "a8e13ae1".repeat(8));
+        assert_eq!(short_address(&origin), "iroh://a8e13ae1…");
+        assert_eq!(short_address(&format!("{origin}/")), "iroh://a8e13ae1…");
+        assert_eq!(
+            short_address("https://studio.example.ts.net"),
+            "https://studio.example.ts.net"
+        );
+        assert!(is_legacy_tailscale("https://studio.example.ts.net"));
+        assert!(!is_legacy_tailscale(&origin));
+    }
 }

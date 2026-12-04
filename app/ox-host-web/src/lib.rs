@@ -20,7 +20,9 @@ mod live_activity;
 #[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod paired_hosts;
 mod pairing;
-pub use pairing::{Grants, LEGACY_TAILSCALE_HELP, Role, session_url};
+pub use pairing::{
+    Grants, LEGACY_TAILSCALE_HELP, Role, is_legacy_tailscale, session_url, short_address,
+};
 #[cfg(feature = "client")]
 pub mod phone_link;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]

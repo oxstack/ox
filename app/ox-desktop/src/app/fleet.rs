@@ -105,6 +105,12 @@ impl Inventory {
                                     if let CatalogEvent::Notice(notice) = &event {
                                         notice.show(&s.link, cx);
                                     } else {
+                                        if let (CatalogEvent::Host(info), Some(host)) =
+                                            (&event, s.link.remote())
+                                            && let Some(name) = info.name.as_deref()
+                                        {
+                                            crate::preferences::host_renamed(host, name, cx);
+                                        }
                                         if let CatalogEvent::Waiting(scope, ids) = &event {
                                             super::notifications::resolved(&s.link, scope, ids, cx);
                                         }
@@ -627,10 +633,9 @@ impl super::Workspace {
                 continue;
             }
             let name = catalog.display_name();
-            let identity = catalog
-                .link
-                .remote()
-                .map_or("This computer", |h| h.origin.as_str());
+            let identity = catalog.link.remote().map_or("This computer".into(), |h| {
+                ox_host_web::short_address(&h.origin)
+            });
             let online = catalog.online();
             let name = if counts.get(&name.to_lowercase()).copied().unwrap_or(0) > 1 {
                 format!("{name} ({identity})")
