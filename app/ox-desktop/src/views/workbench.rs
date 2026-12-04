@@ -542,6 +542,7 @@ impl Workbench {
                         Ok(mut store) => {
                             if let Some(previous) = &mut s.store {
                                 if !s.pending_new
+                                    && s.pending_error_report.is_none()
                                     && s.pending_selection.is_none()
                                     && store.profile().project == previous.profile().project
                                     && store.profile().route == previous.profile().route
@@ -936,7 +937,12 @@ impl Workbench {
         }
     }
 
-    pub(super) fn start_error_report(&mut self, prompt: String, cx: &mut Context<Self>) {
+    pub(super) fn start_error_report(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_launch(cx);
         self.pending_new = false;
         self.pending_selection = None;
@@ -952,6 +958,15 @@ impl Workbench {
                 .map(|e| e.to_string());
         } else {
             self.pending_error_report = Some(prompt);
+            // A reused pane whose retries ran out waits for nothing: connect it
+            // again, and send the report once it is ready.
+            if self
+                .store
+                .as_ref()
+                .is_some_and(|s| matches!(s.state(), Connection::Closed(_)))
+            {
+                self.reconnect(window, cx);
+            }
         }
         cx.notify();
     }

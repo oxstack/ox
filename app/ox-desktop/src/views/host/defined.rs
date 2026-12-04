@@ -192,7 +192,7 @@ impl Host {
                             );
                             s.open(path, route, w, cx);
                             s.panes[s.active].update(cx, |pane, cx| {
-                                pane.start_error_report(prompt, cx);
+                                pane.start_error_report(prompt, w, cx);
                             });
                         }
                         Err(error) => s.message = Some(error.to_string()),
