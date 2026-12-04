@@ -381,8 +381,7 @@ pub(crate) mod remote {
                     "action": "track_live_activity", "scope": scope, "thread": thread,
                     "turn": turn, "activity": id, "routing_token": token,
                 });
-                let tracked = client
-                    .settings(request)
+                let tracked = super::settings(client.clone(), request)
                     .await
                     .is_ok_and(|result| result["tracking"] == true);
                 failures = if tracked { 3 } else { failures + 1 };
