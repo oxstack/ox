@@ -1700,10 +1700,7 @@ impl Mobile {
                 let request = serde_json::json!({
                     "action": "read_live_activity", "scope": target.scope, "thread": thread,
                 });
-                let client = client.clone();
-                let status = executor
-                    .spawn(async move { client.settings(request).await })
-                    .await;
+                let status = crate::live_activity::settings(client.clone(), request).await;
                 let observation = match status
                     .ok()
                     .and_then(|value| serde_json::from_value(value).ok())
