@@ -843,7 +843,7 @@ jobs:
     # decide them: its hosted runner is lost mid-build often enough to hold the
     # queue. main still requires it for a release.
     continue-on-error: ${{ matrix.runner == 'macos-26-intel' && contains(fromJSON('["pull_request","merge_group"]'), github.event_name) }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/app/target
     steps:
@@ -857,6 +857,7 @@ jobs:
           key: ox-native-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: ox-native-v1-${{ matrix.runner }}-rust1.100-
       - name: Exercise native processes, sockets, session recovery and worker startup
+        timeout-minutes: 20
         run: |
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
           # The required fast workbench already exercises the full desktop workspace
@@ -867,8 +868,12 @@ jobs:
           fi
           cargo +1.100.0 test --locked --bin ox
 
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # A slow cache upload after the tests passed must not hold publication.
+      - name: Save the native test cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main' && steps.native-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 4
+        continue-on-error: true
         with:
           path: app/target/debug
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
