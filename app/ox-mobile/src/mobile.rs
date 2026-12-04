@@ -4919,13 +4919,18 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::android_fcm::AlertTap;
+        use crate::android_fcm::{AlertTap, ApprovalDecision};
 
         match &tap {
-            AlertTap::Approval(reference) => self.follow_tap(
+            AlertTap::Approval(reference) => self.follow_notification(
                 AlertKind::Approval,
                 reference.as_str(),
                 reference.pairing_hint(),
+                match reference.decision() {
+                    Some(ApprovalDecision::AllowOnce) => AlertIntent::AllowOnce,
+                    Some(ApprovalDecision::Deny) => AlertIntent::Deny,
+                    None => AlertIntent::Default,
+                },
                 window,
                 cx,
             ),
@@ -5081,15 +5086,28 @@ impl Mobile {
                         ApprovalLookup::Available { scope, thread } => {
                             // The tap remains review-only unless the same signed
                             // pairing confirms the explicit notification opt-in.
-                            let preference = if intent != AlertIntent::Default {
-                                client
-                                    .settings(crate::alert_settings::approval_actions_request(None))
-                                    .await
-                                    .ok()
+                            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                            let intent = if intent != AlertIntent::Default {
+                                let status =
+                                    crate::approval_routing::read_status(&client).await.ok();
+                                tap::fcm_opted_in_intent(intent, status.as_ref())
                             } else {
-                                None
+                                intent
                             };
-                            let intent = tap::opted_in_intent(intent, preference.as_ref());
+                            #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+                            let intent = {
+                                let preference = if intent != AlertIntent::Default {
+                                    client
+                                        .settings(crate::alert_settings::approval_actions_request(
+                                            None,
+                                        ))
+                                        .await
+                                        .ok()
+                                } else {
+                                    None
+                                };
+                                tap::opted_in_intent(intent, preference.as_ref())
+                            };
                             Some((scope, tap::Thread::Approval(thread, intent)))
                         }
                         ApprovalLookup::Unavailable => None,

@@ -106,9 +106,15 @@ impl fmt::Debug for RegistrationId {
     }
 }
 
-/// A canonical 43-character base64url approval reference from a typed intent.
+/// A canonical 43-character base64url approval reference from a notification.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ApprovalRef(String, TapHint);
+pub struct ApprovalRef(String, TapHint, Option<ApprovalDecision>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalDecision {
+    AllowOnce,
+    Deny,
+}
 
 impl ApprovalRef {
     pub fn parse(value: &str) -> Option<Self> {
@@ -128,7 +134,7 @@ impl ApprovalRef {
         // 32 bytes but re-encodes differently.
         CANONICAL_REF_TAILS
             .contains(&bytes[APPROVAL_REF_LEN - 1])
-            .then(|| Self(value.to_owned(), TapHint::Legacy))
+            .then(|| Self(value.to_owned(), TapHint::Legacy, None))
     }
 
     pub fn as_str(&self) -> &str {
@@ -139,11 +145,30 @@ impl ApprovalRef {
         &self.1
     }
 
+    pub(crate) fn decision(&self) -> Option<ApprovalDecision> {
+        self.2
+    }
+
+    /// Only the non-exported, authenticated notification activity calls this.
+    fn from_decision(reference: &str, hint: &str, code: i32) -> Option<Self> {
+        let approval = Self::parse(reference)?;
+        let hint = TapHint::present(Some(hint));
+        if !matches!(hint, TapHint::Routed(_)) {
+            return None;
+        }
+        let decision = match code {
+            1 => ApprovalDecision::AllowOnce,
+            2 => ApprovalDecision::Deny,
+            _ => return None,
+        };
+        Some(Self(approval.0, hint, Some(decision)))
+    }
+
     fn from_intent(values: &[String]) -> Option<Self> {
         match values {
             [reference] => Self::parse(reference),
             [reference, hint] => Self::parse(reference)
-                .map(|reference| Self(reference.0, TapHint::present(Some(hint)))),
+                .map(|reference| Self(reference.0, TapHint::present(Some(hint)), None)),
             _ => None,
         }
     }
@@ -211,8 +236,8 @@ impl fmt::Debug for SessionAlertRef {
 
 /// One typed notification launch the app may follow.
 ///
-/// It carries no decision, prompt, token or command. It only says which
-/// address the explicit launch intent named.
+/// It names a reference without a prompt, token or command. The private
+/// activity can also supply the user's notification decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AlertTap {
     Approval(ApprovalRef),
@@ -220,6 +245,17 @@ pub(crate) enum AlertTap {
 }
 
 impl AlertTap {
+    fn same_delivery(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Approval(left), Self::Approval(right)) => {
+                left.as_str() == right.as_str()
+                    && left.pairing_hint() == right.pairing_hint()
+                    && left.decision().is_some() == right.decision().is_some()
+            }
+            _ => self == other,
+        }
+    }
+
     fn from_intent(values: &[String]) -> Option<Self> {
         match values {
             [marker, kind, reference, hint] if marker == SESSION_MARKER => {
@@ -317,7 +353,7 @@ struct RecentRefs {
 impl RecentRefs {
     /// Remember a ref and report whether it is new.
     fn insert(&mut self, value: AlertTap) -> bool {
-        if self.refs.iter().any(|seen| seen == &value) {
+        if self.refs.iter().any(|seen| seen.same_delivery(&value)) {
             return false;
         }
         self.refs.push_back(value);
@@ -352,11 +388,11 @@ impl Inbox {
     /// only. Every structure stays bounded.
     pub(crate) fn push(&mut self, event: Event) -> bool {
         if let Some(tap) = event.as_tap() {
-            if self
-                .events
-                .iter()
-                .any(|pending| pending.as_tap().as_ref() == Some(&tap))
-            {
+            if self.events.iter().any(|pending| {
+                pending
+                    .as_tap()
+                    .is_some_and(|value| value.same_delivery(&tap))
+            }) {
                 return false;
             }
             if !self.refs.insert(tap) {
@@ -626,7 +662,8 @@ impl Subscription {
 #[cfg(target_os = "android")]
 mod android {
     use super::{
-        AlertTap, Event, FcmError, Hub, NotificationPermission, RegistrationId, Subscription,
+        AlertTap, ApprovalRef, Event, FcmError, Hub, NotificationPermission, RegistrationId,
+        Subscription,
     };
     use jni::{
         EnvUnowned,
@@ -722,6 +759,29 @@ mod android {
         _class: JClass<'_>,
     ) {
         capture_launch_intent();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXApprovalActionActivity_nativeCaptureDecision<
+        'local,
+    >(
+        mut env: EnvUnowned<'local>,
+        _class: JClass<'local>,
+        reference: JString<'local>,
+        hint: JString<'local>,
+        decision: jni::sys::jint,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> jni::errors::Result<jni::sys::jboolean> {
+            if let (Ok(reference), Ok(hint)) =
+                (reference.try_to_string(env), hint.try_to_string(env))
+                && let Some(approval) = ApprovalRef::from_decision(&reference, &hint, decision)
+            {
+                hub().publish(Event::ApprovalRef(approval));
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
     }
 
     pub fn show_approval_notice(message: &'static str) {
@@ -966,6 +1026,28 @@ mod tests {
 
     fn reference(seed: u8) -> ApprovalRef {
         ApprovalRef::parse(&canonical_ref(seed)).expect("valid fixture ref")
+    }
+
+    #[test]
+    fn notification_decisions_require_routing_and_only_accept_the_first_choice() {
+        let reference = canonical_ref(3);
+        let hint = canonical_ref(4);
+        assert!(ApprovalRef::from_decision(&reference, "", 1).is_none());
+        assert!(ApprovalRef::from_decision(&reference, &hint, 0).is_none());
+        assert!(ApprovalRef::from_decision("bad", &hint, 2).is_none());
+        let review = ApprovalRef::from_intent(&[reference.clone(), hint.clone()]).unwrap();
+        assert_eq!(review.decision(), None);
+        let allow = ApprovalRef::from_decision(&reference, &hint, 1).unwrap();
+        let deny = ApprovalRef::from_decision(&reference, &hint, 2).unwrap();
+        assert_eq!(allow.decision(), Some(ApprovalDecision::AllowOnce));
+        assert_eq!(deny.decision(), Some(ApprovalDecision::Deny));
+        let mut inbox = Inbox::new();
+        assert!(inbox.push(Event::ApprovalRef(review.clone())));
+        assert!(inbox.push(Event::ApprovalRef(allow.clone())));
+        assert!(!inbox.push(Event::ApprovalRef(deny.clone())));
+        assert_eq!(inbox.pop_front(), Some(Event::ApprovalRef(review)));
+        assert_eq!(inbox.pop_front(), Some(Event::ApprovalRef(allow)));
+        assert!(!inbox.push(Event::ApprovalRef(deny)));
     }
 
     #[test]

@@ -95,7 +95,7 @@ The FCM adapter also accepts `approvalActions: true` for an opted-in,
 compatible client. It requires a canonical approval reference and pairing
 hint and sends the fixed data-only format `ox_approval_actions_v1`. The
 Android app supplies the notification copy and authenticates button taps.
-The host-facing relay API continues to use the tray payload.
+The host-facing relay API selects this format only for eligible deliveries.
 
 ### Optional pairing hint
 
@@ -243,17 +243,12 @@ WAL frame, a free page or a backup taken before the revocation, so treat the
 whole file and its backups as credentials until they are destroyed under the
 retention policy below.
 
-A version-1 database is migrated through versions 2 and 3 to version 4: it
-gains `registration_fences`, then the delivery kind column and then the
-`approval_actions` capability. No existing registration, delivery, generation
-or timestamp is read or rewritten, no fence is invented for a binding that
-existed before the migration, every delivery that predates the column reads as
-`approval`, and every registration that predates the capability reads as
-`approval_actions = 0`. The first versioned operation for such a binding starts
-its fence at the version that operation carries. A version-2 database adds the
-delivery kind and approval-actions columns; a version-3 database adds only the
-approval-actions column. State, attempts, leases, next-attempt times, dedup keys
-and ordering fences are kept.
+The store migrates existing versions 1 through 4 to version 5 in a single
+transaction. The additive migrations introduce registration fences, the
+delivery kind, the registration's action capability, and the selected
+delivery format in that order. Existing state, attempts, leases, next-attempt
+times, timestamps, generations and dedup keys are kept. Earlier approvals
+and registrations default to tray notifications.
 
 ### Delivery semantics
 
@@ -405,7 +400,7 @@ host id: a body field named `hostId` is an unknown field and is refused.
 Every request to one of these endpoints needs `Authorization: Bearer
 <credential>`. The registration and notification endpoints also need
 `Content-Type: application/json` (`charset=utf-8` is accepted) and a bounded
-JSON body; `GET /v1/capabilities` takes no request body and ignores the request
+JSON body. Both capability endpoints take no request body and ignore the request
 content type. Any other path, and any query string, is `404` before the
 credential is read.
 
@@ -413,8 +408,9 @@ credential is read.
 | --- | --- | --- | --- |
 | `PUT` | `/v1/registrations` | `{"installationId","provider","routingToken"}` plus the optional envelope and `approvalActions` | `200 {"status":"registered"}` |
 | `DELETE` | `/v1/registrations` | `{"installationId"}` plus the optional envelope | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
-| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` plus optional `kind` or `registrationVersion` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
+| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` plus optional `kind`, `registrationVersion` and `approvalActions` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
 | `GET` | `/v1/capabilities` | none | `200 {"sessionAlerts":1}` or `{"sessionAlerts":0}` |
+| `GET` | `/v1/capabilities/approval-actions` | none | `200 {"approvalActions":1}` or `{"approvalActions":0}` |
 
 `provider` is `apns` or `fcm`. A deployment creates adapters only for the
 providers it configured, so a registration (`PUT`) for the other
@@ -435,6 +431,12 @@ registration in the enqueue transaction. A version mismatch returns
 `409 {"error":"stale"}` without adding a delivery or consuming enqueue capacity.
 
 ### Capabilities
+
+`GET /v1/capabilities/approval-actions` reports whether this relay supports FCM
+approval actions. The fixed response is `{"approvalActions":1}` when an FCM
+adapter is configured and `{"approvalActions":0}` otherwise. Older relays return
+`404` for this endpoint. Both responses indicate deployment support independently
+of installation opt-in and delivery readiness.
 
 `GET /v1/capabilities` answers one fixed object describing the deployment:
 
@@ -526,6 +528,13 @@ version is applied and starts a generation like a token rotation, invalidating
 queued and leased deliveries from the old generation, so a downgrade cannot
 deliver an alert queued for the other format. The capability is never echoed in
 a response.
+
+An eligible approval `POST` can request `approvalActions: true` with the
+confirmed `registrationVersion`, a canonical approval reference and a
+canonical installation id. The relay selects the action format when the
+matching registration recorded support. Otherwise it queues the standard
+tray notification. The selected format stays with the queued delivery and
+its retries. Session notifications retain their existing format.
 
 ### Fence retention and growth
 

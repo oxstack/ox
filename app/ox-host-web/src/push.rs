@@ -602,8 +602,7 @@ enum RelayAlert {
 trait QueueRelay: Send + Sync {
     fn lifetime(&self) -> Duration;
     /// Whether the far end is a stateless worker: no registration at the far
-    /// end and the route sent with each alert. Only such a worker can be
-    /// asked for the fixed lock-screen approval actions.
+    /// end and the route sent with each alert.
     fn stateless(&self) -> bool {
         self.session_events()
     }
@@ -723,23 +722,15 @@ fn approval_actions_allowed(app: &App, device: &str) -> bool {
         == Some(true)
 }
 
-/// Whether this alert may ask a stateless APNs worker for the fixed
-/// lock-screen approval actions. It needs an exact approval whose lock-screen
-/// pair the host proved, and the canonical opaque reference and pairing hint
-/// the worker accepts. The recipient's own opt-in is checked separately, so
-/// it can be reconfirmed before a retry. Anything else keeps the ordinary
-/// tap-through alert.
+/// Whether the host proved the fixed decision pair for this exact approval.
+/// The relay also needs the canonical reference and pairing hint.
 fn lock_screen_enqueue_eligible(
     event: Event,
-    provider: push_relay::Provider,
-    relay: &dyn QueueRelay,
     lock_screen: Option<LockScreenDecisions>,
     reference: &str,
     hint: &str,
 ) -> bool {
-    relay.stateless()
-        && provider == push_relay::Provider::Apns
-        && event == Event::Session(NotificationKind::Approval)
+    event == Event::Session(NotificationKind::Approval)
         && lock_screen.is_some()
         && crate::approval_ref::is_ref(reference)
         && crate::approval_ref::is_ref(hint)
@@ -923,14 +914,19 @@ async fn native_notifications<F>(
                     };
                     // Only a stateless worker is sent the route; a relay with
                     // a credential already holds it and the client leaves it out.
-                    let actionable = lock_screen_enqueue_eligible(
-                        event,
-                        delivery.provider(),
-                        relay.as_ref(),
-                        ask.lock_screen,
-                        &ask.reference,
-                        &hint,
-                    ) && approval_actions_allowed(&app, &target.device);
+                    let action_enrollment = match delivery.provider() {
+                        Provider::Apns => {
+                            relay.stateless() && approval_actions_allowed(&app, &target.device)
+                        }
+                        Provider::Fcm => !relay.stateless() && delivery.approval_actions,
+                    };
+                    let actionable = action_enrollment
+                        && lock_screen_enqueue_eligible(
+                            event,
+                            ask.lock_screen,
+                            &ask.reference,
+                            &hint,
+                        );
                     let mut notification = notification.with_route(
                         delivery.provider(),
                         delivery.routing_token().clone(),
@@ -1055,6 +1051,7 @@ async fn native_notifications<F>(
                 }
                 if let RelayAlert::Ordinary(notification) = &mut alert
                     && notification.requests_approval_actions()
+                    && delivery.provider() == Provider::Apns
                     && !approval_actions_allowed(&app, &target.device)
                 {
                     *notification = notification.clone().without_approval_actions();

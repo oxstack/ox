@@ -25,9 +25,17 @@ import {
   MIGRATION_1_TO_2_SQL,
   MIGRATION_2_TO_3_SQL,
   MIGRATION_3_TO_4_SQL,
+  MIGRATION_4_TO_5_SQL,
   SCHEMA_SQL,
   SCHEMA_VERSION,
 } from './schema.js';
+
+const SCHEMA_MIGRATIONS = [
+  MIGRATION_1_TO_2_SQL,
+  MIGRATION_2_TO_3_SQL,
+  MIGRATION_3_TO_4_SQL,
+  MIGRATION_4_TO_5_SQL,
+];
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 export const DEFAULT_LEASE_MS = 30_000;
@@ -75,6 +83,7 @@ const DELIVERY_FIELDS = new Set([
   'expiresAt',
   'kind',
   'registrationVersion',
+  'approvalActions',
 ]);
 const CLAIM_FIELDS = new Set(['limit', 'hostId']);
 const COMPLETION_FIELDS = new Set(['leaseId']);
@@ -102,21 +111,21 @@ WHERE host_id = ? AND installation_id = ?
 `;
 
 const SELECT_DELIVERY = `
-SELECT delivery_id, host_id, registration_id, event_ref, kind, state, attempts,
+SELECT delivery_id, host_id, registration_id, event_ref, kind, approval_actions, state, attempts,
        max_attempts, expires_at, next_attempt_at, created_at, updated_at
 FROM deliveries
 WHERE delivery_id = ?
 `;
 
 const FIND_DELIVERY = `
-SELECT delivery_id, host_id, registration_id, event_ref, kind, state, attempts,
+SELECT delivery_id, host_id, registration_id, event_ref, kind, approval_actions, state, attempts,
        max_attempts, expires_at, next_attempt_at, created_at, updated_at
 FROM deliveries
 WHERE host_id = ? AND registration_id = ? AND event_ref = ?
 `;
 
 const CLAIM_SQL = `
-SELECT d.delivery_id, d.host_id, d.registration_id, d.event_ref, d.kind, d.expires_at,
+SELECT d.delivery_id, d.host_id, d.registration_id, d.event_ref, d.kind, d.approval_actions, d.expires_at,
        d.attempts, d.max_attempts, r.installation_id, r.provider, r.routing_token
 FROM deliveries d
 JOIN registrations r ON r.registration_id = d.registration_id
@@ -133,7 +142,7 @@ LIMIT ?
 `;
 
 const CLAIM_HOST_SQL = `
-SELECT d.delivery_id, d.host_id, d.registration_id, d.event_ref, d.kind, d.expires_at,
+SELECT d.delivery_id, d.host_id, d.registration_id, d.event_ref, d.kind, d.approval_actions, d.expires_at,
        d.attempts, d.max_attempts, r.installation_id, r.provider, r.routing_token
 FROM deliveries d
 JOIN registrations r ON r.registration_id = d.registration_id
@@ -544,6 +553,15 @@ export class SqliteRelayStore extends RelayStore {
     const registrationVersion = input.registrationVersion === undefined
       ? undefined
       : positiveInteger(input.registrationVersion, 'registrationVersion');
+    const approvalActions = readApprovalActions(input.approvalActions);
+    if (approvalActions && (
+      kind !== DeliveryKind.APPROVAL ||
+      registrationVersion === undefined ||
+      !isCanonicalBase64Url32(installationId) ||
+      !isCanonicalBase64Url32(eventRef)
+    )) {
+      throw new InvalidInputError('approvalActions');
+    }
     this.#ensureOpen();
 
     return this.#transaction(() => {
@@ -586,13 +604,17 @@ export class SqliteRelayStore extends RelayStore {
       }
 
       const deliveryId = newId();
+      // Only the matched live registration establishes support. Keep a tray
+      // alert when the request asks for actions but support is absent.
+      const actionable = approvalActions && registration.provider === Provider.FCM &&
+        registration.approval_actions === 1;
       this.#db
         .prepare(
           `INSERT INTO deliveries
              (delivery_id, host_id, registration_id, registration_generation,
-              event_ref, kind, state, attempts, max_attempts, expires_at,
+              event_ref, kind, approval_actions, state, attempts, max_attempts, expires_at,
               next_attempt_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)`,
         )
         .run(
           deliveryId,
@@ -601,6 +623,7 @@ export class SqliteRelayStore extends RelayStore {
           registration.generation,
           eventRef,
           kind,
+          actionable ? 1 : 0,
           this.#maxAttempts,
           expiresAtMs,
           now,
@@ -646,6 +669,7 @@ export class SqliteRelayStore extends RelayStore {
             routingToken: row.routing_token,
             eventRef: row.event_ref,
             kind: row.kind,
+            ...(row.approval_actions === 1 ? { approvalActions: true } : {}),
             expiresAt: row.expires_at,
             attempt: row.attempts + 1,
             maxAttempts: row.max_attempts,
@@ -828,35 +852,12 @@ export class SqliteRelayStore extends RelayStore {
           this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
           return;
         }
-        if (version === 1) {
-          // Known version 1: bring it through versions 2, 3 and 4.
-          // Existing registrations and deliveries are not read, rewritten or
-          // given an invented fence or kind, so an old relay keeps its exact
-          // rows and every existing delivery stays a legacy approval.
-          this.#db.exec(MIGRATION_1_TO_2_SQL);
-          this.#db.exec(MIGRATION_2_TO_3_SQL);
-          this.#db.exec(MIGRATION_3_TO_4_SQL);
-          this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-          return;
+        if (version === SCHEMA_VERSION) return;
+        if (version < 1 || version > SCHEMA_MIGRATIONS.length) throw new StoreError('schema');
+        for (const migration of SCHEMA_MIGRATIONS.slice(version - 1)) {
+          this.#db.exec(migration);
         }
-        if (version === 2) {
-          // Only the delivery kind and approval-actions columns are added.
-          // State, attempts, leases, next-attempt times, dedup keys and
-          // ordering fences are untouched.
-          this.#db.exec(MIGRATION_2_TO_3_SQL);
-          this.#db.exec(MIGRATION_3_TO_4_SQL);
-          this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-          return;
-        }
-        if (version === 3) {
-          // Only the approval-actions column is added. Every existing
-          // registration keeps the legacy alert until a versioned request
-          // records the capability explicitly.
-          this.#db.exec(MIGRATION_3_TO_4_SQL);
-          this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-          return;
-        }
-        if (version !== SCHEMA_VERSION) throw new StoreError('schema');
+        this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       });
     } catch (error) {
       // Raw SQLite errors can contain the database path; report a sanitized
@@ -1207,6 +1208,7 @@ function deliveryFrom(row) {
     registrationId: row.registration_id,
     eventRef: row.event_ref,
     kind: row.kind,
+    ...(row.approval_actions === 1 ? { approvalActions: true } : {}),
     state: row.state,
     attempts: row.attempts,
     maxAttempts: row.max_attempts,

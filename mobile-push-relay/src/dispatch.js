@@ -265,6 +265,9 @@ export class PushDispatcher {
         : {
             ...base,
             approvalRef: lease.eventRef,
+            ...(lease.provider === Provider.FCM && lease.approvalActions === true
+              ? { approvalActions: true }
+              : {}),
           });
     } catch {
       // The provider may or may not have accepted the alert. At-least-once

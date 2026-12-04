@@ -174,12 +174,16 @@ async fn approval_actions_are_reconciled_with_the_durable_fcm_generation() {
         Outcome::Done
     );
     assert_eq!(service.status(device).await, Status::Enabled);
+    let (initial, initial_hint, mode) = service.status_with_hint(device).await;
+    assert_eq!(initial, Status::Enabled);
+    assert_eq!(mode, Some(false));
     assert_eq!(
-        service
-            .enable_with_approval_actions(device, Provider::Fcm, token.clone(), true)
-            .await
-            .unwrap(),
-        Status::Pending
+        service.set_fcm_approval_actions(device, true).await,
+        Ok(Status::Pending)
+    );
+    assert_eq!(
+        service.status_with_hint(device).await,
+        (Status::Pending, None, Some(true))
     );
     assert!(service.current_delivery(device).await.is_none());
     drop(service);
@@ -194,13 +198,21 @@ async fn approval_actions_are_reconciled_with_the_durable_fcm_generation() {
         2
     );
     assert_eq!(
-        service.enable(device, Provider::Fcm, token).await.unwrap(),
-        Status::Pending
+        service.status_with_hint(device).await,
+        (Status::Enabled, initial_hint.clone(), Some(true))
+    );
+    assert_eq!(
+        service.set_fcm_approval_actions(device, false).await,
+        Ok(Status::Pending)
     );
     assert!(service.current_delivery(device).await.is_none());
     assert_eq!(
         service.reconcile_one(device, &member, Some(&fake)).await,
         Outcome::Done
+    );
+    assert_eq!(
+        service.status_with_hint(device).await,
+        (Status::Enabled, initial_hint, Some(false))
     );
     let calls = fake.calls();
     assert!(matches!(
@@ -334,7 +346,7 @@ async fn routing_hint_survives_token_rotation_and_changes_after_reenrollment() {
 
     assert_eq!(
         service.status_with_hint(phone).await,
-        (Status::Disabled, None)
+        (Status::Disabled, None, None)
     );
     service
         .enable(phone, Provider::Apns, routing("routing-token-one"))
@@ -342,14 +354,15 @@ async fn routing_hint_survives_token_rotation_and_changes_after_reenrollment() {
         .unwrap();
     assert_eq!(
         service.status_with_hint(phone).await,
-        (Status::Pending, None)
+        (Status::Pending, None, None)
     );
     assert_eq!(
         service.reconcile_one(phone, &member, Some(&fake)).await,
         Outcome::Done
     );
-    let (status, hint) = service.status_with_hint(phone).await;
+    let (status, hint, actions) = service.status_with_hint(phone).await;
     assert_eq!(status, Status::Enabled);
+    assert_eq!(actions, None);
     let hint = hint.unwrap();
     assert_eq!(hint.len(), 43);
 
@@ -359,7 +372,7 @@ async fn routing_hint_survives_token_rotation_and_changes_after_reenrollment() {
         .unwrap();
     assert_eq!(
         service.status_with_hint(phone).await,
-        (Status::Pending, None)
+        (Status::Pending, None, None)
     );
     assert_eq!(
         service.reconcile_one(phone, &member, Some(&fake)).await,
@@ -367,13 +380,13 @@ async fn routing_hint_survives_token_rotation_and_changes_after_reenrollment() {
     );
     assert_eq!(
         service.status_with_hint(phone).await,
-        (Status::Enabled, Some(hint.clone()))
+        (Status::Enabled, Some(hint.clone()), None)
     );
 
     assert_eq!(service.disable(phone).await, Ok(Status::Disabled));
     assert_eq!(
         service.status_with_hint(phone).await,
-        (Status::Disabled, None)
+        (Status::Disabled, None, None)
     );
     assert_eq!(
         service.reconcile_one(phone, &member, Some(&fake)).await,
@@ -387,8 +400,9 @@ async fn routing_hint_survives_token_rotation_and_changes_after_reenrollment() {
         service.reconcile_one(phone, &member, Some(&fake)).await,
         Outcome::Done
     );
-    let (status, new_hint) = service.status_with_hint(phone).await;
+    let (status, new_hint, actions) = service.status_with_hint(phone).await;
     assert_eq!(status, Status::Enabled);
+    assert_eq!(actions, None);
     assert_ne!(new_hint.unwrap(), hint);
 }
 

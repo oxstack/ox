@@ -48,6 +48,12 @@ use std::{
 /// a newer request.
 static NEXT_ENROLLMENT: AtomicU64 = AtomicU64::new(0);
 
+fn supports_approval_buttons() -> bool {
+    // Android 12 added authentication for notification actions. Keep this
+    // in step with the guard around creating buttons in OXApprovalNotification.
+    android_activity::AndroidApp::sdk_version() >= 31
+}
+
 fn next_enrollment() -> u64 {
     loop {
         let enrollment = NEXT_ENROLLMENT
@@ -79,47 +85,79 @@ fn next_session_alerts() -> u64 {
 /// logged; it exists only inside the request body.
 enum EnrollmentCommand {
     Status,
-    Enable(String),
+    Enable { token: String, actions: bool },
     Disable,
+    SetActions(bool),
 }
 
 impl EnrollmentCommand {
     fn request(&self) -> serde_json::Value {
         match self {
             Self::Status => json!({"action": "native_push_status"}),
-            Self::Enable(token) => json!({
-                "action": "native_push_enable",
-                "provider": "fcm",
-                "routing_token": token,
-            }),
+            Self::Enable { token, actions } => {
+                let mut request = json!({
+                    "action": "native_push_enable",
+                    "provider": "fcm",
+                    "routing_token": token,
+                });
+                if *actions {
+                    request["approval_actions"] = json!(true);
+                }
+                request
+            }
             Self::Disable => json!({"action": "native_push_disable"}),
+            Self::SetActions(enabled) => json!({
+                "action": "native_push_fcm_action_mode",
+                "enabled": enabled,
+            }),
         }
     }
 
     fn is_enable(&self) -> bool {
-        matches!(self, Self::Enable(_))
+        matches!(self, Self::Enable { .. })
     }
 
     fn is_disable(&self) -> bool {
         matches!(self, Self::Disable)
     }
 
-    async fn run(self, client: PairedClient) -> io::Result<(HostStatus, Option<PairingHint>)> {
+    async fn run(self, client: PairedClient) -> io::Result<HostReply> {
         let runtime = client::runtime()?;
         if matches!(self, Self::Status) {
             return parse_status(runtime.block_on(approval_routing::read_status(&client))?);
         }
-        let (status, _) = parse_status(runtime.block_on(client.settings(self.request()))?)?;
-        if status == HostStatus::Enabled
+        let mut reply = parse_status(runtime.block_on(client.settings(self.request()))?)?;
+        if reply.status == HostStatus::NotConfigured
+            && let Self::Enable {
+                token,
+                actions: true,
+            } = &self
+        {
+            // The host declined the action mode before writing. Restore tray
+            // enrollment if the relay was replaced during a token refresh.
+            let tray = Self::Enable {
+                token: token.clone(),
+                actions: false,
+            };
+            reply = parse_status(runtime.block_on(client.settings(tray.request()))?)?;
+        }
+        if self.is_enable()
+            && reply.status == HostStatus::Enabled
             && let Ok(reply) = runtime.block_on(approval_routing::read_status(&client))
         {
             return parse_status(reply);
         }
-        Ok((status, None))
+        Ok(reply)
     }
 }
 
-fn parse_status(reply: serde_json::Value) -> io::Result<(HostStatus, Option<PairingHint>)> {
+struct HostReply {
+    status: HostStatus,
+    hint: Option<PairingHint>,
+    actions: Option<bool>,
+}
+
+fn parse_status(reply: serde_json::Value) -> io::Result<HostReply> {
     let status = match reply["status"].as_str() {
         Some("not_configured") => HostStatus::NotConfigured,
         Some("disabled") => HostStatus::Disabled,
@@ -131,7 +169,16 @@ fn parse_status(reply: serde_json::Value) -> io::Result<(HostStatus, Option<Pair
             ));
         }
     };
-    Ok((status, approval_routing::status_hint(&reply)))
+    let actions = if matches!(status, HostStatus::Enabled | HostStatus::Pending) {
+        reply["fcm_approval_actions"].as_bool()
+    } else {
+        None
+    };
+    Ok(HostReply {
+        status,
+        hint: approval_routing::status_hint(&reply),
+        actions,
+    })
 }
 
 #[derive(Default)]
@@ -142,6 +189,8 @@ pub(super) struct Alerts {
     /// `None` before the first signed status read, or after it failed.
     host: Option<HostStatus>,
     host_checked: bool,
+    /// The host's FCM mode. Pending replies carry the requested mode.
+    actions: Option<bool>,
     permission: Option<NotificationPermission>,
     token: Option<RegistrationId>,
     /// A Firebase installation id was registered and submitted for this
@@ -319,6 +368,47 @@ impl Mobile {
             .when(!needs_banner, |card| {
                 card.child(div().text_sm().text_color(rgb(p.fg)).child(status_text))
             })
+            .when_some(
+                alerts.actions.filter(|enabled| {
+                    alerts.on
+                        && alerts.host == Some(HostStatus::Enabled)
+                        && (*enabled || supports_approval_buttons())
+                }),
+                |card, enabled| {
+                    let label = if enabled {
+                        "Turn off approval buttons"
+                    } else {
+                        "Enable approval buttons"
+                    };
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_sm().text_color(rgb(p.muted)).child(
+                                "Allow or deny from a notification after unlocking your phone.",
+                            ))
+                            .child(
+                                button("toggle-android-approval-buttons", label)
+                                    .disabled(alerts.busy)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        if !app.alerts.busy
+                                            && app.alerts.on
+                                            && app.alerts.host == Some(HostStatus::Enabled)
+                                            && app.alerts.actions == Some(enabled)
+                                        {
+                                            app.alerts.checks_remaining = 4;
+                                            app.enroll_android(
+                                                EnrollmentCommand::SetActions(!enabled),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -610,6 +700,9 @@ impl Mobile {
         }
         self.alerts.error = None;
         self.refresh_android_permission();
+        if self.alerts.on {
+            self.alerts.checks_remaining = 4;
+        }
         self.enroll_android(EnrollmentCommand::Status, window, cx);
     }
 
@@ -858,10 +951,16 @@ impl Mobile {
         {
             return;
         }
+        if self.alerts.host == Some(HostStatus::Pending) {
+            return;
+        }
         if let Some(token) = self.alerts.token.clone() {
             self.alerts.checks_remaining = 4;
             self.enroll_android(
-                EnrollmentCommand::Enable(token.as_str().to_owned()),
+                EnrollmentCommand::Enable {
+                    token: token.as_str().to_owned(),
+                    actions: self.alerts.actions == Some(true) && supports_approval_buttons(),
+                },
                 window,
                 cx,
             );
@@ -891,6 +990,9 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(command, EnrollmentCommand::SetActions(true)) && !supports_approval_buttons() {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -898,6 +1000,7 @@ impl Mobile {
         let generation = self.alerts.generation;
         let enabling = command.is_enable();
         let disabling = command.is_disable();
+        let setting_actions = matches!(command, EnrollmentCommand::SetActions(_));
         let enrollment = next_enrollment();
         self.alerts.enrollment = enrollment;
         self.alerts.busy = true;
@@ -937,13 +1040,18 @@ impl Mobile {
                     return;
                 }
                 match result {
-                    Ok((status, hint)) => {
+                    Ok(HostReply {
+                        status,
+                        hint,
+                        actions,
+                    }) => {
                         if status != HostStatus::Pending {
                             app.save_alert_routing_hint(
                                 hint.filter(|_| app.approval_alerts_enabled()),
                             );
                         }
                         app.alerts.host = Some(status);
+                        app.alerts.actions = actions;
                         app.alerts.host_checked = true;
                         app.alerts.error = None;
                         if enabling && app.alerts.on {
@@ -972,8 +1080,15 @@ impl Mobile {
                             app.save_alert_routing_hint(None);
                         }
                         app.alerts.host_checked = true;
-                        app.alerts.error =
-                            Some("Could not reach this host's approval alert settings.");
+                        app.alerts.error = Some(if setting_actions {
+                            if error.kind() == io::ErrorKind::Unsupported {
+                                "This host's push relay does not support approval buttons."
+                            } else {
+                                "Could not change approval buttons for this host."
+                            }
+                        } else {
+                            "Could not reach this host's approval alert settings."
+                        });
                         if !app.alerts.on && app.alerts.revocation.is_pending() {
                             // The local opt-out is already in effect. Retry
                             // the host revocation independently instead of
@@ -1034,6 +1149,38 @@ impl Mobile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_negotiated_fcm_enrollment_claims_the_action_mode() {
+        let ordinary = EnrollmentCommand::Enable {
+            token: "test".into(),
+            actions: false,
+        };
+        assert!(ordinary.request().get("approval_actions").is_none());
+        let opted_in = EnrollmentCommand::Enable {
+            token: "test".into(),
+            actions: true,
+        };
+        assert_eq!(opted_in.request()["approval_actions"], true);
+        assert_eq!(
+            EnrollmentCommand::SetActions(false).request(),
+            json!({
+                "action": "native_push_fcm_action_mode", "enabled": false,
+            })
+        );
+        for (status, mode, expected) in [
+            ("enabled", json!(null), None),
+            ("enabled", json!(false), Some(false)),
+            ("enabled", json!(true), Some(true)),
+            ("pending", json!(true), Some(true)),
+            ("disabled", json!(true), None),
+            ("enabled", json!("true"), None),
+        ] {
+            let reply =
+                parse_status(json!({"status": status, "fcm_approval_actions": mode})).unwrap();
+            assert_eq!(reply.actions, expected);
+        }
+    }
 
     #[test]
     fn confirmed_tap_binds_the_saved_android_intent_without_reconciling() {
