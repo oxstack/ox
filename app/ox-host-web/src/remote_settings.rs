@@ -1,6 +1,6 @@
 //! Same-user, paired-device settings. Separate from session actions and their durable receipts:
 //! configuration documents, credentials and pairing codes must never enter the event journal.
-use super::{App, DENY, ErrCode, Proof, device, login};
+use super::{App, DENY, ErrCode, Proof, device};
 use axum::{
     Json,
     extract::State as Extract,
@@ -39,7 +39,14 @@ enum DeviceAction {
         change: Option<crate::push::PreferenceEdit>,
     },
     Devices,
-    PairDevice,
+    /// Invite another device. A device always; terminal access only from a
+    /// device that has it; a worker link too when `worker` is set.
+    PairDevice {
+        #[serde(default)]
+        terminal: bool,
+        #[serde(default)]
+        worker: bool,
+    },
     InviteWorkerHost,
     OpenPairingWindow,
     ClosePairingWindow,
@@ -270,7 +277,6 @@ pub(super) async fn settings(
     let id = device(&app, &headers)?;
     let Json(body) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
     let text = body.request.expose();
-    let identity = login(&headers).ok_or(DENY)?;
     let device_action = serde_json::from_str::<DeviceAction>(text).ok();
     let native_push = device_action
         .as_ref()
@@ -367,51 +373,33 @@ pub(super) async fn settings(
                 }
                 DeviceAction::Devices => {
                     let reply = state.reply(None);
-                    // The address this device reaches the host on.
-                    let address = if identity == crate::iroh_link::LOGIN {
-                        reply.iroh
-                    } else {
-                        reply.origin
-                    };
-                    let devices = reply
-                        .devices
-                        .into_iter()
-                        .filter(|d| d.login == identity)
-                        .collect::<Vec<_>>();
-                    let worker_hosts: Vec<_> = reply
-                        .worker_hosts
-                        .into_iter()
-                        .filter(|d| d.login == identity)
-                        .collect();
-                    Some(
-                        json!({"devices":devices,"worker_hosts":worker_hosts,"self":id,"origin":address,"window":reply.window,"pending":reply.pending.into_iter().filter(|p| p.login == identity).collect::<Vec<_>>()}),
-                    )
+                    // "origin" is the address this device reaches the host on.
+                    Some(json!({
+                        "devices": reply.devices,
+                        "worker_hosts": reply.worker_hosts,
+                        "self": id,
+                        "origin": reply.iroh,
+                        "window": reply.window,
+                        "pending": reply.pending,
+                        "legacy_tailscale": reply.legacy_tailscale,
+                        "host_name": state.display_name(),
+                        "legacy_tailscale_help": (!reply.legacy_tailscale.is_empty())
+                            .then_some(crate::LEGACY_TAILSCALE_HELP),
+                    }))
                 }
-                // A paired device speaks for the login it is paired under, so
-                // a window it opens admits only that login.
                 DeviceAction::OpenPairingWindow => Some(
-                    serde_json::to_value(
-                        state
-                            .open_window(Some(identity.to_owned()))
-                            .map_err(|_| StatusCode::CONFLICT)?,
-                    )
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                    serde_json::to_value(state.open_window().map_err(|_| StatusCode::CONFLICT)?)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                 ),
                 DeviceAction::ClosePairingWindow => {
                     state.close_window();
                     Some(json!({"status":"closed"}))
                 }
                 DeviceAction::ApprovePending { id } => {
-                    if state.pending_login(id).as_deref() != Some(identity) {
-                        return Err(DENY);
-                    }
                     state.approve_pending(id).ok_or(StatusCode::CONFLICT)?;
                     Some(json!({"status":"approved"}))
                 }
                 DeviceAction::DenyPending { id } => {
-                    if state.pending_login(id).as_deref() != Some(identity) {
-                        return Err(DENY);
-                    }
                     state.deny_pending(id);
                     Some(json!({"status":"denied"}))
                 }
@@ -484,9 +472,24 @@ pub(super) async fn settings(
                     }
                     None
                 }
-                DeviceAction::PairDevice => Some(
+                DeviceAction::PairDevice { terminal, worker } => Some(
                     serde_json::to_value(
-                        state.device_invite(&id).map_err(|_| StatusCode::CONFLICT)?,
+                        state
+                            .device_invite(
+                                &id,
+                                crate::admin::Grants {
+                                    device: true,
+                                    terminal: *terminal,
+                                    worker: *worker,
+                                },
+                            )
+                            .map_err(|e| {
+                                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                    DENY
+                                } else {
+                                    StatusCode::CONFLICT
+                                }
+                            })?,
                     )
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                 ),
@@ -500,31 +503,23 @@ pub(super) async fn settings(
                     ceiling,
                     may_sync_memory,
                     may_accept_moves,
-                } => {
-                    if !state.belongs_to_login(target, identity) {
-                        return Err(DENY);
-                    }
-                    Some(
-                        match state.edit_worker(
-                            target,
-                            before,
-                            *may_launch,
-                            *ceiling,
-                            *may_sync_memory,
-                            *may_accept_moves,
-                        ) {
-                            Ok(()) => json!({"status":"applied"}),
-                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                                json!({"error": e.to_string()})
-                            }
-                            Err(_) => return Err(StatusCode::CONFLICT),
-                        },
-                    )
-                }
+                } => Some(
+                    match state.edit_worker(
+                        target,
+                        before,
+                        *may_launch,
+                        *ceiling,
+                        *may_sync_memory,
+                        *may_accept_moves,
+                    ) {
+                        Ok(()) => json!({"status":"applied"}),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            json!({"error": e.to_string()})
+                        }
+                        Err(_) => return Err(StatusCode::CONFLICT),
+                    },
+                ),
                 DeviceAction::RevokeDevice { id: target } => {
-                    if !state.belongs_to_login(target, identity) {
-                        return Err(DENY);
-                    }
                     state
                         .revoke(target)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -654,7 +649,7 @@ pub(super) async fn settings(
         return super::worker_links::apply(app, id, action).await;
     }
     if let Ok(action) = serde_json::from_str::<super::key_transfer::KeyAction>(text) {
-        return super::key_transfer::apply(app, id, identity.to_owned(), action).await;
+        return super::key_transfer::apply(app, id, action).await;
     }
     if let Some(DeviceAction::HostUpdate { command }) = device_action {
         let active = app.state.clone();
@@ -1248,8 +1243,9 @@ mod lookup_tests {
     };
     use tokio::{io::BufReader, net::UnixListener, sync::Semaphore};
 
-    const LOGIN: &str = "owner@example.test";
-    const ORIGIN: &str = "https://machine.test.ts.net:8443";
+    fn origin() -> String {
+        format!("iroh://{}", "e".repeat(64))
+    }
 
     fn sign(key: &SigningKey, message: &str) -> String {
         let signature: Signature = key.sign(message.as_bytes());
@@ -1266,19 +1262,19 @@ mod lookup_tests {
         label: &str,
         class: crate::admin::DeviceClass,
     ) -> (String, String) {
-        let invite = state.invite(Some(LOGIN.into()), false).unwrap();
+        let invite = state.invite(crate::admin::Grants::DEVICE).unwrap();
         let code = invite.url.split_once("#pair=").unwrap().1;
         let cookie = state
-            .pair(LOGIN, code, &public(key), &sign(key, code), label, class)
+            .pair(code, &public(key), &sign(key, code), label, class)
             .unwrap();
-        let id = state.identity(LOGIN, &cookie).unwrap();
+        let id = state.identity(&cookie).unwrap();
         (id, cookie)
     }
 
     fn app(dir: &Path, host: PathBuf) -> App {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut state = crate::state::State::load(dir).unwrap();
-        state.set_origin(Some(ORIGIN.into()), 0).unwrap();
+        state.set_iroh(Some(origin())).unwrap();
         App {
             jobs: None,
             moves: None,
@@ -1293,7 +1289,6 @@ mod lookup_tests {
 
     fn headers(cookie: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert("tailscale-user-login", LOGIN.parse().unwrap());
         headers.insert(
             "cookie",
             format!("__Host-ox-device={cookie}").parse().unwrap(),
@@ -1324,6 +1319,86 @@ mod lookup_tests {
 
     async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
         settings(Extract(app), headers(cookie), Ok(Json(envelope))).await
+    }
+
+    /// Every paired device sees every device, whatever login an older
+    /// release recorded for it, and learns of pairings dropped because they
+    /// were made through Tailscale.
+    #[tokio::test]
+    async fn devices_lists_every_pairing_and_the_dropped_tailscale_ones() {
+        use crate::admin::DeviceClass;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let legacy = json!({"port": 48162, "devices": {"old": {
+            "device": {"class": "phone", "id": "old", "label": "Old phone",
+                "login": "me@example.test", "last_used": now},
+            "token_hash": "unused", "key": "unused"}}});
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(dir.path().join("remote.json"))
+                .unwrap(),
+            legacy.to_string().as_bytes(),
+        )
+        .unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let request = r#"{"action":"devices"}"#;
+        let desktop_key = SigningKey::random(&mut OsRng);
+        let (desktop, desktop_cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &desktop_key,
+            "Desktop",
+            DeviceClass::Desktop,
+        );
+        let reply = call(
+            app.clone(),
+            &desktop_cookie,
+            signed(&app, &desktop, &desktop_key, request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["origin"], origin().as_str());
+        assert_eq!(reply["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["legacy_tailscale"][0]["label"], "Old phone");
+        assert_eq!(reply["legacy_tailscale"][0]["class"], "phone");
+        assert_eq!(reply["legacy_tailscale_help"], crate::LEGACY_TAILSCALE_HELP);
+        // Pairing a phone again replaces the dropped Tailscale phone.
+        let phone_key = SigningKey::random(&mut OsRng);
+        let (phone, phone_cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &phone_key,
+            "Phone",
+            DeviceClass::Phone,
+        );
+        let reply = call(
+            app.clone(),
+            &phone_cookie,
+            signed(&app, &phone, &phone_key, request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["self"], phone.as_str());
+        let mut ids: Vec<_> = reply["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        let mut expected = vec![phone, desktop];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert_eq!(reply["legacy_tailscale"], json!([]));
+        assert_eq!(reply["legacy_tailscale_help"], json!(null));
     }
 
     #[tokio::test]

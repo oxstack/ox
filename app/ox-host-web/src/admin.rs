@@ -45,32 +45,17 @@ pub enum Request {
         command: crate::host_updates::Command,
     },
     Status,
-    Enable {
-        origin: String,
-        port: u16,
-    },
-    Reserve {
-        origin: String,
-        port: u16,
-    },
-    ReserveRemoval {
-        origin: String,
-        expected_enabled: bool,
-    },
-    Commit {
-        ticket: String,
-    },
-    Disable,
-    /// Answer on the host's own key, without Tailscale, or stop doing so.
+    /// Answer on the host's own key, or stop doing so. This is remote access.
     Iroh {
         enabled: bool,
     },
+    /// Make an invitation. `grants` is what its holder may become here.
     Pair {
-        /// Only this Tailscale login may redeem the invitation. Omit it to
-        /// accept any login Tailscale Serve authenticated on this origin.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        login: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default)]
+        grants: Grants,
+        /// Older desktops asked for terminal access with this field alone.
+        /// Accepted for one release; it adds terminal access to `grants`.
+        #[serde(default, skip_serializing)]
         terminal: bool,
     },
     WorkerLinks {
@@ -89,15 +74,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         may_accept_moves: Option<bool>,
     },
-    WorkerInvitation {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        login: Option<String>,
-    },
-    /// Open a window in which a device may pair without an invitation code.
-    OpenWindow {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        login: Option<String>,
-    },
+    /// Open a window in which a device may ask to pair without an
+    /// invitation code. Each request waits for the operator's decision.
+    OpenWindow,
     CloseWindow,
     ApprovePending {
         id: String,
@@ -151,8 +130,24 @@ pub struct Device {
     pub terminal: bool,
     pub id: String,
     pub label: String,
+    /// Which door the device paired through. Every device paired today has
+    /// `iroh_link::LOGIN`; any other value is a pairing made through
+    /// Tailscale, which the host drops when it loads its registry.
     pub login: String,
     pub last_used: i64,
+}
+
+/// A device the host dropped because it had paired through Tailscale. Listed
+/// so the operator learns why it stopped working and pairs it again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LegacyPairing {
+    pub label: String,
+    #[serde(default)]
+    pub class: DeviceClass,
+    /// When the host dropped it. The note is kept as long as an unused
+    /// pairing would have been.
+    #[serde(default)]
+    pub dropped_at: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,20 +157,16 @@ pub struct Pairing {
     pub url: String,
     pub qr_svg: String,
     pub expires_at: i64,
-    /// The one Tailscale login that may redeem it, when the invitation names
-    /// one. `None` means any login Tailscale Serve authenticated on the origin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invited_login: Option<String>,
+    /// What the invitation lets its holder become on this host.
+    #[serde(default)]
+    pub grants: Grants,
 }
 
 /// A deliberate pairing window. While it is open, a device that reaches this
-/// host's Serve origin may enrol without an invitation code.
+/// host's key may ask to pair without an invitation code.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PairingWindow {
     pub expires_at: i64,
-    /// The one login it admits, when the operator named one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login: Option<String>,
     /// How many devices it has admitted so far.
     #[serde(default)]
     pub paired: u8,
@@ -188,8 +179,9 @@ pub struct PairingWindow {
 pub struct PendingPair {
     pub id: String,
     pub label: String,
-    pub login: String,
     pub class: DeviceClass,
+    /// The role the device asked for, which the operator approves.
+    pub role: Role,
     pub expires_at: i64,
     /// Set once the operator accepted. The device is registered, and its next
     /// poll collects the credential.
@@ -205,14 +197,19 @@ pub struct Reply {
     pub push_service: Option<crate::push_service::PushService>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<crate::host_updates::Status>,
+    /// Whether the host answers on its key.
     pub enabled: bool,
-    pub origin: Option<String>,
     /// The host's key address (`iroh://…`) while it answers on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh: Option<String>,
-    pub port: u16,
+    /// The local socket addresses the key listener is bound to, so a test or
+    /// a diagnostic on this machine can reach it without a relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iroh_sockets: Vec<std::net::SocketAddr>,
+    /// The key listener's home relay, which other devices use to find it
+    /// and to reach it when no direct path works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub https_port: Option<u16>,
+    pub iroh_relay: Option<RelayHealth>,
     pub devices: Vec<Device>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_hosts: Vec<Device>,
@@ -223,8 +220,19 @@ pub struct Reply {
     pub window: Option<PairingWindow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingPair>,
+    /// Pairings the host dropped because they were made through Tailscale.
+    /// Show [`crate::LEGACY_TAILSCALE_HELP`] while this is not empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_tailscale: Vec<LegacyPairing>,
+}
+
+/// What the host key listener knows about its home relay.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelayHealth {
+    pub url: String,
+    pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reservation: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -239,8 +247,6 @@ pub enum WorkerLinkAction {
     AddWorkerLinkWindow {
         origin: String,
     },
-    /// Hosts on this tailnet whose operator is waiting for a device.
-    NearbyWindowHosts,
     LinkPairedHost {
         host: String,
     },
@@ -248,49 +254,9 @@ pub enum WorkerLinkAction {
         host: String,
     },
 }
-// Listener configuration and terminal grants have a private, same-user administration socket.
+// Remote access, invitations and terminal grants have a private, same-user administration socket.
 pub fn request(state_dir: &Path, req: &Request) -> io::Result<Reply> {
     exchange(state_dir, req).map(|(_, reply)| reply)
-}
-
-pub struct Reservation {
-    state: PathBuf,
-    ticket: String,
-    _lease: UnixStream,
-}
-
-impl Reservation {
-    pub fn bind(state_dir: &Path, origin: String, port: u16) -> io::Result<Self> {
-        Self::open(state_dir, Request::Reserve { origin, port })
-    }
-    pub fn removal(state_dir: &Path, origin: String, expected_enabled: bool) -> io::Result<Self> {
-        Self::open(
-            state_dir,
-            Request::ReserveRemoval {
-                origin,
-                expected_enabled,
-            },
-        )
-    }
-    fn open(state_dir: &Path, request: Request) -> io::Result<Self> {
-        let (lease, reply) = exchange(state_dir, &request)?;
-        let ticket = reply
-            .reservation
-            .ok_or_else(|| io::Error::other("Host did not reserve the Serve port"))?;
-        Ok(Self {
-            state: state_dir.into(),
-            ticket,
-            _lease: lease,
-        })
-    }
-    pub fn commit(self) -> io::Result<Reply> {
-        request(
-            &self.state,
-            &Request::Commit {
-                ticket: self.ticket,
-            },
-        )
-    }
 }
 
 fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> {
@@ -334,3 +300,4 @@ fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> 
 
 /// Accept the usual Crockford base32 substitutions when typing an invitation.
 pub use crate::pairing::manual_code;
+pub use crate::pairing::{Grants, Role};

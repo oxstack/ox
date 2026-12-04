@@ -1,4 +1,4 @@
-//! Remote access service and its same-user desktop administration interface.
+//! Remote access by the host's key and its same-user desktop administration interface.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod access;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -9,8 +9,6 @@ pub mod approval_ref;
 mod bridge;
 #[cfg(feature = "client")]
 pub mod client;
-#[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
-pub mod discovery;
 pub mod host_profile;
 pub mod host_updates;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
@@ -22,6 +20,7 @@ mod live_activity;
 #[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod paired_hosts;
 mod pairing;
+pub use pairing::{Grants, LEGACY_TAILSCALE_HELP, Role, session_url};
 #[cfg(feature = "client")]
 pub mod phone_link;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
@@ -29,8 +28,6 @@ mod push;
 #[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod push_relay;
 pub mod push_service;
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub mod serve;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod server;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]

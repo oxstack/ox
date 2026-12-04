@@ -1,4 +1,4 @@
-//! Authenticated Tailscale peer memory synchronization (`/api/memory/sync`).
+//! Authenticated memory synchronization between linked hosts (`/api/memory/sync`).
 //!
 //! Uses the same Ed25519 device proof as `linked_jobs`, plus a separate
 //! receiver-side `may_sync_memory` grant. New links start with it on and the
@@ -143,7 +143,7 @@ fn apply_sync_bounded(
     })
 }
 
-/// Send a signed memory sync request to a paired Tailscale worker host.
+/// Send a signed memory sync request to a paired worker host.
 pub fn send(
     host: &crate::paired_hosts::SavedHost,
     request: &SyncRequest,
@@ -181,7 +181,7 @@ struct PeerCursor {
     local_seq: u64,
 }
 
-/// Bidirectionally sync non-`LocalOnly` memories with every paired Tailscale worker host.
+/// Bidirectionally sync non-`LocalOnly` memories with every paired worker host.
 pub fn sync_all_peers(
     state_dir: &Path,
     local_host_id: &str,

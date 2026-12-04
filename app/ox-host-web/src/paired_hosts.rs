@@ -537,29 +537,20 @@ mod tests {
     use super::{window_address, window_origin};
     #[test]
     fn an_invitation_link_is_never_mistaken_for_a_waiting_host() {
+        let host = format!("iroh://{}", "a".repeat(64));
         // A pasted invitation carries its code in the fragment.
-        assert!(!window_address(
-            "https://lab.tail1234.ts.net:7443/#pair=abc",
-            ""
-        ));
-        assert!(window_address("https://lab.tail1234.ts.net:7443", ""));
-        assert!(window_address("lab.tail1234.ts.net", "  "));
-        // A typed code, or a short one, is redeemed as an invitation.
-        assert!(!window_address(
-            "https://lab.tail1234.ts.net:7443",
-            "Y02Z-1NET-TDH8"
-        ));
+        assert!(!window_address(&format!("{host}/#pair=abc"), ""));
+        assert!(window_address(&host, ""));
+        assert!(window_address(&host, "  "));
+        // A typed code is redeemed as an invitation.
+        assert!(!window_address(&host, "Y02Z-1NET-TDH8"));
     }
     #[test]
-    fn a_waiting_host_needs_only_an_address() {
-        assert_eq!(
-            window_origin("lab.tail1234.ts.net").unwrap(),
-            "https://lab.tail1234.ts.net:8443"
-        );
-        assert_eq!(
-            window_origin("https://lab.tail1234.ts.net:7443/").unwrap(),
-            "https://lab.tail1234.ts.net:7443"
-        );
+    fn a_waiting_host_needs_only_its_key_address() {
+        let host = format!("iroh://{}", "a".repeat(64));
+        assert_eq!(window_origin(&format!(" {host}/ ")).unwrap(), host);
+        assert!(window_origin("lab.tail1234.ts.net").is_err());
+        assert!(window_origin("https://lab.tail1234.ts.net:7443/").is_err());
         assert!(window_origin("https://example.com").is_err());
         assert!(window_origin("").is_err());
     }

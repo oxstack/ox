@@ -1,8 +1,7 @@
 //! The remote API on the host's own key.
 //!
-//! Each QUIC stream a peer opens is one HTTP/1.1 connection into the same
-//! routes Tailscale Serve reaches, so a request means the same thing on
-//! either door. The listener opens no TCP or Unix socket.
+//! Each QUIC stream a peer opens is one HTTP/1.1 connection into the host's
+//! remote API routes. The listener opens no TCP or Unix socket.
 use super::App;
 use crate::iroh_link::{self, Stream};
 use hyper_util::{
@@ -24,6 +23,35 @@ impl Listener {
     pub(crate) async fn stop(self) {
         self.task.abort();
         self.endpoint.close().await;
+    }
+    /// The local UDP sockets the endpoint is bound to, with an unspecified
+    /// address replaced by loopback so a client on this machine can dial it.
+    pub(crate) fn sockets(&self) -> Vec<std::net::SocketAddr> {
+        self.endpoint
+            .bound_sockets()
+            .into_iter()
+            .map(|mut addr| {
+                if addr.ip().is_unspecified() {
+                    addr.set_ip(match addr {
+                        std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                        std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+                    });
+                }
+                addr
+            })
+            .collect()
+    }
+    /// The home relay and whether the listener is connected to it. `None`
+    /// when relays are off, as in tests.
+    pub(crate) fn relay(&self) -> Option<crate::admin::RelayHealth> {
+        use iroh::Watcher as _;
+        let status = self.endpoint.home_relay_status().get();
+        let relay = status.first()?;
+        Some(crate::admin::RelayHealth {
+            url: relay.url().to_string(),
+            connected: relay.is_connected(),
+            error: relay.last_error().map(|e| e.to_string()),
+        })
     }
     #[cfg(test)]
     pub(crate) fn addr(&self) -> iroh::EndpointAddr {

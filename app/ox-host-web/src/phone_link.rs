@@ -76,33 +76,8 @@ pub fn parse_invitation(address: &str, manual: &str) -> io::Result<Invitation> {
         (None, _) => crate::pairing::normalize_code(manual)?,
     };
     let target = fragment.and_then(|fragment| fragment.1);
-    if address.starts_with(crate::pairing::IROH_SCHEME) {
-        let origin = crate::pairing::iroh_origin(address)
-            .ok_or_else(|| io::Error::other("Enter the host key printed by ox host pair."))?;
-        return Ok(Invitation {
-            origin,
-            code,
-            target,
-        });
-    }
-    let raw = if address.contains("://") {
-        address.to_owned()
-    } else {
-        format!("https://{address}")
-    };
-    let normalized = raw.trim_end_matches('/');
-    let normalized = normalized.strip_suffix(":443").unwrap_or(normalized);
-    let mut origin = crate::pairing::origin(normalized).ok_or_else(|| {
-        io::Error::other("Enter the HTTPS .ts.net address printed by ox host pair.")
-    })?;
-    if text.split_once('#').is_none()
-        && !address
-            .trim_end_matches('/')
-            .trim_start_matches("https://")
-            .contains(':')
-    {
-        origin.push_str(":8443");
-    }
+    let origin = crate::pairing::iroh_origin(address)
+        .ok_or_else(|| io::Error::other("Enter the iroh:// address printed by ox host pair."))?;
     Ok(Invitation {
         origin,
         code,
@@ -182,7 +157,7 @@ mod tests {
     use ox_desk_core::runtime::Route;
 
     #[test]
-    fn a_host_key_invitation_parses_like_a_serve_one() {
+    fn a_host_key_invitation_parses_from_a_link_or_an_address_and_code() {
         let origin = format!("iroh://{}", "0a".repeat(32));
         let code = "A".repeat(43);
         let link = format!("{origin}/#pair={code}");
@@ -210,7 +185,7 @@ mod tests {
             Some(target.as_str())
         );
         assert_eq!(
-            crate::serve::session_url(&origin, "thread").as_deref(),
+            crate::session_url(&origin, "thread").as_deref(),
             Some(format!("{origin}#thread=thread").as_str())
         );
         for refused in [
@@ -220,6 +195,8 @@ mod tests {
             ),
             format!("{}#pair={code}", &origin[..origin.len() - 2]),
             format!("{origin}/path#pair={code}"),
+            // A Tailscale Serve address is no longer an OX host address.
+            format!("https://studio.fixture.ts.net:8443/#pair={code}"),
         ] {
             assert!(parse_invitation(&refused, "").is_err(), "{refused}");
         }
@@ -233,7 +210,8 @@ mod tests {
         };
         let target = session_target(&scope, "thread").unwrap();
         let code = "0123456789AB";
-        let address = format!("https://studio.fixture.ts.net:8443/#thread={target}&pair={code}");
+        let key = "a".repeat(64);
+        let address = format!("iroh://{key}/#thread={target}&pair={code}");
         let invitation = parse_invitation(&address, "").unwrap();
         assert_eq!(invitation.code, code);
         assert_eq!(invitation.target.unwrap().as_str(), target);
@@ -249,7 +227,7 @@ mod tests {
         scope.route = Route::codex_api("example/model".into());
         assert_ne!(session_target(&scope, "thread").unwrap(), target);
         let (url, svg) =
-            invitation_link("https://studio.fixture.ts.net/#pair=fixture", &target).unwrap();
+            invitation_link(&format!("iroh://{}/#pair=fixture", "a".repeat(64)), &target).unwrap();
         let url = url::Url::parse(&url).unwrap();
         let args: std::collections::HashMap<_, _> =
             url::form_urlencoded::parse(url.fragment().unwrap().as_bytes()).collect();
@@ -292,19 +270,17 @@ mod tests {
             route: Route::CODEX_SUBSCRIPTION,
         };
         let target = session_target(&scope, "thread-1").unwrap();
+        let origin = format!("iroh://{}", "a".repeat(64));
         let parsed = parse_invitation(
-            &format!(
-                "https://host.tail.ts.net/#pair={}&thread={target}",
-                "a".repeat(43)
-            ),
+            &format!("{origin}/#pair={}&thread={target}", "a".repeat(43)),
             "",
         )
         .unwrap();
-        assert_eq!(parsed.origin, "https://host.tail.ts.net");
+        assert_eq!(parsed.origin, origin);
         assert_eq!(parsed.code, "a".repeat(43));
         assert_eq!(parsed.target.unwrap().as_str(), target);
 
-        let parsed = parse_invitation("https://host.tail.ts.net/#pair=0123-4567-89AB", "").unwrap();
+        let parsed = parse_invitation(&format!("{origin}/#pair=0123-4567-89AB"), "").unwrap();
         assert_eq!(parsed.code, "0123456789AB");
         assert!(parsed.target.is_none());
     }
@@ -331,7 +307,7 @@ mod tests {
             "pair=0123-4567-89AB&unknown=1".into(),
         ] {
             assert!(
-                parse_invitation(&format!("https://host.tail.ts.net/#{fragment}"), "").is_err(),
+                parse_invitation(&format!("iroh://{}/#{fragment}", "a".repeat(64)), "").is_err(),
                 "accepted {fragment}"
             );
         }

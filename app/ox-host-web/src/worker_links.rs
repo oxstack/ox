@@ -39,7 +39,7 @@ fn describe(h: &SavedHost) -> Value {
 }
 
 pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Result<Value> {
-    let (registry, destinations, source_id, name, origin, local_https_port) = {
+    let (registry, destinations, source_id, name, origin) = {
         let s = app.state.lock().unwrap();
         if device.is_some_and(|id| !s.alive(id)) {
             return Err(io::Error::other("This device needs to pair again."));
@@ -49,8 +49,7 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
             s.key_destinations_path(),
             s.host_id()?,
             s.host_profile(None)?.name,
-            s.configuration().map(|(origin, _)| origin),
-            s.reply(None).https_port,
+            s.reply(None).iroh,
         )
     };
     let rows = paired_hosts::worker_links(&registry)?;
@@ -70,23 +69,6 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
             && new.id != source_id
             && unchanged
     };
-    let on_tailnet = |target: &str| -> io::Result<()> {
-        // A host addressed by its key is named by the invitation the operator
-        // carried, not by a tailnet. It is never this host: `acceptable`
-        // refuses a link whose host is the source.
-        if crate::iroh_link::is_origin(target) {
-            return Ok(());
-        }
-        if origin.as_ref().is_some_and(|local| {
-            local == target
-                || super::key_transfer::tailnet(local) != super::key_transfer::tailnet(target)
-        }) {
-            return Err(io::Error::other(
-                "Choose a different OX host on your tailnet.",
-            ));
-        }
-        Ok(())
-    };
     let label = if name.is_empty() {
         paired_hosts::device_label()
     } else {
@@ -94,7 +76,6 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
     };
     let label: String = label.chars().take(64).collect();
     let pair = |invitation: Invitation, expected: Option<&SavedHost>| -> io::Result<Value> {
-        on_tailnet(&invitation.origin)?;
         let host = paired_hosts::enroll(
             invitation,
             &label,
@@ -121,7 +102,6 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                 .reply(None)
                 .worker_hosts
                 .into_iter()
-                .filter(|d| device.is_none_or(|id| state.belongs_to_login(id, &d.login)))
                 .collect::<Vec<_>>();
             Ok(
                 json!({"hosts":rows.iter().map(describe).collect::<Vec<_>>(), "available":known, "incoming":incoming,
@@ -163,7 +143,6 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                 let target = paired_hosts::window_origin(&address).map_err(|_| {
                     io::Error::other("Enter the host's address, or paste its invitation link.")
                 })?;
-                on_tailnet(&target)?;
                 let host = paired_hosts::enroll_window(
                     &target,
                     &label,
@@ -181,7 +160,6 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
             super::background_keychain().map_err(io::Error::other)?;
             let target = crate::pairing::host_origin(target.trim().trim_end_matches('/'))
                 .ok_or_else(|| io::Error::other("That is not an OX host address."))?;
-            on_tailnet(&target)?;
             let host = paired_hosts::enroll_window(
                 &target,
                 &label,
@@ -201,18 +179,6 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
             })?;
             Ok(describe(&host))
         }
-        Action::NearbyWindowHosts => Ok(json!({
-            "hosts": crate::discovery::open_hosts(local_https_port)
-                .into_iter()
-                .filter(|host| Some(&host.origin) != origin.as_ref())
-                .map(|host| json!({
-                    "origin": host.origin,
-                    "name": host.name,
-                    "tags": host.tags,
-                    "expires_at": host.expires_at,
-                }))
-                .collect::<Vec<_>>()
-        })),
         Action::RemoveWorkerLink { host } => {
             super::background_keychain().map_err(io::Error::other)?;
             let target = rows

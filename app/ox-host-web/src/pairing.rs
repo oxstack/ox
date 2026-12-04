@@ -1,21 +1,72 @@
-//! Shared Tailscale origins and pairing codes.
+//! Host addresses, pairing codes and what an invitation grants.
 
 #[cfg(feature = "client")]
 use std::io;
 
-pub fn origin(input: &str) -> Option<String> {
-    let u = url::Url::parse(input).ok()?;
-    let host = u.host_str()?;
-    (u.scheme() == "https"
-        && host.ends_with(".ts.net")
-        && host.len() > 7
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.path() == "/"
-        && u.query().is_none()
-        && u.fragment().is_none()
-        && input.trim_end_matches('/') == u.origin().ascii_serialization())
-    .then(|| u.origin().ascii_serialization())
+use serde::{Deserialize, Serialize};
+
+/// Shown wherever a pairing made through Tailscale is met: OX now reaches a
+/// host only by its key, so such a pairing has to be made again.
+pub const LEGACY_TAILSCALE_HELP: &str = "This pairing used Tailscale, which OX no longer uses. Pair again: run `ox host pair` on the host and scan or paste the invitation.";
+
+/// What one invitation lets its holder become on the host. The host operator
+/// chooses it when making the invitation; the redeeming side only names the
+/// role it asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grants {
+    /// A paired phone or desktop that operates this host.
+    pub device: bool,
+    /// Terminal access for that device. Only meaningful with `device`.
+    pub terminal: bool,
+    /// A worker host link: another OX host may launch workers here.
+    pub worker: bool,
+}
+impl Default for Grants {
+    fn default() -> Self {
+        Self::DEVICE
+    }
+}
+impl Grants {
+    pub const DEVICE: Self = Self {
+        device: true,
+        terminal: false,
+        worker: false,
+    };
+    pub const NONE: Self = Self {
+        device: false,
+        terminal: false,
+        worker: false,
+    };
+    /// Whether this grants `role`.
+    pub fn allows(self, role: Role) -> bool {
+        match role {
+            Role::Device => self.device,
+            Role::Worker => self.worker,
+        }
+    }
+    /// The same grants with `role` added.
+    pub fn with(mut self, role: Role) -> Self {
+        match role {
+            Role::Device => self.device = true,
+            Role::Worker => self.worker = true,
+        }
+        self
+    }
+    /// At least one role, and terminal access only for a device.
+    pub fn valid(self) -> bool {
+        (self.device || self.worker) && (!self.terminal || self.device)
+    }
+}
+
+/// The role one redemption of an invitation asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// A phone or desktop that operates the host.
+    Device,
+    /// Another OX host that launches workers on this one.
+    Worker,
 }
 
 pub const IROH_SCHEME: &str = "iroh://";
@@ -31,10 +82,9 @@ pub fn iroh_origin(input: &str) -> Option<String> {
     .then(|| format!("{IROH_SCHEME}{key}"))
 }
 
-/// Every address a paired client may hold for a host: its Tailscale Serve
-/// origin or its key.
+/// Every address a paired client may hold for a host: its key.
 pub fn host_origin(input: &str) -> Option<String> {
-    iroh_origin(input).or_else(|| origin(input))
+    iroh_origin(input)
 }
 
 pub fn manual_code(input: &str) -> Option<String> {
@@ -70,26 +120,19 @@ pub(crate) fn normalize_code(input: &str) -> io::Result<String> {
     }
 }
 
-pub const DEFAULT_HTTPS_PORT: u16 = 8443;
-
+/// The address to ask for a pairing window: a host's key.
 #[cfg(feature = "client")]
 pub(crate) fn window_origin(address: &str) -> io::Result<String> {
-    let address = address.trim().trim_end_matches('/');
-    if address.starts_with(IROH_SCHEME) {
-        return iroh_origin(address)
-            .ok_or_else(|| io::Error::other("Enter the host key printed by ox host pair."));
-    }
-    let with_scheme = if address.contains("://") {
-        address.to_owned()
-    } else {
-        format!("https://{address}")
-    };
-    let with_port = if with_scheme.trim_start_matches("https://").contains(':') {
-        with_scheme
-    } else {
-        format!("{with_scheme}:{}", DEFAULT_HTTPS_PORT)
-    };
-    origin(&with_port).ok_or_else(|| {
-        io::Error::other("Enter the HTTPS .ts.net address of a host that is waiting.")
-    })
+    iroh_origin(address.trim().trim_end_matches('/'))
+        .ok_or_else(|| io::Error::other("Enter the iroh:// address printed by ox host pair."))
+}
+
+/// A link that opens one conversation on a host the device is paired with.
+pub fn session_url(input: &str, thread: &str) -> Option<String> {
+    let mut url = url::Url::parse(&host_origin(input)?).ok()?;
+    let fragment = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("thread", thread)
+        .finish();
+    url.set_fragment(Some(&fragment));
+    Some(url.into())
 }

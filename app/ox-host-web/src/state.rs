@@ -1,6 +1,6 @@
-pub(crate) use crate::serve::origin;
 use crate::{
-    admin::{Device, DeviceClass, Pairing, Reply},
+    admin::{Device, DeviceClass, Grants, LegacyPairing, Pairing, Reply, Role},
+    iroh_link::LOGIN,
     push::{Event, Preference, PreferenceEdit, PreferenceState, Preferences},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -92,19 +92,20 @@ impl Registered {
 // separate also preserves them when an older host edits a phone registration.
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 struct WorkerDisk {
+    /// What the worker grants are bound to. Always the host key now; older
+    /// releases also bound them to a Tailscale Serve origin.
     origin: Option<String>,
     devices: HashMap<String, Registered>,
 }
+/// The anchor older releases expect for worker grants made on the host key.
+const WORKER_ANCHOR: &str = "iroh";
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Disk {
-    origin: Option<String>,
+    /// Unused. Older releases require it to read this file.
     #[serde(default)]
-    last_origin: Option<String>,
     port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    https_port: Option<u16>,
     devices: HashMap<String, Registered>,
-    /// The host also answers on its own key, without Tailscale.
+    /// The host answers on its own key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     iroh: bool,
     /// The host has answered on its key at some time. Unlike `iroh`, turning
@@ -112,16 +113,11 @@ struct Disk {
     /// registered for when it is turned on again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     iroh_known: bool,
+    /// Devices dropped because they paired through Tailscale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legacy_tailscale: Vec<LegacyPairing>,
 }
 impl Disk {
-    /// What the worker-host registry is bound to: the Serve origin, or the
-    /// host key for a host that never had one.
-    fn anchor(&self) -> Option<String> {
-        self.last_origin
-            .clone()
-            .or_else(|| self.origin.clone())
-            .or_else(|| (self.iroh || self.iroh_known).then(|| "iroh".to_owned()))
-    }
     fn split(mut self) -> (Self, WorkerDisk) {
         let (hosts, devices) = self
             .devices
@@ -129,7 +125,7 @@ impl Disk {
             .partition(|(_, r)| r.device.class == DeviceClass::Host);
         self.devices = devices;
         let workers = WorkerDisk {
-            origin: self.anchor(),
+            origin: (self.iroh || self.iroh_known).then(|| WORKER_ANCHOR.to_owned()),
             devices: hosts,
         };
         (self, workers)
@@ -161,12 +157,11 @@ fn write_registry(dir: &Path, name: &str, data: &impl Serialize) -> io::Result<(
 }
 #[derive(Clone)]
 struct Invite {
-    worker: bool,
-    terminal: bool,
+    /// What the operator let this invitation's holder become.
+    grants: Grants,
+    /// The roles already redeemed. Each role is redeemed once.
+    used: Grants,
     short_hash: String,
-    /// The Tailscale login allowed to redeem it. `None` accepts any login that
-    /// Tailscale Serve authenticated on this host's origin.
-    login: Option<String>,
     issuer: Option<String>,
     expires: i64,
 }
@@ -178,9 +173,20 @@ pub(crate) enum Purpose {
     Terminal,
     Worker,
 }
+/// What one redemption asks to become: a device of `class`, or with
+/// `DeviceClass::Host` and a `source`, a worker host link.
 pub(crate) struct Enrollment<'a> {
     pub class: DeviceClass,
     pub source: Option<&'a str>,
+}
+impl Enrollment<'_> {
+    fn role(&self) -> Role {
+        if self.class == DeviceClass::Host {
+            Role::Worker
+        } else {
+            Role::Device
+        }
+    }
 }
 impl From<DeviceClass> for Enrollment<'_> {
     fn from(class: DeviceClass) -> Self {
@@ -202,8 +208,8 @@ pub(crate) struct State {
     /// The host's key address while its iroh listener runs.
     iroh: Option<String>,
     invites: HashMap<String, Invite>,
-    /// A deliberate, short-lived window in which any login this host
-    /// authenticated may enrol without an invitation code.
+    /// A deliberate, short-lived window in which a device that reaches the
+    /// host key may ask to pair without an invitation code.
     window: Option<Window>,
     pending: HashMap<String, Pending>,
     challenges: HashMap<String, Challenge>,
@@ -213,7 +219,6 @@ pub(crate) struct State {
 #[derive(Clone)]
 struct Window {
     expires: i64,
-    login: Option<String>,
     paired: u8,
 }
 
@@ -221,7 +226,6 @@ impl Window {
     fn info(&self) -> crate::admin::PairingWindow {
         crate::admin::PairingWindow {
             expires_at: self.expires,
-            login: self.login.clone(),
             paired: self.paired,
         }
     }
@@ -240,7 +244,6 @@ struct Pending {
     label: String,
     class: DeviceClass,
     source: Option<String>,
-    login: String,
     expires: i64,
     /// The credential, once the operator accepted and before the device
     /// collected it.
@@ -255,8 +258,12 @@ impl Pending {
         crate::admin::PendingPair {
             id: id.to_owned(),
             label: self.label.clone(),
-            login: self.login.clone(),
             class: self.class,
+            role: if self.class == DeviceClass::Host {
+                Role::Worker
+            } else {
+                Role::Device
+            },
             expires_at: self.expires,
             approved: self.token.is_some(),
         }
@@ -276,25 +283,12 @@ impl State {
         disk.devices
             .retain(|_, r| r.device.class != DeviceClass::Host && r.device.worker.is_none());
         let workers: WorkerDisk = read_registry(&dir.join("incoming-worker-hosts.json"))?;
-        if workers.origin == disk.anchor() && workers.origin.is_some() {
-            disk.devices
-                .extend(workers.devices.into_iter().filter(|(_, r)| {
-                    r.device.class == DeviceClass::Host
-                        && r.device.worker.is_some()
-                        && !r.device.terminal
-                }));
-        } else if !workers.devices.is_empty() {
-            write_registry(dir, "incoming-worker-hosts.json", &WorkerDisk::default())?;
-        }
-        if disk
-            .origin
-            .as_deref()
-            .is_some_and(|value| origin(value).as_deref() != Some(value))
-        {
-            return Err(io::Error::other(
-                "Stored remote origin is not a canonical HTTPS Serve address",
-            ));
-        }
+        disk.devices
+            .extend(workers.devices.into_iter().filter(|(_, r)| {
+                r.device.class == DeviceClass::Host
+                    && r.device.worker.is_some()
+                    && !r.device.terminal
+            }));
         let mut state = Self {
             dir: dir.into(),
             disk,
@@ -305,8 +299,34 @@ impl State {
             challenges: HashMap::new(),
             changed: watch::channel(0).0,
         };
-        if state.disk.devices.values().any(|r| !r.current()) {
-            state.update(|d| d.devices.retain(|_, r| r.current()))?;
+        // A device paired through Tailscale cannot reach this host any more.
+        // Drop it, and remember it so the operator learns to pair it again.
+        let now = now();
+        let stale = state.disk.devices.values().any(|r| !r.current())
+            || state.disk.devices.values().any(|r| r.device.login != LOGIN)
+            || state
+                .disk
+                .legacy_tailscale
+                .iter()
+                .any(|l| l.dropped_at.saturating_add(INACTIVE) <= now);
+        if stale {
+            state.update(|d| {
+                d.devices.retain(|_, r| r.current());
+                let dropped = d
+                    .devices
+                    .values()
+                    .filter(|r| r.device.login != LOGIN)
+                    .map(|r| LegacyPairing {
+                        label: r.device.label.clone(),
+                        class: r.device.class,
+                        dropped_at: now,
+                    })
+                    .collect::<Vec<_>>();
+                d.devices.retain(|_, r| r.device.login == LOGIN);
+                d.legacy_tailscale.extend(dropped);
+                d.legacy_tailscale
+                    .retain(|l| l.dropped_at.saturating_add(INACTIVE) > now);
+            })?;
         }
         Ok(state)
     }
@@ -315,8 +335,8 @@ impl State {
         change(&mut disk);
         let (operators, workers) = disk.clone().split();
         let (old_operators, old_workers) = self.disk.clone().split();
-        // A listener-origin change can clear both groups. Invalidate the old
-        // worker grant first. Loading also binds it to the recorded origin.
+        // Write the worker grants first, so a change that drops both groups
+        // never leaves a worker grant behind the operator registry.
         if workers != old_workers && !(workers.devices.is_empty() && old_workers.devices.is_empty())
         {
             write_registry(&self.dir, "incoming-worker-hosts.json", &workers)?;
@@ -325,60 +345,6 @@ impl State {
             write_registry(&self.dir, "remote.json", &operators)?;
         }
         self.disk = disk;
-        Ok(())
-    }
-    pub fn configuration(&self) -> Option<(String, u16)> {
-        Some((self.disk.origin.clone()?, self.disk.port))
-    }
-    pub fn https_port(&self) -> Option<u16> {
-        self.disk
-            .origin
-            .as_deref()
-            .and_then(crate::serve::https_port)
-            .or(self.disk.https_port)
-            .or_else(|| {
-                self.disk
-                    .last_origin
-                    .as_deref()
-                    .and_then(crate::serve::https_port)
-            })
-    }
-    pub fn set_origin(&mut self, origin: Option<String>, port: u16) -> io::Result<()> {
-        let https_port = origin
-            .as_deref()
-            .and_then(crate::serve::https_port)
-            .or_else(|| self.https_port());
-        let kept_port = if port != 0 { port } else { self.disk.port };
-        if origin != self.disk.origin || origin.is_none() {
-            self.update(|d| {
-                if let Some(next) = &origin {
-                    if d.last_origin.as_ref().or(d.origin.as_ref()) != Some(next) {
-                        // Devices paired to the host key do not depend on the
-                        // Serve address.
-                        d.devices
-                            .retain(|_, r| r.device.login == crate::iroh_link::LOGIN);
-                    }
-                    d.last_origin = Some(next.clone());
-                } else if let Some(prior) = &d.origin {
-                    d.last_origin = Some(prior.clone());
-                }
-                d.origin = origin;
-                d.port = kept_port;
-                d.https_port = https_port;
-            })?;
-            self.invites.clear();
-            self.challenges.clear();
-            // A window admits devices without a code, so disabling remote
-            // access or moving to another origin must withdraw it too.
-            self.window = None;
-            self.pending.clear();
-            self.signal();
-        } else if kept_port != self.disk.port || https_port != self.disk.https_port {
-            self.update(|d| {
-                d.port = kept_port;
-                d.https_port = https_port;
-            })?
-        }
         Ok(())
     }
     /// The host's own secret key, created on first use. It is the host's
@@ -424,36 +390,21 @@ impl State {
         if origin != self.iroh {
             self.iroh = origin;
             if self.iroh.is_none() {
-                let iroh =
-                    |login: &Option<String>| login.as_deref() == Some(crate::iroh_link::LOGIN);
-                self.invites.retain(|_, v| !iroh(&v.login));
-                self.pending
-                    .retain(|_, p| p.login != crate::iroh_link::LOGIN);
-                if self.window.as_ref().is_some_and(|w| iroh(&w.login)) {
-                    self.window = None;
-                }
+                // Nothing made for the key can be redeemed while it is off.
+                self.invites.clear();
+                self.pending.clear();
+                self.challenges.clear();
+                self.window = None;
             }
             self.signal();
         }
         Ok(())
     }
-    /// Whether requests under this identity can arrive at all: over the host
-    /// key for the iroh identity, through Tailscale Serve for any other.
-    fn reachable(&self, login: &str) -> bool {
-        if login == crate::iroh_link::LOGIN {
-            self.iroh.is_some()
-        } else {
-            self.disk.origin.is_some()
-        }
-    }
-    /// The address an invitation or window for `login` is redeemed on.
-    fn door(&self, login: Option<&str>) -> io::Result<&String> {
-        if login == Some(crate::iroh_link::LOGIN) {
-            self.iroh.as_ref()
-        } else {
-            self.disk.origin.as_ref()
-        }
-        .ok_or_else(|| io::Error::other("Enable remote access first"))
+    /// The address invitations and windows are redeemed on.
+    fn door(&self) -> io::Result<&String> {
+        self.iroh
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Turn on remote access first"))
     }
     fn signal(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1))
@@ -478,6 +429,15 @@ impl State {
     ) -> io::Result<ox_desk_core::host_policy::HostPolicy> {
         policy.save_if_current(&self.dir, before)?;
         Ok(policy)
+    }
+    /// The name clients show for this host: its profile name, or the
+    /// machine's hostname. An iroh:// address carries no hostname.
+    pub fn display_name(&self) -> String {
+        self.host_profile(None)
+            .ok()
+            .map(|p| p.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(crate::paired_hosts::device_label)
     }
     pub fn host_profile(
         &self,
@@ -522,31 +482,37 @@ impl State {
             update: None,
             profile: None,
             push_service: None,
-            enabled: self.disk.origin.is_some(),
-            origin: self.disk.origin.clone(),
+            enabled: self.iroh.is_some(),
             iroh: self.iroh.clone(),
-            port: self.disk.port,
-            https_port: self.https_port(),
+            iroh_sockets: Vec::new(),
+            iroh_relay: None,
             devices,
             pairing,
             window: self.window(),
             pending: self.pending(),
-            reservation: None,
+            legacy_tailscale: self.disk.legacy_tailscale.clone(),
         }
     }
-    pub fn invite(&mut self, login: Option<String>, terminal: bool) -> io::Result<Pairing> {
-        self.create_invite(login, None, terminal, false)
+    /// An invitation made by the operator on this host.
+    pub fn invite(&mut self, grants: Grants) -> io::Result<Pairing> {
+        self.create_invite(None, grants)
     }
-    pub fn device_invite(&mut self, id: &str) -> io::Result<Pairing> {
-        if !self.alive(id) {
+    /// An invitation a paired operator device makes for another device. It
+    /// can pass on terminal access only if it has it itself.
+    pub fn device_invite(&mut self, id: &str, grants: Grants) -> io::Result<Pairing> {
+        if !self.alive(id) || self.device_class(id) == Some(DeviceClass::Host) {
             return Err(io::Error::other("Device is no longer paired"));
         }
-        let login = self.disk.devices[id].device.login.clone();
-        self.create_invite(Some(login), Some(id.to_owned()), false, false)
+        if grants.terminal && !self.disk.devices[id].device.terminal {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "This device has no terminal access to pass on",
+            ));
+        }
+        self.create_invite(Some(id.to_owned()), grants)
     }
-    pub fn local_worker_invite(&mut self, login: Option<String>) -> io::Result<Pairing> {
-        self.create_invite(login, None, false, true)
-    }
+    /// A worker-only invitation a paired operator device asks for, so the
+    /// host it runs on can link to this one.
     pub fn worker_invite(&mut self, id: &str) -> io::Result<Pairing> {
         if !self.alive(id) || self.device_class(id) == Some(DeviceClass::Host) {
             return Err(io::Error::other(
@@ -554,10 +520,11 @@ impl State {
             ));
         }
         self.create_invite(
-            Some(self.disk.devices[id].device.login.clone()),
             Some(id.into()),
-            false,
-            true,
+            Grants {
+                worker: true,
+                ..Grants::NONE
+            },
         )
     }
     pub fn host_id(&self) -> io::Result<String> {
@@ -568,10 +535,6 @@ impl State {
         }
         Ok(id.to_owned())
     }
-    pub(crate) fn serve_socket(&self, port: u16) -> PathBuf {
-        crate::serve::socket_path(&self.dir, port)
-    }
-
     pub fn worker_directory(&self) -> PathBuf {
         self.dir.join("linked-work")
     }
@@ -581,22 +544,13 @@ impl State {
     pub fn memory_path(&self) -> PathBuf {
         ox_memory::store_path_for(&self.dir)
     }
-    fn create_invite(
-        &mut self,
-        login: Option<String>,
-        issuer: Option<String>,
-        terminal: bool,
-        worker: bool,
-    ) -> io::Result<Pairing> {
-        let origin = self.door(login.as_deref())?.clone();
-        if let Some(login) = &login
-            && (login.is_empty()
-                || login.len() > 254
-                || !login.is_ascii()
-                || login.bytes().any(|b| b.is_ascii_control() || b == b' '))
-        {
-            return Err(io::Error::other("Invalid Tailscale login"));
+    fn create_invite(&mut self, issuer: Option<String>, grants: Grants) -> io::Result<Pairing> {
+        if !grants.valid() {
+            return Err(io::Error::other(
+                "An invitation grants device access, worker access or both, and terminal access only with device access",
+            ));
         }
+        let origin = self.door()?.clone();
         let code = random();
         // Twelve independent base32 symbols (60 bits), with ambiguous letters omitted.
         const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -622,11 +576,10 @@ impl State {
         self.invites.insert(
             digest(&code),
             Invite {
-                worker,
-                terminal,
+                grants,
+                used: Grants::NONE,
                 short_hash: digest(&short),
                 issuer,
-                login: login.clone(),
                 expires: expires_at,
             },
         );
@@ -635,23 +588,42 @@ impl State {
             url,
             qr_svg,
             expires_at,
-            invited_login: login,
+            grants,
         })
     }
+    /// What the invitation behind `code` grants, while it can be redeemed.
+    pub fn invitation_grants(&self, code: &str) -> Option<Grants> {
+        let short = (code.len() != 43)
+            .then(|| crate::admin::manual_code(code).map(|c| digest(&c)))
+            .flatten();
+        let hash = digest(code);
+        self.invites
+            .iter()
+            .find(|(h, invite)| {
+                (**h == hash || short.as_ref() == Some(&invite.short_hash))
+                    && invite.expires > now()
+            })
+            .map(|(_, invite)| invite.grants)
+    }
+    /// Redeem one role of an invitation. The role must be one the operator
+    /// granted and not redeemed yet; the invitation goes away once every
+    /// granted role is redeemed, or when it expires.
     pub fn pair<'a>(
         &mut self,
-        login: &str,
         code: &str,
         key: &str,
         signature: &str,
         label: &str,
         registration: impl Into<Enrollment<'a>>,
     ) -> Option<String> {
-        let Enrollment { class, source } = registration.into();
+        let registration = registration.into();
+        let role = registration.role();
+        let Enrollment { class, source } = registration;
         if code.len() > 43
             || label.trim().is_empty()
             || label.chars().count() > 64
             || label.chars().any(char::is_control)
+            || source.is_some() != (role == Role::Worker)
         {
             return None;
         }
@@ -667,26 +639,17 @@ impl State {
                 .clone()
         };
         let invitation = self.invites.get(&h)?;
-        if invitation.worker != (class == DeviceClass::Host)
-            || source.is_some() != invitation.worker
-        {
+        if !invitation.grants.allows(role) || invitation.used.allows(role) {
             return None;
         }
         let (message, worker) = match source {
             Some(source) => (
                 format!("{code}.host.{source}"),
-                Some(self.worker_grant_for(login, source)?),
+                Some(self.worker_grant_for(source)?),
             ),
             None => (code.to_owned(), None),
         };
-        if invitation
-            .login
-            .as_deref()
-            .is_some_and(|expected| expected != login)
-            // Only an invitation made for the host key is redeemable on it.
-            || (login == crate::iroh_link::LOGIN
-                && invitation.login.as_deref() != Some(crate::iroh_link::LOGIN))
-            || invitation.expires <= now()
+        if invitation.expires <= now()
             || invitation
                 .issuer
                 .as_deref()
@@ -695,30 +658,25 @@ impl State {
         {
             return None;
         }
-        let terminal = invitation.terminal;
-        let (token, _) = self.register(login, key, label, class, terminal, worker)?;
-        self.invites.remove(&h);
+        // Terminal access comes from the invitation alone, and only a device
+        // can hold it.
+        let terminal = role == Role::Device && invitation.grants.terminal;
+        let (token, _) = self.register(key, label, class, terminal, worker)?;
+        let invitation = self.invites.get_mut(&h)?;
+        invitation.used = invitation.used.with(role);
+        let granted = invitation.grants;
+        let used = invitation.used;
+        if (!granted.device || used.device) && (!granted.worker || used.worker) {
+            self.invites.remove(&h);
+        }
         Some(token)
     }
-    /// A link opened by the operator for this host, not by the device that
-    /// redeems it. It admits any login Serve authenticated on this origin, or
-    /// the one login the operator named, until it expires or fills up.
-    pub fn open_window(
-        &mut self,
-        login: Option<String>,
-    ) -> io::Result<crate::admin::PairingWindow> {
-        self.door(login.as_deref())?;
-        if let Some(login) = &login
-            && (login.is_empty()
-                || login.len() > 254
-                || !login.is_ascii()
-                || login.bytes().any(|b| b.is_ascii_control() || b == b' '))
-        {
-            return Err(io::Error::other("Invalid Tailscale login"));
-        }
+    /// A window opened by the operator for this host, not by the device that
+    /// asks through it. Each request waits for the operator's decision.
+    pub fn open_window(&mut self) -> io::Result<crate::admin::PairingWindow> {
+        self.door()?;
         let window = Window {
             expires: now() + PAIR_TTL,
-            login,
             paired: 0,
         };
         let info = window.info();
@@ -739,24 +697,19 @@ impl State {
     /// that can reach the loopback port cannot admit itself.
     pub fn request_window<'a>(
         &mut self,
-        login: &str,
         key: &str,
         label: &str,
         registration: impl Into<Enrollment<'a>>,
     ) -> Option<crate::admin::PendingPair> {
-        let Enrollment { class, source } = registration.into();
+        let registration = registration.into();
+        let role = registration.role();
+        let Enrollment { class, source } = registration;
         let window = self.window.as_ref().filter(|w| w.expires > now())?;
         // Abandoned requests must not keep the window full forever.
         self.pending.retain(|_, p| p.expires > now());
-        // A window opened for Tailscale logins is not open on the host key.
-        let iroh = crate::iroh_link::LOGIN;
-        if window
-            .login
-            .as_deref()
-            .is_some_and(|expected| expected != login)
-            || (login == iroh && window.login.as_deref() != Some(iroh))
+        if self.iroh.is_none()
             || window.paired + (self.pending.len() as u8) >= WINDOW_PAIRS
-            || source.is_some() != (class == DeviceClass::Host)
+            || source.is_some() != (role == Role::Worker)
             || label.trim().is_empty()
             || label.chars().count() > 64
             || label.chars().any(char::is_control)
@@ -772,7 +725,6 @@ impl State {
             label: label.trim().to_owned(),
             class,
             source: source.map(|s| s.to_ascii_lowercase()),
-            login: login.to_owned(),
             expires: now() + PENDING_TTL,
             token: None,
             device: None,
@@ -799,16 +751,11 @@ impl State {
             return Some(());
         }
         let worker = match &entry.source {
-            Some(source) => Some(self.worker_grant_for(&entry.login, source)?),
+            Some(source) => Some(self.worker_grant_for(source)?),
             None => None,
         };
-        let (login, key, label, class) = (
-            entry.login.clone(),
-            entry.key.clone(),
-            entry.label.clone(),
-            entry.class,
-        );
-        let (token, device) = self.register(&login, &key, &label, class, false, worker)?;
+        let (key, label, class) = (entry.key.clone(), entry.label.clone(), entry.class);
+        let (token, device) = self.register(&key, &label, class, false, worker)?;
         let entry = self.pending.get_mut(id)?;
         entry.token = Some(token);
         entry.device = Some(device);
@@ -843,14 +790,6 @@ impl State {
         }
         self.pending.remove(id);
     }
-    /// The login that asked, so a remote operator can only decide its own
-    /// requests.
-    pub fn pending_login(&self, id: &str) -> Option<String> {
-        self.pending
-            .get(id)
-            .filter(|p| p.expires > now())
-            .map(|p| p.login.clone())
-    }
     /// The pair request's own view: pending, or the credential once accepted.
     pub fn poll_window(&mut self, id: &str) -> PollState {
         let now = now();
@@ -868,7 +807,7 @@ impl State {
     }
     /// The grant a worker link starts with, narrowed by what the receiver
     /// already allows this source host.
-    fn worker_grant_for(&self, login: &str, source: &str) -> Option<crate::admin::WorkerGrant> {
+    fn worker_grant_for(&self, source: &str) -> Option<crate::admin::WorkerGrant> {
         if !crate::paired_hosts::valid_id(source)
             || self.host_id().ok()?.eq_ignore_ascii_case(source)
         {
@@ -884,14 +823,11 @@ impl State {
             ceiling: ox_desk_core::modes::Level::Yolo,
         };
         // A replacement key keeps restrictions the receiver already set for
-        // this source and this Tailscale login, even while the new key is
-        // still being persisted. A different login starts from the defaults,
-        // so one login's restrictions never narrow another's link.
+        // this source, even while the new key is still being persisted.
         for prior in self
             .disk
             .devices
             .values()
-            .filter(|r| r.device.login == login)
             .filter_map(|r| r.device.worker.as_ref())
             .filter(|w| w.source == grant.source)
         {
@@ -904,7 +840,6 @@ impl State {
     }
     fn register(
         &mut self,
-        login: &str,
         key: &str,
         label: &str,
         class: DeviceClass,
@@ -921,7 +856,7 @@ impl State {
                 worker,
                 terminal,
                 id: id.clone(),
-                login: login.into(),
+                login: LOGIN.into(),
                 label: label.trim().into(),
                 last_used: now(),
             },
@@ -943,37 +878,31 @@ impl State {
         self.update(|d| {
             d.devices.retain(|_, r| r.current());
             d.devices.insert(id.clone(), registered);
+            // This device replaces one dropped Tailscale pairing of its kind.
+            if let Some(i) = d.legacy_tailscale.iter().position(|l| l.class == class) {
+                d.legacy_tailscale.remove(i);
+            }
         })
         .ok()?;
         Some((t, id))
     }
-    pub fn identity(&self, login: &str, cookie: &str) -> Option<String> {
-        if !self.reachable(login) || cookie.len() != 43 {
+    pub fn identity(&self, cookie: &str) -> Option<String> {
+        if self.iroh.is_none() || cookie.len() != 43 {
             return None;
         }
         let hash = digest(cookie);
         self.disk
             .devices
             .values()
-            .find(|r| r.token_hash == hash && r.device.login == login && r.current())
+            .find(|r| r.token_hash == hash && r.current())
             .map(|r| r.device.id.clone())
     }
+    /// A current registration, while the host answers on its key.
     pub fn alive(&self, id: &str) -> bool {
-        self.disk
-            .devices
-            .get(id)
-            .is_some_and(|r| r.current() && self.reachable(&r.device.login))
+        self.iroh.is_some() && self.disk.devices.get(id).is_some_and(Registered::current)
     }
     pub fn device_class(&self, id: &str) -> Option<DeviceClass> {
         Some(self.disk.devices.get(id)?.device.class)
-    }
-    pub fn belongs_to_login(&self, id: &str, login: &str) -> bool {
-        self.alive(id)
-            && self
-                .disk
-                .devices
-                .get(id)
-                .is_some_and(|r| r.device.login == login)
     }
     pub fn worker_grant(&self, id: &str) -> Option<&crate::admin::WorkerGrant> {
         if !self.alive(id) || self.device_class(id)? != DeviceClass::Host {
@@ -1229,32 +1158,515 @@ mod tests {
         ecdsa::{Signature, SigningKey, signature::Signer},
         elliptic_curve::rand_core::OsRng,
     };
+    const HOST_ID: &str = "b302b350-a07d-435d-bb7b-b675156681db";
+    const SOURCE: &str = "74b2c731-b9f0-4b05-8672-3c42062b190a";
     fn sign(k: &SigningKey, nonce: &str) -> String {
         let sig: Signature = k.sign(nonce.as_bytes());
         B64.encode(sig.to_bytes())
     }
-    #[test]
-    fn identity_one_time_challenges_and_device_recovery() {
+    /// The address a host answering on its key reports.
+    fn address() -> String {
+        format!("iroh://{}", "a".repeat(64))
+    }
+    fn private() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
+        fs::set_permissions(
             dir.path(),
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .unwrap();
-        let mut s = State::load(dir.path()).unwrap();
-        s.set_origin(Some("https://machine.tail.ts.net".into()), 48162)
-            .unwrap();
-        let invite = s.invite(Some("a@example.test".into()), false).unwrap();
-        assert!(invite.qr_svg.contains("<svg"));
-        let code = invite.url.split_once("#pair=").unwrap().1;
+        fs::write(dir.path().join("host-id"), HOST_ID).unwrap();
+        dir
+    }
+    /// Load the state and start answering on the key, as the server does.
+    fn open(dir: &Path) -> State {
+        let mut state = State::load(dir).unwrap();
+        state.set_iroh(Some(address())).unwrap();
+        state
+    }
+    fn device_key() -> (SigningKey, String) {
         let key = SigningKey::random(&mut OsRng);
         let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        (key, public)
+    }
+    fn long_code(pairing: &Pairing) -> String {
+        pairing.url.split_once("#pair=").unwrap().1.to_owned()
+    }
+    fn worker() -> Enrollment<'static> {
+        Enrollment {
+            class: DeviceClass::Host,
+            source: Some(SOURCE),
+        }
+    }
+    struct Unpin;
+    impl Drop for Unpin {
+        fn drop(&mut self) {
+            CLOCK.with(|c| c.set(None));
+        }
+    }
+    fn at(t: i64) {
+        CLOCK.with(|c| c.set(Some(t)))
+    }
+
+    /// Regression: a `ox host pair --worker-host` invitation pasted in
+    /// Desktop's Add host became a plain desktop device. `/api/pair` refused
+    /// a desktop on a worker invitation, but the pairing window accepted any
+    /// class and its approval registered a desktop, with no worker link. An
+    /// invitation now carries grants: one granting device and worker access
+    /// redeems once as each role, and the two registrations keep their roles.
+    #[test]
+    fn a_worker_host_invitation_redeemed_in_add_host_pairs_the_desktop_and_then_its_worker_link() {
+        let dir = private();
+        let mut s = open(dir.path());
+        let (key, public) = device_key();
+        let grants = Grants {
+            device: true,
+            terminal: false,
+            worker: true,
+        };
+        let pairing = s.invite(grants).unwrap();
+        assert_eq!(pairing.grants, grants);
+        let short = pairing.short_code.clone().unwrap();
+        let long = long_code(&pairing);
+        assert_eq!(s.invitation_grants(&long), Some(grants));
+        assert_eq!(s.invitation_grants(&short), Some(grants));
+
+        // Add host redeems the device role with the typed code.
+        let desktop = s
+            .pair(
+                &short,
+                &public,
+                &sign(&key, &short),
+                "Laptop",
+                DeviceClass::Desktop,
+            )
+            .unwrap();
+        let desktop = s.identity(&desktop).unwrap();
+        assert_eq!(s.device_class(&desktop), Some(DeviceClass::Desktop));
+        assert!(s.worker_grant(&desktop).is_none());
+        assert!(s.terminal_generation(&desktop).is_none());
+        assert_eq!(s.invitation_grants(&long), Some(grants), "worker role left");
+
+        // A second device redemption is refused: each role is redeemed once.
         assert!(
             s.pair(
-                "b@example.test",
-                code,
+                &long,
                 &public,
-                &sign(&key, code),
+                &sign(&key, &long),
+                "Again",
+                DeviceClass::Phone
+            )
+            .is_none()
+        );
+        // The worker link redeems the worker role of the same invitation.
+        let message = format!("{long}.host.{SOURCE}");
+        let host = s
+            .pair(
+                &long,
+                &public,
+                &sign(&key, &message),
+                "Laptop host",
+                worker(),
+            )
+            .unwrap();
+        let host = s.identity(&host).unwrap();
+        assert_ne!(host, desktop);
+        assert_eq!(s.device_class(&host), Some(DeviceClass::Host));
+        assert_eq!(s.worker_grant(&host).unwrap().source, SOURCE);
+        assert!(s.terminal_generation(&host).is_none());
+
+        // Every granted role is used: the invitation is gone.
+        assert_eq!(s.invitation_grants(&long), None);
+        assert_eq!(s.invitation_grants(&short), None);
+        assert!(
+            s.pair(&long, &public, &sign(&key, &message), "Third", worker())
+                .is_none()
+        );
+        assert!(
+            s.pair(
+                &short,
+                &public,
+                &sign(&key, &short),
+                "Third",
+                DeviceClass::Desktop
+            )
+            .is_none()
+        );
+        let reply = s.reply(None);
+        assert_eq!(reply.devices.len(), 1);
+        assert_eq!(reply.worker_hosts.len(), 1);
+    }
+
+    #[test]
+    fn an_invitation_refuses_every_role_it_does_not_grant() {
+        let dir = private();
+        let mut s = open(dir.path());
+        let (key, public) = device_key();
+        // A device-only invitation refuses a worker link.
+        let device = long_code(&s.invite(Grants::DEVICE).unwrap());
+        let message = format!("{device}.host.{SOURCE}");
+        assert!(
+            s.pair(&device, &public, &sign(&key, &message), "Host", worker())
+                .is_none()
+        );
+        let operator = s
+            .pair(
+                &device,
+                &public,
+                &sign(&key, &device),
+                "Phone",
+                DeviceClass::Phone,
+            )
+            .unwrap();
+        let operator = s.identity(&operator).unwrap();
+        assert!(s.terminal_generation(&operator).is_none());
+
+        // A worker-only invitation from a paired device refuses a device.
+        let pairing = s.worker_invite(&operator).unwrap();
+        assert_eq!(
+            pairing.grants,
+            Grants {
+                worker: true,
+                ..Grants::NONE
+            }
+        );
+        let code = long_code(&pairing);
+        assert!(
+            s.pair(
+                &code,
+                &public,
+                &sign(&key, &code),
+                "Laptop",
+                DeviceClass::Desktop
+            )
+            .is_none()
+        );
+        let message = format!("{code}.host.{SOURCE}");
+        assert!(
+            s.pair(&code, &public, &sign(&key, &message), "Host", worker())
+                .is_some()
+        );
+
+        // Terminal access goes to the device, never to the worker link.
+        let all = Grants {
+            device: true,
+            terminal: true,
+            worker: true,
+        };
+        let code = long_code(&s.invite(all).unwrap());
+        let phone = s
+            .pair(
+                &code,
+                &public,
+                &sign(&key, &code),
+                "Phone",
+                DeviceClass::Phone,
+            )
+            .unwrap();
+        let phone = s.identity(&phone).unwrap();
+        assert!(s.terminal_generation(&phone).is_some());
+        let message = format!("{code}.host.{SOURCE}");
+        let host = s
+            .pair(&code, &public, &sign(&key, &message), "Host", worker())
+            .unwrap();
+        let host = s.identity(&host).unwrap();
+        assert!(s.terminal_generation(&host).is_none());
+        assert!(s.challenge(&host, Purpose::Terminal).is_none());
+
+        // Nothing, or terminal access without a device, is not an invitation.
+        assert!(s.invite(Grants::NONE).is_err());
+        assert!(
+            s.invite(Grants {
+                terminal: true,
+                ..Grants::NONE
+            })
+            .is_err()
+        );
+        assert!(
+            s.invite(Grants {
+                terminal: true,
+                worker: true,
+                device: false,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn terminal_access_comes_only_from_the_invitation_or_a_device_that_has_it() {
+        let dir = private();
+        let mut s = open(dir.path());
+        let (key, public) = device_key();
+        let redeem = |s: &mut State, pairing: &Pairing| {
+            let code = long_code(pairing);
+            let cookie = s
+                .pair(
+                    &code,
+                    &public,
+                    &sign(&key, &code),
+                    "Phone",
+                    DeviceClass::Phone,
+                )
+                .unwrap();
+            s.identity(&cookie).unwrap()
+        };
+        let plain = s.invite(Grants::DEVICE).unwrap();
+        let plain = redeem(&mut s, &plain);
+        assert!(s.terminal_generation(&plain).is_none());
+        // A window approval grants no terminal access either.
+        s.open_window().unwrap();
+        let asked = s
+            .request_window(&public, "Laptop", DeviceClass::Desktop)
+            .unwrap();
+        s.approve_pending(&asked.id).unwrap();
+        let PollState::Approved(cookie) = s.poll_window(&asked.id) else {
+            panic!("accepted request");
+        };
+        let windowed = s.identity(&cookie).unwrap();
+        assert!(s.terminal_generation(&windowed).is_none());
+
+        // A device without terminal access cannot invite one with it.
+        let terminal = Grants {
+            terminal: true,
+            ..Grants::DEVICE
+        };
+        let refused = s.device_invite(&plain, terminal).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        // A device that has it can pass it on.
+        s.terminal_grant(&plain, true).unwrap();
+        let passed = s.device_invite(&plain, terminal).unwrap();
+        assert_eq!(passed.grants, terminal);
+        let trusted = redeem(&mut s, &passed);
+        assert!(s.terminal_generation(&trusted).is_some());
+        // A worker host link cannot invite a device at all.
+        let message_code = long_code(
+            &s.invite(Grants {
+                worker: true,
+                ..Grants::NONE
+            })
+            .unwrap(),
+        );
+        let message = format!("{message_code}.host.{SOURCE}");
+        let host = s
+            .pair(
+                &message_code,
+                &public,
+                &sign(&key, &message),
+                "Host",
+                worker(),
+            )
+            .unwrap();
+        let host = s.identity(&host).unwrap();
+        assert!(s.device_invite(&host, Grants::DEVICE).is_err());
+    }
+
+    #[test]
+    fn a_pairing_window_records_the_role_asked_for_and_approval_keeps_it() {
+        let dir = private();
+        let mut s = open(dir.path());
+        let (_, public) = device_key();
+        s.open_window().unwrap();
+        // A role and its source must agree.
+        assert!(
+            s.request_window(
+                &public,
+                "Host",
+                Enrollment {
+                    class: DeviceClass::Host,
+                    source: None
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            s.request_window(
+                &public,
+                "Phone",
+                Enrollment {
+                    class: DeviceClass::Phone,
+                    source: Some(SOURCE)
+                }
+            )
+            .is_none()
+        );
+        let desktop = s
+            .request_window(&public, "Laptop", DeviceClass::Desktop)
+            .unwrap();
+        assert_eq!(desktop.role, Role::Device);
+        assert_eq!(desktop.class, DeviceClass::Desktop);
+        let link = s.request_window(&public, "Studio", worker()).unwrap();
+        assert_eq!(link.role, Role::Worker);
+        assert_eq!(link.class, DeviceClass::Host);
+        let listed = s.pending();
+        assert!(
+            listed
+                .iter()
+                .any(|p| p.id == desktop.id && p.role == Role::Device)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|p| p.id == link.id && p.role == Role::Worker)
+        );
+
+        for (request, class) in [(desktop, DeviceClass::Desktop), (link, DeviceClass::Host)] {
+            s.approve_pending(&request.id).unwrap();
+            let PollState::Approved(cookie) = s.poll_window(&request.id) else {
+                panic!("accepted request");
+            };
+            let id = s.identity(&cookie).unwrap();
+            assert_eq!(s.device_class(&id), Some(class));
+            assert_eq!(
+                s.worker_grant(&id).is_some(),
+                class == DeviceClass::Host,
+                "only the worker request becomes a worker link"
+            );
+            assert!(s.terminal_generation(&id).is_none());
+        }
+    }
+
+    #[test]
+    fn devices_paired_through_tailscale_are_dropped_on_load_and_listed_for_repairing() {
+        use crate::admin::WorkerGrant;
+        let _unpin = Unpin;
+        let start = 1_960_000_000;
+        at(start);
+        let dir = private();
+        let registered = |id: &str, label: &str, class, login: &str| Registered {
+            terminal_generation: 0,
+            device: Device {
+                class,
+                worker: (class == DeviceClass::Host).then(|| WorkerGrant {
+                    source: SOURCE.into(),
+                    may_launch: true,
+                    may_sync_memory: true,
+                    may_accept_moves: true,
+                    ceiling: ox_desk_core::modes::Level::Yolo,
+                }),
+                terminal: false,
+                id: id.into(),
+                label: label.into(),
+                login: login.into(),
+                last_used: start,
+            },
+            token_hash: digest(id),
+            key: "fixture-key".into(),
+            push_preferences: Preferences::default(),
+            approval_actions: false,
+        };
+        let tailscale = "me@example.test";
+        let disk = Disk {
+            devices: HashMap::from([
+                (
+                    "p".into(),
+                    registered("p", "Old phone", DeviceClass::Phone, tailscale),
+                ),
+                (
+                    "d".into(),
+                    registered("d", "Old laptop", DeviceClass::Desktop, tailscale),
+                ),
+                (
+                    "k".into(),
+                    registered("k", "Key phone", DeviceClass::Phone, LOGIN),
+                ),
+            ]),
+            iroh: true,
+            iroh_known: true,
+            ..Disk::default()
+        };
+        write_registry(dir.path(), "remote.json", &disk).unwrap();
+        let workers = WorkerDisk {
+            origin: Some("https://studio.tail1234.ts.net:8443".into()),
+            devices: HashMap::from([(
+                "w".into(),
+                registered("w", "Old studio", DeviceClass::Host, tailscale),
+            )]),
+        };
+        write_registry(dir.path(), "incoming-worker-hosts.json", &workers).unwrap();
+
+        let legacy = |s: &State| {
+            let mut rows: Vec<_> = s
+                .reply(None)
+                .legacy_tailscale
+                .into_iter()
+                .map(|l| (l.label, l.class))
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+        let s = open(dir.path());
+        let reply = s.reply(None);
+        assert_eq!(
+            reply
+                .devices
+                .iter()
+                .map(|d| d.id.as_str())
+                .collect::<Vec<_>>(),
+            ["k"]
+        );
+        assert!(reply.worker_hosts.is_empty());
+        let dropped = vec![
+            ("Old laptop".to_owned(), DeviceClass::Desktop),
+            ("Old phone".to_owned(), DeviceClass::Phone),
+            ("Old studio".to_owned(), DeviceClass::Host),
+        ];
+        assert_eq!(legacy(&s), dropped);
+        assert_eq!(s.identity(&"k".repeat(43)), None, "not this token");
+        for file in ["remote.json", "incoming-worker-hosts.json"] {
+            let text = fs::read_to_string(dir.path().join(file)).unwrap();
+            assert!(
+                !text.contains(r#""login":"me@example.test""#),
+                "{file}: {text}"
+            );
+        }
+        // The note outlives a restart.
+        let mut s = {
+            drop(s);
+            open(dir.path())
+        };
+        assert_eq!(legacy(&s), dropped);
+
+        // Pairing a phone again replaces the note for one dropped phone.
+        let (key, public) = device_key();
+        let code = long_code(&s.invite(Grants::DEVICE).unwrap());
+        s.pair(
+            &code,
+            &public,
+            &sign(&key, &code),
+            "New phone",
+            DeviceClass::Phone,
+        )
+        .unwrap();
+        assert_eq!(legacy(&s), [dropped[0].clone(), dropped[2].clone()]);
+        assert_eq!(
+            legacy(&open(dir.path())),
+            [dropped[0].clone(), dropped[2].clone()]
+        );
+
+        // The note goes when an unused pairing would have expired.
+        at(start + INACTIVE - 1);
+        assert_eq!(legacy(&open(dir.path())).len(), 2);
+        at(start + INACTIVE);
+        assert!(legacy(&open(dir.path())).is_empty());
+        assert!(legacy(&State::load(dir.path()).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn identity_one_time_challenges_and_device_recovery() {
+        let dir = private();
+        let mut s = open(dir.path());
+        let invite = s.invite(Grants::DEVICE).unwrap();
+        assert!(invite.qr_svg.contains("<svg"));
+        assert!(invite.url.starts_with(&format!("{}/#pair=", address())));
+        let code = long_code(&invite);
+        let (key, public) = device_key();
+        let (other, _) = device_key();
+        // A signature by another key than the one enrolled is refused.
+        assert!(
+            s.pair(
+                &code,
+                &public,
+                &sign(&other, &code),
                 "Phone",
                 DeviceClass::Phone
             )
@@ -1262,30 +1674,28 @@ mod tests {
         );
         let cookie = s
             .pair(
-                "a@example.test",
-                code,
+                &code,
                 &public,
-                &sign(&key, code),
+                &sign(&key, &code),
                 "Phone",
                 DeviceClass::Phone,
             )
             .unwrap();
         assert!(
             s.pair(
-                "a@example.test",
-                code,
+                &code,
                 &public,
-                &sign(&key, code),
+                &sign(&key, &code),
                 "Replay",
                 DeviceClass::Phone
             )
             .is_none()
         );
         let contents = fs::read_to_string(dir.path().join("remote.json")).unwrap();
-        assert!(!contents.contains(&cookie) && !contents.contains(code));
-        let mut s = State::load(dir.path()).unwrap();
-        let id = s.identity("a@example.test", &cookie).unwrap();
-        assert!(s.identity("b@example.test", &cookie).is_none());
+        assert!(!contents.contains(&cookie) && !contents.contains(&code));
+        let mut s = open(dir.path());
+        let id = s.identity(&cookie).unwrap();
+        assert!(s.identity(&"x".repeat(43)).is_none());
         let nonce = s.challenge(&id, Purpose::Connect).unwrap();
         assert!(!s.prove(&id, Purpose::Terminal, &nonce, &sign(&key, &nonce)));
         let nonce = s.challenge(&id, Purpose::Connect).unwrap();
@@ -1300,57 +1710,36 @@ mod tests {
         let signed = sign(&key, &format!("{nonce}.{}", digest(request)));
         assert!(s.prove_settings(&id, &nonce, &signed, request));
         assert!(!s.prove_settings(&id, &nonce, &signed, request));
-        let invitation = s.device_invite(&id).unwrap();
-        let pending_code = invitation.url.split_once("#pair=").unwrap().1;
+        let invitation = s.device_invite(&id, Grants::DEVICE).unwrap();
+        let pending_code = long_code(&invitation);
         let next = s.challenge(&id, Purpose::Connect).unwrap();
         s.revoke(&id).unwrap();
         assert!(
             s.pair(
-                "a@example.test",
-                pending_code,
+                &pending_code,
                 &public,
-                &sign(&key, pending_code),
+                &sign(&key, &pending_code),
                 "Withdrawn invitation",
                 DeviceClass::Phone
             )
             .is_none()
         );
         assert!(!s.prove(&id, Purpose::Connect, &next, &sign(&key, &next)));
-        assert!(s.identity("a@example.test", &cookie).is_none());
+        assert!(s.identity(&cookie).is_none());
     }
     #[test]
     fn legacy_web_push_state_keeps_pairings_and_native_alert_preferences() {
         use crate::push::Preference;
         use ox_desk_core::host_protocol::NotificationKind;
-        use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let mut state = State::load(dir.path()).unwrap();
-        state
-            .set_origin(Some("https://fixture.tail.ts.net".into()), 8443)
-            .unwrap();
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let dir = private();
+        let mut state = open(dir.path());
+        let (key, public) = device_key();
         let (cookie, phone) = state
-            .register(
-                "fixture@example.test",
-                &public,
-                "Phone",
-                DeviceClass::Phone,
-                false,
-                None,
-            )
+            .register(&public, "Phone", DeviceClass::Phone, false, None)
             .unwrap();
         let (_, second) = state
-            .register(
-                "fixture@example.test",
-                &public,
-                "Second phone",
-                DeviceClass::Phone,
-                false,
-                None,
-            )
+            .register(&public, "Second phone", DeviceClass::Phone, false, None)
             .unwrap();
         state
             .push_preferences(
@@ -1373,11 +1762,8 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
-        let mut state = State::load(dir.path()).unwrap();
-        assert_eq!(
-            state.identity("fixture@example.test", &cookie).as_deref(),
-            Some(phone.as_str())
-        );
+        let mut state = open(dir.path());
+        assert_eq!(state.identity(&cookie).as_deref(), Some(phone.as_str()));
         let nonce = state.challenge(&phone, Purpose::Connect).unwrap();
         assert!(state.prove(&phone, Purpose::Connect, &nonce, &sign(&key, &nonce)));
         assert_eq!(state.approval_actions(&phone, None).unwrap(), Some(true));
@@ -1405,24 +1791,11 @@ mod tests {
 
     #[test]
     fn notification_action_opt_in_belongs_to_one_live_phone_pairing() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let mut state = State::load(dir.path()).unwrap();
-        state
-            .set_origin(Some("https://fixture.tail.ts.net".into()), 8443)
-            .unwrap();
+        let dir = private();
+        let mut state = open(dir.path());
         let mut register = |label, class| {
             state
-                .register(
-                    "fixture@example.test",
-                    "fixture-key",
-                    label,
-                    class,
-                    false,
-                    None,
-                )
+                .register("fixture-key", label, class, false, None)
                 .unwrap()
                 .1
         };
@@ -1443,7 +1816,7 @@ mod tests {
         );
         assert_eq!(state.approval_actions(&other, None).unwrap(), Some(false));
 
-        let mut restored = State::load(dir.path()).unwrap();
+        let mut restored = open(dir.path());
         assert_eq!(restored.approval_actions(&phone, None).unwrap(), Some(true));
         assert_eq!(
             restored.approval_actions(&other, None).unwrap(),
@@ -1454,7 +1827,7 @@ mod tests {
             restored.approval_actions(&phone, Some(false)).unwrap(),
             Some(false)
         );
-        let mut restored = State::load(dir.path()).unwrap();
+        let mut restored = open(dir.path());
         assert_eq!(
             restored.approval_actions(&phone, None).unwrap(),
             Some(false)
@@ -1464,108 +1837,25 @@ mod tests {
     }
 
     #[test]
-    fn an_invitation_without_a_login_pairs_any_tailnet_user_under_that_login() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            dir.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let mut s = State::load(dir.path()).unwrap();
-        s.set_origin(Some("https://tagged.tail.ts.net".into()), 8443)
-            .unwrap();
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
-
-        // A host with no Tailscale user, such as a tagged machine, invites
-        // without naming one. The redeemer's own authenticated login is
-        // recorded, and that is what every later request is checked against.
-        let open = s.invite(None, false).unwrap();
-        assert_eq!(open.invited_login, None);
-        let code = open.url.split_once("#pair=").unwrap().1.to_owned();
-        let cookie = s
-            .pair(
-                "second@example.test",
-                &code,
-                &public,
-                &sign(&key, &code),
-                "Desktop",
-                DeviceClass::Desktop,
-            )
-            .unwrap();
-        let id = s.identity("second@example.test", &cookie).unwrap();
-        assert!(s.identity("first@example.test", &cookie).is_none());
-        assert_eq!(s.reply(None).devices[0].login, "second@example.test");
-        assert!(s.alive(&id));
-
-        // A named invitation still admits exactly one login.
-        let bound = s.invite(Some("owner@example.test".into()), false).unwrap();
-        assert_eq!(bound.invited_login.as_deref(), Some("owner@example.test"));
-        let code = bound.url.split_once("#pair=").unwrap().1.to_owned();
-        assert!(
-            s.pair(
-                "other@example.test",
-                &code,
-                &public,
-                &sign(&key, &code),
-                "Phone",
-                DeviceClass::Phone
-            )
-            .is_none()
-        );
-        assert!(
-            s.pair(
-                "owner@example.test",
-                &code,
-                &public,
-                &sign(&key, &code),
-                "Phone",
-                DeviceClass::Phone
-            )
-            .is_some()
-        );
-    }
-    #[test]
     fn a_pairing_window_admits_a_device_only_after_the_operator_accepts() {
-        struct Unpin;
-        impl Drop for Unpin {
-            fn drop(&mut self) {
-                CLOCK.with(|c| c.set(None));
-            }
-        }
         let _unpin = Unpin;
-        let at = |t: i64| CLOCK.with(|c| c.set(Some(t)));
         let start = 1_950_000_000;
         at(start);
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            dir.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("host-id"),
-            "b302b350-a07d-435d-bb7b-b675156681db",
-        )
-        .unwrap();
-        let mut s = State::load(dir.path()).unwrap();
-        s.set_origin(Some("https://lab.fixture.ts.net".into()), 8443)
-            .unwrap();
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
-        let source = "74b2c731-b9f0-4b05-8672-3c42062b190a";
+        let dir = private();
+        let mut s = open(dir.path());
+        let (_, public) = device_key();
 
         // Closed by default: the window is an explicit operator action.
         assert!(s.window().is_none());
         assert!(
-            s.request_window("owner@example.test", &public, "Phone", DeviceClass::Phone)
+            s.request_window(&public, "Phone", DeviceClass::Phone)
                 .is_none()
         );
 
-        let window = s.open_window(None).unwrap();
+        let window = s.open_window().unwrap();
         assert_eq!(window.expires_at, start + PAIR_TTL);
         let request = s
-            .request_window("owner@example.test", &public, "Phone", DeviceClass::Phone)
+            .request_window(&public, "Phone", DeviceClass::Phone)
             .unwrap();
         // Asking grants nothing: no device exists until the operator accepts.
         assert!(s.pending().iter().any(|p| p.id == request.id));
@@ -1577,24 +1867,23 @@ mod tests {
         let PollState::Approved(cookie) = s.poll_window(&request.id) else {
             panic!("an accepted request must hand over the credential once");
         };
-        let id = s.identity("owner@example.test", &cookie).unwrap();
+        let id = s.identity(&cookie).unwrap();
         assert!(s.alive(&id));
         assert!(s.pending().is_empty());
         assert_eq!(s.reply(None).window.unwrap().paired, 1);
 
         // A declined request never becomes a device.
         let refused = s
-            .request_window("other@example.test", &public, "Phone", DeviceClass::Phone)
+            .request_window(&public, "Phone", DeviceClass::Phone)
             .unwrap();
         let before = s.reply(None).devices.len();
         s.deny_pending(&refused.id);
         assert!(matches!(s.poll_window(&refused.id), PollState::Unknown));
         assert_eq!(s.reply(None).devices.len(), before);
 
-        // A worker link needs a source; a declined worker grant matches.
+        // A worker link needs a source.
         assert!(
             s.request_window(
-                "owner@example.test",
                 &public,
                 "Worker",
                 Enrollment {
@@ -1604,43 +1893,27 @@ mod tests {
             )
             .is_none()
         );
-        let worker = s
-            .request_window(
-                "owner@example.test",
-                &public,
-                "Worker",
-                Enrollment {
-                    class: DeviceClass::Host,
-                    source: Some(source),
-                },
-            )
-            .unwrap();
-        s.approve_pending(&worker.id).unwrap();
-        let PollState::Approved(token) = s.poll_window(&worker.id) else {
+        let link = s.request_window(&public, "Worker", worker()).unwrap();
+        s.approve_pending(&link.id).unwrap();
+        let PollState::Approved(token) = s.poll_window(&link.id) else {
             panic!("accepted worker request");
         };
-        let worker_id = s.identity("owner@example.test", &token).unwrap();
+        let worker_id = s.identity(&token).unwrap();
         assert_eq!(s.device_class(&worker_id), Some(DeviceClass::Host));
         assert!(s.worker_grant(&worker_id).unwrap().may_launch);
 
-        // A named window admits only that login.
-        s.open_window(Some("named@example.test".into())).unwrap();
-        assert!(
-            s.request_window("other@example.test", &public, "Phone", DeviceClass::Phone)
-                .is_none()
-        );
-        let named = s
-            .request_window("named@example.test", &public, "Phone", DeviceClass::Phone)
-            .unwrap();
-        assert!(s.approve_pending(&named.id).is_some());
         // Declining after accepting withdraws the device it registered.
+        let accepted = s
+            .request_window(&public, "Phone", DeviceClass::Phone)
+            .unwrap();
+        assert!(s.approve_pending(&accepted.id).is_some());
         let before = s.reply(None).devices.len();
-        s.deny_pending(&named.id);
+        s.deny_pending(&accepted.id);
         assert_eq!(s.reply(None).devices.len(), before - 1);
-        assert!(s.pending().iter().all(|p| p.id != named.id));
+        assert!(s.pending().iter().all(|p| p.id != accepted.id));
         // A client that stops waiting withdraws its own request the same way.
         let abandoned = s
-            .request_window("named@example.test", &public, "Phone", DeviceClass::Phone)
+            .request_window(&public, "Phone", DeviceClass::Phone)
             .unwrap();
         s.approve_pending(&abandoned.id).unwrap();
         let before = s.reply(None).devices.len();
@@ -1652,31 +1925,31 @@ mod tests {
         s.close_window();
         assert!(s.window().is_none());
         assert!(
-            s.request_window("named@example.test", &public, "Phone", DeviceClass::Phone)
+            s.request_window(&public, "Phone", DeviceClass::Phone)
                 .is_none()
         );
-        s.open_window(None).unwrap();
+        s.open_window().unwrap();
         let late = s
-            .request_window("owner@example.test", &public, "Phone", DeviceClass::Phone)
+            .request_window(&public, "Phone", DeviceClass::Phone)
             .unwrap();
         // Requests abandoned by devices expire long before the window does,
         // and eight of them must not keep it full.
         at(start + PENDING_TTL + 1);
         for _ in 0..PENDING_MAX {
-            s.request_window("owner@example.test", &public, "Phone", DeviceClass::Phone)
+            s.request_window(&public, "Phone", DeviceClass::Phone)
                 .unwrap();
         }
         assert!(
-            s.request_window("owner@example.test", &public, "Phone", DeviceClass::Phone)
+            s.request_window(&public, "Phone", DeviceClass::Phone)
                 .is_none(),
             "the queue is full until the stale ones expire"
         );
         at(start + 3 * PENDING_TTL);
         // The window from `start` has expired too; a fresh one must not
         // inherit the abandoned queue.
-        s.open_window(None).unwrap();
+        s.open_window().unwrap();
         assert!(
-            s.request_window("owner@example.test", &public, "Phone", DeviceClass::Phone)
+            s.request_window(&public, "Phone", DeviceClass::Phone)
                 .is_some(),
             "expired requests must not block the window"
         );
@@ -1684,60 +1957,29 @@ mod tests {
         assert!(s.window().is_none());
         assert!(matches!(s.poll_window(&late.id), PollState::Unknown));
 
-        // Disabling remote access, or moving to another Serve origin, withdraws
-        // the window and every request it queued.
+        // Turning remote access off withdraws the window and every request
+        // it queued.
         at(start);
-        s.open_window(None).unwrap();
-        s.request_window("owner@example.test", &public, "Phone", DeviceClass::Phone)
+        s.open_window().unwrap();
+        s.request_window(&public, "Phone", DeviceClass::Phone)
             .unwrap();
-        s.set_origin(None, 0).unwrap();
+        s.set_iroh(None).unwrap();
         assert!(s.window().is_none() && s.pending().is_empty());
-        s.set_origin(Some("https://lab.fixture.ts.net".into()), 8443)
-            .unwrap();
-        s.open_window(None).unwrap();
-        s.request_window("owner@example.test", &public, "Phone", DeviceClass::Phone)
-            .unwrap();
-        s.set_origin(Some("https://other.fixture.ts.net".into()), 8443)
-            .unwrap();
-        assert!(s.window().is_none() && s.pending().is_empty());
+        assert!(s.open_window().is_err());
     }
     #[test]
-    fn a_worker_grant_is_inherited_only_by_the_same_login() {
+    fn a_replacement_worker_link_keeps_the_receivers_restrictions_for_its_source() {
         use ox_desk_core::modes::Level;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            dir.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("host-id"),
-            "b302b350-a07d-435d-bb7b-b675156681db",
-        )
-        .unwrap();
-        let mut s = State::load(dir.path()).unwrap();
-        s.set_origin(Some("https://lab.fixture.ts.net".into()), 8443)
-            .unwrap();
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
-        let source = "74b2c731-b9f0-4b05-8672-3c42062b190a";
-        s.open_window(None).unwrap();
-        let link = s
-            .request_window(
-                "alice@example.test",
-                &public,
-                "Alice's laptop",
-                Enrollment {
-                    class: DeviceClass::Host,
-                    source: Some(source),
-                },
-            )
-            .unwrap();
+        let dir = private();
+        let mut s = open(dir.path());
+        let (_, public) = device_key();
+        s.open_window().unwrap();
+        let link = s.request_window(&public, "Laptop", worker()).unwrap();
         s.approve_pending(&link.id).unwrap();
         let PollState::Approved(token) = s.poll_window(&link.id) else {
             panic!("accepted request");
         };
-        let id = s.identity("alice@example.test", &token).unwrap();
+        let id = s.identity(&token).unwrap();
         // The receiver narrows the link and turns memory sync off.
         s.update(|d| {
             let grant = d
@@ -1753,62 +1995,43 @@ mod tests {
             grant.ceiling = Level::Read;
         })
         .unwrap();
-        let alice = s.worker_grant_for("alice@example.test", source).unwrap();
-        assert!(!alice.may_launch && !alice.may_sync_memory && alice.may_accept_moves);
-        assert_eq!(alice.ceiling, Level::Read);
-        // Another Tailscale login may claim the same source UUID. It starts
-        // from the defaults instead of Alice's edited link.
-        let bob = s.worker_grant_for("bob@example.test", source).unwrap();
-        assert!(bob.may_launch && bob.may_sync_memory && bob.may_accept_moves);
-        assert_eq!(bob.ceiling, Level::Yolo);
+        let same = s.worker_grant_for(SOURCE).unwrap();
+        assert!(!same.may_launch && !same.may_sync_memory && same.may_accept_moves);
+        assert_eq!(same.ceiling, Level::Read);
+        // Another source host starts from the defaults.
+        let other = s
+            .worker_grant_for("11111111-1111-4111-8111-111111111111")
+            .unwrap();
+        assert!(other.may_launch && other.may_sync_memory && other.may_accept_moves);
+        assert_eq!(other.ceiling, Level::Yolo);
+        // This host is never its own worker source.
+        assert!(s.worker_grant_for(HOST_ID).is_none());
     }
     #[test]
     fn worker_links_keep_their_own_role_and_grant_through_restart_and_repair() {
         use ox_desk_core::modes::Level;
-        let tmp = tempfile::tempdir().unwrap();
-        fs::set_permissions(
-            tmp.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        fs::write(
-            tmp.path().join("host-id"),
-            "b302b350-a07d-435d-bb7b-b675156681db",
-        )
-        .unwrap();
-        let mut state = State::load(tmp.path()).unwrap();
-        state
-            .set_origin(Some("https://build.fixture.ts.net".into()), 8443)
-            .unwrap();
-        let source = "74b2c731-b9f0-4b05-8672-3c42062b190a";
-        let login = "owner@example.test";
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let tmp = private();
+        let mut state = open(tmp.path());
+        let (key, public) = device_key();
         let redeem = |state: &mut State, code: &str, message: &str| {
-            state.pair(
-                login,
-                code,
-                &public,
-                &sign(&key, message),
-                "Studio",
-                Enrollment {
-                    class: DeviceClass::Host,
-                    source: Some(source),
-                },
-            )
+            state.pair(code, &public, &sign(&key, message), "Studio", worker())
         };
-        let operator = state.invite(Some(login.into()), true).unwrap();
-        let op = operator.short_code.unwrap();
-        assert!(redeem(&mut state, &op, &format!("{op}.host.{source}")).is_none());
-        let invite = state
-            .local_worker_invite(Some(login.into()))
-            .unwrap()
-            .short_code
+        let worker_only = Grants {
+            worker: true,
+            ..Grants::NONE
+        };
+        let operator = state
+            .invite(Grants {
+                terminal: true,
+                ..Grants::DEVICE
+            })
             .unwrap();
+        let op = operator.short_code.unwrap();
+        assert!(redeem(&mut state, &op, &format!("{op}.host.{SOURCE}")).is_none());
+        let invite = state.invite(worker_only).unwrap().short_code.unwrap();
         assert!(
             state
                 .pair(
-                    login,
                     &invite,
                     &public,
                     &sign(&key, &invite),
@@ -1818,8 +2041,8 @@ mod tests {
                 .is_none()
         );
         assert!(redeem(&mut state, &invite, &invite).is_none());
-        let token = redeem(&mut state, &invite, &format!("{invite}.host.{source}")).unwrap();
-        let id = state.identity(login, &token).unwrap();
+        let token = redeem(&mut state, &invite, &format!("{invite}.host.{SOURCE}")).unwrap();
+        let id = state.identity(&token).unwrap();
         for purpose in [Purpose::Connect, Purpose::Settings, Purpose::Terminal] {
             assert!(state.challenge(&id, purpose).is_none());
         }
@@ -1850,11 +2073,9 @@ mod tests {
             serde_json::from_slice(&fs::read(tmp.path().join("remote.json")).unwrap()).unwrap();
         assert!(stored["devices"].as_object().unwrap().is_empty());
         assert!(stored.get("worker_hosts").is_none());
-        assert!(
-            fs::read_to_string(tmp.path().join("incoming-worker-hosts.json"))
-                .unwrap()
-                .contains(&id)
-        );
+        let workers = fs::read_to_string(tmp.path().join("incoming-worker-hosts.json")).unwrap();
+        assert!(workers.contains(&id));
+        assert!(workers.contains(r#""origin":"iroh""#), "{workers}");
         // Simulate an older release rewriting its operator-only settings.
         write_registry(tmp.path(), "remote.json", &stored).unwrap();
         state
@@ -1862,8 +2083,8 @@ mod tests {
                 disk.devices.get_mut(&id).unwrap().device.last_used = now() - 2 * INACTIVE
             })
             .unwrap();
-        let mut restored = State::load(tmp.path()).unwrap();
-        assert_eq!(restored.identity(login, &token), Some(id.clone()));
+        let mut restored = open(tmp.path());
+        assert_eq!(restored.identity(&token), Some(id.clone()));
         let challenge = restored.challenge(&id, Purpose::Worker).unwrap();
         let signature = sign(&key, &format!("{challenge}.{}", digest("info")));
         assert!(!restored.prove_worker(&id, &challenge, &signature, "revoke_self"));
@@ -1871,43 +2092,28 @@ mod tests {
         let signature = sign(&key, &format!("{challenge}.{}", digest("info")));
         assert!(restored.prove_worker(&id, &challenge, &signature, "info"));
         assert!(!restored.prove_worker(&id, &challenge, &signature, "info"));
-        let next = restored
-            .local_worker_invite(Some(login.into()))
-            .unwrap()
-            .short_code
-            .unwrap();
-        let fresh = redeem(&mut restored, &next, &format!("{next}.host.{source}")).unwrap();
-        let replacement = restored.identity(login, &fresh).unwrap();
+        let next = restored.invite(worker_only).unwrap().short_code.unwrap();
+        let fresh = redeem(&mut restored, &next, &format!("{next}.host.{SOURCE}")).unwrap();
+        let replacement = restored.identity(&fresh).unwrap();
         assert_eq!(
             restored.worker_grant(&replacement),
             restored.worker_grant(&id)
         );
         restored.revoke(&id).unwrap();
-        assert!(restored.identity(login, &token).is_none());
+        assert!(restored.identity(&token).is_none());
         assert!(restored.worker_grant(&replacement).is_some());
     }
 
     #[test]
     fn manual_code_and_long_link_spend_one_desktop_invitation() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            dir.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let mut state = State::load(dir.path()).unwrap();
-        state
-            .set_origin(Some("https://machine.tail.ts.net".into()), 48162)
-            .unwrap();
-        let login = "operator@example.test";
-        let invite = state.invite(Some(login.into()), false).unwrap();
-        let short = invite.short_code.unwrap().to_lowercase();
-        let long = invite.url.split_once("#pair=").unwrap().1;
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
-        let pair = |state: &mut State, login: &str, code: &str| {
+        let dir = private();
+        let mut state = open(dir.path());
+        let invite = state.invite(Grants::DEVICE).unwrap();
+        let short = invite.short_code.clone().unwrap().to_lowercase();
+        let long = long_code(&invite);
+        let (key, public) = device_key();
+        let pair = |state: &mut State, code: &str| {
             state.pair(
-                login,
                 code,
                 &public,
                 &sign(&key, code),
@@ -1915,44 +2121,33 @@ mod tests {
                 DeviceClass::Desktop,
             )
         };
-        assert!(pair(&mut state, "other@example.test", &short).is_none());
-        let token = pair(&mut state, login, &short).unwrap();
-        assert!(pair(&mut state, login, long).is_none());
-        let restored = State::load(dir.path()).unwrap();
-        let id = restored.identity(login, &token).unwrap();
+        let token = pair(&mut state, &short).unwrap();
+        assert!(pair(&mut state, &long).is_none());
+        let restored = open(dir.path());
+        let id = restored.identity(&token).unwrap();
         assert_eq!(restored.device_class(&id), Some(DeviceClass::Desktop));
         assert!(restored.terminal_generation(&id).is_none());
     }
 
     #[test]
     fn terminal_grants_reject_stale_challenges_and_do_not_transfer_to_repaired_devices() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            tmp.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let mut state = State::load(tmp.path()).unwrap();
-        state
-            .set_origin(Some("https://machine.test.ts.net".into()), 9000)
-            .unwrap();
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let tmp = private();
+        let mut state = open(tmp.path());
+        let (key, public) = device_key();
         let register = |s: &mut State, invitation: Pairing| {
-            let secret = invitation.url.split_once("#pair=").unwrap().1;
+            let secret = long_code(&invitation);
             let cookie = s
                 .pair(
-                    "tester",
-                    secret,
+                    &secret,
                     &public,
-                    &sign(&key, secret),
+                    &sign(&key, &secret),
                     "Phone",
                     DeviceClass::Phone,
                 )
                 .unwrap();
-            s.identity("tester", &cookie).unwrap()
+            s.identity(&cookie).unwrap()
         };
-        let invitation = state.invite(Some("tester".into()), false).unwrap();
+        let invitation = state.invite(Grants::DEVICE).unwrap();
         let id = register(&mut state, invitation);
         assert!(state.terminal_generation(&id).is_none());
         state.terminal_grant(&id, true).unwrap();
@@ -1971,10 +2166,15 @@ mod tests {
                 .prove_terminal(&id, &nonce, &sig, r#"{"preset":"claude-login"}"#)
                 .is_none()
         );
-        let preauthorized = state.invite(Some("tester".into()), true).unwrap();
+        let preauthorized = state
+            .invite(Grants {
+                terminal: true,
+                ..Grants::DEVICE
+            })
+            .unwrap();
         let trusted = register(&mut state, preauthorized);
         assert!(state.terminal_generation(&trusted).is_some());
-        let next = state.device_invite(&trusted).unwrap();
+        let next = state.device_invite(&trusted, Grants::DEVICE).unwrap();
         let paired = register(&mut state, next);
         assert_ne!(id, paired);
         assert!(state.terminal_generation(&paired).is_none());
@@ -1984,184 +2184,125 @@ mod tests {
     }
     #[test]
     fn expired_invitations_and_inactive_devices_cannot_be_used() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            dir.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let mut state = State::load(dir.path()).unwrap();
-        let origin = "https://machine.test.ts.net";
-        state.set_origin(Some(origin.into()), 48162).unwrap();
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
-        let invite = state.invite(Some("me".into()), false).unwrap();
-        let secret = invite.url.split_once("#pair=").unwrap().1;
-        state.invites.get_mut(&digest(secret)).unwrap().expires = now() - 1;
+        let dir = private();
+        let mut state = open(dir.path());
+        let (key, public) = device_key();
+        let invite = state.invite(Grants::DEVICE).unwrap();
+        let secret = long_code(&invite);
+        state.invites.get_mut(&digest(&secret)).unwrap().expires = now() - 1;
+        assert_eq!(state.invitation_grants(&secret), None);
         assert!(
             state
                 .pair(
-                    "me",
-                    secret,
+                    &secret,
                     &public,
-                    &sign(&key, secret),
+                    &sign(&key, &secret),
                     "Phone",
                     DeviceClass::Phone
                 )
                 .is_none()
         );
-        let invitation = state.invite(Some("me".into()), false).unwrap();
-        let secret = invitation.url.split_once("#pair=").unwrap().1;
+        let invitation = state.invite(Grants::DEVICE).unwrap();
+        let secret = long_code(&invitation);
         let cookie = state
             .pair(
-                "me",
-                secret,
+                &secret,
                 &public,
-                &sign(&key, secret),
+                &sign(&key, &secret),
                 "Phone",
                 DeviceClass::Phone,
             )
             .unwrap();
-        let id = state.identity("me", &cookie).unwrap();
-        state.set_origin(None, 0).unwrap();
-        assert!(state.identity("me", &cookie).is_none());
-        state.set_origin(Some(origin.into()), 48162).unwrap();
-        assert_eq!(state.identity("me", &cookie).as_deref(), Some(id.as_str()));
+        let id = state.identity(&cookie).unwrap();
+        // While the key is off nothing is reachable; on again, it is.
+        state.set_iroh(None).unwrap();
+        assert!(state.identity(&cookie).is_none());
+        assert!(state.invite(Grants::DEVICE).is_err());
+        state.set_iroh(Some(address())).unwrap();
+        assert_eq!(state.identity(&cookie).as_deref(), Some(id.as_str()));
         state
             .update(|disk| {
                 disk.devices.get_mut(&id).unwrap().device.last_used = now() - INACTIVE - 3
             })
             .unwrap();
         assert!(!state.active_device(&id));
-        assert!(state.identity("me", &cookie).is_none());
+        assert!(state.identity(&cookie).is_none());
         let reopened = State::load(dir.path()).unwrap();
         assert!(reopened.disk.devices.is_empty());
     }
     #[test]
     fn pairing_invitations_and_unused_pairings_expire_on_a_pinned_clock() {
-        struct Unpin;
-        impl Drop for Unpin {
-            fn drop(&mut self) {
-                CLOCK.with(|c| c.set(None));
-            }
-        }
         let _unpin = Unpin;
-        let at = |t: i64| CLOCK.with(|c| c.set(Some(t)));
         const { assert!(PAIR_TTL <= 300, "invitations must stay short-lived") };
         assert_eq!(INACTIVE, 30 * 24 * 3600, "docs promise a 30-day expiry");
         let start = 1_900_000_000;
         at(start);
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            dir.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let mut s = State::load(dir.path()).unwrap();
-        s.set_origin(Some("https://machine.test.ts.net".into()), 9000)
-            .unwrap();
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let dir = private();
+        let mut s = open(dir.path());
+        let (key, public) = device_key();
         let pair = |s: &mut State, code: &str, label: &str| {
-            s.pair(
-                "me",
-                code,
-                &public,
-                &sign(&key, code),
-                label,
-                DeviceClass::Phone,
-            )
+            s.pair(code, &public, &sign(&key, code), label, DeviceClass::Phone)
         };
 
         // An invitation expires exactly PAIR_TTL seconds after it is issued.
-        let stale = s.invite(Some("me".into()), false).unwrap();
+        let stale = s.invite(Grants::DEVICE).unwrap();
         assert_eq!(stale.expires_at, start + PAIR_TTL);
-        let stale = stale.url.split_once("#pair=").unwrap().1.to_owned();
+        let stale = long_code(&stale);
         at(start + PAIR_TTL);
         assert!(pair(&mut s, &stale, "Late").is_none());
 
         // A fresh invitation works once, one second before its deadline, then never again.
         let issued = start + PAIR_TTL;
-        let fresh = s.invite(Some("me".into()), false).unwrap();
-        let fresh = fresh.url.split_once("#pair=").unwrap().1.to_owned();
+        let fresh = long_code(&s.invite(Grants::DEVICE).unwrap());
         at(issued + PAIR_TTL - 1);
         let cookie = pair(&mut s, &fresh, "Phone").unwrap();
         assert!(pair(&mut s, &fresh, "Replay").is_none());
         let paired = issued + PAIR_TTL - 1;
-        let id = s.identity("me", &cookie).unwrap();
+        let id = s.identity(&cookie).unwrap();
 
         // A pairing that is not used for 30 days expires, in memory and on reload.
         at(paired + INACTIVE - 1);
-        assert_eq!(s.identity("me", &cookie).as_deref(), Some(id.as_str()));
+        assert_eq!(s.identity(&cookie).as_deref(), Some(id.as_str()));
         at(paired + INACTIVE);
-        assert!(s.identity("me", &cookie).is_none());
+        assert!(s.identity(&cookie).is_none());
         assert!(!s.alive(&id));
         assert!(s.reply(None).devices.is_empty());
         assert!(State::load(dir.path()).unwrap().disk.devices.is_empty());
 
         // Use renews the window: a device used on day 29 survives past day 30.
-        let fresh = s.invite(Some("me".into()), false).unwrap();
-        let fresh = fresh.url.split_once("#pair=").unwrap().1.to_owned();
+        let fresh = long_code(&s.invite(Grants::DEVICE).unwrap());
         let cookie = pair(&mut s, &fresh, "Phone").unwrap();
-        let id = s.identity("me", &cookie).unwrap();
+        let id = s.identity(&cookie).unwrap();
         let paired = paired + INACTIVE;
         at(paired + 29 * 24 * 3600);
         assert!(s.active_device(&id));
         at(paired + 31 * 24 * 3600);
-        assert_eq!(s.identity("me", &cookie).as_deref(), Some(id.as_str()));
+        assert_eq!(s.identity(&cookie).as_deref(), Some(id.as_str()));
     }
-    /// The host key and the Serve origin are two doors with their own
-    /// devices. Changing or losing one never admits or forgets the other's.
+    /// Devices paired on the key survive restarts; turning the key off
+    /// withdraws what was issued for it and shuts its devices out until it
+    /// is on again.
     #[test]
-    fn host_key_devices_outlive_serve_changes_and_restarts() {
-        use crate::iroh_link::LOGIN as IROH;
-        let tmp = tempfile::tempdir().unwrap();
-        fs::set_permissions(
-            tmp.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        fs::write(
-            tmp.path().join("host-id"),
-            "b302b350-a07d-435d-bb7b-b675156681db",
-        )
-        .unwrap();
-        let source = "74b2c731-b9f0-4b05-8672-3c42062b190a";
-        let address = format!("iroh://{}", "0a".repeat(32));
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+    fn host_key_devices_outlive_restarts_and_turning_the_key_off() {
+        let tmp = private();
+        let (key, public) = device_key();
         let mut state = State::load(tmp.path()).unwrap();
-        // Nothing is issued for the key before the host answers on it.
-        assert!(state.invite(Some(IROH.into()), false).is_err());
-        assert!(state.open_window(Some(IROH.into())).is_err());
+        // Nothing is issued before the host answers on its key.
+        assert!(state.invite(Grants::DEVICE).is_err());
+        assert!(state.open_window().is_err());
         let first = state.iroh_key().unwrap();
         assert_eq!(
             state.iroh_key().unwrap(),
             first,
             "the host key is created once"
         );
-        state.set_iroh(Some(address.clone())).unwrap();
+        state.set_iroh(Some(address())).unwrap();
 
-        let invite = state.invite(Some(IROH.into()), false).unwrap();
-        assert_eq!(invite.url.split_once("/#pair=").unwrap().0, address);
+        let invite = state.invite(Grants::DEVICE).unwrap();
+        assert_eq!(invite.url.split_once("/#pair=").unwrap().0, address());
         let code = invite.short_code.unwrap();
-        // A Tailscale login cannot redeem it, and the key cannot redeem an
-        // invitation that names no door.
-        assert!(
-            state
-                .pair(
-                    "me@example.test",
-                    &code,
-                    &public,
-                    &sign(&key, &code),
-                    "Phone",
-                    DeviceClass::Phone
-                )
-                .is_none()
-        );
         let phone = state
             .pair(
-                IROH,
                 &code,
                 &public,
                 &sign(&key, &code),
@@ -2169,178 +2310,87 @@ mod tests {
                 DeviceClass::Phone,
             )
             .unwrap();
-        let phone_id = state.identity(IROH, &phone).unwrap();
-        assert!(state.identity("me@example.test", &phone).is_none());
-        let worker = state
-            .local_worker_invite(Some(IROH.into()))
+        let phone_id = state.identity(&phone).unwrap();
+        let worker_code = state
+            .invite(Grants {
+                worker: true,
+                ..Grants::NONE
+            })
             .unwrap()
             .short_code
             .unwrap();
         let host = state
             .pair(
-                IROH,
-                &worker,
+                &worker_code,
                 &public,
-                &sign(&key, &format!("{worker}.host.{source}")),
+                &sign(&key, &format!("{worker_code}.host.{SOURCE}")),
                 "Studio",
-                Enrollment {
-                    class: DeviceClass::Host,
-                    source: Some(source),
-                },
+                worker(),
             )
             .unwrap();
 
-        // A host that never had a Serve origin keeps its worker links.
         let mut state = State::load(tmp.path()).unwrap();
         assert!(state.iroh_enabled());
         assert!(
-            state.identity(IROH, &phone).is_none(),
+            state.identity(&phone).is_none(),
             "not before the listener runs"
         );
-        state.set_iroh(Some(address.clone())).unwrap();
-        assert!(state.identity(IROH, &phone).is_some());
-        assert!(state.identity(IROH, &host).is_some());
-
-        // Enabling, moving and disabling Serve leaves them alone.
-        state
-            .set_origin(Some("https://one.fixture.ts.net".into()), 8443)
-            .unwrap();
-        let serve = state.invite(None, false).unwrap().short_code.unwrap();
-        assert!(
-            state
-                .pair(
-                    IROH,
-                    &serve,
-                    &public,
-                    &sign(&key, &serve),
-                    "Phone",
-                    DeviceClass::Phone
-                )
-                .is_none(),
-            "an invitation for Tailscale logins is not redeemable on the key"
-        );
-        let tailnet = state
-            .pair(
-                "me@example.test",
-                &serve,
-                &public,
-                &sign(&key, &serve),
-                "Laptop",
-                DeviceClass::Desktop,
-            )
-            .unwrap();
-        state
-            .set_origin(Some("https://two.fixture.ts.net".into()), 8443)
-            .unwrap();
-        assert!(state.identity("me@example.test", &tailnet).is_none());
-        state.set_origin(None, 0).unwrap();
-        let mut state = State::load(tmp.path()).unwrap();
-        state.set_iroh(Some(address.clone())).unwrap();
-        assert_eq!(
-            state.identity(IROH, &phone).as_deref(),
-            Some(phone_id.as_str())
-        );
-        assert!(state.identity(IROH, &host).is_some());
+        state.set_iroh(Some(address())).unwrap();
+        assert_eq!(state.identity(&phone).as_deref(), Some(phone_id.as_str()));
+        assert!(state.identity(&host).is_some());
 
         // Turning the key off withdraws what was issued for it and shuts its
         // devices out.
-        state.invite(Some(IROH.into()), false).unwrap();
-        state.open_window(Some(IROH.into())).unwrap();
+        state.invite(Grants::DEVICE).unwrap();
+        state.open_window().unwrap();
         state.set_iroh(None).unwrap();
         assert!(!state.iroh_enabled());
         assert!(state.window().is_none() && state.invites.is_empty());
-        assert!(state.identity(IROH, &phone).is_none());
+        assert!(state.identity(&phone).is_none());
         assert!(!state.alive(&phone_id));
-        // Off is not forgotten: a restart keeps it off and keeps the worker
-        // host paired on the key, which works again once the key is back on.
+        // Off is not forgotten: a restart keeps it off and keeps the devices
+        // paired on the key, which work again once the key is back on.
         let mut state = State::load(tmp.path()).unwrap();
         assert!(!state.iroh_enabled());
-        assert!(state.identity(IROH, &host).is_none());
-        state
-            .set_iroh(Some(format!("iroh://{}", "0a".repeat(32))))
-            .unwrap();
-        assert!(state.identity(IROH, &host).is_some());
-        assert!(state.identity(IROH, &phone).is_some());
+        assert!(state.identity(&host).is_none());
+        state.set_iroh(Some(address())).unwrap();
+        assert!(state.identity(&host).is_some());
+        assert!(state.identity(&phone).is_some());
     }
 
-    /// A host that never had a Serve origin keeps the worker hosts paired on
-    /// its key while the key is off, across a restart.
+    /// The worker hosts paired on the key stay registered while the key is
+    /// off, across restarts.
     #[test]
     fn turning_the_host_key_off_keeps_its_worker_hosts_for_later() {
-        use crate::iroh_link::LOGIN as IROH;
-        let tmp = tempfile::tempdir().unwrap();
-        fs::set_permissions(
-            tmp.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        fs::write(
-            tmp.path().join("host-id"),
-            "b302b350-a07d-435d-bb7b-b675156681db",
-        )
-        .unwrap();
-        let source = "74b2c731-b9f0-4b05-8672-3c42062b190a";
-        let address = format!("iroh://{}", "0a".repeat(32));
-        let key = SigningKey::random(&mut OsRng);
-        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
-        let mut state = State::load(tmp.path()).unwrap();
-        state.set_iroh(Some(address.clone())).unwrap();
+        let tmp = private();
+        let (key, public) = device_key();
+        let mut state = open(tmp.path());
         let code = state
-            .local_worker_invite(Some(IROH.into()))
+            .invite(Grants {
+                worker: true,
+                ..Grants::NONE
+            })
             .unwrap()
             .short_code
             .unwrap();
         let host = state
             .pair(
-                IROH,
                 &code,
                 &public,
-                &sign(&key, &format!("{code}.host.{source}")),
+                &sign(&key, &format!("{code}.host.{SOURCE}")),
                 "Studio",
-                Enrollment {
-                    class: DeviceClass::Host,
-                    source: Some(source),
-                },
+                worker(),
             )
             .unwrap();
         state.set_iroh(None).unwrap();
         let mut state = State::load(tmp.path()).unwrap();
         assert!(!state.iroh_enabled());
-        assert!(state.identity(IROH, &host).is_none());
+        assert!(state.identity(&host).is_none());
         // A second restart while off must not lose it either.
         let mut again = State::load(tmp.path()).unwrap();
-        again.set_iroh(Some(address.clone())).unwrap();
-        assert!(again.identity(IROH, &host).is_some());
-        state.set_iroh(Some(address)).unwrap();
-        assert!(state.identity(IROH, &host).is_some());
-    }
-
-    #[test]
-    fn only_canonical_https_serve_origins_are_valid() {
-        for v in [
-            "http://machine.tail.ts.net",
-            "https://trusted.ts.net@example.test",
-            "https://machine.ts.net/out",
-            "https://machine.ts.net.invalid",
-            "https://127.0.0.1",
-            "https://machine.ts.net?secret=1",
-        ] {
-            assert!(origin(v).is_none());
-        }
-        assert_eq!(
-            origin("https://machine.tail.ts.net:8443/").as_deref(),
-            Some("https://machine.tail.ts.net:8443")
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("state");
-        let mut s = State::load(&root).unwrap();
-        s.set_origin(Some("https://machine.tail.ts.net:9443".into()), 49100)
-            .unwrap();
-        assert_eq!(s.reply(None).https_port, Some(9443));
-        assert_eq!(s.reply(None).port, 49100);
-        s.set_origin(None, 0).unwrap();
-        let reloaded = State::load(&root).unwrap();
-        assert_eq!(reloaded.reply(None).https_port, Some(9443));
-        assert_eq!(reloaded.reply(None).port, 49100);
+        again.set_iroh(Some(address())).unwrap();
+        assert!(again.identity(&host).is_some());
+        state.set_iroh(Some(address())).unwrap();
+        assert!(state.identity(&host).is_some());
     }
 }
