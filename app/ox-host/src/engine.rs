@@ -918,6 +918,7 @@ impl Engine {
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
                     wire::NEW_THREAD_ROUTE,
+                    wire::LIVE_ACTIVITY_STATUS,
                     "host_status",
                     "host_mode_policy",
                     "end",
@@ -1073,6 +1074,16 @@ impl Engine {
                         scopes,
                     },
                 )
+            }
+            Client::ReadLiveActivity { scope, thread } => {
+                let scope = canonical_scope(scope)?;
+                let status = self
+                    .running
+                    .get(&scope)
+                    .map_or(wire::LiveActivityStatus::Unknown, |live| {
+                        live.state.live_activity_status(&thread)
+                    });
+                self.reply(id, Server::LiveActivity { status })
             }
             Client::Subscribe {
                 scope,
@@ -8879,6 +8890,65 @@ mod tests {
                 tracker: Tracker::new(),
                 held_handoff: None,
             }
+        }
+
+        #[test]
+        fn live_activity_read_uses_the_existing_projection_without_opening_a_scope() {
+            use wire::LiveActivityStatus;
+
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (scope, _) = scopes(root.path());
+            let frames = subscriber(&mut engine, 1, &scope);
+            engine.clients.get_mut(&1).unwrap().subscription = None;
+            let read = |engine: &mut Engine, thread: &str| {
+                engine
+                    .request(
+                        1,
+                        Client::ReadLiveActivity {
+                            scope: scope.clone(),
+                            thread: thread.into(),
+                        },
+                    )
+                    .unwrap();
+                let reply = frames.try_recv().unwrap();
+                let Server::LiveActivity { status } = serde_json::from_slice(&reply).unwrap()
+                else {
+                    panic!("expected the small Live Activity reply");
+                };
+                status
+            };
+            assert_eq!(read(&mut engine, "quiet"), LiveActivityStatus::Unknown);
+            assert!(engine.running.is_empty());
+            let mut live = local_live(&scope);
+            live.state.connection = "ready".into();
+            live.state.transcripts.insert(
+                "quiet".into(),
+                wire::Timeline {
+                    detail: json!({"active":"turn-1", "ready":true, "loading":false}),
+                    ..Default::default()
+                },
+            );
+            engine.running.insert(scope.clone(), live);
+            assert_eq!(
+                read(&mut engine, "quiet"),
+                LiveActivityStatus::Running {
+                    turn: "turn-1".into()
+                }
+            );
+            assert_eq!(read(&mut engine, "other"), LiveActivityStatus::Unknown);
+            engine
+                .running
+                .get_mut(&scope)
+                .unwrap()
+                .state
+                .transcripts
+                .get_mut("quiet")
+                .unwrap()
+                .detail["active"] = Value::Null;
+            assert_eq!(read(&mut engine, "quiet"), LiveActivityStatus::Idle);
+            assert!(engine.clients[&1].subscription.is_none());
         }
 
         /// A real Claude store over a fake stock helper, with its first blank consumed by

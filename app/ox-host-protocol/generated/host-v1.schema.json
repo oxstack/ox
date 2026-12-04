@@ -1148,6 +1148,28 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "Read a phase from an already-running scope. No subscription or launch.",
+          "properties": {
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "read_live_activity",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "scope",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "const": "hello",
@@ -2278,6 +2300,69 @@
           "const": "yolo",
           "description": "Nothing reviews actions.",
           "type": "string"
+        }
+      ]
+    },
+    "LiveActivityStatus": {
+      "description": "The generic phase of one live conversation. The turn identifies only its\nelapsed timer; none of the identifiers or transcript data reach ActivityKit.",
+      "oneOf": [
+        {
+          "properties": {
+            "phase": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "phase": {
+              "const": "idle",
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "phase": {
+              "const": "running",
+              "type": "string"
+            },
+            "turn": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "phase": {
+              "const": "needs_approval",
+              "type": "string"
+            },
+            "turn": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "phase"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3447,6 +3532,22 @@
     },
     "Server": {
       "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/LiveActivityStatus"
+            },
+            "type": {
+              "const": "live_activity",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "status"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "page": {

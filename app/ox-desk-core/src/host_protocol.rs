@@ -87,6 +87,11 @@ pub struct Cursor {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Client {
+    /// Read a phase from an already-running scope. No subscription or launch.
+    ReadLiveActivity {
+        scope: Scope,
+        thread: String,
+    },
     Hello {
         version: u32,
     },
@@ -586,6 +591,9 @@ where
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Server {
+    LiveActivity {
+        status: LiveActivityStatus,
+    },
     RelayHandoffRead {
         token: String,
         transfer: String,
@@ -733,6 +741,54 @@ pub struct ScopeState {
     pub transcripts: BTreeMap<String, Timeline>,
     pub detail: Value,
 }
+pub const LIVE_ACTIVITY_STATUS: &str = "live_activity_status";
+
+/// The generic phase of one live conversation. The turn identifies only its
+/// elapsed timer; none of the identifiers or transcript data reach ActivityKit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum LiveActivityStatus {
+    Unknown,
+    Idle,
+    Running { turn: String },
+    NeedsApproval { turn: Option<String> },
+}
+
+impl ScopeState {
+    pub fn live_activity_status(&self, thread: &str) -> LiveActivityStatus {
+        if self.connection != "ready" {
+            return LiveActivityStatus::Unknown;
+        }
+        let Some(timeline) = self.transcripts.get(thread) else {
+            return LiveActivityStatus::Unknown;
+        };
+        let active = timeline.detail["active"].as_str();
+        if let Some(ask) = self
+            .asks
+            .iter()
+            .find(|ask| ask.thread.as_deref() == Some(thread))
+        {
+            return LiveActivityStatus::NeedsApproval {
+                turn: ask.turn.as_deref().or(active).map(str::to_owned),
+            };
+        }
+        if let Some(turn) = active {
+            return LiveActivityStatus::Running {
+                turn: turn.to_owned(),
+            };
+        }
+        if timeline.detail["ready"] == true
+            && timeline.detail["loading"] == false
+            && timeline.detail["error"].is_null()
+        {
+            LiveActivityStatus::Idle
+        } else {
+            LiveActivityStatus::Unknown
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionView {
