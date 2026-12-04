@@ -21,7 +21,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 md-5 = "0.10"
-ox-memory = { path = "desktop/ox-memory" }
+ox-memory = { path = "app/ox-memory" }
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls", "stream"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

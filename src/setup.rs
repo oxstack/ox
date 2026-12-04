@@ -2216,7 +2216,7 @@ pub(crate) fn find_all_on_path(name: &str, path: Option<&std::ffi::OsStr>) -> Ve
 /// floor, so both read it from the desktop gate.
 pub(crate) fn min_codex() -> &'static str {
     let mut section = "";
-    for line in include_str!("../desktop/gate.toml").lines() {
+    for line in include_str!("../app/gate.toml").lines() {
         let line = line.trim();
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = name;
@@ -2229,7 +2229,7 @@ pub(crate) fn min_codex() -> &'static str {
                 .trim_matches('"');
         }
     }
-    panic!("desktop/gate.toml has no [codex] minimum_version")
+    panic!("app/gate.toml has no [codex] minimum_version")
 }
 
 /// The first `x.y.z` in `codex --version` output, such as `codex-cli 0.171.0`.

@@ -35,7 +35,7 @@ decides.
 ## How a change reaches users
 
 1. **Documentation-only PRs and queue candidates** check local links, heading anchors and the Rust shortcut reference. A nested README qualifies. The explicit `full-ci` PR override still runs its broad matrix. Other PR pushes run the scoped fast checks, about 5
-   minutes. `desktop/ci/pr_scope.py` picks extra lanes from the files changed;
+   minutes. `app/ci/pr_scope.py` picks extra lanes from the files changed;
    changes to the desktop packaging workflow or package inputs add desktop packages, which take a
    quarter of an hour or more.
 2. **The `full-ci` label** runs the legs `main` builds: four release binaries,
@@ -214,15 +214,15 @@ you call it done.
 
 | Path | Where it lives | How to exercise it before merge |
 | --- | --- | --- |
-| Developer ID signing and notarization | `sign-cli` in `ci.yml`, `sign-macos` in `desktop.yml`, `desktop/ci/macos-*.sh` | Manual OX Desktop run with `sign` on a ref the `apple-release` environment admits. Ask the maintainer to admit the branch for that run. |
+| Developer ID signing and notarization | `sign-cli` in `ci.yml`, `sign-macos` in `desktop.yml`, `app/ci/macos-*.sh` | Manual OX Desktop run with `sign` on a ref the `apple-release` environment admits. Ask the maintainer to admit the branch for that run. |
 | TestFlight | `upload` in `mobile.yml` | Pull requests build the unsigned app and run the simulator. Verify signing and upload in the first run on `main`. |
-| The release asset list | `desktop/ci/release-assets.sh`, used by both publish jobs | `full-ci` runs it on the pull request's unsigned artifacts (job `release-assets`). Release signing runs on `main` and stable tags. |
+| The release asset list | `app/ci/release-assets.sh`, used by both publish jobs | `full-ci` runs it on the pull request's unsigned artifacts (job `release-assets`). Release signing runs on `main` and stable tags. |
 | Publishing | `publish-dev` and `publish` in `ci.yml` | The upload and the swap cannot be rehearsed. Keep changes small and watch the first `main` run. The "is a newer commit already released" test is one API call you can run by hand: `gh api repos/oxstack/ox/compare/<this commit>...<dev tag commit> --jq .status`. |
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
 | Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |
-| Google Play internal-track upload | `desktop/ox-mobile/play_bundle.py`, `publish-android` in `mobile.yml`, the Play recheck in `delivery-watch.yml` | The unit tests and `check-android-play.sh` use fakes and need no credential. A real upload needs the `android-release` service account: watch the first `main` run, then `play_bundle.py verify` with that version code confirms the exact build without uploading it again. |
+| Google Play internal-track upload | `app/ox-mobile/play_bundle.py`, `publish-android` in `mobile.yml`, the Play recheck in `delivery-watch.yml` | The unit tests and `check-android-play.sh` use fakes and need no credential. A real upload needs the `android-release` service account: watch the first `main` run, then `play_bundle.py verify` with that version code confirms the exact build without uploading it again. |
 | Push worker deployment | `deploy` in `mobile-push-worker.yml`, `mobile-push-worker/deploy.sh` | Pull requests run the unit tests only. Ask the maintainer to admit the branch to the `push-relay` environment and add it to the workflow's push trigger for that run; the script ends by requiring Apple's `BadDeviceToken` from the deployed worker. |
-| Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first requested pull request. |
+| Automatic merging | `auto-queue.yml`, `app/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `app/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first requested pull request. |
 
 ## Traps we have already paid for
 
@@ -255,19 +255,19 @@ you call it done.
 - **An outside download in a merge candidate fails every candidate behind it.**
   On 2026-12-03 Ubuntu Snapshot and the npm registry failed 11 of 17 red
   queue runs, none caused by its pull request. Stock clients install through
-  `desktop/ci/npm.sh`, which reads the downloads `main` saved today or
+  `app/ci/npm.sh`, which reads the downloads `main` saved today or
   yesterday before asking the registry. A job on `main` deletes older days.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
 - **A pinned download is fetched once, not on every run.** A required job
   failed on 2026-12-03 downloading a pinned Claude Code release; `curl
   --retry` does not repeat an HTTP/2 stream error. Fetch a file whose SHA-256
-  you know with `desktop/ci/fetch-verified.sh`: it keeps a verified copy and
+  you know with `app/ci/fetch-verified.sh`: it keeps a verified copy and
   tries each source with `--retry-all-errors`.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
   resolves features for the packages it is asked for, so the narrower build
   compiles the shared crates and the test again. The package job builds every
-  test once; its scripts get executables from `desktop/ci/test-bin.sh`.
+  test once; its scripts get executables from `app/ci/test-bin.sh`.
 - **On macOS, a pseudo-terminal can drop what a program printed.** A test
   that closes its own copy of the terminal's writing end and then reads loses
   the whole output of a program that prints and exits at once: 1 run in 1500
@@ -374,9 +374,9 @@ that goes wrong.
 
 ## OX Arcade design system (Desktop & Mobile)
 
-Every UI change in `desktop/ox-desktop` and `desktop/ox-mobile` follows
+Every UI change in `app/ox-desktop` and `app/ox-mobile` follows
 [docs/design-system.md](docs/design-system.md) (and mobile specifics in
-`desktop/ox-mobile/DESIGN.md`):
+`app/ox-mobile/DESIGN.md`):
 
 - **Core principle:** *The cabinet is pixel, the screen is clean.* Build
   surfaces from `crate::kit` (Desktop) or `crate::arcade` (Mobile) using
@@ -398,12 +398,12 @@ Every UI change in `desktop/ox-desktop` and `desktop/ox-mobile` follows
 
 ```sh
 cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
-cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
+cargo fmt --manifest-path app/Cargo.toml --all -- --check
 sh -n install.sh && bash -n install.sh && shellcheck install.sh
-python3 -m unittest discover -s desktop/ci -p 'test_*.py'
+python3 -m unittest discover -s app/ci -p 'test_*.py'
 ```
 
-`desktop/ci/linux-deps.sh shellcheck` installs shellcheck on Ubuntu.
+`app/ci/linux-deps.sh shellcheck` installs shellcheck on Ubuntu.
 
 ## Keeping this file true
 

@@ -126,12 +126,12 @@ jobs:
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         with:
           persist-credentials: false
-          sparse-checkout: desktop/ci
+          sparse-checkout: app/ci
       - id: identity
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           VERSION_BASE: ${{ steps.resolve.outputs.base }}
-        run: python3 desktop/ci/release_version.py
+        run: python3 app/ci/release_version.py
       - name: Report the build version
         env:
           VERSION: ${{ steps.identity.outputs.version || steps.resolve.outputs.version }}
@@ -180,18 +180,18 @@ jobs:
           SCOPE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           if [ -n "${SCOPE_BASE}" ]; then git fetch --no-tags --depth=1 origin "${SCOPE_BASE}"; fi
-          python3 desktop/ci/pr_scope.py
+          python3 app/ci/pr_scope.py
       - name: Select outstanding deliveries on main
         id: delivery
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.recovery_sha)
         env:
           # Recovery covers channels with delivery markers, not this push's Android build.
           BEFORE: ${{ inputs.recovery_sha || github.event.before }}
-        run: python3 desktop/ci/delivery.py plan --before "$BEFORE"
+        run: python3 app/ci/delivery.py plan --before "$BEFORE"
       - name: Check Play delivery on a manual main run
         id: manual_play
         if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha && vars.OX_ANDROID_PLAY_RELEASE == '1'
-        run: python3 desktop/ci/delivery.py plan --before ""
+        run: python3 app/ci/delivery.py plan --before ""
       - name: Choose the release platforms
         id: platforms
         env:
@@ -217,10 +217,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 desktop/ci/docs_check.py
+      - run: python3 app/ci/docs_check.py
       - name: Compare the shortcut reference with its Rust implementation
         run: |
-          rustc +stable --edition=2021 --test desktop/ox-desk-core/src/keys.rs -o "$RUNNER_TEMP/keys-test"
+          rustc +stable --edition=2021 --test app/ox-desk-core/src/keys.rs -o "$RUNNER_TEMP/keys-test"
           "$RUNNER_TEMP/keys-test"
 
   verify:
@@ -281,7 +281,7 @@ jobs:
           cargo build --locked --offline
           OX_TEST_BINARY=target/debug/ox python3 tests/fixtures/setup_selector.py
 
-      # The three installs below fetch through desktop/ci/fetch-verified.sh,
+      # The three installs below fetch through app/ci/fetch-verified.sh,
       # which uses a copy main kept when its SHA-256 still matches.
       - id: downloads
         uses: ./.github/actions/kept-downloads
@@ -327,7 +327,7 @@ jobs:
           if [ "${use_release_origin}" = true ]; then
             sources=("${release_origin}/releases/${version}/${asset}" "${url}")
           fi
-          desktop/ci/fetch-verified.sh "${expected_sha256}" "${archive}" "${sources[@]}"
+          app/ci/fetch-verified.sh "${expected_sha256}" "${archive}" "${sources[@]}"
           echo "${expected_sha256}  ${archive}" | sha256sum --check --strict
           tar --extract --gzip --file "${archive}" --directory "${destination}"
           chmod 0755 "${binary}"
@@ -355,7 +355,7 @@ jobs:
             if ! install_bwrap; then
               installed=false
               for attempt in 1 2 3; do
-                if desktop/ci/apt-update.sh -o APT::Update::Error-Mode=any &&
+                if app/ci/apt-update.sh -o APT::Update::Error-Mode=any &&
                   install_bwrap; then
                   installed=true
                   break
@@ -416,7 +416,7 @@ jobs:
           archive="${RUNNER_TEMP}/claude-${version}.zst"
           binary="${RUNNER_TEMP}/claude-${version}"
           if [ -n "${compressed_sha256}" ]; then
-            desktop/ci/fetch-verified.sh "${compressed_sha256}" "${archive}" \
+            app/ci/fetch-verified.sh "${compressed_sha256}" "${archive}" \
               "${base}/${version}/${platform}/claude.zst"
             echo "${compressed_sha256}  ${archive}" | sha256sum --check --strict
             # The official installer extracts the manifest's byte length.
@@ -424,7 +424,7 @@ jobs:
             zstd --quiet --decompress --stdout "${archive}" |
               head -c "${size}" > "${binary}" || true
           else
-            desktop/ci/fetch-verified.sh "${sha256}" "${binary}" "${base}/${version}/${platform}/claude"
+            app/ci/fetch-verified.sh "${sha256}" "${binary}" "${base}/${version}/${platform}/claude"
           fi
           echo "${sha256}  ${binary}" | sha256sum --check --strict
           chmod 0755 "${binary}"
@@ -461,7 +461,7 @@ jobs:
           ' <<< "${metadata}")"
           destination="$(mktemp -d "${RUNNER_TEMP}/opencode.XXXXXX")"
           archive="${destination}/${asset}"
-          desktop/ci/fetch-verified.sh "${sha256}" "${archive}" \
+          app/ci/fetch-verified.sh "${sha256}" "${archive}" \
             "https://github.com/${repo}/releases/download/${tag}/${asset}"
           test "$(stat -c %s "${archive}")" = "${size}"
           echo "${sha256}  ${archive}" | sha256sum --check --strict
@@ -473,7 +473,7 @@ jobs:
 
       - id: kept
         name: Drop downloads this run did not use
-        run: desktop/ci/fetch-verified.sh --finish
+        run: app/ci/fetch-verified.sh --finish
       - name: Keep this set of downloads for later runs
         if: github.ref == 'refs/heads/main' && steps.kept.outputs.save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -483,7 +483,7 @@ jobs:
 
       - name: Build the hosted OpenCode fixture's session host
         timeout-minutes: 10
-        run: cargo build --locked --manifest-path desktop/Cargo.toml -p ox-host --bin ox-host
+        run: cargo build --locked --manifest-path app/Cargo.toml -p ox-host --bin ox-host
 
       - name: Disable paid and public inference for fixture steps
         run: |
@@ -509,8 +509,8 @@ jobs:
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          python3 desktop/tests/opencode_host_bootstrap.py "${OX_TEST_OPENCODE_BIN}" target/debug/ox
-          python3 desktop/tests/host_opencode_session.py "${OX_TEST_OPENCODE_BIN}" target/debug/ox desktop/target/debug/ox-host
+          python3 app/tests/opencode_host_bootstrap.py "${OX_TEST_OPENCODE_BIN}" target/debug/ox
+          python3 app/tests/host_opencode_session.py "${OX_TEST_OPENCODE_BIN}" target/debug/ox app/target/debug/ox-host
 
       - name: Run stock Codex loopback fixtures
         timeout-minutes: 15
@@ -778,7 +778,7 @@ jobs:
           APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
           APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
-        run: desktop/ci/macos-keychain.sh
+        run: app/ci/macos-keychain.sh
       - name: Sign and notarize each architecture
         env:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -787,7 +787,7 @@ jobs:
         run: |
           set -euo pipefail
           for target in x86_64-apple-darwin aarch64-apple-darwin; do
-            desktop/ci/macos-sign-cli.sh "${RUNNER_TEMP}/built/ox-${target}" "${VERSION}" "${target}" \
+            app/ci/macos-sign-cli.sh "${RUNNER_TEMP}/built/ox-${target}" "${VERSION}" "${target}" \
               "${RUNNER_TEMP}/signed/${target}"
           done
       - name: Remove the signing keychain
@@ -845,7 +845,7 @@ jobs:
     continue-on-error: ${{ matrix.runner == 'macos-26-intel' && contains(fromJSON('["pull_request","merge_group"]'), github.event_name) }}
     timeout-minutes: 20
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/app/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -853,8 +853,8 @@ jobs:
       - id: native-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: desktop/target/debug
-          key: ox-native-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('desktop/Cargo.lock', 'Cargo.lock') }}
+          path: app/target/debug
+          key: ox-native-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: ox-native-v1-${{ matrix.runner }}-rust1.100-
       - name: Exercise native processes, sockets, session recovery and worker startup
         run: |
@@ -862,7 +862,7 @@ jobs:
           # The required fast workbench already exercises the full desktop workspace
           # on Ubuntu ARM. Keep its architecture-specific root CLI tests here.
           if [ "${{ matrix.runner }}" != ubuntu-24.04-arm ]; then
-            cargo +1.100.0 test --locked --manifest-path desktop/Cargo.toml \
+            cargo +1.100.0 test --locked --manifest-path app/Cargo.toml \
               -p ox-desk-core -p ox-host -p ox-host-service -p ox-pty
           fi
           cargo +1.100.0 test --locked --bin ox
@@ -870,7 +870,7 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main' && steps.native-cache.outputs.cache-hit != 'true'
         with:
-          path: desktop/target/debug
+          path: app/target/debug
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
   focused:
@@ -884,7 +884,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: desktop/target
+      CARGO_TARGET_DIR: app/target
       CARGO_PROFILE_RELEASE_STRIP: symbols
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
@@ -898,12 +898,12 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
-            desktop/target/release
-            !desktop/target/release/incremental
-            !desktop/target/release/ox
-            !desktop/target/release/ox-desktop
-            !desktop/target/release/ox-host
-          key: ox-desktop-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('desktop/Cargo.lock', 'Cargo.lock') }}
+            app/target/release
+            !app/target/release/incremental
+            !app/target/release/ox
+            !app/target/release/ox-desktop
+            !app/target/release/ox-host
+          key: ox-desktop-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: ox-desktop-v1-${{ matrix.runner }}-rust1.100-
       - name: Install Rust
         run: |
@@ -916,30 +916,30 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
             xcrun -sdk macosx metal --version
           fi
-          cargo test --release --locked --manifest-path desktop/Cargo.toml -p ox-desktop
+          cargo test --release --locked --manifest-path app/Cargo.toml -p ox-desktop
       - name: Exercise the Rust host, CLI and signed native client
         if: runner.os == 'Linux'
         env:
           OX_TEST_CARGO_PROFILE: release
-          OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
+          OX_TEST_OX_BIN: ${{ github.workspace }}/app/target/release/ox
         run: |
           cargo build --locked --release --bin ox
-          desktop/ox-host-web/tests/check.sh native
+          app/ox-host-web/tests/check.sh native
       - name: Prepare matching Chromium and ChromeDriver
         if: runner.os == 'Linux' && !cancelled()
         id: browser
         run: |
           if ! command -v convert && ! command -v magick; then
-            desktop/ci/apt-update.sh
+            app/ci/apt-update.sh
             sudo apt-get install -y -o Acquire::Retries=3 imagemagick
           fi
-          desktop/ci/browser-runtime.sh
+          app/ci/browser-runtime.sh
       - name: Exercise the mobile PWA in Chromium
         if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
         env:
           OX_TEST_CARGO_PROFILE: release
-          OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
-        run: desktop/ox-host-web/tests/check.sh browser
+          OX_TEST_OX_BIN: ${{ github.workspace }}/app/target/release/ox
+        run: app/ox-host-web/tests/check.sh browser
 
   desktop-release:
     name: Build matching desktop packages
@@ -978,7 +978,7 @@ jobs:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 desktop/ci/stock_client_downloads.py
+        run: python3 app/ci/stock_client_downloads.py
 
   mobile:
     name: Check and deliver OX Mobile
@@ -1015,9 +1015,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: python3 desktop/ci/delivery.py advance testflight "$GITHUB_SHA"
+      - run: python3 app/ci/delivery.py advance testflight "$GITHUB_SHA"
         if: needs.mobile.outputs.processing == 'VALID'
-      - run: python3 desktop/ci/delivery.py reject testflight "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
+      - run: python3 app/ci/delivery.py reject testflight "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
         if: needs.mobile.outputs.processing == 'INVALID' || needs.mobile.outputs.processing == 'FAILED'
         env:
           RECEIPT_ID: ${{ needs.mobile.outputs.receipt_id }}
@@ -1041,9 +1041,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: python3 desktop/ci/delivery.py advance android "$GITHUB_SHA"
+      - run: python3 app/ci/delivery.py advance android "$GITHUB_SHA"
         if: needs.mobile.outputs.android_state == 'DELIVERED'
-      - run: python3 desktop/ci/delivery.py reject android "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
+      - run: python3 app/ci/delivery.py reject android "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
         if: needs.mobile.outputs.android_state == 'REJECTED'
         env:
           RECEIPT_ID: ${{ needs.mobile.outputs.android_receipt_id }}
@@ -1097,7 +1097,7 @@ jobs:
               sleep $((attempt * 10))
             done
           fi
-          desktop/ci/release-assets.sh --unsigned "${intel[@]}" dist "${VERSION}"
+          app/ci/release-assets.sh --unsigned "${intel[@]}" dist "${VERSION}"
 
   # main fast-forwards to the commit the merge queue already built and
   # tested, then builds it again. Before anything is released from the
@@ -1121,7 +1121,7 @@ jobs:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 desktop/ci/candidate_build.py "$GITHUB_SHA" "$RUNNER_TEMP/candidate"
+        run: python3 app/ci/candidate_build.py "$GITHUB_SHA" "$RUNNER_TEMP/candidate"
 
   merge:
     name: OX merge check
@@ -1209,7 +1209,7 @@ jobs:
 
           gh run download "${GITHUB_RUN_ID}" --repo "${repo}" --pattern 'ox-*' --dir dist
           # The checked asset list, shared with the release-assets job.
-          assets="$(desktop/ci/release-assets.sh dist "${VERSION}")"
+          assets="$(app/ci/release-assets.sh dist "${VERSION}")"
           mapfile -t files <<< "${assets}"
           files=(install.sh "${files[@]}")
 
@@ -1225,7 +1225,7 @@ jobs:
             echo
             echo "### Download OX Desktop for macOS"
             echo
-            sed "s|RELEASE_DOWNLOAD|https://github.com/${repo}/releases/download/dev|g" desktop/packaging/macos-download.md
+            sed "s|RELEASE_DOWNLOAD|https://github.com/${repo}/releases/download/dev|g" app/packaging/macos-download.md
             echo
             echo "Install or switch to this build from the terminal:"
             echo
@@ -1264,7 +1264,7 @@ jobs:
           done <<< "${releases}"
           gh release create "${staging}" --repo "${repo}" --draft --prerelease \
             --target "${GITHUB_SHA}" --title "ox ${VERSION} (dev)" --notes-file "${notes}" "${files[@]}"
-          staged_id="$(desktop/ci/staged-release-id.sh "${staging}" "${GITHUB_SHA}" "${#files[@]}")"
+          staged_id="$(app/ci/staged-release-id.sh "${staging}" "${GITHUB_SHA}" "${#files[@]}")"
 
           # The swap: three quick API calls. If it stops half-way, the staged
           # draft is cleaned up and the swap is redone by the next run or by
@@ -1319,7 +1319,7 @@ jobs:
 
       - name: Record the publicly installed dev version
         if: steps.publish.outputs.published == 'true'
-        run: python3 desktop/ci/delivery.py advance dev "$GITHUB_SHA"
+        run: python3 app/ci/delivery.py advance dev "$GITHUB_SHA"
 
   publish:
     name: Publish a tagged release
@@ -1353,7 +1353,7 @@ jobs:
           fi
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'ox-*' --dir dist
           # The checked asset list, shared with the release-assets job.
-          assets="$(desktop/ci/release-assets.sh dist "${VERSION}")"
+          assets="$(app/ci/release-assets.sh dist "${VERSION}")"
           mapfile -t files <<< "${assets}"
           files=(install.sh "${files[@]}")
           # Put the download links and any hand-written notes above the generated change list.
@@ -1361,7 +1361,7 @@ jobs:
           {
             echo "### Download OX Desktop for macOS"
             echo
-            sed "s|RELEASE_DOWNLOAD|https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}|g" desktop/packaging/macos-download.md
+            sed "s|RELEASE_DOWNLOAD|https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}|g" app/packaging/macos-download.md
             if [ -f "docs/releases/${TAG}.md" ]; then
               echo
               cat "docs/releases/${TAG}.md"

@@ -84,4 +84,4 @@ jobs:
             echo "::error::AUTO_QUEUE_TOKEN is not set in the main-only auto-queue environment"
             exit 1
           fi
-          desktop/ci/auto-queue.sh "${NUMBER}"
+          app/ci/auto-queue.sh "${NUMBER}"

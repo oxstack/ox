@@ -1,16 +1,16 @@
 # Remote access: real-tailnet check
 
-The automated tests cover the remote access rules in [OX session host](host-notes.md#remote-access-and-privacy) without a browser or a tailnet. This procedure repeats those checks on a real tailnet with a real phone. Run it before a release that changes `desktop/ox-host-web`, `desktop/ox-desktop/src/platform/remote.rs` or the Tailscale setup steps.
+The automated tests cover the remote access rules in [OX session host](host-notes.md#remote-access-and-privacy) without a browser or a tailnet. This procedure repeats those checks on a real tailnet with a real phone. Run it before a release that changes `app/ox-host-web`, `app/ox-desktop/src/platform/remote.rs` or the Tailscale setup steps.
 
 ## Automated coverage
 
-From the repository root, run these checks with `cargo test --manifest-path desktop/Cargo.toml --workspace` or `cargo nextest run --manifest-path desktop/Cargo.toml --workspace`.
+From the repository root, run these checks with `cargo test --manifest-path app/Cargo.toml --workspace` or `cargo nextest run --manifest-path app/Cargo.toml --workspace`.
 
 1. Private Serve socket: `server::tests::serve_reaches_the_http_router_through_an_owner_private_socket`. Loopback-only TCP listener: `ox-host-web` `server::tests::listener_binds_loopback_whatever_the_configured_port`
 2. Identity headers only via Serve: `ox-host-web` `server::tests::identity_headers_count_only_on_the_serve_path_and_never_alone` (with `server::tests::serve_identity_from_a_non_loopback_peer_or_foreign_origin_is_rejected`)
 3. Invitation and pairing expiry: `ox-host-web` `state::tests::pairing_invitations_and_unused_pairings_expire_on_a_pinned_clock`
 4. Revocation cuts the live socket: `ox-host-web` `server::tests::revoking_a_device_closes_its_live_socket_immediately`
-5. Funnel refused: `ox-host-web` `access::tests::funnel_in_serve_status_fixture_refuses_remote_access` (fixture `desktop/ox-desktop/tests/fixtures/serve-status.json`)
+5. Funnel refused: `ox-host-web` `access::tests::funnel_in_serve_status_fixture_refuses_remote_access` (fixture `app/ox-desktop/tests/fixtures/serve-status.json`)
 6. Push payloads hold only thread, title and kind: `ox-host-web` `push::tests::push_payloads_carry_only_scoped_thread_title_and_kind`
 
 ## Prerequisites
