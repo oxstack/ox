@@ -402,6 +402,7 @@ mod tests {
             before_enable
         );
     }
+
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},

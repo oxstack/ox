@@ -9,6 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;
 
+#[cfg(any(test, all(target_os = "android", feature = "android-fcm")))]
+pub(crate) mod android;
+
 /// One kind of alert a phone can turn on or off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
@@ -112,8 +115,8 @@ fn read_request() -> Value {
     json!({"action": "push_preferences"})
 }
 
-fn change_request(event: Event, value: bool) -> Value {
-    json!({"action": "push_preferences", "change": {"event": event.key(), "value": value}})
+fn change_request(event: &'static str, value: bool) -> Value {
+    json!({"action": "push_preferences", "change": {"event": event, "value": value}})
 }
 
 /// The signed request for this phone's notification-action opt-in. Every read
@@ -231,7 +234,7 @@ pub(crate) fn preferences(
     change: Option<(Event, bool)>,
 ) -> io::Result<Preferences> {
     let request = match change {
-        Some((event, value)) => change_request(event, value),
+        Some((event, value)) => change_request(event.key(), value),
         None => read_request(),
     };
     parse_preferences(&client::runtime()?.block_on(client.settings(request))?)
@@ -293,7 +296,7 @@ mod tests {
             ["approval", "question", "finished", "goal_reached", "failed"]
         );
         assert_eq!(
-            change_request(Event::GoalReached, true),
+            change_request(Event::GoalReached.key(), true),
             json!({"action": "push_preferences", "change": {"event": "goal_reached", "value": true}})
         );
     }
