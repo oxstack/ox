@@ -4610,13 +4610,6 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if command.contains(['\r', '\n']) {
-            self.failure(
-                io::Error::other("Enter one command at a time in the session terminal."),
-                cx,
-            );
-            return;
-        }
         let plain_terminal = command == "/terminal";
         let target = self
             .session_terminal_target()
@@ -4624,7 +4617,9 @@ impl Mobile {
         if let (Some(client), Some((scope, thread))) = (self.client.clone(), target)
             && !self.session_actions.has_pending()
         {
-            let initial = (!plain_terminal).then_some(command);
+            // The terminal input edits one line. Keep multiline drafts in
+            // the conversation and still open the reviewed session terminal.
+            let initial = (!plain_terminal && !command.contains(['\r', '\n'])).then_some(command);
             self.show_terminal(client, scope, Some(thread), initial, window, cx);
         } else if plain_terminal {
             self.open_project_terminal(window, cx);

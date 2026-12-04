@@ -61,6 +61,7 @@ pub(crate) struct Terminal {
     context: String,
     command: Entity<InputState>,
     initial_command: Option<String>,
+    editing_copy: bool,
     operator: Option<Arc<Operator>>,
     phase: Phase,
     review: Option<Review>,
@@ -131,6 +132,7 @@ impl Terminal {
                     InputEvent::PressEnter { .. } => this.send_line(input, window, cx),
                     InputEvent::Change => {
                         if input.read(cx).value().is_empty() {
+                            this.editing_copy = false;
                             this.sync_command_mask(window, cx);
                         }
                         cx.notify();
@@ -143,6 +145,7 @@ impl Terminal {
             context,
             command,
             initial_command,
+            editing_copy: false,
             operator: None,
             phase: Phase::Connecting,
             review: None,
@@ -262,8 +265,11 @@ impl Terminal {
                 if let Some(command) = self.initial_command.take()
                     && self.command.read(cx).value().is_empty()
                 {
-                    self.command
-                        .update(cx, |input, cx| input.set_value(command, window, cx));
+                    self.editing_copy = true;
+                    self.command.update(cx, |input, cx| {
+                        input.set_masked(false, window, cx);
+                        input.set_value(command, window, cx);
+                    });
                 }
             }
             Event::Running { running: false } => {}
@@ -294,6 +300,9 @@ impl Terminal {
     }
 
     fn sync_command_mask(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_copy {
+            return;
+        }
         let can_echo = self.echo == Some(true);
         // A remote program can restore echo while the phone still has an
         // unsent secret. Keep the current mask until the field becomes empty.
@@ -303,7 +312,8 @@ impl Terminal {
         }
     }
 
-    fn clear_command(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_copy = false;
         self.command
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.sync_command_mask(window, cx);
@@ -524,9 +534,29 @@ impl Render for Terminal {
                         .aria_label("Terminal screen")
                         .child(self.screen.clone()),
                 )
+                .when(running && self.editing_copy, |view| {
+                    view.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_sm().child("Copied command"))
+                            .child(button("terminal-discard-copy", "Discard copy").on_click(
+                                cx.listener(|terminal, _, window, cx| {
+                                    terminal.clear_command(window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                })
                 .child(crate::keyboard_on_tap(
                     Input::new(&self.command)
-                        .aria_label("Terminal command")
+                        .aria_label(if self.editing_copy {
+                            "Copied command"
+                        } else {
+                            "Terminal command"
+                        })
                         .disabled(!running),
                     self.command.read(cx).focus_handle(cx),
                 ))
