@@ -15,7 +15,7 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     time::Instant,
 };
@@ -274,7 +274,8 @@ impl Adapter {
         })
     }
 
-    fn api_active(&self) -> Result<HashSet<String>> {
+    /// In a stable order, so one turn's sessions are always checked alike.
+    fn api_active(&self) -> Result<BTreeSet<String>> {
         let active: Data<HashMap<String, Value>> = self.json(
             "read session status",
             Method::GET,
