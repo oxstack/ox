@@ -12,7 +12,7 @@ launch on the client machine. It serves that launch's jobs over loopback.
 
 Run `ox help share`, `ox help desktop`, or `ox help t3` for the steps in your
 terminal. For a single host, start with loopback. For clients on another device,
-use the HTTPS address from [Tailscale Serve](#2-publish-it-inside-your-tailnet).
+put it behind a [private HTTPS proxy](#2-publish-it-through-a-private-https-proxy).
 
 ## 1. Configure and start ox
 
@@ -62,20 +62,28 @@ account or have the system administrator install a system service for it. Restar
 `ox.service` after changing credentials or the provider configuration. The old key
 expires on restart if you replace it.
 
-## 2. Publish it inside your tailnet
+## 2. Publish it through a private HTTPS proxy
 
-With Tailscale connected on the server and HTTPS enabled for the tailnet, run:
+OX does not publish the gateway itself. Use any private HTTPS proxy that
+forwards to `http://127.0.0.1:8787` and that only your devices can reach. OX
+remote access by host key does not carry the gateway.
+
+For example, with Tailscale connected on the server and HTTPS enabled for the
+tailnet, run:
 
 ```sh
 tailscale serve --bg http://127.0.0.1:8787
 tailscale serve status
 ```
 
-Use the `https://…ts.net` URL shown by Serve. Keep the host reachable only to the
-devices or users you intend to give access to. ox authenticates every model request
-with the gateway key. The key gives access to all routes in that ox service. If
-this machine already uses Serve on HTTPS port 443, choose another HTTPS port or a
-separate host. [Tailscale Serve and access controls](https://tailscale.com/docs/reference/tailscale-cli/serve)
+and use the `https://…ts.net` URL it shows. If this machine already uses Serve
+on HTTPS port 443, choose another HTTPS port or a separate host.
+[Tailscale Serve and access controls](https://tailscale.com/docs/reference/tailscale-cli/serve)
+
+Keep the proxy reachable only to the devices or users you intend to give
+access to. ox authenticates every model request with the gateway key. The key
+gives access to all routes in that ox service. The examples below use a
+Tailscale Serve address; replace it with your proxy's HTTPS origin.
 
 From a second device, load `OX_GATEWAY_KEY` there and replace the example URL:
 
@@ -92,9 +100,9 @@ HTTP 401. Use the HTTPS origin from Serve for Claude and the same origin plus
 
 | Client | Endpoint | Credential |
 | --- | --- | --- |
-| Codex CLI, Codex App Server, or Codex Desktop | `https://…ts.net/v1` | Bearer key from `OX_GATEWAY_KEY` |
-| Claude Code or Claude Desktop on 3P | `https://…ts.net` | Gateway bearer key |
-| Codex-native catalog | `https://…ts.net/v1/catalog` | Same bearer key |
+| Codex CLI, Codex App Server, or Codex Desktop | `https://<proxy>/v1` | Bearer key from `OX_GATEWAY_KEY` |
+| Claude Code or Claude Desktop on 3P | `https://<proxy>` | Gateway bearer key |
+| Codex-native catalog | `https://<proxy>/v1/catalog` | Same bearer key |
 
 ### Codex Desktop
 
@@ -129,7 +137,7 @@ calls the gateway at `/v1/alpha/search`. [Brave setup](configuration.md#web-sear
 
 1. Open **Developer → Configure Third-Party Inference…** in Claude Desktop on a
    supported device. Under **Connection**, pick **Gateway** and **Static API key**.
-   Enter the Tailscale HTTPS origin, the `OX_GATEWAY_KEY` value, and **Bearer**.
+   Enter the proxy's HTTPS origin, the `OX_GATEWAY_KEY` value, and **Bearer**.
    **x-api-key** also works with ox. The gateway key grants access to the shared
    ox server. Keep the completed profile private.
 2. Pick a native Anthropic model for the first test. The example profile uses
@@ -190,7 +198,7 @@ OIDC tokens. For Desktop search, use an upstream that supports it or configure
 
 In **Settings → Providers**, add a separate provider instance named **ox**. Select
 the environment that will run the client. Its execution host must be able to
-reach the tailnet URL.
+reach the proxy URL.
 
 - **Codex instance.** Use manual setup with the gateway API URL ending in `/v1`
   and the ox key. Supply the exact model alias as a custom model. For an instance
@@ -237,7 +245,7 @@ The Claude Agent SDK was also tested over all three provider protocols with
 loopback fixtures, including a local file read on a native Anthropic route.
 T3 Code 0.1.11 completed a turn with each of its Codex and Claude provider
 instances through one gateway, using an isolated T3 server and dummy keys.
-Desktop UI workflows and a real cross-device tailnet connection require the
+Desktop UI workflows and a real cross-device connection through a proxy require the
 corresponding installations and device access.
 
 For a Mac smoke test, first check the authenticated `/v1/models` request from

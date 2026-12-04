@@ -3,7 +3,7 @@
 For user commands and routing behavior, see [Remember project preferences](../configuration.md#remember-project-preferences).
 
 ## Goals
-- Give Codex and Claude sessions and workers durable memory across sessions and paired Tailscale hosts without modifying stock Codex or Claude binaries.
+- Give Codex and Claude sessions and workers durable memory across sessions and paired hosts without modifying stock Codex or Claude binaries.
 - Keep token overhead minimal: a tiny, cache-stable Tier-1 brief (~150-250 tokens) at session/worker start plus 2 compact MCP tools for on-demand Tier-2 recall/save.
 - Support provider/model routing policies by data sensitivity (`public`, `private`, `local_only`) so workers respect user routing preferences and `local_only` facts never leave a host.
 - Stay 100% pure Rust with zero external daemons or C dependencies, fitting `ox`'s single-binary and headless-host architecture.
@@ -31,4 +31,4 @@ Used by both root `ox` (CLI + `ox_workers` MCP server) and `app/` (`ox-host`, `o
 ## Rollout Phases (Separate PRs)
 1. **PR 1 — Core engine + CLI + MCP**: `app/ox-memory`, `ox memory` CLI (`add`, `list`, `search`, `pin`, `unpin`, `rm`, `brief`), and `recall_ox_memory` / `save_ox_memory` on `ox_workers` MCP (with secret scrubbing).
 2. **PR 2 — Tier-1 injection & routing policy enforcement**: Inject budgeted, sensitivity-filtered Tier-1 brief at Codex/Claude session and worker start via `ox-host` / `surface.rs`, respecting route sensitivity.
-3. **PR 3 — Multi-host Tailscale sync & remote worker brief**: `/api/memory/sync` on `ox-host-web` for paired hosts + filtered Tier-1 brief attached to `/api/worker-job` for headless remote workers.
+3. **PR 3 — Multi-host sync & remote worker brief**: `/api/memory/sync` on `ox-host-web` for paired hosts + filtered Tier-1 brief attached to `/api/worker-job` for headless remote workers.
