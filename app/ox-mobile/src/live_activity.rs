@@ -14,10 +14,31 @@
 //! confirmed phase once per minute. After two minutes without a renewed phase,
 //! the widget shows its neutral "Status unavailable" presentation.
 
+use std::time::{Duration, Instant};
+
 /// How long a confirmed phase may go without a refresh before the next sync
 /// rewrites it. The Swift bridge marks content stale after 120 seconds, so a
 /// one-minute refresh leaves room for a late sync.
-pub(crate) const REFRESH_AFTER: f64 = 60.0;
+pub(crate) const REFRESH_AFTER: Duration = Duration::from_secs(60);
+
+pub(crate) struct ObservationTime {
+    monotonic: Instant,
+    epoch_seconds: f64,
+}
+
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+impl ObservationTime {
+    pub(crate) fn now() -> Self {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        Self {
+            monotonic: Instant::now(),
+            epoch_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
+        }
+    }
+}
 
 /// The two active phases the preview can show. An idle conversation ends the
 /// activity instead of displaying a third phase.
@@ -79,7 +100,8 @@ pub(crate) struct Preview<K> {
     presentation: Option<(Phase, Option<f64>)>,
     run: Option<String>,
     run_started_at: Option<f64>,
-    last_sent_at: Option<f64>,
+    last_sent_at: Option<Instant>,
+    latest_replica: Option<Instant>,
 }
 
 impl<K: PartialEq> Preview<K> {
@@ -91,6 +113,7 @@ impl<K: PartialEq> Preview<K> {
             run: None,
             run_started_at: None,
             last_sent_at: None,
+            latest_replica: None,
         }
     }
 
@@ -108,24 +131,37 @@ impl<K: PartialEq> Preview<K> {
         self.presentation.is_some()
     }
 
+    pub(crate) fn mark_replica(&mut self, observed_at: Instant) {
+        self.latest_replica = Some(observed_at);
+    }
+
+    pub(crate) fn can_apply_read(&self, requested_at: Instant) -> bool {
+        self.latest_replica
+            .is_none_or(|observed| observed < requested_at)
+    }
+
     /// Turn one authoritative observation into the next C call.
     ///
     /// `Unknown` deliberately returns nothing: the last confirmed phase stays
     /// on screen and goes stale on its own. `Idle` ends the activity once and
     /// leaves the opt-in alive so a later turn can start a new activity.
-    pub(crate) fn observe(&mut self, observation: Observation, now: f64) -> Option<Command> {
+    pub(crate) fn observe(
+        &mut self,
+        observation: Observation,
+        now: ObservationTime,
+    ) -> Option<Command> {
         match observation {
             Observation::Unknown => None,
             Observation::Idle => self.end(),
             Observation::Running { turn } => {
                 if self.run.as_deref() != Some(turn.as_str()) {
                     self.run = Some(turn);
-                    self.run_started_at = Some(now);
+                    self.run_started_at = Some(now.epoch_seconds);
                 } else if self.run_started_at.is_none() {
-                    self.run_started_at = Some(now);
+                    self.run_started_at = Some(now.epoch_seconds);
                 }
                 let started_at = self.run_started_at;
-                self.show(Phase::Running, started_at, now)
+                self.show(Phase::Running, started_at, now.monotonic)
             }
             Observation::NeedsApproval { turn } => {
                 // An approval that names a different turn begins a new run; its
@@ -136,7 +172,7 @@ impl<K: PartialEq> Preview<K> {
                     self.run = Some(turn);
                     self.run_started_at = None;
                 }
-                self.show(Phase::NeedsApproval, None, now)
+                self.show(Phase::NeedsApproval, None, now.monotonic)
             }
         }
     }
@@ -151,10 +187,10 @@ impl<K: PartialEq> Preview<K> {
         Some(Command::End)
     }
 
-    fn show(&mut self, phase: Phase, started_at: Option<f64>, now: f64) -> Option<Command> {
+    fn show(&mut self, phase: Phase, started_at: Option<f64>, now: Instant) -> Option<Command> {
         let refresh = self
             .last_sent_at
-            .is_none_or(|last| now - last >= REFRESH_AFTER);
+            .is_none_or(|last| now.duration_since(last) >= REFRESH_AFTER);
         let presentation = (phase, started_at);
         if self.presentation == Some(presentation) && !refresh {
             return None;
@@ -162,10 +198,11 @@ impl<K: PartialEq> Preview<K> {
         let first = self.presentation.is_none();
         self.presentation = Some(presentation);
         self.last_sent_at = Some(now);
-        if first && phase == Phase::Running {
-            Some(Command::Start {
-                started_at: started_at.unwrap_or(now),
-            })
+        if first
+            && phase == Phase::Running
+            && let Some(started_at) = started_at
+        {
+            Some(Command::Start { started_at })
         } else {
             Some(Command::Update { phase, started_at })
         }
@@ -200,12 +237,40 @@ pub(crate) fn issue(command: Command) {
     }
 }
 
+/// The GPUI executor provides timing and UI work. The paired client's HTTP
+/// requests use Tokio, and a dropped UI task must also cancel its request.
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+pub(crate) async fn settings(
+    client: ox_host_web::client::PairedClient,
+    request: serde_json::Value,
+) -> std::io::Result<serde_json::Value> {
+    struct AbortOnDrop<F: Fn()>(F);
+    impl<F: Fn()> Drop for AbortOnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    let task = ox_host_web::client::runtime()?.spawn(async move { client.settings(request).await });
+    let abort = task.abort_handle();
+    let _cancel = AbortOnDrop(move || abort.abort());
+    task.await.map_err(std::io::Error::other)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn preview() -> Preview<&'static str> {
         Preview::new("scope", "thread".to_owned())
+    }
+
+    fn time(seconds: f64) -> ObservationTime {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        ObservationTime {
+            monotonic: *BASE.get_or_init(Instant::now) + Duration::from_secs_f64(seconds),
+            epoch_seconds: seconds,
+        }
     }
 
     fn running(turn: &str) -> Observation {
@@ -234,39 +299,45 @@ mod tests {
     fn starts_a_running_conversation_once() {
         let mut preview = preview();
         assert_eq!(
-            preview.observe(running("turn-1"), 1_000.0),
+            preview.observe(running("turn-1"), time(1_000.0)),
             Some(Command::Start {
                 started_at: 1_000.0
             })
         );
         assert!(preview.is_shown());
-        assert_eq!(preview.observe(running("turn-1"), 1_001.0), None);
+        assert_eq!(preview.observe(running("turn-1"), time(1_001.0)), None);
     }
 
     #[test]
     fn a_new_running_turn_updates_the_anchor_without_waiting_for_a_refresh() {
         let mut preview = preview();
-        preview.observe(running("turn-1"), 1_000.0);
+        preview.observe(running("turn-1"), time(1_000.0));
         assert_eq!(
-            preview.observe(running("turn-2"), 1_010.0),
+            preview.observe(running("turn-2"), time(1_010.0)),
             Some(Command::Update {
                 phase: Phase::Running,
                 started_at: Some(1_010.0),
             })
         );
-        assert_eq!(preview.observe(running("turn-2"), 1_011.0), None);
+        assert_eq!(preview.observe(running("turn-2"), time(1_011.0)), None);
     }
 
     #[test]
     fn refreshes_a_confirmed_phase_before_it_goes_stale() {
         let mut preview = preview();
-        preview.observe(running("turn-1"), 1_000.0);
+        preview.observe(running("turn-1"), time(1_000.0));
         assert_eq!(
-            preview.observe(running("turn-1"), 1_000.0 + REFRESH_AFTER - 0.001),
+            preview.observe(
+                running("turn-1"),
+                time(1_000.0 + REFRESH_AFTER.as_secs_f64() - 0.001)
+            ),
             None
         );
         assert_eq!(
-            preview.observe(running("turn-1"), 1_000.0 + REFRESH_AFTER),
+            preview.observe(
+                running("turn-1"),
+                time(1_000.0 + REFRESH_AFTER.as_secs_f64())
+            ),
             Some(Command::Update {
                 phase: Phase::Running,
                 started_at: Some(1_000.0),
@@ -275,17 +346,46 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_clock_rollback_does_not_starve_the_refresh() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), time(2_000.0));
+        assert_eq!(
+            preview.observe(
+                running("turn-1"),
+                ObservationTime {
+                    epoch_seconds: 1_000.0,
+                    ..time(2_000.0 + REFRESH_AFTER.as_secs_f64())
+                }
+            ),
+            Some(Command::Update {
+                phase: Phase::Running,
+                started_at: Some(2_000.0),
+            })
+        );
+    }
+
+    #[test]
+    fn a_slow_read_cannot_overwrite_a_newer_replica_frame() {
+        let mut preview = preview();
+        let began = Instant::now();
+        assert!(preview.can_apply_read(began));
+        preview.mark_replica(began + Duration::from_millis(1));
+        assert!(!preview.can_apply_read(began));
+        assert!(preview.can_apply_read(began + Duration::from_millis(2)));
+    }
+
+    #[test]
     fn shows_a_first_approval_without_a_timer() {
         let mut preview = preview();
         assert_eq!(
-            preview.observe(approval(Some("turn-1")), 2_000.0),
+            preview.observe(approval(Some("turn-1")), time(2_000.0)),
             Some(Command::Update {
                 phase: Phase::NeedsApproval,
                 started_at: None,
             })
         );
         assert_eq!(
-            preview.observe(running("turn-1"), 2_010.0),
+            preview.observe(running("turn-1"), time(2_010.0)),
             Some(Command::Update {
                 phase: Phase::Running,
                 started_at: Some(2_010.0),
@@ -296,16 +396,16 @@ mod tests {
     #[test]
     fn keeps_the_run_anchor_across_an_approval() {
         let mut preview = preview();
-        preview.observe(running("turn-1"), 1_000.0);
+        preview.observe(running("turn-1"), time(1_000.0));
         assert_eq!(
-            preview.observe(approval(Some("turn-1")), 1_100.0),
+            preview.observe(approval(Some("turn-1")), time(1_100.0)),
             Some(Command::Update {
                 phase: Phase::NeedsApproval,
                 started_at: None,
             })
         );
         assert_eq!(
-            preview.observe(running("turn-1"), 1_200.0),
+            preview.observe(running("turn-1"), time(1_200.0)),
             Some(Command::Update {
                 phase: Phase::Running,
                 started_at: Some(1_000.0),
@@ -316,10 +416,10 @@ mod tests {
     #[test]
     fn an_approval_for_a_new_turn_resets_the_elapsed_anchor() {
         let mut preview = preview();
-        preview.observe(running("turn-1"), 1_000.0);
-        preview.observe(approval(Some("turn-2")), 1_100.0);
+        preview.observe(running("turn-1"), time(1_000.0));
+        preview.observe(approval(Some("turn-2")), time(1_100.0));
         assert_eq!(
-            preview.observe(running("turn-2"), 1_200.0),
+            preview.observe(running("turn-2"), time(1_200.0)),
             Some(Command::Update {
                 phase: Phase::Running,
                 started_at: Some(1_200.0),
@@ -330,21 +430,21 @@ mod tests {
     #[test]
     fn ends_once_on_authoritative_idle() {
         let mut preview = preview();
-        preview.observe(running("turn-1"), 1_000.0);
+        preview.observe(running("turn-1"), time(1_000.0));
         assert_eq!(
-            preview.observe(Observation::Idle, 1_010.0),
+            preview.observe(Observation::Idle, time(1_010.0)),
             Some(Command::End)
         );
         assert!(!preview.is_shown());
-        assert_eq!(preview.observe(Observation::Idle, 1_020.0), None);
+        assert_eq!(preview.observe(Observation::Idle, time(1_020.0)), None);
     }
 
     #[test]
     fn an_idle_opt_in_waits_and_starts_with_the_next_turn() {
         let mut preview = preview();
-        assert_eq!(preview.observe(Observation::Idle, 1_000.0), None);
+        assert_eq!(preview.observe(Observation::Idle, time(1_000.0)), None);
         assert_eq!(
-            preview.observe(running("turn-2"), 1_050.0),
+            preview.observe(running("turn-2"), time(1_050.0)),
             Some(Command::Start {
                 started_at: 1_050.0
             })
@@ -354,14 +454,14 @@ mod tests {
     #[test]
     fn a_lost_link_neither_ends_nor_refreshes_the_preview() {
         let mut preview = preview();
-        preview.observe(running("turn-1"), 1_000.0);
-        assert_eq!(preview.observe(Observation::Unknown, 1_100.0), None);
+        preview.observe(running("turn-1"), time(1_000.0));
+        assert_eq!(preview.observe(Observation::Unknown, time(1_100.0)), None);
         assert!(
             preview.is_shown(),
             "a lost link keeps the last confirmed phase visible"
         );
         assert_eq!(
-            preview.observe(running("turn-1"), 1_200.0),
+            preview.observe(running("turn-1"), time(1_200.0)),
             Some(Command::Update {
                 phase: Phase::Running,
                 started_at: Some(1_000.0),
@@ -372,10 +472,10 @@ mod tests {
     #[test]
     fn a_different_turn_after_a_lost_link_gets_a_new_anchor() {
         let mut preview = preview();
-        preview.observe(running("turn-1"), 1_000.0);
-        preview.observe(Observation::Unknown, 1_100.0);
+        preview.observe(running("turn-1"), time(1_000.0));
+        preview.observe(Observation::Unknown, time(1_100.0));
         assert_eq!(
-            preview.observe(running("turn-2"), 1_200.0),
+            preview.observe(running("turn-2"), time(1_200.0)),
             Some(Command::Update {
                 phase: Phase::Running,
                 started_at: Some(1_200.0),
@@ -386,10 +486,10 @@ mod tests {
     #[test]
     fn ending_and_restarting_uses_a_new_anchor() {
         let mut preview = preview();
-        preview.observe(running("turn-1"), 1_000.0);
-        preview.observe(Observation::Idle, 1_100.0);
+        preview.observe(running("turn-1"), time(1_000.0));
+        preview.observe(Observation::Idle, time(1_100.0));
         assert_eq!(
-            preview.observe(running("turn-2"), 1_200.0),
+            preview.observe(running("turn-2"), time(1_200.0)),
             Some(Command::Start {
                 started_at: 1_200.0
             })
@@ -400,7 +500,7 @@ mod tests {
     fn end_is_idempotent() {
         let mut preview = preview();
         assert_eq!(preview.end(), None);
-        preview.observe(approval(None), 1_000.0);
+        preview.observe(approval(None), time(1_000.0));
         assert_eq!(preview.end(), Some(Command::End));
         assert_eq!(preview.end(), None);
     }

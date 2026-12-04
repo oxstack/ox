@@ -57,6 +57,10 @@ enum DeviceAction {
     LookupSessionAlert {
         reference: String,
     },
+    ReadLiveActivity {
+        scope: ox_desk_core::host_protocol::Scope,
+        thread: String,
+    },
     EditWorkerLink {
         id: String,
         before: crate::admin::WorkerGrant,
@@ -409,6 +413,15 @@ pub(super) async fn settings(
                     // outside the state lock and rechecks the device after.
                     None
                 }
+                DeviceAction::ReadLiveActivity { thread, .. } => {
+                    if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
+                        return Err(DENY);
+                    }
+                    if thread.is_empty() || thread.len() > 512 {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    None
+                }
                 DeviceAction::PairDevice => Some(
                     serde_json::to_value(
                         state.device_invite(&id).map_err(|_| StatusCode::CONFLICT)?,
@@ -512,6 +525,17 @@ pub(super) async fn settings(
             return Err(DENY);
         }
         return Ok(Json(data));
+    }
+    if let Some(DeviceAction::ReadLiveActivity { scope, thread }) = &device_action {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let result = crate::live_activity::read(&app, scope, thread).await;
+        let state = app.state.lock().unwrap();
+        if !state.alive(&id) || state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
+            return Err(DENY);
+        }
+        return Ok(Json(json!(result)));
     }
     // Project definitions, worker rules included, are host configuration: the
     // signature above covers this exact edit, and the session host applies it.
@@ -1544,6 +1568,108 @@ mod lookup_tests {
             .0,
             json!({"status": "unavailable"})
         );
+    }
+
+    #[tokio::test]
+    async fn live_activity_checks_the_signed_scope_and_reads_without_subscribing() {
+        use crate::admin::DeviceClass;
+        use ox_desk_core::{
+            host_protocol::{LIVE_ACTIVITY_STATUS, LiveActivityStatus, Scope},
+            runtime::{Billing, Route, Runtime},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let app = app(dir.path(), socket);
+        let phone_key = SigningKey::random(&mut OsRng);
+        let desktop_key = SigningKey::random(&mut OsRng);
+        let (phone, phone_cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &phone_key,
+            "Phone",
+            DeviceClass::Phone,
+        );
+        let (desktop, desktop_cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &desktop_key,
+            "Desktop",
+            DeviceClass::Desktop,
+        );
+        let scope = Scope {
+            project: dir.path().to_owned(),
+            route: Route {
+                runtime: Runtime::Codex,
+                billing: Billing::Subscription,
+            },
+        };
+        let request = json!({"action":"read_live_activity","scope":scope,"thread":"exact-thread"})
+            .to_string();
+        let mut tampered = signed(&app, &phone, &phone_key, &request);
+        tampered.request = request.replace("exact-thread", "other-thread").into();
+        assert_eq!(
+            call(app.clone(), &phone_cookie, tampered)
+                .await
+                .unwrap_err(),
+            DENY
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                &desktop_cookie,
+                signed(&app, &desktop, &desktop_key, &request)
+            )
+            .await
+            .unwrap_err(),
+            DENY,
+        );
+        let host_scope = scope.clone();
+        let host = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            let hello = crate::bridge::line(&mut reader, &mut buf).await.unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<Client>(&hello).unwrap(),
+                Client::Hello { .. }
+            ));
+            crate::bridge::write(
+                &mut writer,
+                &Server::Hello {
+                    version: VERSION,
+                    capabilities: vec![LIVE_ACTIVITY_STATUS.into()],
+                    routes: vec![host_scope.route.clone()],
+                    projects: vec![host_scope.project.clone()],
+                    host: None,
+                },
+            )
+            .await
+            .unwrap();
+            let read = crate::bridge::line(&mut reader, &mut buf).await.unwrap();
+            assert!(matches!(serde_json::from_slice::<Client>(&read).unwrap(),
+                Client::ReadLiveActivity { scope, thread } if scope == host_scope && thread == "exact-thread"));
+            crate::bridge::write(
+                &mut writer,
+                &Server::LiveActivity {
+                    status: LiveActivityStatus::Running {
+                        turn: "current-turn".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let result = call(
+            app.clone(),
+            &phone_cookie,
+            signed(&app, &phone, &phone_key, &request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(result, json!({"phase":"running","turn":"current-turn"}));
+        host.await.unwrap();
     }
 
     /// A host that answers the lookup handshake, then waits so the test can
