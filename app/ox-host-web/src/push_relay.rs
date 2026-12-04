@@ -73,7 +73,7 @@ pub struct Config {
 impl Config {
     #[cfg(feature = "server")]
     fn supports(&self, provider: Provider) -> bool {
-        self.origin != crate::push_service::DEFAULT_ORIGIN || provider == Provider::Apns
+        !crate::push_service::is_built_in_origin(&self.origin) || provider == Provider::Apns
     }
 
     /// `origin` must be a canonical HTTPS origin: no userinfo, path, query or
@@ -843,7 +843,7 @@ impl Client {
         // A stateless worker keeps no registration: the host's own record is
         // the whole enrollment.
         if self.is_stateless()
-            && self.origin == crate::push_service::DEFAULT_ORIGIN
+            && crate::push_service::is_built_in_origin(&self.origin)
             && installation.provider == Provider::Fcm
         {
             return Err(Error::ProviderUnavailable);
