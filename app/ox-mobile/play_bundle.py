@@ -463,6 +463,58 @@ def verify(publisher, track, version_code, version_name, uploaded_at=None):
     return "PENDING", f"version code {version_code} is not visible on {track} yet"
 
 
+def newest_completed(releases):
+    """The highest version code in a fully rolled-out release, with its name."""
+    best = None
+    for release in releases:
+        if release["status"] != "completed":
+            continue
+        for code in release["version_codes"]:
+            if best is None or int(code) > best[0]:
+                best = (int(code), release["name"])
+    return best
+
+
+def promote(publisher, source, target, *, dry_run=False):
+    """Put the newest build of `source` on `target` when `target` is older.
+
+    The build is already on Play, so nothing is uploaded: the target track's
+    release is replaced by that version code. A build that `target` has, or an
+    older one, is never put back.
+    """
+    if source == target:
+        raise PlayError("the source and target tracks must differ")
+    edit = publisher.create_edit()
+    try:
+        newest = newest_completed(publisher.track(edit, source))
+        current = highest_code(publisher.track(edit, target))
+        if newest is None:
+            print(f"{source} has no completed release to promote.")
+            publisher.delete_edit(edit)
+            return "NOTHING"
+        code, name = newest
+        if current >= code:
+            print(f"{target} already has version code {current}; {source} has {code}.")
+            publisher.delete_edit(edit)
+            return "CURRENT"
+        if dry_run:
+            print(f"Would promote version code {code} ({name}) from {source} to {target}.")
+            publisher.delete_edit(edit)
+            return "WOULD_PROMOTE"
+        publisher.set_release(edit, target, name, code)
+        publisher.commit(edit)
+    except BaseException:
+        publisher.delete_edit(edit)
+        raise
+    if not delivered(publisher, target, code, name):
+        raise PlayError(
+            f"the promoted version code {code} is not visible on {target}",
+            retryable=True,
+        )
+    print(f"Promoted version code {code} ({name}) from {source} to {target}.")
+    return "PROMOTED"
+
+
 def version_code_arg(value):
     if not isinstance(value, str) or not VERSION_CODE.fullmatch(value):
         raise argparse.ArgumentTypeError("expected a positive version code")
@@ -517,8 +569,8 @@ def main():
     parser.add_argument("--app-id", default="dev.ox.mobile")
     parser.add_argument("--track", default="internal")
     parser.add_argument("--service-account", required=True)
-    parser.add_argument("--version-code", required=True, type=version_code_arg)
-    parser.add_argument("--version-name", required=True)
+    parser.add_argument("--version-code", type=version_code_arg)
+    parser.add_argument("--version-name")
     commands = parser.add_subparsers(dest="command", required=True)
     deliver_parser = commands.add_parser("deliver")
     deliver_parser.add_argument("bundle")
@@ -527,11 +579,25 @@ def main():
     verify_parser = commands.add_parser("verify")
     verify_parser.add_argument("--uploaded-at", type=positive_epoch)
     verify_parser.add_argument("--json", action="store_true")
+    promote_parser = commands.add_parser("promote")
+    promote_parser.add_argument("--from", dest="source", default="internal")
+    promote_parser.add_argument("--to", dest="target", required=True)
+    promote_parser.add_argument("--dry-run", action="store_true")
+    commands.add_parser("tracks")
     args = parser.parse_args()
-    if not TRACK.fullmatch(args.track):
+    if args.command == "tracks":
+        tracks = ()
+    elif args.command == "promote":
+        tracks = (args.source, args.target)
+    else:
+        tracks = (args.track,)
+        if args.version_code is None or args.version_name is None:
+            print("play_bundle.py: --version-code and --version-name are required.", file=sys.stderr)
+            return 2
+    if not all(TRACK.fullmatch(track) for track in tracks):
         print("play_bundle.py: the track name is invalid.", file=sys.stderr)
         return 1
-    if not VERSION_NAME.fullmatch(args.version_name):
+    if args.command not in ("promote", "tracks") and not VERSION_NAME.fullmatch(args.version_name):
         print("play_bundle.py: the version name is invalid.", file=sys.stderr)
         return 1
     def timed_out(*_):
@@ -541,6 +607,13 @@ def main():
     signal.alarm(600)
     try:
         publisher = Publisher(args.service_account, args.app_id)
+        if args.command == "tracks":
+            for name, releases in sorted(publisher.read_tracks().items()):
+                print(f"{name}: highest version code {highest_code(releases) or 'none'}")
+            return 0
+        if args.command == "promote":
+            promote(publisher, args.source, args.target, dry_run=args.dry_run)
+            return 0
         if args.command == "deliver":
             if args.receipt:
                 if not args.source_sha:

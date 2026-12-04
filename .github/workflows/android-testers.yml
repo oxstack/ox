@@ -1,0 +1,54 @@
+name: Promote Android build to testers
+
+# Each night, the newest build CI delivered to the Google Play internal track
+# goes to the tester track (the closed test the public testers group joins).
+# Play reviews each closed-test release before testers receive it.
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only report what would be promoted
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # The same group as the internal-track publisher: both open Play edits.
+  group: ox-google-play-internal
+  queue: max
+
+jobs:
+  promote:
+    name: Promote the newest internal build to testers
+    if: >-
+      github.ref == 'refs/heads/main' && vars.OX_ANDROID_PLAY_RELEASE == '1' &&
+      vars.OX_ANDROID_PLAY_TESTER_TRACK != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: android-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Promote
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          TESTER_TRACK: ${{ vars.OX_ANDROID_PLAY_TESTER_TRACK }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: |
+          set -euo pipefail
+          : "${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON:?Missing Google Play service account}"
+          umask 077
+          account="$(mktemp)"
+          trap 'rm -f "$account"' EXIT
+          printf '%s\n' "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" > "$account"
+          unset GOOGLE_PLAY_SERVICE_ACCOUNT_JSON
+          if [[ -n "$DRY_RUN" ]]; then
+            python3 app/ox-mobile/play_bundle.py --service-account "$account" tracks
+          fi
+          python3 app/ox-mobile/play_bundle.py --service-account "$account" \
+            promote --from internal --to "$TESTER_TRACK" ${DRY_RUN:+--dry-run}
