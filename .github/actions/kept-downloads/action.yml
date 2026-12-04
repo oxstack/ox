@@ -1,6 +1,6 @@
 name: Restore kept downloads
 description: >-
-  Restore the files desktop/ci/fetch-verified.sh kept on main for this job, so
+  Restore the files app/ci/fetch-verified.sh kept on main for this job, so
   a pinned download needs its host only the first time. Every file is checked
   against its SHA-256 again when it is used.
 inputs:

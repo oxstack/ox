@@ -17,7 +17,7 @@ Each live session owns one OX process group and one writer for stdin. Its workin
 
 The common arguments are `-p --verbose --input-format stream-json --output-format stream-json --include-partial-messages --replay-user-messages --permission-prompt-tool stdio`. Each message occupies one UTF-8 JSON line. The client flushes every control reply, user message and interrupt independently of the display frame clock.
 
-1. OX Desktop sends a `control_request` with a request ID and `request: {"subtype":"initialize","forwardSubagentText":true}`. Stock replies before receiving a prompt. The success payload includes `claude_code_version`, commands, models, account, current permission mode and capabilities. Desktop warns when the reported version is missing or outside the tested range in `desktop/gate.toml`. Initialization requires the stream controls and an account matching the selected billing route.
+1. OX Desktop sends a `control_request` with a request ID and `request: {"subtype":"initialize","forwardSubagentText":true}`. Stock replies before receiving a prompt. The success payload includes `claude_code_version`, commands, models, account, current permission mode and capabilities. Desktop warns when the reported version is missing or outside the tested range in `app/gate.toml`. Initialization requires the stream controls and an account matching the selected billing route.
 2. A `user` message has a client-generated UUID, session ID, null `parent_tool_use_id`, and `message: {"role":"user","content":[...]}`. Stock emits `system/init`, partial `stream_event` frames, completed `assistant` / `user` envelopes and a terminal `result`. Use native message IDs and content-block indices to reconcile deltas with final blocks.
 3. For `request.subtype=can_use_tool`, reply with `{"type":"control_response","response":{"subtype":"success","request_id":"…","response":{"behavior":"allow","updatedInput":{…}}}}`. A denial uses `{"behavior":"deny","message":"…"}` as the inner response. For AskUserQuestion, preserve the requested input and add `answers` under `updatedInput`. Permission request IDs belong to the originating process. Two processes can issue the same ID.
 4. `interrupt`, `set_permission_mode` and `set_model` are control-request subtypes. Their success payloads included `still_queued`, `mode` and `model` respectively. A follow-up submitted while a Bash approval was pending reached the next model step of the original turn after denial. Stock produced one final result. A successful enqueue alone cannot establish when the model reads a follow-up.
@@ -33,17 +33,17 @@ A new session nobody chose a mode for starts without `--permission-mode`, so Cla
 
 Request `claude_profiles` through the OX desktop settings port to discover the two stock session roots without creating either one. Native sessions use the stock config directory. API sessions use the OX relay profile. Stock JSONL history under each profile's project directory supplies catalog and transcript records for closed processes. In the API fixture the top-level persisted `requestedModel` was the OX alias `fixture/demo` while `message.model` was the upstream name `demo`. Require the saved route binding or a verified alias before charging a resumed API session.
 
-Run `cargo test --locked --manifest-path desktop/Cargo.toml -p ox-desk-core` for decoder and transport cases. The stock session harness exercises the installed OX helper and Claude Code with isolated project directories and local endpoints. Invoke `python3 desktop/tests/claude_stock_session.py /absolute/path/to/ox /absolute/path/to/claude`.
+Run `cargo test --locked --manifest-path app/Cargo.toml -p ox-desk-core` for decoder and transport cases. The stock session harness exercises the installed OX helper and Claude Code with isolated project directories and local endpoints. Invoke `python3 app/tests/claude_stock_session.py /absolute/path/to/ox /absolute/path/to/claude`.
 
 ## Saved conversations and billing identity
 
-Stock Claude Code 2.1.331 created session JSONL under each selected profile’s `projects/<encoded-cwd>/` directory. Names replace each non-ASCII-alphanumeric UTF-16 code unit with a dash. Inputs over 200 encoded units use the first 200 and a hash suffix. Distinct directories can encode to the same name. OX checks the canonical cwd and session ID in the conversation before listing or resuming it. The read-only exception in `desktop/ci/migration.toml` covers these session files. Only stock Claude performs resumes, forks and transcript writes.
+Stock Claude Code 2.1.331 created session JSONL under each selected profile’s `projects/<encoded-cwd>/` directory. Names replace each non-ASCII-alphanumeric UTF-16 code unit with a dash. Inputs over 200 encoded units use the first 200 and a hash suffix. Distinct directories can encode to the same name. OX checks the canonical cwd and session ID in the conversation before listing or resuming it. The read-only exception in `app/ci/migration.toml` covers these session files. Only stock Claude performs resumes, forks and transcript writes.
 
 On an actual OX API run selecting `fixture/demo`, the assistant message recorded the upstream model `demo`. The enclosing JSONL record preserved `requestedModel: "fixture/demo"`. The latter can identify a configured alias. An explicit OX billing binding is stored separately, keyed by project, canonical relay profile and session UUID. Two desktop processes cannot reassign the same binding. If both profiles contain the same UUID, the combined catalog returns an ambiguous origin and requires an explicit profile before reading history.
 
 A stock fork created a new UUID and copied the original messages under that identity. A stock Agent call wrote a separate `<session UUID>/subagents/agent-<agent ID>.jsonl`. The parent tool result provided the agent ID and tool-use ID. OX replays the child's verified sidechain as nested events under that tool. It does not follow the tool's external output-file path.
 
-The loopback stock suite checks both directions of billing isolation. A private HTTPS CONNECT proxy accepts only the fixture’s native Anthropic host and validates the synthetic OAuth bearer. The API endpoint checks a distinct vendor credential and model. A Console key without a saved subscription is refused. Two projects request writes concurrently. Approving one and declining the other produce only the first project's marker. Interrupt, full process restart, native fork and a nested stock subagent are also exercised. Run `python3 desktop/tests/claude_stock_session.py /path/to/ox /path/to/claude` with Python 3 and OpenSSL.
+The loopback stock suite checks both directions of billing isolation. A private HTTPS CONNECT proxy accepts only the fixture’s native Anthropic host and validates the synthetic OAuth bearer. The API endpoint checks a distinct vendor credential and model. A Console key without a saved subscription is refused. Two projects request writes concurrently. Approving one and declining the other produce only the first project's marker. Interrupt, full process restart, native fork and a nested stock subagent are also exercised. Run `python3 app/tests/claude_stock_session.py /path/to/ox /path/to/claude` with Python 3 and OpenSSL.
 
 ## Linux release measurements
 
@@ -54,8 +54,8 @@ An independent Xvfb run measured 161.17 ms cold p90, 3.57 ms draw p95 and 0.129 
 Build `ox-desk-probe` and its fixture binaries in release mode. Run the gate from the repository root.
 
 ```sh
-dbus-run-session -- desktop/ci/wayland-smoke.sh --run \
-    desktop/target/release/ox-desk-probe gate --wayland --scenarios claude \
+dbus-run-session -- app/ci/wayland-smoke.sh --run \
+    app/target/release/ox-desk-probe gate --wayland --scenarios claude \
     --app /path/to/packaged/ox-desktop --ox /path/to/packaged/ox \
     --out /tmp/claude-gate.json
 ```

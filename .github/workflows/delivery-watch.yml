@@ -41,7 +41,7 @@ jobs:
           trap 'rm -f "$APPLE_KEY_FILE"' EXIT
           printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_KEY_FILE"
           unset APPLE_API_KEY_P8
-          python3 desktop/ci/delivery.py recheck testflight
+          python3 app/ci/delivery.py recheck testflight
 
   android-processing:
     name: Recheck submitted Google Play bundles
@@ -77,7 +77,7 @@ jobs:
           trap 'rm -f "$GOOGLE_PLAY_SERVICE_ACCOUNT_FILE"' EXIT
           printf '%s\n' "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" > "$GOOGLE_PLAY_SERVICE_ACCOUNT_FILE"
           unset GOOGLE_PLAY_SERVICE_ACCOUNT_JSON
-          python3 desktop/ci/delivery.py recheck android
+          python3 app/ci/delivery.py recheck android
 
   record:
     name: Record confirmed delivery
@@ -93,12 +93,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: python3 desktop/ci/delivery.py advance testflight "$VERIFIED_SHA"
+      - run: python3 app/ci/delivery.py advance testflight "$VERIFIED_SHA"
         if: ${{ !cancelled() && needs.processing.outputs.verified_sha != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_SHA: ${{ needs.processing.outputs.verified_sha }}
-      - run: python3 desktop/ci/delivery.py advance android "$VERIFIED_SHA"
+      - run: python3 app/ci/delivery.py advance android "$VERIFIED_SHA"
         if: ${{ !cancelled() && needs.android-processing.outputs.verified_sha != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -119,6 +119,6 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - run: python3 desktop/ci/delivery.py age
+      - run: python3 app/ci/delivery.py age
         env:
           GH_TOKEN: ${{ github.token }}

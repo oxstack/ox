@@ -10,8 +10,8 @@ For user commands and routing behavior, see [Remember project preferences](../co
 
 ## Architecture
 
-### Shared Crate: `desktop/ox-memory`
-Used by both root `ox` (CLI + `ox_workers` MCP server) and `desktop/` (`ox-host`, `ox-desk-core`, `ox-host-web`).
+### Shared Crate: `app/ox-memory`
+Used by both root `ox` (CLI + `ox_workers` MCP server) and `app/` (`ox-host`, `ox-desk-core`, `ox-host-web`).
 
 - **Storage**: `memory.json` inside `ox`'s state directory (`OX_MEMORY_PATH` override, else `OX_HOST_STATE_DIR/memory.json`, else `$XDG_STATE_HOME/ox/host/memory.json` or `~/Library/Application Support/ox/host/memory.json`).
 - **Concurrency & durability**: `flock` advisory lock (`memory.json.lock` for the default store), `0o600` file permissions, atomic write via temp file + `sync_all` + `rename`.
@@ -29,6 +29,6 @@ Used by both root `ox` (CLI + `ox_workers` MCP server) and `desktop/` (`ox-host`
 - **Sync primitives**: `export_peer_since(since_seq)` returns eligible changes after a store sequence number and the latest sequence. For entries with the same ID, `merge_remote` compares `(updated_at_ms, source_host)`. `local_only` entries are never exported or overwritten by remote sync. `/api/memory/sync` also requires the receiving host's per-link `may_sync_memory` grant; a worker link alone never permits memory exchange.
 
 ## Rollout Phases (Separate PRs)
-1. **PR 1 — Core engine + CLI + MCP**: `desktop/ox-memory`, `ox memory` CLI (`add`, `list`, `search`, `pin`, `unpin`, `rm`, `brief`), and `recall_ox_memory` / `save_ox_memory` on `ox_workers` MCP (with secret scrubbing).
+1. **PR 1 — Core engine + CLI + MCP**: `app/ox-memory`, `ox memory` CLI (`add`, `list`, `search`, `pin`, `unpin`, `rm`, `brief`), and `recall_ox_memory` / `save_ox_memory` on `ox_workers` MCP (with secret scrubbing).
 2. **PR 2 — Tier-1 injection & routing policy enforcement**: Inject budgeted, sensitivity-filtered Tier-1 brief at Codex/Claude session and worker start via `ox-host` / `surface.rs`, respecting route sensitivity.
 3. **PR 3 — Multi-host Tailscale sync & remote worker brief**: `/api/memory/sync` on `ox-host-web` for paired hosts + filtered Tier-1 brief attached to `/api/worker-job` for headless remote workers.
