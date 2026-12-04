@@ -75,6 +75,9 @@ jobs:
           (inputs.build_version || inputs.intel) && '["ubuntu-24.04","ubuntu-24.04-arm","macos-26","macos-26-intel"]' ||
           '["ubuntu-24.04","ubuntu-24.04-arm","macos-26"]') }}
     runs-on: ${{ matrix.runner }}
+    # macOS Intel reports on a pull request and a merge candidate and does not
+    # decide them (see the release job in ci.yml). A release still requires it.
+    continue-on-error: ${{ matrix.runner == 'macos-26-intel' && contains(fromJSON('["pull_request","merge_group"]'), github.event_name) }}
     env:
       OX_RUNNER: ${{ matrix.runner }}
     timeout-minutes: 120
