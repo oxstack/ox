@@ -76,7 +76,8 @@ class PullRequestLanes(unittest.TestCase):
                 self.assertFalse(flags["packages"])
 
     def test_browser_inputs_run_the_browser_itself(self):
-        for path in ("desktop/ox-host/src/engine.rs", "desktop/ox-host-web/assets/operator.js", "desktop/ox-host-web/assets/style.css",
+        for path in ("desktop/ox-host/src/engine.rs", "desktop/ox-host-web/tests/pwa_migration.py",
+                     "desktop/ox-host-web/tests/pwa_cutover.py",
                      "desktop/ox-host-web/tests/operator_browser.py", "desktop/ox-host-web/tests/check.sh"):
             with self.subTest(path=path):
                 flags = lanes([path], False)
@@ -95,7 +96,7 @@ class PullRequestLanes(unittest.TestCase):
 
     def test_linux_window_package_still_needs_a_separate_macos_gui_check(self):
         flags = lanes(["desktop/tests/mixed_runtime_window.py", "desktop/ox-desktop/src/main.rs",
-                       "desktop/ox-host-web/assets/index.html"], False)
+                       "desktop/ox-host-web/tests/pwa_cutover.py"], False)
         self.assertTrue(flags["packages"])
         self.assertFalse(flags["mac_package"])
         self.assertEqual(flags["focused"], ["macos-26"])

@@ -30,7 +30,7 @@ Resolve the initiating thread from the current gateway's existing caller identit
 
 Reuse the existing worker tree. Desktop currently looks up a parent under the child's project. Use the worker's full recorded parent scope and session key for nesting, selection and navigation across projects. Check the phone catalog when parent and child belong to different projects or routes. The launching thread should show a visible child or expandable count on start, retain it on completion, and recover the same tree after restart. When the parent is outside a filtered view, show the worker with a navigable parent reference. Keep genuine external launches identifiable by their recorded provenance.
 
-Relevant code includes [worker tools](../../../src/workers.rs), [launch request and lineage](../../../desktop/ox-desk-core/src/origin.rs), [host launch and projection](../../../desktop/ox-host/src/engine.rs), [desktop tree](../../../desktop/ox-desktop/src/views/host/discovery.rs) and [phone tree](../../../desktop/ox-host-web/assets/app.js).
+Relevant code includes [worker tools](../../../src/workers.rs), [launch request and lineage](../../../desktop/ox-desk-core/src/origin.rs), [host launch and projection](../../../desktop/ox-host/src/engine.rs), [desktop tree](../../../desktop/ox-desktop/src/views/host/discovery.rs) and the retired phone tree (`desktop/ox-host-web/assets/app.js`).
 
 ## 2. Identify the sender of each accepted message
 

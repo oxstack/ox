@@ -13,7 +13,9 @@ review decisions and the capabilities in the repository. The original
 table was unavailable in the spike branch, issue threads and prerequisite
 PRs. Map its rows here if the handoff becomes available.
 
-- The browser phone client lives in `desktop/ox-host-web/assets`.
+- The browser phone client lived in `desktop/ox-host-web/assets` until the
+  retirement removed the unserved files. Only the previous worker is preserved,
+  as the offline upgrade test fixture.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
@@ -205,24 +207,27 @@ the migration release still serve the same worker URL after the original shell
 assets and manifest routes are removed.
 
 `python3 desktop/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
-loopback-only Chromium profile and also runs in the
-[browser acceptance suite](../desktop/ox-host-web/tests/browser.py).
-It installs the genuine current `assets/sw.js` shell, leaves a tab open, stops
-the listener to prove the offline shell still loads, then serves the candidate
-files at the same URLs. It checks that only `ox-remote-shell-*` CacheStorage
-entries disappear, unrelated caches and pairing storage survive,
-`/api/settings` and `/api/worker-link` still reach the server, the retirement
-worker unregisters, and a reopened tab reaches the migration page.
+loopback-only Chromium profile and runs in
+[`desktop/ox-host-web/tests/check.sh`](../desktop/ox-host-web/tests/check.sh).
+It installs the preserved previous worker,
+[`tests/fixtures/legacy-shell-sw.js`](../desktop/ox-host-web/tests/fixtures/legacy-shell-sw.js),
+as an installed PWA and serves compact inert bodies for the shell paths it
+precached, leaves a tab open, stops the listener to prove the offline shell
+still loads, then serves the candidate files at the same URLs. It checks that
+only `ox-remote-shell-*` CacheStorage entries disappear, unrelated caches and
+pairing storage survive, `/api/settings` and `/api/worker-link` still reach the
+server, the retirement worker unregisters, and a reopened tab reaches the
+migration page.
 
 The page links only to the TestFlight invitation confirmed in
 [README](../README.md#install-and-first-run). Android copy directs the user to
 the host operator's Google Play internal-testing invitation; the Android link
 is validated when the cutover merge runs, not by this rehearsal.
 
-The original browser [assets directory](../desktop/ox-host-web/assets/) remains
-available to the offline upgrade fixture. Removing the static routes also removes
-their asset copies and the lazily generated stylesheet from `ox-host`. The macOS
-and Linux desktop packages include that executable. The iPhone and Android apps
-already exclude these server assets. Compare the `ox-host` executable, desktop
-package, and idle host memory using matching release builds. The raw asset total
-measures source bytes.
+The original browser assets directory is gone; the offline upgrade fixture keeps
+only the previous worker and its typed placeholders. Removing the static routes
+also removed their asset copies and the lazily generated stylesheet from
+`ox-host`. The macOS and Linux desktop packages include that executable. The
+iPhone and Android apps already exclude these server assets. Compare the
+`ox-host` executable, desktop package, and idle host memory using matching
+release builds. The raw asset total measures source bytes.

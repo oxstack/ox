@@ -3,7 +3,7 @@
 # Usage: check.sh [all|native|browser]
 #   all (default) runs both groups in the order below for local callers.
 #   native runs the Rust host tests and the signed native client integration.
-#   browser runs the legacy JavaScript checks and the Chromium migration fixtures.
+#   browser runs the Chromium migration fixtures.
 set -euo pipefail
 mode=${1:-all}
 case "$mode" in
@@ -17,18 +17,13 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root"
 profile=${OX_TEST_CARGO_PROFILE:-dev}
 if [[ "$profile" == dev ]]; then profile=debug; fi
-harness=$(desktop/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
 
 if [[ "$mode" != browser ]]; then
+    harness=$(desktop/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
     # The unit tests, in the package directory, where cargo test runs them.
     (cd desktop/ox-host-web && "$harness")
 fi
-if [[ "$mode" != native ]]; then
-    npx --yes --package typescript@5.9.3 tsc --noEmit --allowJs --checkJs --target es2023 \
-        --module esnext --moduleResolution bundler desktop/ox-host-web/assets/{wire,model}.js
-    node --test desktop/ox-host-web/tests/*.test.mjs
-fi
-# Both fixtures use the CLI and the host, including the browser key-copy checks.
+# Both lanes use the CLI and the host.
 export OX_TEST_SETTINGS_OX="${OX_TEST_OX_BIN:-$root/desktop/target/$profile/ox}"
 if [[ ! -x "$OX_TEST_SETTINGS_OX" ]]; then
     cargo build --locked --manifest-path Cargo.toml --bin ox --profile "${OX_TEST_CARGO_PROFILE:-dev}"

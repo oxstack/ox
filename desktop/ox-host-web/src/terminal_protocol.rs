@@ -236,8 +236,8 @@ mod tests {
         ));
     }
 
-    // Fixtures below are the frames ox-host-web/src/operator.rs sends and
-    // assets/operator.js reads. A change to either side has to keep them true.
+    // Fixtures below are the frames ox-host-web/src/operator.rs sends to the
+    // paired client. A change to either side has to keep them true.
     #[test]
     fn operator_events_from_the_host_reach_a_typed_client() {
         let Event::Review { review, cwd } =
