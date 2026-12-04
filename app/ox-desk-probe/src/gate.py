@@ -247,43 +247,9 @@ class Fixture:
     def remote_setup(self, stage):
         fixture = stage / "fixture-bin"
         fixture.mkdir()
-        cli = fixture / "tailscale"
-        cli.write_text("""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-state = Path(os.environ["HOME"]) / "fixture-serve.json"
-args = sys.argv[1:]
-node = "workstation.fixture.ts.net"
-authority = node + ":8443"
-if args == ["status","--json","--peers=false"]:
-    logged_in = not state.with_name("fixture-logged-out").exists()
-    print(json.dumps({"BackendState":"Running" if logged_in else "NeedsLogin", "Self":{"DNSName":node+".", "UserID":44},
-                      "User":{"44":{"LoginName":"fixture@example.test"}}}))
-elif args == ["serve","status","--json"]:
-    print(state.read_text() if state.exists() else "{}")
-elif args == ["serve","--bg","--https=8443","unix:" + str(Path(os.environ["XDG_STATE_HOME"]) / "ox/host/serve-48162.sock")]:
-    state.write_text(json.dumps({"TCP":{"8443":{"HTTPS":True}},
-        "Web":{authority:{"Handlers":{"/":{"Proxy":args[-1]}}}}}))
-elif args == ["serve","--https=8443","off"]:
-    state.unlink()
-else:
-    raise SystemExit("Unexpected Tailscale CLI operation in private fixture")
-""")
-        cli.chmod(0o700)
         terminal = fixture / "xdg-terminal-exec"
         terminal.write_text('#!/bin/sh\nexec "$@"\n')
         terminal.chmod(0o700)
-        # Only a synthetic interactive CLI receives the setup prompt.
-        for name in ("codex", "claude"):
-            guide = fixture / name
-            guide.write_text("""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-if len(sys.argv) == 2 and "Tailscale" in sys.argv[1]:
-    (Path(os.environ["HOME"])/"fixture-guidance.json").write_text(json.dumps({
-        "program":Path(sys.argv[0]).name, "project":os.getcwd(), "message":sys.argv[1]}))
-""")
-            guide.chmod(0o700)
         self.env["PATH"] = str(fixture) + os.pathsep + self.env["PATH"]
 
     def claude_setup(self, stage):
@@ -980,28 +946,26 @@ def restored_thread(f):
 
 
 def remote_access(f):
-    # The GUI talks to the real packaged host and a private synthetic Serve CLI.
-    # Every domain and identity here is local test data.
+    # The GUI talks to the real packaged host, which answers on its own key.
     f.press("settings")
     f.click(wait(lambda: f.words().get("remote")))
     f.click(wait(lambda: f.words().get("enable")))
-    mapping = Path(f.env["HOME"]) / "fixture-serve.json"
-    wait(mapping.exists)
+    state = Path(f.env["XDG_STATE_HOME"]) / "ox/host"
+
+    def key_on():
+        try:
+            return json.loads((state / "remote.json").read_text()).get("iroh") is True
+        except (OSError, ValueError):
+            return False
+    wait(key_on)
+    assert (state / "iroh-key.json").exists()
     f.click(wait(lambda: f.words().get("pair")))
     wait(lambda: "scan" in f.words())
     f.click(wait(lambda: f.words().get("disable")))
-    wait(lambda: not mapping.exists())
+    wait(lambda: not key_on())
     wait(lambda: "enable" in f.words())
-    (mapping.parent / "fixture-logged-out").touch()
-    f.click(wait(lambda: f.words().get("refresh")))
-    f.click(wait(lambda: f.words().get("ask")))
-    capture = mapping.parent / "fixture-guidance.json"
-    wait(capture.exists)
-    guide = json.loads(capture.read_text())
-    assert guide["program"] in ("codex", "claude") and Path(guide["project"]) == f.project
-    assert "Tailscale Serve" in guide["message"] and "before installing" in guide["message"]
-    record("remote-access", True, enabled_private_https=True, paired_qr_visible=True,
-           removed_fixture_mapping=True, guided_stock_cli=guide["program"])
+    record("remote-access", True, enabled_host_key=True, paired_qr_visible=True,
+           disabled_host_key=True)
 
 
 def secure_key(f):

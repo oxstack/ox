@@ -1,27 +1,20 @@
 """Copy one API key between two disposable real hosts through the signed native client.
 
-This is the Chromium-independent counterpart of key_copy.py. The source and the
-receiver are both the real ox-host executable; the source copies through the
-same signed settings actions the phone uses. The source reaches the receiver
-through the disposable Tailnet TLS forwarder and trusts only its fixture CA.
+The source and the receiver are both the real ox-host executable; the source
+copies through the same signed settings actions the phone uses. The source
+reaches the receiver by the receiver's key, dialing its loopback key listener
+directly: the source is a fixture-transport build without a relay.
 """
 from contextlib import ExitStack
 import json
 from pathlib import Path
 import shutil
-import socket
-import ssl
 import subprocess
 import sys
 import tempfile
 
-from native_client import certificate, session_host
-from tailnet_fixture import Forward, ThreadedTCP, admin, admin_socket, managed_server, wait
-
-SOURCE = "laptop.fixture.ts.net"
-DESTINATION = "build.fixture.ts.net"
-FOREIGN = "other.fixture.ts.net"
-LOGIN = "phone@example.test"
+from native_client import session_host
+from iroh_fixture import addresses, admin_socket, invite, key_on, wait
 
 TRANSFER = {
     "name": "OX_NATIVE_TRANSFER",
@@ -77,48 +70,9 @@ def host_env(root, package, extra=None):
     )
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
         env[name] = env[name.lower()] = "http://127.0.0.1:1"
-    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost,.fixture.ts.net"
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
     env.update(extra or {})
     return env
-
-
-def expose(stack, root, hostname):
-    """Terminate one disposable TLS forwarder with a fresh fixture certificate."""
-    public = ThreadedTCP(("127.0.0.1", 0), Forward)
-    certificate(root, hostname)
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.num_tickets = 0
-    tls.load_cert_chain(root / "server.pem", root / "server.key")
-    public.socket = tls.wrap_socket(public.socket, server_side=True)
-    managed_server(stack, public)
-    return public, public.server_address[1]
-
-
-def verify_tls(root, hostname, port):
-    """Prove the forwarder presents a certificate the fixture CA verifies."""
-    trusted = ssl.create_default_context(cafile=str(root / "ca.pem"))
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
-        with trusted.wrap_socket(raw, server_hostname=hostname) as connection:
-            assert connection.version() in ("TLSv1.2", "TLSv1.3"), connection.version()
-            assert connection.getpeercert()["subjectAltName"] == (("DNS", hostname),)
-    # The same CA must reject a certificate names for another fixture host.
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
-        try:
-            with trusted.wrap_socket(raw, server_hostname="elsewhere.fixture.ts.net"):
-                pass
-        except ssl.SSLError:
-            pass
-        else:
-            raise AssertionError("the receiver certificate must not authenticate another host")
-    # An unrelated trust store cannot verify the disposable peer either.
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
-        try:
-            with ssl.create_default_context().wrap_socket(raw, server_hostname=hostname):
-                pass
-        except ssl.SSLError:
-            pass
-        else:
-            raise AssertionError("the receiver certificate must not chain to the system trust store")
 
 
 def run(host, cli, harness, host_harness):
@@ -139,13 +93,9 @@ def run(host, cli, harness, host_harness):
         stack.enter_context(
             session_host(destination_bin / "ox-host", destination_root, destination_env))
         wait(lambda: admin_socket(destination_state).exists())
-        destination_public, destination_port = expose(stack, destination_root, DESTINATION)
-        destination_origin = f"https://{DESTINATION}:{destination_port}"
-        destination_public.backend = admin(
-            destination_state, {"type": "enable", "origin": destination_origin, "port": 0})["port"]
-        invitation = admin(
-            destination_state, {"type": "pair", "login": LOGIN})["pairing"]["url"]
-        verify_tls(destination_root, DESTINATION, destination_port)
+        destination_origin, destination_addr = key_on(destination_state)
+        invitation = invite(destination_state)["url"]
+        assert invitation.startswith(destination_origin + "/#pair="), invitation
         destination_id = (destination_state / "host-id").read_text().strip()
 
         # The source is the same ox-host test binary used by the other two-host
@@ -159,44 +109,26 @@ def run(host, cli, harness, host_harness):
         wrapper.write_text(
             '#!/bin/sh\nexec "$OX_TEST_HOST_HARNESS" --ignored --exact linked_parent_fixture --nocapture\n')
         wrapper.chmod(0o700)
-        tools = source_root / "tools"
-        tools.mkdir()
-        status = {
-            "BackendState": "Running",
-            "Self": {"UserID": 1},
-            "User": {"1": {"LoginName": LOGIN}},
-            "Peer": {
-                "receiver": {"UserID": 1, "DNSName": DESTINATION + "."},
-                FOREIGN: {"UserID": 2, "DNSName": FOREIGN + "."},
-            },
-        }
-        (tools / "tailscale").write_text(
-            "#!/bin/sh\ncat <<'STATUS'\n" + json.dumps(status) + "\nSTATUS\n")
-        (tools / "tailscale").chmod(0o700)
         write_keys(source_root / "home/.codex", [KEEP, TRANSFER])
         write_provider(source_root / "home/.codex", KEEP)
+        # The source dials the destination's key listener on loopback.
         source_env = host_env(source_root, source_bin, {
-            "OX_TEST_ORIGIN": destination_origin,
-            "OX_TEST_NATIVE_DIR": str(destination_root),
-            "OX_TEST_LOOPBACK": f"127.0.0.1:{destination_port}",
+            "OX_TEST_IROH_ADDR": destination_addr,
             "OX_TEST_HOST_HARNESS": str(source_bin / "host-test"),
             "OX_TEST_SETTINGS_OX": str(source_bin / "ox"),
         })
-        source_env["PATH"] = str(tools) + ":" + source_env["PATH"]
         source_state = Path(source_env["XDG_STATE_HOME"]) / "ox/host"
         stack.enter_context(session_host(wrapper, source_root, source_env))
         wait(lambda: admin_socket(source_state).exists())
-        source_public, source_port = expose(stack, source_root, SOURCE)
-        source_origin = f"https://{SOURCE}:{source_port}"
-        source_public.backend = admin(
-            source_state, {"type": "enable", "origin": source_origin, "port": 0})["port"]
-        code = admin(source_state, {"type": "pair", "login": LOGIN})["pairing"]["short_code"]
-        verify_tls(source_root, SOURCE, source_port)
+        source_origin, source_addr = key_on(source_state)
+        code = invite(source_state)["short_code"]
+        # An invitation to the source itself, offered as a destination.
+        own = invite(source_state)["url"]
 
         (source_root / "code").write_text(code)
         (source_root / "destination.json").write_text(json.dumps({
             "address": invitation,
-            "foreign_url": invitation.replace(DESTINATION, FOREIGN, 1),
+            "own_url": own,
             "id": destination_id,
             "origin": destination_origin,
         }))
@@ -209,7 +141,7 @@ def run(host, cli, harness, host_harness):
             timeout=180,
             env=dict(source_env, OX_TEST_ORIGIN=source_origin,
                      OX_TEST_NATIVE_DIR=str(source_root),
-                     OX_TEST_LOOPBACK=f"127.0.0.1:{source_port}"),
+                     OX_TEST_IROH_ADDR=addresses(source_addr, destination_addr)),
         )
 
         review = json.loads((source_root / "review.json").read_text())
@@ -229,8 +161,8 @@ def run(host, cli, harness, host_harness):
         assert [row["id"] for row in registry] == [destination_id]
         assert registry[0]["origin"] == destination_origin
         assert TRANSFER["value"] not in json.dumps(registry)
-        print("PASS signed native key review and send to a verified disposable destination, "
-              "stale review refusal, peer TLS, persisted receipts and unrelated credentials",
+        print("PASS signed native key review and send to a disposable destination by its key, "
+              "own-host refusal, stale review refusal, persisted receipts and unrelated credentials",
               flush=True)
 
 

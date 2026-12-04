@@ -930,16 +930,6 @@ jobs:
         run: |
           cargo build --locked --release --bin ox
           app/ox-host-web/tests/check.sh native
-      - name: Prepare matching Chromium and ChromeDriver
-        if: runner.os == 'Linux' && !cancelled()
-        id: browser
-        run: app/ci/browser-runtime.sh
-      - name: Check browser migration from the retired PWA
-        if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
-        env:
-          OX_TEST_CARGO_PROFILE: release
-          OX_TEST_OX_BIN: ${{ github.workspace }}/app/target/release/ox
-        run: app/ox-host-web/tests/check.sh browser
 
   desktop-release:
     name: Build matching desktop packages

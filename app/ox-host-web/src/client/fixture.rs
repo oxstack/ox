@@ -1,4 +1,4 @@
-//! Invoked by tests/native_client.py with a disposable CA and private host.
+//! Invoked by tests/native_client.py against a disposable host reached by its key.
 use super::*;
 use ox_desk_core::host_protocol::{Client as Frame, Server, VERSION};
 use std::{
@@ -225,8 +225,8 @@ fn native_desktop() {
 
 /// Copy one reviewed key from a real source host to an already verified
 /// destination through the same signed settings calls the phone uses. The
-/// source host reaches the destination through the disposable TLS forwarder,
-/// so this covers the peer-to-peer certificate path without Chromium.
+/// source host reaches the destination by its key over loopback, so this
+/// covers the host-to-host path without a relay.
 #[test]
 #[ignore = "launched by the isolated native key transfer fixture"]
 fn native_key_copy() {
@@ -256,19 +256,16 @@ fn native_key_copy() {
         "the source starts without a key destination"
     );
 
-    // A foreign-owned peer is refused before it is saved, with the same
-    // destination control the web controls use.
+    // The source host itself is refused as a destination before anything is
+    // saved, with the same destination control the desktop uses.
     let refused = settings(json!({
         "action":"pair_key_destination",
-        "address":destination["foreign_url"],
+        "address":destination["own_url"],
         "code":""
     }))
     .unwrap_err()
     .to_string();
-    assert!(
-        refused.contains("owned by your Tailscale login"),
-        "{refused}"
-    );
+    assert!(refused.contains("Choose a different host"), "{refused}");
     assert!(
         settings(json!({"action":"key_destinations"})).unwrap()["hosts"]
             .as_array()

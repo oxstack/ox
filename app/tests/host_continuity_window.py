@@ -21,7 +21,7 @@ from native_client import (
     stream_continuity,
     terminal_continuity,
 )
-from tailnet_fixture import wait
+from iroh_fixture import wait
 
 ROUTE = {"runtime": "claude", "billing": {"api": "fixture/demo"}}
 

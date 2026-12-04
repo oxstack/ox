@@ -354,7 +354,7 @@ if __name__ == "__main__":
     parser.add_argument("stock_codex", type=Path)
     parser.add_argument("--gtk-drop", metavar="PROBE", nargs="?", const="",
                         help="Test an external GTK drop using ox-desk-probe beside the GUI or at PROBE")
-    parser.add_argument("--fleet-harness", type=Path, help="Exercise a paired TLS host with the ox-desktop test binary")
+    parser.add_argument("--fleet-harness", type=Path, help="Exercise a host paired by its key with the ox-desktop test binary")
     args = parser.parse_args()
     gui = args.gui.resolve(strict=True)
     drop_probe = None
