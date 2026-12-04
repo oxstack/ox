@@ -1,4 +1,4 @@
-#import <UIKit/UIKit.h>
+#import "ArcadeColors.h"
 #include <stdio.h>
 
 @interface OXTranscriptReader : UITableViewController
@@ -17,7 +17,7 @@
         _limited = limited;
         self.title = @"Conversation transcript";
         self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-            initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeReader)];
+            initWithTitle:@"Done" style:UIBarButtonItemStylePlain target:self action:@selector(closeReader)];
     }
     return self;
 }
@@ -25,6 +25,8 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"Message"];
+    self.tableView.backgroundColor = OXArcadePage();
+    self.tableView.separatorColor = OXArcadeLine();
     self.tableView.allowsSelection = NO;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 66;
@@ -36,6 +38,9 @@
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"Message" forIndexPath:indexPath];
+    UIBackgroundConfiguration *background = [UIBackgroundConfiguration listGroupedCellConfiguration];
+    background.backgroundColor = OXArcadePanel();
+    cell.backgroundConfiguration = background;
     UIListContentConfiguration *content = [cell defaultContentConfiguration];
     if (_limited && indexPath.row == 0) {
         content.text = @"Showing recent loaded messages. Some older or longer messages may be omitted.";
@@ -51,9 +56,10 @@
             content.textProperties.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
             content.secondaryText = [message substringFromIndex:NSMaxRange(separator)];
             content.secondaryTextProperties.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-            content.secondaryTextProperties.color = UIColor.labelColor;
         }
     }
+    content.textProperties.color = OXArcadeForeground();
+    content.secondaryTextProperties.color = OXArcadeForeground();
     content.textProperties.adjustsFontForContentSizeCategory = YES;
     content.textProperties.numberOfLines = 0;
     content.secondaryTextProperties.adjustsFontForContentSizeCategory = YES;
@@ -90,7 +96,7 @@
             || ![cell.accessibilityLabel hasPrefix:expected[row]]) return;
         UIListContentConfiguration *content = (UIListContentConfiguration *)cell.contentConfiguration;
         UIColor *body = [content.secondaryTextProperties.color resolvedColorWithTraitCollection:cell.traitCollection];
-        UIColor *label = [UIColor.labelColor resolvedColorWithTraitCollection:cell.traitCollection];
+        UIColor *label = [OXArcadeForeground() resolvedColorWithTraitCollection:cell.traitCollection];
         if (row > 0 && (!body || !CGColorEqualToColor(body.CGColor, label.CGColor))) return;
     }
     [self.tableView setContentOffset:CGPointMake(0, -self.tableView.adjustedContentInset.top) animated:NO];
@@ -101,5 +107,16 @@
 
 UIViewController *OXMakeTranscriptReader(NSArray<NSString *> *rows, BOOL limited) {
     OXTranscriptReader *reader = [[OXTranscriptReader alloc] initWithRows:rows limited:limited];
-    return [[UINavigationController alloc] initWithRootViewController:reader];
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:reader];
+    UINavigationBarAppearance *appearance = [[UINavigationBarAppearance alloc] init];
+    [appearance configureWithOpaqueBackground];
+    appearance.backgroundColor = OXArcadeNav();
+    appearance.shadowColor = OXArcadeLine();
+    appearance.titleTextAttributes = @{NSForegroundColorAttributeName: OXArcadeForeground()};
+    navigation.navigationBar.standardAppearance = appearance;
+    navigation.navigationBar.scrollEdgeAppearance = appearance;
+    navigation.navigationBar.compactAppearance = appearance;
+    navigation.navigationBar.compactScrollEdgeAppearance = appearance;
+    navigation.navigationBar.tintColor = OXArcadeAccent();
+    return navigation;
 }

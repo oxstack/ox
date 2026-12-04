@@ -1,4 +1,5 @@
 #import "Composer.h"
+#import "ArcadeColors.h"
 #import "Embedding.h"
 #include <stdio.h>
 
@@ -62,27 +63,12 @@ enum {
 }
 @end
 
-static UIColor *OXComposerDynamicColor(uint32_t darkHex, uint32_t lightHex, CGFloat alpha) {
-    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
-        uint32_t hex = traits.userInterfaceStyle == UIUserInterfaceStyleDark ? darkHex : lightHex;
-        return [UIColor colorWithRed:((hex >> 16) & 0xff) / 255.0
-                               green:((hex >> 8) & 0xff) / 255.0
-                                blue:(hex & 0xff) / 255.0
-                               alpha:alpha];
-    }];
-}
-
-static UIColor *OXCNav(void) { return OXComposerDynamicColor(0x12131f, 0xffffff, 1.0); }
-static UIColor *OXCPanel(void) { return OXComposerDynamicColor(0x222538, 0xeceef8, 1.0); }
-static UIColor *OXCRaised(void) { return OXComposerDynamicColor(0x2d3149, 0xe3e6f4, 1.0); }
-static UIColor *OXCLine(void) { return OXComposerDynamicColor(0x3d415a, 0xa9b0c7, 1.0); }
-static UIColor *OXCLineStrong(void) { return OXComposerDynamicColor(0x494c6c, 0x6875a6, 1.0); }
-static UIColor *OXCFg(void) { return OXComposerDynamicColor(0xf0eff8, 0x191d32, 1.0); }
-static UIColor *OXCMuted(void) { return OXComposerDynamicColor(0xb4b7ce, 0x47516d, 1.0); }
-static UIColor *OXCAccent(void) { return OXComposerDynamicColor(0xa6b9ff, 0x465d9c, 1.0); }
-static UIColor *OXCOnAccent(void) { return OXComposerDynamicColor(0x12131f, 0xffffff, 1.0); }
-static UIColor *OXCError(void) { return OXComposerDynamicColor(0xf3a598, 0xa82f35, 1.0); }
-static UIColor *OXCErrorFill(void) { return OXComposerDynamicColor(0xf3a598, 0xa82f35, 0.16); }
+static UIColor *OXCRaised(void) { return OXArcadeDynamicColor(0x2d3149, 0xe3e6f4, 1.0); }
+static UIColor *OXCLineStrong(void) { return OXArcadeDynamicColor(0x494c6c, 0x6875a6, 1.0); }
+static UIColor *OXCMuted(void) { return OXArcadeDynamicColor(0xb4b7ce, 0x47516d, 1.0); }
+static UIColor *OXCOnAccent(void) { return OXArcadeDynamicColor(0x12131f, 0xffffff, 1.0); }
+static UIColor *OXCError(void) { return OXArcadeDynamicColor(0xf3a598, 0xa82f35, 1.0); }
+static UIColor *OXCErrorFill(void) { return OXArcadeDynamicColor(0xf3a598, 0xa82f35, 0.16); }
 
 // OX embeds a single GPUI window and composer on the main thread.
 static __weak OXComposer *composer;
@@ -141,11 +127,11 @@ static __weak OXComposer *composer;
     _deliveredText = @"";
     _suggestionsCaret = NSNotFound;
     self.hidden = YES;
-    self.backgroundColor = OXCNav();
+    self.backgroundColor = OXArcadeNav();
     self.layoutMargins = UIEdgeInsetsMake(8, 12, 10, 12);
 
     _topHairline = [[UIView alloc] init];
-    _topHairline.backgroundColor = OXCLine();
+    _topHairline.backgroundColor = OXArcadeLine();
     _topHairline.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:_topHairline];
 
@@ -158,8 +144,8 @@ static __weak OXComposer *composer;
     _editor.autocorrectionType = UITextAutocorrectionTypeDefault;
     _editor.accessibilityLabel = @"Message";
     _editor.backgroundColor = UIColor.clearColor;
-    _editor.textColor = OXCFg();
-    _editor.tintColor = OXCAccent();
+    _editor.textColor = OXArcadeForeground();
+    _editor.tintColor = OXArcadeAccent();
     _editor.textContainerInset = UIEdgeInsetsMake(12, 4, 12, 4);
     _editor.textContainer.lineFragmentPadding = 0;
     _editorHeight = [_editor.heightAnchor constraintEqualToConstant:48];
@@ -169,11 +155,11 @@ static __weak OXComposer *composer;
     UIToolbar *keyboardBar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
     UIToolbarAppearance *barAppearance = [[UIToolbarAppearance alloc] init];
     [barAppearance configureWithOpaqueBackground];
-    barAppearance.backgroundColor = OXCNav();
-    barAppearance.shadowColor = OXCLine();
+    barAppearance.backgroundColor = OXArcadeNav();
+    barAppearance.shadowColor = OXArcadeLine();
     keyboardBar.standardAppearance = barAppearance;
     keyboardBar.compactAppearance = barAppearance;
-    keyboardBar.tintColor = OXCAccent();
+    keyboardBar.tintColor = OXArcadeAccent();
     UIBarButtonItem *keyboardSpace =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
                                                       target:nil
@@ -202,7 +188,7 @@ static __weak OXComposer *composer;
     sendConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     sendConfig.background.cornerRadius = 12;
     sendConfig.contentInsets = NSDirectionalEdgeInsetsMake(8, 12, 8, 12);
-    sendConfig.baseBackgroundColor = OXCAccent();
+    sendConfig.baseBackgroundColor = OXArcadeAccent();
     sendConfig.baseForegroundColor = OXCOnAccent();
     sendConfig.titleTextAttributesTransformer =
         ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
@@ -221,7 +207,7 @@ static __weak OXComposer *composer;
         if (!updated) {
             return;
         }
-        updated.baseBackgroundColor = button.isEnabled ? OXCAccent() : OXCRaised();
+        updated.baseBackgroundColor = button.isEnabled ? OXArcadeAccent() : OXCRaised();
         updated.baseForegroundColor = button.isEnabled ? OXCOnAccent() : OXCMuted();
         BOOL pressed = button.isHighlighted && !UIAccessibilityIsReduceMotionEnabled();
         button.transform = pressed ? CGAffineTransformMakeScale(0.94, 0.94) : CGAffineTransformIdentity;
@@ -248,7 +234,7 @@ static __weak OXComposer *composer;
     [_stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside];
 
     UIButtonConfiguration *attachConfig = [UIButtonConfiguration plainButtonConfiguration];
-    attachConfig.baseForegroundColor = OXCAccent();
+    attachConfig.baseForegroundColor = OXArcadeAccent();
     attachConfig.contentInsets = NSDirectionalEdgeInsetsMake(8, 8, 8, 8);
     UIImageSymbolConfiguration *symbolConfig =
         [UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleBody
@@ -270,7 +256,7 @@ static __weak OXComposer *composer;
     [_actions setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _actions]];
     _footer.spacing = 4;
-    _footer.backgroundColor = OXCPanel();
+    _footer.backgroundColor = OXArcadePanel();
     _footer.layer.cornerRadius = 16;
     _footer.layer.cornerCurve = kCACornerCurveContinuous;
     _footer.layer.borderWidth = 1;
@@ -283,7 +269,7 @@ static __weak OXComposer *composer;
     UIButtonConfiguration *readerConfiguration = [UIButtonConfiguration plainButtonConfiguration];
     readerConfiguration.title = @"Read conversation transcript";
     readerConfiguration.titleLineBreakMode = NSLineBreakByWordWrapping;
-    readerConfiguration.baseForegroundColor = OXCAccent();
+    readerConfiguration.baseForegroundColor = OXArcadeAccent();
     _readTranscript.configuration = readerConfiguration;
     _readTranscript.hidden = YES;
     [_readTranscript addTarget:self action:@selector(openTranscript) forControlEvents:UIControlEventTouchUpInside];
@@ -394,7 +380,7 @@ static __weak OXComposer *composer;
 #endif
 
 - (void)updateArcadeLayerColors {
-    UIColor *border = _editor.isFirstResponder ? OXCAccent() : OXCLineStrong();
+    UIColor *border = _editor.isFirstResponder ? OXArcadeAccent() : OXCLineStrong();
     _footer.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
     [_send setNeedsUpdateConfiguration];
 }
@@ -504,9 +490,9 @@ static __weak OXComposer *composer;
         configuration.cornerStyle = UIButtonConfigurationCornerStyleFixed;
         configuration.background.cornerRadius = 6;
         configuration.background.strokeWidth = 1;
-        configuration.background.strokeColor = OXCLine();
-        configuration.baseBackgroundColor = OXCPanel();
-        configuration.baseForegroundColor = OXCAccent();
+        configuration.background.strokeColor = OXArcadeLine();
+        configuration.baseBackgroundColor = OXArcadePanel();
+        configuration.baseForegroundColor = OXArcadeAccent();
         configuration.titleAlignment = UIButtonConfigurationTitleAlignmentLeading;
         configuration.titleLineBreakMode = NSLineBreakByTruncatingTail;
         configuration.subtitleLineBreakMode = NSLineBreakByTruncatingTail;
@@ -517,7 +503,7 @@ static __weak OXComposer *composer;
                 updated[NSFontAttributeName] =
                     [UIFont monospacedSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline].pointSize
                                                  weight:UIFontWeightSemibold];
-                updated[NSForegroundColorAttributeName] = OXCAccent();
+                updated[NSForegroundColorAttributeName] = OXArcadeAccent();
                 return updated;
             };
         configuration.subtitleTextAttributesTransformer =
