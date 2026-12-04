@@ -107,7 +107,7 @@ memory, 6 advanced configuration.
 
 ## What the browser cannot do, and the native client must
 
-Issue #95 requires these native capabilities before PWA retirement.
+Issue #95 tracks these native capabilities and their production verification.
 
 | # | Capability | Native today | Gate |
 | --- | --- | --- | --- |
@@ -142,7 +142,7 @@ and release evidence and the checks still open.
 | G7 Live Activity and biometric gate | The opt-in Live Activity preview follows the selected conversation and passed [iOS 27 simulator verification](https://github.com/oxstack/ox/actions/runs/46238610742). The [unsigned ARM64 iPhone archive](https://github.com/oxstack/ox/actions/runs/47161527474) contains the device widget with the same version as the app. TestFlight 2503.1 was signed with Live Activity disabled. TestFlight packaging resolves the widget App ID to `dev.ox.mobile.LiveActivityWidget`. The `apple-release` environment needs the App Store provisioning profile for that extension. Verify the widget and device unlock on physical phones. [2503.1 signing log](https://github.com/oxstack/ox/actions/runs/47319797856/job/145013785658) |
 | G8 Accessibility and input on both platforms | The UIKit editor passed simulator launch and input-layout checks (#100). An iOS 27 simulator cold launch rendered the native offline approval alert with the banner behind it. On a 320 × 640 API 36 emulator at 200% text, TalkBack focused the native pairing entry and the Firebase approval notices. Android 1698 exposed no focusable transcript, editor, or Send control in the conversation. In the same emulator, the native conversation prototype exposed its launcher, role-labeled messages, a multiline Message field and Send above the keyboard. Reading caused no signed host action. Each explicit Send produced one signed action on the selected thread for text, a photo, or both. A delayed rejection restored the draft. The iOS 27 simulator also checked the multiline composer with Stop and Steer visible, and the Photos and Files menu choices after #439. Test the full workflow on physical devices, including VoiceOver, TalkBack speech and gestures, iPhone Dynamic Type, dictation, selection, and hardware-keyboard behavior. [iOS approval check](https://github.com/oxstack/ox/actions/runs/46424825658/job/141869120260) · [Android pairing](https://github.com/oxstack/ox/pull/297) · [Android approval notices](https://github.com/oxstack/ox/pull/298) · [Android transcript](https://github.com/oxstack/ox/pull/302) · [Android composer](https://github.com/oxstack/ox/pull/303) · [Conversation simulator check](https://github.com/oxstack/ox/actions/runs/47299079699/job/144925929529) |
 | G9 A phone-only setup | ChatGPT and Claude Code sign-in, one custom provider with a static model, provider API-key entry, and paired-device management are available in the app. Run the end-to-end setup from a physical phone against a headless host. |
-| G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
+| G10 PWA retirement | Existing users were moved to the native apps manually. The maintainer approved a single cutover release. The browser upgrade and signed native compatibility checks passed in rehearsal. The public cutover release is pending. The open native checks in G1–G9 remain tracked in #95. |
 
 ### Android internal testing evidence for G5
 
@@ -171,10 +171,9 @@ An APK generated with a test signing key passed signature and 16 KiB ZIP
 alignment checks. Its manifest includes the private notification action
 activity. Play installation and live FCM delivery remain open.
 
-## Retirement checklist
+## Native production checklist
 
-Do not remove the browser client until all of these are true and recorded
-with the run that proved them:
+Record the run for each completed item in #95:
 
 - [ ] Every `native` row is `present` and device-verified on a
       real iPhone and a real Android device.
@@ -186,14 +185,14 @@ with the run that proved them:
       settings, with large Dynamic Type and the software keyboard open.
 - [ ] The replacement for every browser-only affordance is in place: QR
       camera, install flow, notification preferences and terminal grants.
-- [ ] An existing browser install can update to the migration page. The native
-      host checks still pass after the PWA routes and assets are removed.
 
 ## Retirement rollout
 
-Existing browser users were moved to the native apps manually. Once the device
-gates above are recorded, one release replaces the browser shell and removes
-its assets, manifest, revision build hook, and legacy Web Push. The signed HTTP
+Existing browser users were moved to the native apps manually. The maintainer
+approved removing the browser client in one release. That release replaces the
+browser shell and removes its assets, manifest, revision build hook, and legacy
+Web Push. Physical-device verification and Google Play internal testing stay
+open in #95. The signed HTTP
 and WebSocket endpoints and their Tailscale checks remain available to native
 apps and linked hosts. The host still reads registries from earlier versions
 and drops the retired Web Push fields the next time it saves one.
@@ -205,14 +204,16 @@ old installations that reconnect after the cutover. Keep the
 [signed native integration suite](../app/ox-host-web/tests/native_client.py) in
 CI to verify pairings and preferences across the upgrade.
 
-The released Linux x86-64 desktop package `0.0.1-dev.2489` was checked
-against its public release checksum and rehearsed against the cutover host
-with #434 included. With the old host stopped, Chromium reopened the
+The released Linux x86-64 desktop package `0.0.1-dev.2503` from
+`8c34384` matched its public release checksum and was rehearsed against the
+cutover host with #434 and #442 included. With the old host stopped, Chromium reopened the
 installed shell offline. On reconnect, the same origin served the migration
 page, cleared the old OX shell cache and preserved unrelated browser data.
 The existing native device grant survived the host upgrade and was usable
 for signed reconnect and self-revocation.
-[Desktop release run](https://github.com/oxstack/ox/actions/runs/47307491759).
+The migration page fit a 320 px viewport at 200% text in light and dark
+appearance. Its install link kept a 48 px touch target and a visible keyboard
+focus indicator. [Desktop release run](https://github.com/oxstack/ox/actions/runs/47319797856).
 
 `python3 app/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
 loopback-only Chromium profile and runs in
