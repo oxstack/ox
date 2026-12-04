@@ -395,7 +395,17 @@ fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> 
         return Err(io::Error::other("Invalid remote administration reply"));
     }
     let reply: Result<Reply, String> = serde_json::from_slice(&line)?;
-    Ok((stream, reply.map_err(io::Error::other)?))
+    Ok((stream, reply.map_err(io::Error::other)?.normalized()))
+}
+
+impl Reply {
+    /// Remote access is on exactly while the host reports its key address. A
+    /// host service of the previous release sets `enabled` from its Tailscale
+    /// listener instead, so every reader takes it from `iroh`.
+    pub fn normalized(mut self) -> Self {
+        self.enabled = self.iroh.is_some();
+        self
+    }
 }
 
 /// Accept the usual Crockford base32 substitutions when typing an invitation.
@@ -406,6 +416,22 @@ pub use crate::pairing::{Grants, Role};
 mod previous_release_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn remote_access_follows_the_key_address_not_the_old_enabled_flag() {
+        let reply = |enabled: bool, iroh: Option<&str>| -> Reply {
+            serde_json::from_value(json!({
+                "enabled": enabled, "origin": null, "iroh": iroh, "port": 8443,
+                "devices": [], "pairing": null
+            }))
+            .unwrap()
+        };
+        let key = format!("iroh://{}", "a".repeat(64));
+        // Previous release: key on, Tailscale off.
+        assert!(reply(false, Some(&key)).normalized().enabled);
+        // Previous release: Tailscale on, key off.
+        assert!(!reply(true, None).normalized().enabled);
+    }
 
     /// The previous release's administration requests, as far as invitations
     /// and windows go.
