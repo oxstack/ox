@@ -101,6 +101,8 @@ mod session_link;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_usage;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod settings_ui;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod starred_models;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod storage;

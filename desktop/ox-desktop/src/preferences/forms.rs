@@ -309,6 +309,7 @@ impl Fields {
         &self,
         specs: &[Spec],
         prefix: &str,
+        disabled: bool,
         p: Palette,
         cx: &mut Context<super::Preferences>,
     ) -> Div {
@@ -347,12 +348,12 @@ impl Fields {
                         "manual" => "Fixed budget",
                         other => other,
                     };
-                    choices = choices.child(crate::kit::button(
+                    choices = choices.child(super::rail::segmented_button(
                         p,
                         SharedString::from(format!("{prefix}-{}-{option}", spec.key.name())),
                         caption,
                         selected,
-                        true,
+                        !disabled,
                         cx.listener(move |_, _, window, cx| {
                             control.update(cx, |input, cx| input.set_value(option, window, cx));
                             cx.notify();
@@ -370,7 +371,12 @@ impl Fields {
                     );
                 }
             } else {
-                row = row.child(div().min_w_0().flex_1().child(crate::kit::input(editor)));
+                row = row.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(super::rail::form_input(editor, disabled)),
+                );
             }
             rows = rows.child(row);
         }

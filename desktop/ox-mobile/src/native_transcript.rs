@@ -488,6 +488,7 @@ mod tests {
                     Timeline {
                         items,
                         detail: Value::Null,
+                        ..Default::default()
                     },
                 )]
                 .into(),
