@@ -367,8 +367,14 @@ impl Workspace {
                     .defined
                     .as_ref()
                     .and_then(|d| d.new_thread_route.as_ref());
-                match crate::defined::thread_route(default, offered, in_use.as_ref(), last.as_ref())
-                {
+                // The same standard route the sidebar and palette pick: a
+                // worker harness first, and an API-only host still starts.
+                match crate::defined::standard_thread_route(
+                    default,
+                    offered,
+                    in_use.as_ref(),
+                    last.as_ref(),
+                ) {
                     crate::defined::ThreadRoute::Start(route) => route,
                     crate::defined::ThreadRoute::Ask { unavailable } => {
                         let name = self.host_name(&host, cx);

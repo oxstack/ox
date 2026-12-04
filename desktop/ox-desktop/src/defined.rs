@@ -59,22 +59,22 @@ pub(crate) enum ThreadRoute {
     },
 }
 
-/// The route a one-click New thread starts on: the host's default when it offers it, then
-/// the route in use, then the last one used. A default the host no longer offers is shown
-/// as unavailable and the person chooses, also when the host offers no route at all.
-/// Without a default and without a list of offered routes (an older host) the route in
-/// use is taken as before.
-pub(crate) fn thread_route(
+/// The route one-click New thread starts on, preferring a *standard* agent
+/// route: the host's default, then the current or last subscription route the
+/// host offers, then the first offered subscription route that can run OX
+/// workers. A host that lists no routes (older host) keeps the existing
+/// current-or-last behaviour. An API alias the person used last is not a
+/// standard agent route, so it is skipped in favour of a harness that can
+/// start a worker. A host that offers no standard route at all (an API-only
+/// person) still starts rather than asking: the route in use, then the last
+/// one, then the first route offered.
+pub(crate) fn standard_thread_route(
     default: Option<&ox_desk_core::store::Route>,
     offered: &[ox_desk_core::store::Route],
     in_use: Option<&ox_desk_core::store::Route>,
     last: Option<&ox_desk_core::store::Route>,
 ) -> ThreadRoute {
-    let usable = |r: &&ox_desk_core::store::Route| offered.is_empty() || offered.contains(r);
     if let Some(default) = default {
-        // Only a host that lists its routes stores a default, so an empty list here is a
-        // host with no runtime left installed, not an older host: the default must be
-        // among the routes offered.
         return if offered.contains(default) {
             ThreadRoute::Start(default.clone())
         } else {
@@ -83,12 +83,26 @@ pub(crate) fn thread_route(
             }
         };
     }
+    if offered.is_empty() {
+        // An older host does not list its routes; keep the route in use.
+        return in_use
+            .or(last)
+            .cloned()
+            .map_or(ThreadRoute::Ask { unavailable: None }, ThreadRoute::Start);
+    }
+    let standard = |r: &&ox_desk_core::store::Route| {
+        !r.is_api() && r.runtime.supports_workers() && offered.contains(*r)
+    };
+    let usable = |r: &&ox_desk_core::store::Route| offered.contains(*r);
     in_use
-        .filter(usable)
-        .or(last.filter(usable))
-        .map_or(ThreadRoute::Ask { unavailable: None }, |r| {
-            ThreadRoute::Start(r.clone())
-        })
+        .filter(standard)
+        .or_else(|| last.filter(standard))
+        .or_else(|| offered.iter().find(|r| standard(r)))
+        .or_else(|| in_use.filter(usable))
+        .or_else(|| last.filter(usable))
+        .or_else(|| offered.first())
+        .cloned()
+        .map_or(ThreadRoute::Ask { unavailable: None }, ThreadRoute::Start)
 }
 
 /// Set the default route for new threads, or clear it.
@@ -1057,46 +1071,57 @@ mod tests {
     }
 
     #[test]
-    fn a_new_thread_starts_on_the_default_then_the_route_in_use_then_the_last() {
+    fn a_standard_new_thread_prefers_a_worker_harness_then_falls_back_cleanly() {
         use ox_desk_core::{runtime::Runtime, store::Route};
         let codex = Route::CODEX_SUBSCRIPTION;
         let claude = Runtime::Claude.route(None);
         let api = Route::codex_api("fixture/demo".into());
-        let offered = [codex.clone(), claude.clone()];
         let start = |r: &Route| ThreadRoute::Start(r.clone());
+
+        // The standard subscription wins over an API alias used last.
         assert_eq!(
-            thread_route(Some(&claude), &offered, Some(&codex), None),
+            standard_thread_route(
+                None,
+                &[codex.clone(), claude.clone(), api.clone()],
+                Some(&api),
+                Some(&claude)
+            ),
             start(&claude)
         );
         assert_eq!(
-            thread_route(None, &offered, Some(&codex), None),
+            standard_thread_route(None, std::slice::from_ref(&codex), Some(&api), None),
             start(&codex)
         );
+        // An API-only host has no standard route; it still starts instead of
+        // asking, using the route in use, then the last, then the first offered.
         assert_eq!(
-            thread_route(None, &offered, Some(&api), Some(&claude)),
+            standard_thread_route(None, std::slice::from_ref(&api), Some(&api), None),
+            start(&api)
+        );
+        let other = Route::codex_api("other".into());
+        assert_eq!(
+            standard_thread_route(None, &[api.clone(), other.clone()], None, Some(&api)),
+            start(&api)
+        );
+        assert_eq!(
+            standard_thread_route(None, &[api.clone(), other.clone()], None, None),
+            start(&api)
+        );
+        // The host's stored default still leads, and a gone default still asks.
+        assert_eq!(
+            standard_thread_route(Some(&claude), &[codex.clone(), claude.clone()], None, None),
             start(&claude)
         );
         assert_eq!(
-            thread_route(None, &offered, Some(&api), None),
-            ThreadRoute::Ask { unavailable: None }
-        );
-        // A default the host no longer offers is named and the person chooses, even when
-        // the route in use would work: starting elsewhere silently would hide it.
-        assert_eq!(
-            thread_route(Some(&api), &offered, Some(&codex), None),
+            standard_thread_route(Some(&api), std::slice::from_ref(&codex), None, None),
             ThreadRoute::Ask {
                 unavailable: Some(api.clone())
             }
         );
-        // An older host lists no routes: the route in use, as before.
-        assert_eq!(thread_route(None, &[], Some(&api), None), start(&api));
-        // A host that stores a default and offers no route has no runtime installed:
-        // the default is unavailable, not usable because the list is empty.
+        // A host that offers nothing still asks.
         assert_eq!(
-            thread_route(Some(&claude), &[], Some(&codex), None),
-            ThreadRoute::Ask {
-                unavailable: Some(claude.clone())
-            }
+            standard_thread_route(None, &[], None, None),
+            ThreadRoute::Ask { unavailable: None }
         );
     }
 

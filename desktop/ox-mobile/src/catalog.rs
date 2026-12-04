@@ -34,6 +34,19 @@ use std::{
 
 pub(crate) use crate::defined_projects::Status as ProjectStatus;
 
+/// The screen a catalog row was opened from. The pending open is only claimed
+/// by that screen, so Home, Activity and a Project Hub can each open a thread
+/// without one path's check rejecting another's result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenOrigin {
+    /// Home's recent unassigned threads.
+    Home,
+    /// The Activity tab's live catalog.
+    Activity,
+    /// One defined project's hub.
+    Project,
+}
+
 /// A row the user asked to open. `token` ties the request to one catalog
 /// session, so a completion from a screen or pairing that has since changed is
 /// discarded instead of navigating.
@@ -43,8 +56,8 @@ pub(crate) struct PendingOpen {
     pub(crate) thread: String,
     pub(crate) origin: String,
     pub(crate) token: u64,
-    /// Opened from Home's recent unassigned threads rather than this screen.
-    pub(crate) from_home: bool,
+    /// The screen that asked for this open.
+    pub(crate) from: OpenOrigin,
     /// The live list had the row when it was opened, so it must still have it.
     pub(crate) live: bool,
 }
@@ -123,7 +136,7 @@ impl Catalog {
         scope: Scope,
         thread: String,
         origin: String,
-        from_home: bool,
+        from: OpenOrigin,
         live: bool,
     ) {
         self.pending = Some(PendingOpen {
@@ -131,7 +144,7 @@ impl Catalog {
             thread,
             origin,
             token: self.token,
-            from_home,
+            from,
             live,
         });
     }
@@ -238,7 +251,7 @@ impl Catalog {
         out
     }
 
-    fn archived_id(&self, scope: &Scope, id: &str) -> bool {
+    pub(crate) fn archived_id(&self, scope: &Scope, id: &str) -> bool {
         self.archived
             .get(scope)
             .is_some_and(|archived| archived.contains(id))
@@ -400,19 +413,12 @@ impl Catalog {
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
-    pub(crate) fn seed_alignment_rows(
+    pub(crate) fn receive_fixture_event(
         &mut self,
-        scope: Scope,
-        rows: Vec<SessionView>,
+        event: LiveCatalogEvent,
         cx: &mut Context<Mobile>,
     ) {
-        self.receive(
-            self.token,
-            vec![CatalogEvent::Live(Box::new(LiveCatalogEvent::Replace(
-                scope, rows,
-            )))],
-            cx,
-        );
+        self.receive(self.token, vec![CatalogEvent::Live(Box::new(event))], cx);
     }
 
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {
@@ -824,12 +830,6 @@ impl Catalog {
                 } else {
                     session.title.clone()
                 };
-                if !needle.is_empty()
-                    && !title.to_lowercase().contains(&needle)
-                    && !project_path.to_lowercase().contains(&needle)
-                {
-                    continue;
-                }
                 // A defined project's name says more than its folder's.
                 let project = crate::defined_projects::owner_name(projects, &scope.project)
                     .map(str::to_owned)
@@ -839,7 +839,22 @@ impl Catalog {
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                     })
-                    .unwrap_or(project_path);
+                    .unwrap_or_else(|| project_path.clone());
+                let route = scope.route.label();
+                if !needle.is_empty()
+                    && !activity_matches(
+                        &needle,
+                        &[
+                            &title,
+                            &project_path,
+                            &project,
+                            &route,
+                            scope.route.runtime.name(),
+                        ],
+                    )
+                {
+                    continue;
+                }
                 let waiting = self
                     .waiting
                     .get(scope)
@@ -849,7 +864,7 @@ impl Catalog {
                     id: id.clone(),
                     title,
                     project,
-                    route: scope.route.label(),
+                    route,
                     status: session.status.clone(),
                     updated_at: session.updated_at,
                     waiting,
@@ -861,6 +876,42 @@ impl Catalog {
         rows.retain(|row| self.filter.keeps(&row.status, row.waiting));
         catalog_rows::order(&mut rows, self.sort);
         rows
+    }
+}
+
+/// Multi-word Activity search over a session's title, folder, defined-project
+/// name and route/harness. Every whitespace-separated word must appear in at
+/// least one field, case-insensitively.
+fn activity_matches(needle: &str, fields: &[&str]) -> bool {
+    let fields: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
+    needle.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        fields.iter().any(|field| field.contains(&word))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::activity_matches;
+
+    #[test]
+    fn activity_search_matches_project_names_and_harness_routes() {
+        let fields = [
+            "Fix the flaky test",
+            "/work/studio",
+            "Studio Builder",
+            "Codex · subscription",
+            "Codex",
+        ];
+        // A defined project's display name, which is not in the folder path.
+        assert!(activity_matches("studio builder", &fields));
+        assert!(activity_matches("STUDIO flaky", &fields));
+        // The route label and the harness name.
+        assert!(activity_matches("codex", &fields));
+        assert!(activity_matches("subscription", &fields));
+        assert!(!activity_matches("claude", &fields));
+        // Every word must match somewhere.
+        assert!(!activity_matches("studio claude", &fields));
     }
 }
 

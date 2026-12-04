@@ -1,4 +1,6 @@
 //! Exercise the real session and transcript render paths with long fixtures.
+pub(super) mod find;
+
 use super::{Mobile, Screen};
 use crate::remote;
 use gpui::{Context, ListOffset, Window, px};
@@ -66,7 +68,8 @@ fn activity_items() -> [TimelineItem; 6] {
             &command,
             json!({"item": {"CommandExecution": {
                 "command": command,
-                "status": "inProgress"
+                "status": "inProgress",
+                "aggregated_output": "Starting checks.\n"
             }}}),
         ),
         active_item(
@@ -97,7 +100,7 @@ pub(super) fn record_row(index: usize) {
 }
 
 impl Mobile {
-    pub(super) fn run_session_scroll_test(&mut self, window: &Window, cx: &Context<Self>) {
+    fn prepare_scroll_fixture(&mut self) {
         let scope = Scope {
             project: "/fixture".into(),
             route: Route::CODEX_SUBSCRIPTION,
@@ -128,8 +131,9 @@ impl Mobile {
                         parent: None,
                         status: "idle".into(),
                         updated_at: index as i64,
-                        capabilities: vec!["open".into()],
+                        capabilities: vec!["open".into(), "model_options".into()],
                         detail: serde_json::json!({
+                            "command_caps": (if index == 0 { Some(find::fixture_models()) } else { None }),
                             "row": {
                                 "id": format!("fixture-{index}"),
                                 "cwd": "/fixture",
@@ -176,6 +180,10 @@ impl Mobile {
         store.dispatch(Action::SelectThread(THREAD.into())).unwrap();
         self.scope = Some(scope);
         self.session = Some(remote::Session::scroll_fixture(store));
+    }
+
+    pub(super) fn run_session_scroll_test(&mut self, window: &Window, cx: &Context<Self>) {
+        self.prepare_scroll_fixture();
         self.screen = Screen::Sessions;
         BUILT.with(|built| built.set(Some((0, 0))));
 
