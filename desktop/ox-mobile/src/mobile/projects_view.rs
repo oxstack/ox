@@ -36,6 +36,24 @@ use ox_desk_core::{
 };
 use std::{collections::HashMap, io, path::PathBuf, rc::Rc};
 
+impl Recent {
+    fn cartridge(&self) -> ox_desk_core::cartridge::Cartridge {
+        if self.role.is_subordinate() {
+            ox_desk_core::cartridge::Cartridge::Worker
+        } else {
+            arcade::cartridge_for_route(&self.scope.route)
+        }
+    }
+
+    fn role_caption(&self) -> Option<String> {
+        let role = self.role.eyebrow()?;
+        Some(match &self.parent_hint {
+            Some(parent) => format!("{role} · {parent}"),
+            None => role,
+        })
+    }
+}
+
 /// One text field and the subscription that shows the phone keyboard for it.
 struct Field {
     input: Entity<InputState>,
@@ -367,67 +385,19 @@ impl Mobile {
         }));
     }
 
-    fn visible_history(&self) -> impl Iterator<Item = &(Scope, SessionView)> {
-        self.projects_ui
+    fn recent_sessions(&self) -> impl Iterator<Item = Recent> + '_ {
+        let history = self
+            .projects_ui
             .history
             .iter()
             .filter(|(scope, row)| !self.catalog.archived_id(scope, &row.id))
+            .map(|(scope, row)| self.catalog.recent_session(scope, row, false));
+        self.catalog.recent().into_iter().chain(history)
     }
 
     /// Recent threads outside every project: live ones and the host's history.
     fn recent_unassigned(&self) -> Vec<Recent> {
-        let history = self.visible_history().map(|(scope, row)| {
-            let (role, origin) = crate::session_tree::classify_session(row);
-            let parent_hint = role
-                .is_subordinate()
-                .then(|| {
-                    if let Some(origin) = origin.as_ref() {
-                        if let Some(linked) = origin.linked.as_ref() {
-                            return if linked.host.trim().is_empty() {
-                                Some("Lead on another host".into())
-                            } else {
-                                Some(format!("Lead on {}", linked.host))
-                            };
-                        }
-                        if let Some(parent_id) = origin.parent.session.as_deref()
-                            && let Some(parent_scope) = origin.parent.scope.as_ref()
-                            && let Some(title) = self.catalog.title_for(parent_scope, parent_id)
-                        {
-                            return Some(format!("Under {title}"));
-                        }
-                        let leaf = origin
-                            .parent
-                            .project
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| origin.parent.project.display().to_string());
-                        return Some(format!("Lead in {leaf}"));
-                    }
-                    row.parent
-                        .as_deref()
-                        .and_then(|parent_id| self.catalog.title_for(scope, parent_id))
-                        .map(|title| format!("Under {title}"))
-                })
-                .flatten();
-            Recent {
-                scope: scope.clone(),
-                id: row.id.clone(),
-                title: if row.title.is_empty() {
-                    row.id.clone()
-                } else {
-                    row.title.clone()
-                },
-                updated_at: row.updated_at,
-                status: defined::session_status(&row.status, false),
-                live: false,
-                role,
-                parent_hint,
-            }
-        });
-        defined::recent_unassigned(
-            self.defined(),
-            self.catalog.recent().into_iter().chain(history),
-        )
+        defined::recent_unassigned(self.defined(), self.recent_sessions())
     }
 
     /// Open a project's hub. One-folder and multi-folder projects behave the
@@ -1352,24 +1322,10 @@ impl Mobile {
         let folder = recent.scope.project.clone();
         let join = folder.clone();
         let is_subordinate = recent.role.is_subordinate();
-        let kind = if is_subordinate {
-            ox_desk_core::cartridge::Cartridge::Worker
-        } else {
-            arcade::cartridge_for_route(&recent.scope.route)
-        };
         let title = recent.title.clone();
         let opened = recent.clone();
         let disabled = self.busy || pending;
         let active_bg = arcade::pressed_card_bg(palette);
-        let eyebrow =
-            is_subordinate.then(
-                || match (recent.role.eyebrow(), recent.parent_hint.as_deref()) {
-                    (Some(role), Some(parent)) => format!("{role} · {parent}"),
-                    (Some(role), None) => role,
-                    (None, Some(parent)) => format!("WORKER · {parent}"),
-                    (None, None) => "WORKER".into(),
-                },
-            );
         let card_bg = if is_subordinate {
             arcade::mix(palette.bg, palette.panel, 55)
         } else {
@@ -1395,7 +1351,7 @@ impl Mobile {
                             app.open_recent(opened.clone(), window, cx);
                         }
                     }))
-                    .when_some(eyebrow, |card, text| {
+                    .when_some(recent.role_caption(), |card, text| {
                         let tone = match recent.status {
                             catalog::ProjectStatus::NeedsApproval => Tone::Warning,
                             catalog::ProjectStatus::Live => Tone::Success,
@@ -1409,7 +1365,7 @@ impl Mobile {
                             .items_center()
                             .gap(px(8.))
                             .min_w_0()
-                            .child(arcade::cartridge(palette, kind, true))
+                            .child(arcade::cartridge(palette, recent.cartridge(), true))
                             .child(
                                 div()
                                     .flex_1()
@@ -1712,22 +1668,10 @@ impl Mobile {
 
     /// Every live and historical thread belonging to `project`, across all its
     /// folders, newest first. The live catalog's row wins over history.
-    fn project_threads(&self, project: &Project) -> Vec<Recent> {
+    pub(super) fn project_threads(&self, project: &Project) -> Vec<Recent> {
         let defined = self.defined();
-        let history = self.visible_history().map(|(scope, row)| Recent {
-            scope: scope.clone(),
-            id: row.id.clone(),
-            title: if row.title.is_empty() {
-                row.id.clone()
-            } else {
-                row.title.clone()
-            },
-            updated_at: row.updated_at,
-            status: defined::session_status(&row.status, false),
-            live: false,
-        });
         let mut kept: HashMap<(Scope, String), Recent> = HashMap::new();
-        for row in self.catalog.recent().into_iter().chain(history) {
+        for row in self.recent_sessions() {
             if projects::owner(defined, &row.scope.project)
                 .is_none_or(|owner| owner.id != project.id)
             {
@@ -1778,7 +1722,7 @@ impl Mobile {
         let palette = Palette::get(cx);
         let pending = self.catalog.pending().is_some();
         let disabled = self.busy || pending;
-        let kind = arcade::cartridge_for_route(&recent.scope.route);
+        let subordinate = recent.role.is_subordinate();
         let title = recent.title.clone();
         // On a single-folder project the folder is already named in the header,
         // so every row says which harness and provider it runs on instead. A
@@ -1792,6 +1736,12 @@ impl Mobile {
         let opened = recent.clone();
         arcade::tappable_card(("project-thread", index), palette, false)
             .border_color(rgb(catalog::status_border(palette, recent.status)))
+            .when(subordinate, |card| {
+                card.bg(rgb(arcade::mix(palette.bg, palette.panel, 55)))
+            })
+            .when_some(recent.role_caption(), |card, caption| {
+                card.child(arcade::eyebrow(palette, Tone::Muted, caption, cx))
+            })
             .on_click(cx.listener(move |app, _, window, cx| {
                 if !disabled {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
@@ -1804,13 +1754,17 @@ impl Mobile {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    .child(arcade::cartridge(palette, kind, true))
+                    .child(arcade::cartridge(palette, recent.cartridge(), true))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(if subordinate {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::SEMIBOLD
+                            })
                             .text_color(rgb(palette.fg))
                             .child(title),
                     )

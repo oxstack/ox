@@ -289,64 +289,73 @@ impl Catalog {
         out
     }
 
-    /// Every non-archived live session, for Home's recent unassigned threads.
+    /// Project-list rows use the same role and parent caption for live and historical sessions.
+    pub(crate) fn recent_session(
+        &self,
+        scope: &Scope,
+        row: &SessionView,
+        live: bool,
+    ) -> crate::defined_projects::Recent {
+        let waiting = live
+            && self
+                .waiting
+                .get(scope)
+                .is_some_and(|ids| ids.contains(&row.id));
+        let (role, origin) = session_tree::classify_session(row);
+        let parent_hint = role
+            .is_subordinate()
+            .then(|| {
+                if let Some(origin) = origin.as_ref() {
+                    if let Some(linked) = origin.linked.as_ref() {
+                        return if linked.host.trim().is_empty() {
+                            Some("Lead on another host".into())
+                        } else {
+                            Some(format!("Lead on {}", linked.host))
+                        };
+                    }
+                    if let Some(parent_id) = origin.parent.session.as_deref()
+                        && let Some(parent_scope) = origin.parent.scope.as_ref()
+                        && let Some(title) = self.title_for(parent_scope, parent_id)
+                    {
+                        return Some(format!("Under {title}"));
+                    }
+                    let leaf = origin
+                        .parent
+                        .project
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| origin.parent.project.display().to_string());
+                    return Some(format!("Lead in {leaf}"));
+                }
+                row.parent
+                    .as_deref()
+                    .and_then(|parent_id| self.title_for(scope, parent_id))
+                    .map(|title| format!("Under {title}"))
+            })
+            .flatten();
+        crate::defined_projects::Recent {
+            scope: scope.clone(),
+            id: row.id.clone(),
+            title: if row.title.is_empty() {
+                row.id.clone()
+            } else {
+                row.title.clone()
+            },
+            updated_at: row.updated_at,
+            status: crate::defined_projects::session_status(&row.status, waiting),
+            live,
+            role,
+            parent_hint,
+        }
+    }
+
     pub(crate) fn recent(&self) -> Vec<crate::defined_projects::Recent> {
         let mut out = Vec::new();
         for (scope, sessions) in &self.sessions {
-            for (id, row) in sessions {
-                if self.archived_id(scope, id) {
-                    continue;
+            for row in sessions.values() {
+                if !self.archived_id(scope, &row.id) {
+                    out.push(self.recent_session(scope, row, true));
                 }
-                let waiting = self
-                    .waiting
-                    .get(scope)
-                    .is_some_and(|waiting| waiting.contains(id));
-                let (role, origin) = session_tree::classify_session(row);
-                let parent_hint = role
-                    .is_subordinate()
-                    .then(|| {
-                        if let Some(origin) = origin.as_ref() {
-                            if let Some(linked) = origin.linked.as_ref() {
-                                return if linked.host.trim().is_empty() {
-                                    Some("Lead on another host".into())
-                                } else {
-                                    Some(format!("Lead on {}", linked.host))
-                                };
-                            }
-                            if let Some(parent_id) = origin.parent.session.as_deref()
-                                && let Some(parent_scope) = origin.parent.scope.as_ref()
-                                && let Some(title) = self.title_for(parent_scope, parent_id)
-                            {
-                                return Some(format!("Under {title}"));
-                            }
-                            let leaf = origin
-                                .parent
-                                .project
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| origin.parent.project.display().to_string());
-                            return Some(format!("Lead in {leaf}"));
-                        }
-                        row.parent
-                            .as_deref()
-                            .and_then(|parent_id| self.title_for(scope, parent_id))
-                            .map(|title| format!("Under {title}"))
-                    })
-                    .flatten();
-                out.push(crate::defined_projects::Recent {
-                    scope: scope.clone(),
-                    id: id.clone(),
-                    title: if row.title.is_empty() {
-                        id.clone()
-                    } else {
-                        row.title.clone()
-                    },
-                    updated_at: row.updated_at,
-                    status: crate::defined_projects::session_status(&row.status, waiting),
-                    live: true,
-                    role,
-                    parent_hint,
-                });
             }
         }
         out
