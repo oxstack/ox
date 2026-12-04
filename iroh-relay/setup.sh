@@ -11,11 +11,15 @@
 set -eu
 
 : "${RELAY_HOSTNAME:?the DNS name that points at this server}"
-: "${ACME_CONTACT:?the contact address Let's Encrypt asks for}"
+: "${ACME_CONTACT:?the certificate contact address}"
 : "${ADMIN_USER:?the login that replaces root}"
-# Keep this at the iroh version in app/Cargo.lock.
-IROH_RELAY_VERSION="${IROH_RELAY_VERSION:-1.6.0}"
 here="$(cd "$(dirname "$0")" && pwd)"
+# The relay runs the iroh version the apps were built with. Run from a
+# checkout, that is read from app/Cargo.lock; a copied folder must say it.
+if [ -z "${IROH_RELAY_VERSION:-}" ] && [ -f "$here/../app/Cargo.lock" ]; then
+  IROH_RELAY_VERSION="$(awk '/^name = "iroh-relay"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$here/../app/Cargo.lock")"
+fi
+: "${IROH_RELAY_VERSION:?the iroh-relay version in app/Cargo.lock}"
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update -qq
@@ -65,10 +69,10 @@ ufw allow 443/tcp
 ufw allow 7842/udp
 ufw --force enable
 
-# The relay is built here, as the admin user, at the pinned version.
+# The relay is built here, as the admin user, at that version.
 if [ "$(/usr/local/bin/iroh-relay --version 2>/dev/null)" != "iroh-relay $IROH_RELAY_VERSION" ]; then
   su - "$ADMIN_USER" -c '[ -x ~/.cargo/bin/cargo ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
-  su - "$ADMIN_USER" -c "~/.cargo/bin/cargo install iroh-relay --version $IROH_RELAY_VERSION --features server --locked --force"
+  su - "$ADMIN_USER" -c "\$HOME/.cargo/bin/cargo install iroh-relay --version $IROH_RELAY_VERSION --features server --locked --force"
   install -m 755 "$home/.cargo/bin/iroh-relay" /usr/local/bin/iroh-relay
 fi
 

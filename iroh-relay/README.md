@@ -18,10 +18,12 @@ use it yet: they still use iroh's public relays.
 
 ## Set up
 
-Copy this folder to the server and run, as root:
+Copy this folder to the server and run, as root, with the `iroh-relay`
+version from `app/Cargo.lock`. Run from a checkout, the script reads that
+version itself.
 
 ```sh
-RELAY_HOSTNAME=relay-hel1.oxstack.eu ACME_CONTACT=you@example.org ADMIN_USER=oscar sh setup.sh
+IROH_RELAY_VERSION=1.6.0 RELAY_HOSTNAME=relay-hel1.oxstack.eu ACME_CONTACT=you@example.org ADMIN_USER=oscar sh setup.sh
 ```
 
 The script can be run again at any time. It:
@@ -32,7 +34,7 @@ The script can be run again at any time. It:
   password login. Log in as that user before you close the root session;
 - opens TCP 22, 80 and 443 and UDP 7842 in the server's firewall and closes
   the rest;
-- builds `iroh-relay` at the pinned version and runs it as the `iroh-relay`
+- builds `iroh-relay` at that version and runs it as the `iroh-relay`
   service, which gets its own Let's Encrypt certificate.
 
 If the provider has its own firewall, give it the same four inbound rules.
@@ -60,11 +62,8 @@ start, until the certificate is issued.
 
 Debian updates itself. The relay does not: its version follows the iroh
 version in `app/Cargo.lock`. After an iroh upgrade in the apps, run the script
-again with the new version:
-
-```sh
-IROH_RELAY_VERSION=1.7.0 RELAY_HOSTNAME=… ACME_CONTACT=… ADMIN_USER=… sh setup.sh
-```
+again with the version now in that file. The script only rebuilds when the
+installed relay differs from it.
 
 ## Limits
 
