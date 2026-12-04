@@ -22,6 +22,25 @@ fn event() -> EventRef {
     EventRef::new("event-reference-0123456789").unwrap()
 }
 
+fn session_installation() -> InstallationId {
+    InstallationId::new(&URL_SAFE_NO_PAD.encode([9u8; 32])).unwrap()
+}
+
+fn session_reference() -> SessionRef {
+    SessionRef::new(&format!("s1_{}", URL_SAFE_NO_PAD.encode([8u8; 32]))).unwrap()
+}
+
+fn session_notification(kind: SessionKind) -> SessionNotification {
+    SessionNotification::new(
+        session_installation(),
+        session_reference(),
+        unix_ms() + 60_000,
+        kind,
+        7,
+    )
+    .unwrap()
+}
+
 fn client_with(origin: &str, http: reqwest::Client) -> Client {
     let config = Config::new(origin, &credential()).unwrap();
     let authorization = HeaderValue::from_str(&format!("Bearer {}", credential())).unwrap();
@@ -196,6 +215,85 @@ fn request_values_are_bounded_and_printable() {
     );
 }
 
+#[test]
+fn session_values_are_canonical_marked_and_versioned() {
+    let canonical = URL_SAFE_NO_PAD.encode([7u8; 32]);
+    assert!(SessionRef::new(&format!("s1_{canonical}")).is_ok());
+    for value in [
+        canonical.clone(),
+        format!("s1_{}", &canonical[..42]),
+        format!("s1_{canonical}0"),
+        format!("s1_{canonical}+"),
+        format!("s2_{canonical}"),
+    ] {
+        assert_eq!(SessionRef::new(&value).unwrap_err(), Invalid::SessionRef);
+    }
+    // The final base64url character carries unused bits. A different
+    // character that decodes to the same bytes is not canonical.
+    let mut noncanonical = canonical;
+    noncanonical.replace_range(42..43, "d");
+    assert_eq!(
+        SessionRef::new(&format!("s1_{noncanonical}")).unwrap_err(),
+        Invalid::SessionRef
+    );
+
+    let reference = session_reference();
+    assert!(
+        SessionNotification::new(
+            session_installation(),
+            reference.clone(),
+            1,
+            SessionKind::GoalReached,
+            1,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        SessionNotification::new(
+            InstallationId::new("installation-fixture").unwrap(),
+            reference.clone(),
+            1,
+            SessionKind::Finished,
+            1,
+        )
+        .unwrap_err(),
+        Invalid::SessionInstallationId
+    );
+    assert_eq!(
+        SessionNotification::new(
+            session_installation(),
+            reference.clone(),
+            0,
+            SessionKind::Finished,
+            1,
+        )
+        .unwrap_err(),
+        Invalid::ExpiresAt
+    );
+    for version in [0, MAX_SAFE_INTEGER as u64 + 1] {
+        assert_eq!(
+            SessionNotification::new(
+                session_installation(),
+                reference.clone(),
+                1,
+                SessionKind::Failed,
+                version,
+            )
+            .unwrap_err(),
+            Invalid::RegistrationVersion
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(SessionKind::Finished).unwrap(),
+        "finished"
+    );
+    assert_eq!(serde_json::to_value(SessionKind::Failed).unwrap(), "failed");
+    assert_eq!(
+        serde_json::to_value(SessionKind::GoalReached).unwrap(),
+        "goal_reached"
+    );
+}
+
 #[tokio::test]
 async fn queue_refuses_expired_and_far_notifications_before_the_network() {
     let client = client_with("https://127.0.0.1:1", reqwest::Client::new());
@@ -326,17 +424,28 @@ fn debug_redacts_identifiers_credentials_and_provider_tokens() {
         RoutingToken::new(token_value).unwrap(),
     );
     let notification = Notification::new(id, EventRef::new(event_value).unwrap(), 1).unwrap();
+    let session = SessionNotification::new(
+        session_installation(),
+        session_reference(),
+        1,
+        SessionKind::Finished,
+        1,
+    )
+    .unwrap();
     let config = Config::new("https://relay.example", &credential()).unwrap();
     let client = client_with("https://relay.example", reqwest::Client::new());
     for text in [
         format!("{installation:?}"),
         format!("{notification:?}"),
+        format!("{session:?}"),
         format!("{config:?}"),
         format!("{client:?}"),
     ] {
         assert!(!text.contains(id_value), "{text}");
         assert!(!text.contains(token_value), "{text}");
         assert!(!text.contains(event_value), "{text}");
+        assert!(!text.contains(session_reference().as_str()), "{text}");
+        assert!(!text.contains(&URL_SAFE_NO_PAD.encode([9u8; 32])), "{text}");
         assert!(!text.contains(&credential()), "{text}");
     }
 }
@@ -367,6 +476,293 @@ fn spawn_server(dir: &Path, scenario: &Value) -> (Child, u16) {
 
 fn record_body(record: &Value) -> Value {
     serde_json::from_str(record["body"].as_str().unwrap()).unwrap()
+}
+
+fn records(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn capability_enabled() -> Value {
+    json!({"status": 200, "body": {"sessionAlerts": 1}})
+}
+
+#[tokio::test]
+async fn typed_session_alert_checks_the_capability_and_keeps_legacy_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        capability_enabled(),
+        {"status": 202, "body": {"status": "queued"}},
+        {"status": 202, "body": {"status": "queued"}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+    let expires = unix_ms() + 60_000;
+    let session = SessionNotification::new(
+        session_installation(),
+        session_reference(),
+        expires,
+        SessionKind::Finished,
+        7,
+    )
+    .unwrap();
+
+    assert_eq!(
+        client.queue_session(&session).await,
+        Ok(QueueStatus::Queued)
+    );
+
+    let legacy = Notification::new(
+        InstallationId::new("installation-fixture").unwrap(),
+        event(),
+        expires,
+    )
+    .unwrap()
+    .with_registration_version(7)
+    .unwrap();
+    assert_eq!(client.queue(&legacy).await, Ok(QueueStatus::Queued));
+    assert!(server.wait().unwrap().success());
+
+    let records = records(dir.path());
+    assert_eq!(records.len(), 3);
+    let bearer = format!("Bearer {}", credential());
+    for record in &records {
+        assert_eq!(record["authorization"], bearer);
+    }
+    assert_eq!(records[0]["method"], "GET");
+    assert_eq!(records[0]["path"], "/v1/capabilities");
+    assert_eq!(records[0]["body"], "");
+
+    assert_eq!(records[1]["method"], "POST");
+    assert_eq!(records[1]["path"], "/v1/notifications");
+    assert_eq!(
+        record_body(&records[1]),
+        json!({
+            "installationId": URL_SAFE_NO_PAD.encode([9u8; 32]),
+            "eventRef": format!("s1_{}", URL_SAFE_NO_PAD.encode([8u8; 32])),
+            "expiresAt": expires,
+            "kind": "finished",
+            "registrationVersion": 7,
+        })
+    );
+
+    // The legacy approval body is byte-identical to the pre-session path:
+    // same field order, no kind, and the optional registration version only
+    // when the caller supplied one.
+    assert_eq!(records[2]["method"], "POST");
+    assert_eq!(
+        records[2]["body"],
+        format!(
+            r#"{{"installationId":"installation-fixture","eventRef":"event-reference-0123456789","expiresAt":{expires},"registrationVersion":7}}"#
+        )
+    );
+}
+
+#[tokio::test]
+async fn typed_send_fails_closed_without_the_exact_capability_body() {
+    let cases = [
+        (
+            json!({"status": 200, "body": {"sessionAlerts": 0}}),
+            Error::SessionAlertsUnavailable,
+        ),
+        (
+            json!({"status": 404, "body": {"error": "not_found"}}),
+            Error::SessionAlertsUnavailable,
+        ),
+        (
+            json!({"status": 200, "body": {"sessionAlerts": 1, "extra": true}}),
+            Error::SessionAlertsUnavailable,
+        ),
+        (
+            json!({"status": 200, "body": {"sessionAlerts": "1"}}),
+            Error::SessionAlertsUnavailable,
+        ),
+        (
+            json!({"status": 200, "raw": "{\"sessionAlerts\":1,\"sessionAlerts\":1}"}),
+            Error::SessionAlertsUnavailable,
+        ),
+        (
+            json!({"status": 200, "body": [1]}),
+            Error::SessionAlertsUnavailable,
+        ),
+        (
+            json!({"status": 200, "raw": "not json"}),
+            Error::SessionAlertsUnavailable,
+        ),
+        (
+            json!({"status": 302, "body": {}, "location": "https://127.0.0.1:1/"}),
+            Error::UnexpectedStatus(302),
+        ),
+    ];
+    for (index, (step, expected)) in cases.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, port) = spawn_server(dir.path(), &json!([step]));
+        let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+        let result = client
+            .queue_session(&session_notification(SessionKind::Failed))
+            .await;
+        assert!(server.wait().unwrap().success());
+        assert_eq!(result, Err(expected), "capability case {index}");
+        let records = records(dir.path());
+        assert_eq!(records.len(), 1, "capability case {index}");
+        assert_eq!(records[0]["method"], "GET", "capability case {index}");
+        assert_eq!(
+            records[0]["path"], "/v1/capabilities",
+            "capability case {index}"
+        );
+        assert_eq!(
+            records[0]["authorization"],
+            format!("Bearer {}", credential()),
+            "capability case {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn typed_capability_and_enqueue_stop_on_authentication_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, port) = spawn_server(
+        dir.path(),
+        &json!([{"status": 401, "body": {"error": "unauthorized"}}]),
+    );
+    let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+    assert_eq!(
+        client
+            .queue_session(&session_notification(SessionKind::GoalReached))
+            .await,
+        Err(Error::Unauthorized)
+    );
+    assert!(server.wait().unwrap().success());
+    let capability_records = records(dir.path());
+    assert_eq!(capability_records.len(), 1);
+    assert_eq!(capability_records[0]["method"], "GET");
+
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        capability_enabled(),
+        {"status": 401, "body": {"error": "unauthorized"}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+    assert_eq!(
+        client
+            .queue_session(&session_notification(SessionKind::GoalReached))
+            .await,
+        Err(Error::Unauthorized)
+    );
+    assert!(server.wait().unwrap().success());
+    let records = records(dir.path());
+    assert_eq!(records.len(), 2);
+    let bearer = format!("Bearer {}", credential());
+    for record in &records {
+        assert_eq!(record["authorization"], bearer);
+    }
+    assert_eq!(records[1]["method"], "POST");
+    assert_eq!(records[1]["path"], "/v1/notifications");
+}
+
+#[tokio::test]
+async fn typed_enqueue_refusal_never_falls_back_to_an_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        capability_enabled(),
+        {"status": 422, "body": {"error": "kind_unavailable"}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+    assert_eq!(
+        client
+            .queue_session(&session_notification(SessionKind::Finished))
+            .await,
+        Err(Error::KindUnavailable)
+    );
+    assert!(server.wait().unwrap().success());
+
+    let records = records(dir.path());
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["method"], "GET");
+    assert_eq!(records[1]["method"], "POST");
+    assert_eq!(record_body(&records[1])["kind"], "finished");
+}
+
+#[tokio::test]
+async fn fcm_action_registration_requires_an_explicit_relay_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        {"status": 404, "body": {}},
+        {"status": 200, "body": {"approvalActions": 0}},
+        {"status": 401, "body": {}},
+        {"status": 200, "body": {"approvalActions": true}},
+        {"status": 200, "body": [1]},
+        {"status": 200, "body": {"approvalActions": 1, "sessionAlerts": 1}},
+        {"status": 200, "body": {"approvalActions": 1}},
+        {"status": 200, "body": {"status": "registered", "version": 3}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let ca =
+        reqwest::Certificate::from_pem(&std::fs::read(dir.path().join("ca.pem")).unwrap()).unwrap();
+    let address: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let http = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .resolve("relay.fixture.test", address)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(9))
+        .build()
+        .unwrap();
+    let client = client_with("https://relay.fixture.test", http);
+    let id = "A".repeat(43);
+    let installation = Installation::new(
+        InstallationId::new(&id).unwrap(),
+        Provider::Fcm,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+    );
+    for error in [
+        Error::ApprovalActionsUnavailable,
+        Error::ApprovalActionsUnavailable,
+        Error::Unauthorized,
+        Error::UnexpectedResponse,
+        Error::UnexpectedResponse,
+        Error::UnexpectedResponse,
+    ] {
+        assert_eq!(
+            client
+                .register_fcm_approval_actions_versioned(&installation, 3)
+                .await,
+            Err(error)
+        );
+    }
+    assert_eq!(
+        client
+            .register_fcm_approval_actions_versioned(&installation, 3)
+            .await,
+        Ok(RegistrationStatus::Registered)
+    );
+    assert!(server.wait().unwrap().success());
+    let records: Vec<Value> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 8);
+    let bearer = format!("Bearer {}", credential());
+    for probe in &records[..7] {
+        assert_eq!(probe["path"], "/v1/capabilities/approval-actions");
+        assert_eq!(probe["method"], "GET");
+        assert_eq!(probe["authorization"], bearer);
+        assert_eq!(probe["body"], "");
+    }
+    let registration = &records[7];
+    assert_eq!(registration["method"], "PUT");
+    assert_eq!(registration["path"], "/v1/registrations");
+    let body = record_body(registration);
+    assert_eq!(body["installationId"], id);
+    assert_eq!(body["provider"], "fcm");
+    assert_eq!(body["version"], 3);
+    assert_eq!(body["approvalActions"], true);
 }
 
 #[tokio::test]
@@ -500,6 +896,12 @@ async fn wire_requests_follow_the_relay_contract() {
     );
     assert_eq!(records[3]["method"], "POST");
     assert_eq!(records[3]["path"], "/v1/notifications");
+    assert_eq!(
+        records[3]["body"],
+        format!(
+            r#"{{"installationId":"{id_value}","eventRef":"event-reference-0123456789","expiresAt":{expires}}}"#
+        )
+    );
     assert_eq!(
         record_body(&records[3]),
         json!({
@@ -728,6 +1130,13 @@ async fn a_stateless_worker_gets_the_route_with_each_alert_and_no_registration()
         assert_eq!(record["authorization"], Value::Null);
     }
     let body = record_body(&records[0]);
+    assert_eq!(
+        records[0]["body"],
+        format!(
+            r#"{{"provider":"apns","routingToken":"routing-token-fixture","eventRef":"event-reference-0123456789","expiresAt":{},"pairingHint":"pairing-hint-fixture"}}"#,
+            alert.expires_at()
+        )
+    );
     assert_eq!(
         body,
         json!({

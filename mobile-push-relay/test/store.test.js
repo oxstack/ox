@@ -28,6 +28,7 @@ import {
 } from '../src/store/relay-store.js';
 import {
   MIGRATION_1_TO_2_SQL,
+  MIGRATION_2_TO_3_SQL,
   SCHEMA_V1_SQL,
   SCHEMA_VERSION,
 } from '../src/store/schema.js';
@@ -43,6 +44,7 @@ const INSTALL_A = 'install-alpha';
 const INSTALL_B = 'install-bravo';
 const TOKEN_A = `apns-${'a'.repeat(59)}`;
 const TOKEN_B = `apns-${'b'.repeat(59)}`;
+const FCM_TOKEN = `fcm:${'c'.repeat(40)}`;
 const STORE_URL = new URL('../src/store/sqlite-store.js', import.meta.url).href;
 
 function eventRef(label) {
@@ -549,6 +551,23 @@ test('the schema has no column for prompts, sessions, keys or decisions', async 
     assert.equal(columns.has('host_id'), true);
     assert.equal(columns.has('registration_id'), true);
     assert.equal(columns.has('kind'), true);
+
+    const registrationColumns = new Map(
+      db
+        .prepare('PRAGMA table_info(registrations)')
+        .all()
+        .map((column) => [column.name, column]),
+    );
+    const approvalActions = registrationColumns.get('approval_actions');
+    assert.deepEqual(
+      {
+        type: approvalActions.type,
+        notnull: approvalActions.notnull,
+        dflt_value: approvalActions.dflt_value,
+      },
+      { type: 'INTEGER', notnull: 1, dflt_value: '0' },
+      'a fresh database defaults every registration to the legacy alert',
+    );
   } finally {
     db.close();
   }
@@ -1039,6 +1058,183 @@ test('a same-version operation must match the recorded provider and token', asyn
   }
 });
 
+test('approval actions need ordering, FCM and a canonical installation id', async (t) => {
+  const { open } = workspace(t);
+  const store = open();
+  const canonical = {
+    installationId: PAIRING_HINT_INSTALLATION,
+    provider: Provider.FCM,
+    routingToken: FCM_TOKEN,
+    approvalActions: true,
+  };
+
+  // The capability is meaningless without an operation the ordering fence can
+  // compare, so an unversioned request cannot claim it.
+  await assert.rejects(
+    register(store, canonical),
+    (error) => error instanceof InvalidInputError && error.field === 'approvalActions',
+  );
+  // APNs carries the legacy approval alert, and the FCM dispatcher derives its
+  // pairing hint from a canonical installation id.
+  await assert.rejects(
+    versionedRegister(store, { ...canonical, provider: Provider.APNS }),
+    (error) => error instanceof InvalidInputError && error.field === 'approvalActions',
+  );
+  await assert.rejects(
+    versionedRegister(store, { ...canonical, installationId: INSTALL_A }),
+    (error) => error instanceof InvalidInputError && error.field === 'approvalActions',
+  );
+  for (const approvalActions of ['true', 1, null, 0]) {
+    await assert.rejects(
+      versionedRegister(store, { ...canonical, approvalActions }),
+      (error) =>
+        error instanceof InvalidInputError && error.field === 'approvalActions',
+      JSON.stringify(approvalActions),
+    );
+  }
+
+  // None of the refusals created or fenced the binding, so the legacy
+  // unversioned form still works and reads as no capability.
+  const legacy = await register(store, { approvalActions: false });
+  assert.equal(legacy.created, true);
+  assert.equal(legacy.registration.approvalActions, false);
+
+  const versioned = await versionedRegister(store, canonical);
+  assert.equal(versioned.version, 1);
+  assert.equal(versioned.registration.approvalActions, true);
+  assert.equal(versioned.registration.provider, Provider.FCM);
+});
+
+test('an approval-actions capability is part of the same-version contract', async (t) => {
+  const { open } = workspace(t);
+  let store = open();
+  const request = {
+    hostId: HOST_A,
+    installationId: PAIRING_HINT_INSTALLATION,
+    provider: Provider.FCM,
+    routingToken: FCM_TOKEN,
+    version: 1,
+    operationExpiresAt: NOW + 60_000,
+    approvalActions: true,
+  };
+
+  const first = await store.registerInstallation(request);
+  assert.equal(first.created, true);
+  assert.equal(first.registration.approvalActions, true);
+
+  // Omitted is false for an old client, so either way the same version with a
+  // different capability is a different operation.
+  const withoutCapability = { ...request };
+  delete withoutCapability.approvalActions;
+  await assert.rejects(
+    store.registerInstallation({ ...request, approvalActions: false }),
+    (error) => error instanceof StaleOperationError,
+  );
+  await assert.rejects(
+    store.registerInstallation(withoutCapability),
+    (error) => error instanceof StaleOperationError,
+  );
+  await store.close();
+
+  // The capability is on disk: the exact repeat still matches after a reopen,
+  // and the old-client form is still the different operation.
+  store = open();
+  try {
+    const repeat = await store.registerInstallation(request);
+    assert.equal(repeat.created, false);
+    assert.equal(repeat.rotated, false);
+    assert.equal(repeat.version, 1);
+    assert.equal(repeat.registration.approvalActions, true);
+    await assert.rejects(
+      store.registerInstallation(withoutCapability),
+      (error) => error instanceof StaleOperationError,
+    );
+  } finally {
+    await store.close();
+  }
+});
+
+test('a capability change starts a generation and invalidates old deliveries', async (t) => {
+  const { open } = workspace(t);
+  const store = open();
+  const request = {
+    hostId: HOST_A,
+    installationId: PAIRING_HINT_INSTALLATION,
+    provider: Provider.FCM,
+    routingToken: FCM_TOKEN,
+  };
+
+  const first = await store.registerInstallation({
+    ...request,
+    version: 1,
+    operationExpiresAt: NOW + 60_000,
+    approvalActions: true,
+  });
+  assert.equal(first.registration.generation, 1);
+
+  const queued = await store.enqueueDelivery({
+    hostId: HOST_A,
+    installationId: PAIRING_HINT_INSTALLATION,
+    eventRef: eventRef('actions-before'),
+    expiresAt: NOW + 60_000,
+    registrationVersion: 1,
+  });
+  assert.equal(queued.status, EnqueueStatus.QUEUED);
+  const [lease] = await store.claimDeliveries({ limit: 1 });
+  assert.equal(lease.deliveryId, queued.delivery.deliveryId);
+
+  // A newer register that omits the capability is the legacy alert. It is a
+  // downgrade, so the queued lease from the action-capable generation must not
+  // survive to deliver the other format.
+  const downgrade = await store.registerInstallation({
+    ...request,
+    version: 2,
+    operationExpiresAt: NOW + 60_000,
+  });
+  assert.equal(downgrade.rotated, true);
+  assert.equal(downgrade.registration.generation, 2);
+  assert.equal(downgrade.registration.approvalActions, false);
+  assert.equal(downgrade.invalidatedDeliveries, 1);
+  assert.deepEqual(
+    await store.validateLease({ leaseId: lease.leaseId }),
+    { status: 'stale_lease' },
+  );
+  assert.deepEqual(await store.claimDeliveries({ limit: 10 }), []);
+
+  const queuedAgain = await store.enqueueDelivery({
+    hostId: HOST_A,
+    installationId: PAIRING_HINT_INSTALLATION,
+    eventRef: eventRef('actions-after'),
+    expiresAt: NOW + 60_000,
+    registrationVersion: 2,
+  });
+  assert.equal(queuedAgain.status, EnqueueStatus.QUEUED);
+
+  // The same change in the other direction rotates just the same.
+  const upgrade = await store.registerInstallation({
+    ...request,
+    version: 3,
+    operationExpiresAt: NOW + 60_000,
+    approvalActions: true,
+  });
+  assert.equal(upgrade.rotated, true);
+  assert.equal(upgrade.registration.generation, 3);
+  assert.equal(upgrade.registration.approvalActions, true);
+  assert.equal(upgrade.invalidatedDeliveries, 1);
+
+  // A newer version with the same capability is the same binding, not a
+  // synthetic rotation.
+  const steady = await store.registerInstallation({
+    ...request,
+    version: 4,
+    operationExpiresAt: NOW + 60_000,
+    approvalActions: true,
+  });
+  assert.equal(steady.rotated, false);
+  assert.equal(steady.registration.generation, 3);
+  assert.equal(steady.version, 4);
+});
+
 test('an unversioned operation cannot follow a fence', async (t) => {
   const { open } = workspace(t);
   const store = open();
@@ -1493,6 +1689,15 @@ test('opens a version 1 database without rewriting its rows', async (t) => {
         0,
         'a migrated row is legacy until its first versioned operation',
       );
+      assert.equal(
+        db
+          .prepare(
+            'SELECT approval_actions FROM registrations WHERE registration_id = ?',
+          )
+          .get('legacy-registration').approval_actions,
+        0,
+        'a version-1 registration keeps the legacy alert',
+      );
       assert.deepEqual(
         {
           ...db
@@ -1623,6 +1828,15 @@ test('opens a version 2 database and keeps lease, retry and dedup state in versi
           { delivery_id: 'v2-queued', kind: 'approval' },
         ],
       );
+      assert.equal(
+        db
+          .prepare(
+            'SELECT approval_actions FROM registrations WHERE registration_id = ?',
+          )
+          .get('v2-registration').approval_actions,
+        0,
+        'a version-2 registration keeps the legacy alert',
+      );
     } finally {
       db.close();
     }
@@ -1691,6 +1905,54 @@ test('opens a version 2 database and keeps lease, retry and dedup state in versi
   } finally {
     await store.close();
   }
+});
+
+test('opens a version 3 database and keeps its registration and queued approval', async (t) => {
+  const { open, path } = workspace(t);
+  const binding = {
+    hostId: HOST_A,
+    installationId: PAIRING_HINT_INSTALLATION,
+    provider: Provider.FCM,
+    routingToken: FCM_TOKEN,
+    version: 5,
+    operationExpiresAt: NOW + 60_000,
+  };
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.exec(SCHEMA_V1_SQL + MIGRATION_1_TO_2_SQL + MIGRATION_2_TO_3_SQL);
+    legacy.exec('PRAGMA user_version = 3');
+    legacy.prepare(`
+      INSERT INTO registrations (registration_id, host_id, installation_id, provider,
+        routing_token, generation, state, ordered, created_at, updated_at)
+      VALUES ('v3-registration', ?, ?, 'fcm', ?, 2, 'active', 1, ?, ?)
+    `).run(HOST_A, PAIRING_HINT_INSTALLATION, FCM_TOKEN, NOW, NOW);
+    legacy.prepare(`
+      INSERT INTO registration_fences
+        (host_id, installation_id, version, operation, recorded_at, retain_until)
+      VALUES (?, ?, 5, 'register', ?, ?)
+    `).run(HOST_A, PAIRING_HINT_INSTALLATION, NOW, NOW + 60_000);
+    legacy.prepare(`
+      INSERT INTO deliveries (delivery_id, host_id, registration_id,
+        registration_generation, event_ref, kind, state, max_attempts, expires_at,
+        next_attempt_at, created_at, updated_at)
+      VALUES ('v3-delivery', ?, 'v3-registration', 2, ?, 'approval', 'queued', 3, ?, ?, ?, ?)
+    `).run(HOST_A, eventRef('v3-delivery'), NOW + 60_000, NOW, NOW, NOW);
+  } finally {
+    legacy.close();
+  }
+
+  const store = open();
+  const repeated = await store.registerInstallation(binding);
+  assert.equal(repeated.registration.generation, 2);
+  assert.equal(repeated.registration.approvalActions, false);
+  await assert.rejects(
+    store.registerInstallation({ ...binding, approvalActions: true }),
+    StaleOperationError,
+  );
+  const [lease] = await store.claimDeliveries({ limit: 1 });
+  assert.equal(lease.deliveryId, 'v3-delivery');
+  assert.equal(lease.attempt, 1);
+  assert.equal(lease.routingToken, FCM_TOKEN);
 });
 
 test('queues a typed session only for a canonical FCM registration', async (t) => {

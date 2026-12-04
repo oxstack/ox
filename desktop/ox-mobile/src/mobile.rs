@@ -7,7 +7,6 @@ use crate::arcade::{
     runner::{Finished, Runner},
     scene::{self, Scene},
 };
-#[cfg(target_os = "ios")]
 use crate::device_auth;
 use crate::host_details;
 #[cfg(target_os = "ios")]
@@ -539,7 +538,6 @@ pub(crate) struct Mobile {
     turn_review: Option<turn_review::State>,
     host_terminal: Option<Entity<Terminal>>,
     host_terminal_back: Screen,
-    #[cfg(target_os = "ios")]
     device_protection_request: Option<Task<()>>,
     creating: bool,
     sessions_list: scroll_rows::ScrollRows<String>,
@@ -1009,7 +1007,6 @@ impl Mobile {
             turn_review: None,
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
-            #[cfg(target_os = "ios")]
             device_protection_request: None,
             creating: false,
             sessions_list: scroll_rows::ScrollRows::new(None),
@@ -1133,6 +1130,9 @@ impl Mobile {
                 app.sync_platform_appearance(cx);
                 app.recovery.activated();
                 cx.notify();
+            } else {
+                #[cfg(target_os = "android")]
+                app.flush_drafts();
             }
         });
         app._subscriptions.push(appearance_changed);
@@ -2216,7 +2216,6 @@ impl Mobile {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
         }
-        #[cfg(target_os = "ios")]
         if screen != Screen::Settings {
             self.device_protection_request = None;
         }
@@ -4869,7 +4868,7 @@ impl Mobile {
                             // pairing confirms the explicit notification opt-in.
                             let preference = if intent != AlertIntent::Default {
                                 client
-                                    .settings(serde_json::json!({"action": "native_push_approval_actions"}))
+                                    .settings(crate::alert_settings::approval_actions_request(None))
                                     .await
                                     .ok()
                             } else {
@@ -8082,7 +8081,6 @@ impl Mobile {
                     })),
             );
 
-        #[cfg(target_os = "ios")]
         let fleet_card = fleet_card
             .child(
                 div()
@@ -8091,8 +8089,8 @@ impl Mobile {
                     .min_h(px(arcade::TOUCH_TARGET))
                     .child(
                         Switch::new("terminal-protection")
-                            .label("Require Face ID or passcode for terminal")
-                            .checked(device_auth::required_for_terminal())
+                            .label(format!("Require {} for terminal", device_auth::METHOD))
+                            .checked(device_auth::Protection::Terminal.required())
                             .disabled(self.device_protection_request.is_some())
                             .on_change(cx.listener(|app, required: &bool, window, cx| {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
@@ -8112,7 +8110,7 @@ impl Mobile {
                     .min_h(px(arcade::TOUCH_TARGET))
                     .child(
                         Switch::new("key-transfer-protection")
-                            .label("Require Face ID or passcode for key transfer")
+                            .label(format!("Require {} for key transfer", device_auth::METHOD))
                             .checked(device_auth::Protection::KeyTransfer.required())
                             .disabled(self.device_protection_request.is_some())
                             .on_change(cx.listener(|app, required: &bool, window, cx| {
@@ -8172,7 +8170,6 @@ impl Mobile {
             .child(danger_card)
     }
 
-    #[cfg(target_os = "ios")]
     fn change_device_protection(
         &mut self,
         protection: device_auth::Protection,
@@ -8188,11 +8185,13 @@ impl Mobile {
         self.device_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
             use device_auth::Outcome;
 
-            let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+            let result = authentication.await;
             let _ = this.update_in(cx, |app, _, cx| {
                 app.device_protection_request = None;
                 if matches!(result, Outcome::Allowed) {
-                    protection.set(required);
+                    if protection.set(required).is_err() {
+                        app.error = Some("Could not save device protection on this phone.".into());
+                    }
                 } else {
                     app.error = result.error().map(str::to_owned);
                 }
@@ -8591,7 +8590,6 @@ impl Mobile {
         self.key_transfer.send_error = None;
         self.key_transfer.receipt = None;
         let destination_id = destination.id;
-        #[cfg(target_os = "ios")]
         if device_auth::Protection::KeyTransfer.required() {
             let epoch = self.pairing_epoch;
             let generation = self.key_transfer.generation;
@@ -8600,7 +8598,7 @@ impl Mobile {
             self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
                 use device_auth::Outcome;
 
-                let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+                let result = authentication.await;
                 let _ = view.update_in(cx, |app, window, cx| {
                     if !app.key_transfer_matches(epoch, generation, &destination_id) {
                         return;

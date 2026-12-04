@@ -276,8 +276,17 @@ impl Workbench {
         } else if count < previous {
             view.list.splice(count..previous, 0);
         }
-        for row in changed_rows {
-            view.list.remeasure_items(row..row + 1);
+        // One call per run of neighbouring rows: an opened history marks every
+        // row, and the list rebuilds its tree once per call.
+        let mut changed_rows = changed_rows;
+        changed_rows.sort_unstable();
+        let mut rows = changed_rows.into_iter().peekable();
+        while let Some(start) = rows.next() {
+            let mut end = start + 1;
+            while let Some(row) = rows.next_if(|row| *row <= end) {
+                end = end.max(row + 1);
+            }
+            view.list.remeasure_items(start..end);
         }
         let height = view.list.viewport_bounds().size.height;
         if height > px(0.) {
@@ -981,6 +990,7 @@ mod tests {
         let timeline = Timeline {
             items: vec![user("t1", "u1"), user("t2", "u2")],
             detail: json!({"ready": true}),
+            ..Default::default()
         };
         let origin: serde_json::Value = serde_json::from_str(
             &r#"{"relation":"handoff","parent":{"project":"/p","scope":null,"session":"s","runtime":"claude"},

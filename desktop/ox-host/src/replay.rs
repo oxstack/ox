@@ -1,12 +1,14 @@
 use crate::transport::Packet;
-use ox_desk_core::host_protocol::{Cursor, Scope, supports_route};
+use ox_desk_core::host_protocol::{Cursor, INCREMENTAL_TIMELINE_VERSION, Scope, supports_route};
 use std::collections::VecDeque;
 
 pub(crate) struct Replay {
     pub(crate) cursor: Cursor,
     floor: u64,
     bytes: usize,
-    frames: VecDeque<(u64, Scope, Packet)>,
+    /// Sequence, scope, frame, and whether the frame holds a change that only a
+    /// client with incremental timelines can apply.
+    frames: VecDeque<(u64, Scope, Packet, bool)>,
 }
 impl Replay {
     pub(crate) fn new(seq: u64, epoch: String) -> Self {
@@ -17,11 +19,12 @@ impl Replay {
             frames: Default::default(),
         }
     }
-    pub(crate) fn append(&mut self, scope: Scope, packet: Packet) {
+    pub(crate) fn append(&mut self, scope: Scope, packet: Packet, incremental: bool) {
         self.bytes += packet.len();
-        self.frames.push_back((self.cursor.seq, scope, packet));
+        self.frames
+            .push_back((self.cursor.seq, scope, packet, incremental));
         while self.bytes > 8 * 1024 * 1024 || self.frames.len() > 4096 {
-            let (seq, _, data) = self.frames.pop_front().expect("nonempty replay");
+            let (seq, _, data, _) = self.frames.pop_front().expect("nonempty replay");
             self.floor = seq;
             self.bytes -= data.len();
         }
@@ -39,18 +42,26 @@ impl Replay {
             return None;
         }
         let seq = cursor.seq;
+        let wanted = move |(i, s, _, _): &&(u64, Scope, Packet, bool)| {
+            *i > seq
+                && match scope {
+                    Some(wanted) => wanted == s,
+                    None => s.route.runtime != ox_desk_core::runtime::Runtime::OpenCode,
+                }
+                && supports_route(version, &s.route)
+        };
+        // The frames are kept as the newest clients read them. An older client
+        // that missed one it cannot apply starts from a snapshot instead.
+        if version < INCREMENTAL_TIMELINE_VERSION
+            && self.frames.iter().filter(wanted).any(|frame| frame.3)
+        {
+            return None;
+        }
         Some(
             self.frames
                 .iter()
-                .filter(move |(i, s, _)| {
-                    *i > seq
-                        && match scope {
-                            Some(wanted) => wanted == s,
-                            None => s.route.runtime != ox_desk_core::runtime::Runtime::OpenCode,
-                        }
-                        && supports_route(version, &s.route)
-                })
-                .map(|(_, _, p)| p.clone()),
+                .filter(wanted)
+                .map(|frame| frame.2.clone()),
         )
     }
 }
@@ -73,7 +84,7 @@ mod tests {
         let start = replay.cursor.clone();
         for (scope, value) in [(&a, 10), (&b, 20), (&a, 30)] {
             replay.cursor.seq += 1;
-            replay.append(scope.clone(), vec![value].into());
+            replay.append(scope.clone(), vec![value].into(), false);
         }
         assert_eq!(
             replay
@@ -113,9 +124,35 @@ mod tests {
         );
         for _ in 0..4097 {
             replay.cursor.seq += 1;
-            replay.append(a.clone(), vec![1].into());
+            replay.append(a.clone(), vec![1].into(), false);
         }
         assert!(replay.after(None, &start, 1).is_none());
+    }
+
+    #[test]
+    fn an_older_client_that_missed_an_incremental_frame_starts_from_a_snapshot() {
+        let (a, b) = (scope("/a"), scope("/b"));
+        let mut replay = Replay::new(0, "boot".into());
+        let start = replay.cursor.clone();
+        for (scope, marker, incremental) in [(&a, 1, false), (&b, 2, true), (&a, 3, false)] {
+            replay.cursor.seq += 1;
+            replay.append(scope.clone(), vec![marker].into(), incremental);
+        }
+        let markers = |scope: Option<&Scope>, cursor: &Cursor, version| {
+            replay
+                .after(scope, cursor, version)
+                .map(|frames| frames.map(|packet| packet[0]).collect::<Vec<_>>())
+        };
+        let newest = INCREMENTAL_TIMELINE_VERSION;
+        assert_eq!(markers(None, &start, newest), Some(vec![1, 2, 3]));
+        assert_eq!(markers(None, &start, newest - 1), None);
+        // Only a frame the client would be sent counts.
+        assert_eq!(markers(Some(&a), &start, newest - 1), Some(vec![1, 3]));
+        let seen = Cursor {
+            epoch: "boot".into(),
+            seq: start.seq + 2,
+        };
+        assert_eq!(markers(None, &seen, newest - 1), Some(vec![3]));
     }
 
     #[test]
@@ -130,7 +167,7 @@ mod tests {
         };
         for (scope, marker) in [(antigravity, 1), (codex, 2)] {
             replay.cursor.seq += 1;
-            replay.append(scope, vec![marker].into());
+            replay.append(scope, vec![marker].into(), false);
         }
         let markers = |version| {
             replay

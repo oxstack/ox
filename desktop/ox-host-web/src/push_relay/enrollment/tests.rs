@@ -379,6 +379,7 @@ fn unsafe_identifiers_and_file_contents_are_refused_without_echoing_them() {
                     generation: 1,
                 }),
                 revoked: false,
+                approval_actions: false,
             },
         )]),
     })
@@ -545,6 +546,7 @@ fn malformed_or_inconsistent_state_is_refused() {
         generation: 1,
         pending,
         revoked,
+        approval_actions: false,
     };
 
     let (_root, dir) = host();
