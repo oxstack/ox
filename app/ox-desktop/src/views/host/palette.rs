@@ -970,9 +970,36 @@ impl Host {
                     let title = meta
                         .and_then(|m| m.custom_title.clone())
                         .unwrap_or_else(|| r.title().to_owned());
+                    let role = if r.worker
+                        || store.origin(&r.id).is_some_and(|o| {
+                            o.relation != ox_desk_core::origin::Relation::Handoff
+                                && o.handoff.is_none()
+                        }) {
+                        self.workers
+                            .read(cx)
+                            .parents
+                            .get(&(p.project.clone(), r.id.clone()))
+                            .and_then(|link| link.title.as_deref())
+                            .map_or_else(
+                                || "Worker".to_owned(),
+                                |lead| format!("Worker under {lead}"),
+                            )
+                    } else if r.parent_thread_id.is_some() {
+                        self.workers
+                            .read(cx)
+                            .parents
+                            .get(&(p.project.clone(), r.id.clone()))
+                            .and_then(|link| link.title.as_deref())
+                            .map_or_else(
+                                || "Subagent".to_owned(),
+                                |lead| format!("Subagent under {lead}"),
+                            )
+                    } else {
+                        "Lead".to_owned()
+                    };
                     let index = add(
                         title,
-                        format!("Thread · {} · {route}", p.project.display()),
+                        format!("{role} · {} · {route}", p.project.display()),
                         target,
                     );
                     overrides.push((index, status, owner_route));
@@ -1014,9 +1041,32 @@ impl Host {
             let title = meta
                 .and_then(|m| m.custom_title.clone())
                 .unwrap_or_else(|| r.title().to_owned());
+            let role = if r.worker {
+                self.workers
+                    .read(cx)
+                    .parents
+                    .get(&(r.cwd.clone(), r.id.clone()))
+                    .and_then(|link| link.title.as_deref())
+                    .map_or_else(
+                        || "Worker".to_owned(),
+                        |lead| format!("Worker under {lead}"),
+                    )
+            } else if r.parent_thread_id.is_some() {
+                self.workers
+                    .read(cx)
+                    .parents
+                    .get(&(r.cwd.clone(), r.id.clone()))
+                    .and_then(|link| link.title.as_deref())
+                    .map_or_else(
+                        || "Subagent".to_owned(),
+                        |lead| format!("Subagent under {lead}"),
+                    )
+            } else {
+                "Lead".to_owned()
+            };
             let index = add(
                 title,
-                format!("Thread · {} · {label}", r.cwd.display()),
+                format!("{role} · {} · {label}", r.cwd.display()),
                 target,
             );
             overrides.push((index, status, route.clone()));
