@@ -113,7 +113,7 @@ Issue #95 tracks these native capabilities and their production verification.
 | --- | --- | --- | --- |
 | N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. The OCI relay (#145) supplies APNs and FCM transport and ordered enrollment. The signed host sender (#161) emits an opaque approval reference, which the paired host checks against a live request (#133). The iPhone has enrollment controls (#143) and cold-start tap routing (#147). The opt-in Android Firebase adapter receives approval notices (#149) and captures the opaque reference from a notification launch intent (#156). The opt-in build manages the active host’s enrollment (#194). A fresh signed lookup routes taps to the exact live approval or question on an already paired host with alerts enabled (#206, #236, #239, #288). An Android API 36 fixture opened a later question from a cold intent, waited for an explicit answer, and rejected replay without a second action. End-to-end delivery on signed physical devices remains open. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `partial`. The Android integration test used signed enrollment with the loopback relay and the Firebase adapter's rendered action payload. A locked notification required the emulator PIN. A wrong PIN sent no action, the correct PIN sent one exact denial, and an authenticated replay sent no second action. Physical-device delivery and verification remain open. [Paired button rehearsal](https://github.com/oxstack/ox/pull/425#issuecomment-7391891383) | G6 |
-| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in simulator preview follows the selected conversation, and Xcode CI builds an unsigned iPhone app and widget (#192). The main signing path supports the widget's separate profile (#195) and can opt in to Live Activity packaging for TestFlight (#196). Signed installation and physical-device behavior remain open. | G7 |
+| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in widget follows the selected conversation. The host sends phase updates for the exact opted-in turn while iOS suspends OX and ends the activity when that turn completes (#448, #449). Signed widget installation and lock-screen verification remain open. | G7 |
 | N4 | Optional device-owner authentication before terminal access and before copying keys to a host. | `present`. iPhone offers Face ID or passcode for terminal access (#119) and reviewed provider-key transfer (#215). Android offers device lock for both (#379). Verify the available authentication methods on physical devices. | G7 |
 
 ## Stays elsewhere, with the reason
@@ -133,15 +133,15 @@ and release evidence and the checks still open.
 
 | Gate | Evidence and remaining checks |
 | --- | --- |
-| G1 TestFlight processing and tester access | App Store Connect reported `VALID` and `IN_BETA_TESTING` for signed build 2503.1 from main at `8c34384`, including #434. The Apple status is confirmed independently of the delivery marker. On 2026-12-03, an iPhone tester reported regular use and confirmed that tapping notifications consistently opened OX Mobile. The tester’s installed build number is unverified. [TestFlight 2503.1](https://github.com/oxstack/ox/actions/runs/47325733720) · [Delivery record](https://github.com/oxstack/ox/pull/444) |
-| G2 A signed app that can receive push | The 2503.1 TestFlight signing job verified `aps-environment=production` in the signed build before uploading it. The regular-use tester report supports real iPhone delivery. G6 tracks opening the exact request from a locked device and a cold launch. [2503.1 signing log](https://github.com/oxstack/ox/actions/runs/47319797856/job/145013785658) |
-| G3 Camera QR scanning | iPhone QR (#101) linked with xtool on Linux and passed the iOS 27 simulator launch check. The Android camera implementation (#124) scanned a synthetic invitation in the Android 15 emulator and returned to the pairing form. In a loopback-only Android API 35 rehearsal, Camera2 scanned the QR printed by `ox host pair` on a real headless OX host. The host registered one device, and a cold app restart reused that grant. The emulator used a fixture TLS certificate and a synthetic tailnet identity. Physical camera permission, rotation, and live Tailscale pairing remain open. |
+| G1 TestFlight processing and tester access | App Store Connect reported `VALID` and `IN_BETA_TESTING` for signed build 2554.1 from main at `1c99e30`. The delivery record covers that source commit. On 2026-12-03, an iPhone tester reported regular use and confirmed that tapping notifications consistently opened OX Mobile. The installed build number is unverified. [TestFlight 2554.1](https://github.com/oxstack/ox/actions/runs/47390178509) · [Delivery record](https://github.com/oxstack/ox/actions/runs/47389981867) |
+| G2 A signed app that can receive push | The 2554.1 signing job verified `aps-environment=production` in the signed app before upload. G6 tracks opening the exact request from a locked device and a cold launch. [2554.1 signing log](https://github.com/oxstack/ox/actions/runs/47376687163/job/145238111945) |
+| G3 Camera QR scanning | The iPhone scanner linked with xtool on Linux and passed the iOS simulator launch check (#101). Camera2 scanned a headless invitation in an Android 15 emulator with a fixture TLS certificate and a synthetic tailnet identity. `ox host pair --iroh` also paired the Android app to a headless host without Tailscale in an Android 16 emulator. See the Android headless rehearsal below. Physical camera permission, rotation and live Tailscale pairing remain open. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | The iOS 27 simulator verifies launch and Keychain access. A crash report for TestFlight 1689.1 identified a stack overflow in Settings. GPUI's `stacker` feature now moves deep layout, prepaint and paint onto heap stack segments, so nesting depth no longer depends on the 1,008 KiB main-thread stack. OX Mobile guarantees each protected call 2 MiB, about 1,100 levels of Taffy layout, because Taffy lays out a whole subtree inside one call. The simulator runs every screen at 512 KiB, half the device stack, and a 1,000-level `--stack-stress` tree must draw. Without `stacker` that tree crashed at 256 KiB and at 512 KiB while every real screen passed. Retest the current pilot build on the affected iPhone. End-to-end setup from a physical iPhone against a headless host remains open. [Crash and first fix](https://github.com/oxstack/ox/pull/299) · [stacker and the 2x margin test](https://github.com/oxstack/ox/pull/339) · [Main simulator run](https://github.com/oxstack/ox/actions/runs/46467580066/job/142049971553) |
-| G5 A real Android device: keyboard, camera, notifications, distribution | The API 36 emulator exercised keyboard typing and dismissal. A fixture-signed ARM64 release passed signature and 16 KiB alignment checks. An opt-in Firebase ARM64 package passed unsigned release checks (#235). The 1766 ARM64 APK from main contains the native conversation reader and composer and passes 16 KiB alignment. Its protected signing job was skipped. Signed installation and notification delivery on a physical Android device remain open. [1766 APK](https://github.com/oxstack/ox/actions/runs/46467580066/artifacts/15405837149) · [Signing job](https://github.com/oxstack/ox/actions/runs/46467580066/job/142056614579) |
+| G5 A real Android device: keyboard, camera, notifications, distribution | Android 16 emulator runs cover typing, keyboard dismissal, camera pairing, app restart and 16 KiB ARM64 packages. The standard upload-signed bundle for 2553.1 passed bundle validation. Google Play internal-track installation and push delivery on a physical Android device remain open. See the Android internal-testing evidence below. |
 | G6 Approval push and tap-through | The self-operated relay passed tests and the non-root OCI runtime check. The hosted APNs pilot worker deployed from main at `224002d` and received Apple's `BadDeviceToken` response for a synthetic routing token. After #442, the branded and legacy worker origins each returned Apple's `BadDeviceToken` for a synthetic approval-actions request. A notification tap can open the exact paired approval after a fresh signed lookup (#206). On 2026-12-03, a tester reported that tapping alerts consistently opened OX Mobile during regular iPhone use. The tester's installed build number and lock state are unverified. Build 2476.1 includes opt-in iPhone notification actions (#391). Verify production enrollment, locked cold-start tap-through, and actions on a physical iPhone. Verify production enrollment, delivery, and cold-start tap-through on a physical Android device. Include expired and resolved approvals and an offline host. The hosted worker covers APNs. FCM still needs a pilot deployment and signed Android app. [OCI runtime check](https://github.com/oxstack/ox/actions/runs/46228148582) · [APNs deployment from main](https://github.com/oxstack/ox/actions/runs/47160817622/job/144447724168) |
-| G7 Live Activity and biometric gate | The opt-in Live Activity preview follows the selected conversation and passed [iOS 27 simulator verification](https://github.com/oxstack/ox/actions/runs/46238610742). The [unsigned ARM64 iPhone archive](https://github.com/oxstack/ox/actions/runs/47161527474) contains the device widget with the same version as the app. TestFlight 2503.1 was signed with Live Activity disabled. TestFlight packaging resolves the widget App ID to `dev.ox.mobile.LiveActivityWidget`. The `apple-release` environment needs the App Store provisioning profile for that extension. Verify the widget and device unlock on physical phones. [2503.1 signing log](https://github.com/oxstack/ox/actions/runs/47319797856/job/145013785658) |
-| G8 Accessibility and input on both platforms | The UIKit editor passed simulator launch and input-layout checks (#100). An iOS 27 simulator cold launch rendered the native offline approval alert with the banner behind it. On a 320 × 640 API 36 emulator at 200% text, TalkBack focused the native pairing entry and the Firebase approval notices. Android 1698 exposed no focusable transcript, editor, or Send control in the conversation. In the same emulator, the native conversation prototype exposed its launcher, role-labeled messages, a multiline Message field and Send above the keyboard. Reading caused no signed host action. Each explicit Send produced one signed action on the selected thread for text, a photo, or both. A delayed rejection restored the draft. The iOS 27 simulator also checked the multiline composer with Stop and Steer visible, and the Photos and Files menu choices after #439. Test the full workflow on physical devices, including VoiceOver, TalkBack speech and gestures, iPhone Dynamic Type, dictation, selection, and hardware-keyboard behavior. [iOS approval check](https://github.com/oxstack/ox/actions/runs/46424825658/job/141869120260) · [Android pairing](https://github.com/oxstack/ox/pull/297) · [Android approval notices](https://github.com/oxstack/ox/pull/298) · [Android transcript](https://github.com/oxstack/ox/pull/302) · [Android composer](https://github.com/oxstack/ox/pull/303) · [Conversation simulator check](https://github.com/oxstack/ox/actions/runs/47299079699/job/144925929529) |
-| G9 A phone-only setup | ChatGPT and Claude Code sign-in, one custom provider with a static model, provider API-key entry, and paired-device management are available in the app. Run the end-to-end setup from a physical phone against a headless host. |
+| G7 Live Activity and biometric gate | The opt-in Live Activity preview passed simulator verification. The production APNs worker handles updates and ends for the exact opted-in turn (#448, #449). Both production origins returned Apple's `BadDeviceToken` for a synthetic update, confirming that the deployed worker reached APNs. TestFlight 2554.1 used the standard build without the widget. The `apple-release` environment needs the App Store provisioning profile for `dev.ox.mobile.LiveActivityWidget`. Verify the widget and device unlock on physical phones. [Opt-in simulator](https://github.com/oxstack/ox/actions/runs/47376831304) · [Production worker deployment](https://github.com/oxstack/ox/actions/runs/47391201085) · [TestFlight signing log](https://github.com/oxstack/ox/actions/runs/47376687163/job/145238111945) |
+| G8 Accessibility and input on both platforms | Hosted iPhone launch checks cover the UIKit editor, offline approval alert, multiline composer, Photos and Files menu, and native transcript reader. Android emulator checks cover TalkBack with large text, native pairing, notifications, transcript and composer. See the accessibility evidence below. Physical VoiceOver and TalkBack speech, gestures and the full workflow remain open. |
+| G9 A phone-only setup | ChatGPT and Claude Code sign-in, a custom provider with a static model, provider API-key entry and paired-device management are available in the app. The Android headless rehearsal verifies pairing, reconnect and revocation. Verify the full setup on physical devices, including sign-in and provider configuration. |
 | G10 PWA retirement | Existing users were moved to the native apps manually. The maintainer approved a single cutover release. Public desktop dev.2541 includes [#400](https://github.com/oxstack/ox/pull/400). The published Linux package passed the browser migration and signed native compatibility checks when upgrading from public dev.2536. The open native checks in G1–G9 remain tracked in #95. |
 
 ### Android internal testing evidence for G5
@@ -182,6 +182,52 @@ reported the activity started was black. The pairing screen rendered by the
 five-second capture and was visible at 10, 20, and 30 seconds without restarting
 the app. This standard bundle still needs Play installation and physical-device
 checks. Live FCM delivery requires a Firebase-enabled build.
+
+### Android headless rehearsal
+
+The standard ARM64 bundle from `5c9540d` uses version code `2553001`.
+Bundletool validated the upload-signed bundle. The APK made from it for
+emulator testing passed 16 KiB ZIP alignment. Its native library has 16 KiB
+ELF load alignment. The emulator APK used a test signing key. Google Play
+will sign the APK it serves to testers.
+[Matching Android CI build](https://github.com/oxstack/ox/actions/runs/47376376236/artifacts/15862926395)
+
+The native app paired to the matching packaged Linux host in an Android 16
+emulator. One run entered the address and short code from
+`ox host pair --iroh`, restarted the app, and checked the connection from
+Host settings. The phone reached the same host with the same single
+registration. After revocation, the host refused the connection.
+
+In a separate run, Camera2 scanned the QR from a fresh headless invitation.
+The app opened Home, and the headless host reported one paired phone with
+terminal access off. Revocation returned the roster to empty. This run used
+the emulator camera image input and the public host-key transport.
+
+### Accessibility evidence for G8
+
+The iPhone transcript reader opens from the native composer's VoiceOver
+action and reads the shared Rust snapshot. The integrated merge candidate
+rendered role headers and wrapping message text in the native reader.
+The UIKit editor also passed the simulator checks for multiline input,
+Stop and Steer, and the Photos and Files menu.
+[Transcript reader](https://github.com/oxstack/ox/pull/452) ·
+[Integrated iPhone simulator run](https://github.com/oxstack/ox/actions/runs/47386747182/job/145229204838) ·
+[Composer simulator check](https://github.com/oxstack/ox/actions/runs/47299079699/job/144925929529)
+
+On a 320 × 640 Android API 36 emulator at 200% text, TalkBack reached the
+native pairing field and Firebase approval notices. The conversation
+prototype exposed its launcher, role-labeled messages, a multiline Message
+field and Send above the keyboard. Reading made no signed host request.
+Each explicit Send produced one signed action on the selected thread for
+text, a photo, or both. A delayed rejection restored the draft.
+[Android pairing](https://github.com/oxstack/ox/pull/297) ·
+[Android approval notices](https://github.com/oxstack/ox/pull/298) ·
+[Android transcript](https://github.com/oxstack/ox/pull/302) ·
+[Android composer](https://github.com/oxstack/ox/pull/303)
+
+On physical devices, check speech and gestures in the transcript, composer,
+approvals and settings. Include iPhone Dynamic Type, dictation, text
+selection and hardware keyboard use.
 
 ## Native production checklist
 
