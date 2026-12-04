@@ -907,8 +907,14 @@ checks the phone's terminal grant and shows its command review.
 
 ## Send selected keys to another host
 
-Open **Host settings → Review key transfer**. Choose the destination, review
-the key names and scopes that can be copied, and tap **Send selected keys**.
+Run `ox host pair` on the destination and copy its full pairing link. Use
+`ox host pair --iroh` for a destination you reach by host key. On the phone,
+open **Host settings → Review key transfer** on the source host and tap
+**Pair from clipboard**. The source host pairs with the destination.
+You can also choose a destination it already knows.
+
+Choose the destination, review the available key names and scopes, and tap
+**Send selected keys**.
 The originals stay on this host. People with access to the destination’s
 key store can use the copies.
 

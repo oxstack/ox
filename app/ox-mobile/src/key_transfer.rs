@@ -1,8 +1,7 @@
 //! Key transfer review and explicit send for OX Mobile's Settings screen.
 //!
 //! The wire contract is the host's signed settings actions in
-//! `app/ox-host-web/src/key_transfer.rs`, used the same way the browser
-//! settings page uses them (`app/ox-host-web/assets/settings.js`).
+//! `app/ox-host-web/src/key_transfer.rs`.
 //!
 //! The projection is deliberately narrow. A destination keeps the name and
 //! origin shown to the user and the opaque id sent back to select it. A review
@@ -18,12 +17,38 @@
 //! value, a document, or any URL other than the reviewed key scope the host
 //! already showed. The iPhone may verify the device owner before dispatching
 //! the signed host request.
+use ox_desk_core::settings_protocol::model::Secret;
+use ox_host_web::client::Invitation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// A settings request this screen may send. There is no variant for pairing a
-/// destination: pairing stays on the host, and this build only reviews sends
-/// through the signed `send_key_transfer` action.
+/// The one-use invitation goes to the source host. That host pairs with
+/// the destination and keeps the resulting credential.
+#[derive(Serialize)]
+pub(crate) struct PairDestination {
+    action: &'static str,
+    address: Secret,
+    code: &'static str,
+}
+
+impl PairDestination {
+    pub(crate) fn from_clipboard(text: String) -> Result<Self, &'static str> {
+        let text = Secret::from(text);
+        let address = text.expose().trim();
+        let invitation = Invitation::parse(address, "")
+            .map_err(|_| "Copy the full pairing link from the destination host and try again.")?;
+        if invitation.target().is_some() {
+            return Err("Copy a host pairing link from the destination, without a conversation.");
+        }
+        Ok(Self {
+            action: "pair_key_destination",
+            address: Secret::from(address.to_owned()),
+            code: "",
+        })
+    }
+}
+
+/// A settings request to list destinations, review or send.
 #[derive(Debug, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Request {

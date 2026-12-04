@@ -349,6 +349,7 @@ struct HandoffForm {
 struct KeyTransferState {
     destinations: Option<Vec<key_transfer::Destination>>,
     destinations_error: Option<String>,
+    pair_error: Option<String>,
     selected: Option<key_transfer::Destination>,
     review: Option<key_transfer::Review>,
     review_error: Option<String>,
@@ -362,6 +363,7 @@ struct KeyTransferState {
     /// The review can no longer authorize a send.
     stale: bool,
     busy: bool,
+    pairing_destination: bool,
     sending: bool,
     authenticating: bool,
     generation: u64,
@@ -370,12 +372,13 @@ struct KeyTransferState {
 
 impl KeyTransferState {
     fn blocked(&self) -> bool {
-        self.busy || self.sending || self.authenticating
+        self.busy || self.pairing_destination || self.sending || self.authenticating
     }
 
     fn cancel(&mut self) {
         self.request = None;
         self.busy = false;
+        self.pairing_destination = false;
         // Dropping the task abandons a send whose outcome is unknown. It is
         // never replayed; returning to the screen reads a fresh review.
         self.sending = false;
@@ -387,6 +390,7 @@ impl KeyTransferState {
         self.cancel();
         self.destinations = None;
         self.destinations_error = None;
+        self.pair_error = None;
         self.selected = None;
         self.review = None;
         self.review_error = None;
@@ -9730,6 +9734,50 @@ impl Mobile {
         self.refresh_key_destinations(window, cx);
     }
 
+    fn pair_key_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.key_transfer.blocked()) else {
+            return;
+        };
+        let request = Self::read_clipboard(cx)
+            .ok_or("Copy a pairing link from the destination host first.")
+            .and_then(key_transfer::PairDestination::from_clipboard);
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => {
+                self.key_transfer.pair_error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
+
+        self.key_transfer.reset();
+        self.key_transfer.pairing_destination = true;
+        let generation = self.key_transfer.generation;
+        let epoch = self.pairing_epoch;
+        let task = cx.background_spawn(async move {
+            let request = serde_json::to_value(request).map_err(io::Error::other)?;
+            client::runtime()?.block_on(client.settings(request))
+        });
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.pairing_epoch != epoch
+                    || app.key_transfer.generation != generation
+                    || app.screen != Screen::KeyTransfer
+                {
+                    return;
+                }
+                app.key_transfer.pairing_destination = false;
+                match result {
+                    Ok(_) => app.refresh_key_destinations(window, cx),
+                    Err(error) => app.key_transfer.pair_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// Ask this exact paired client for its destination list. The list is
     /// metadata only; the host filters out this host itself.
     fn refresh_key_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9750,6 +9798,7 @@ impl Mobile {
         self.key_transfer.stale = false;
         self.key_transfer.busy = true;
         self.key_transfer.destinations_error = None;
+        self.key_transfer.pair_error = None;
         let epoch = self.pairing_epoch;
         let origin = self.origin.clone();
         let generation = self.key_transfer.generation;
@@ -10031,6 +10080,22 @@ impl Mobile {
                     ))
                     .child(
                         button(
+                            "pair-key-destination",
+                            if self.key_transfer.pairing_destination {
+                                "Pairing destination…"
+                            } else {
+                                "Pair from clipboard"
+                            },
+                        )
+                        .w_full()
+                        .disabled(blocked)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.pair_key_destination(window, cx);
+                        })),
+                    )
+                    .child(
+                        button(
                             "refresh-key-destinations",
                             if busy && self.key_transfer.selected.is_none() {
                                 "Refreshing…"
@@ -10047,6 +10112,16 @@ impl Mobile {
                     ),
             );
 
+        if let Some(error) = &self.key_transfer.pair_error {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Error,
+                "DESTINATION PAIRING",
+                error.clone(),
+                cx,
+            ));
+        }
+
         match (
             &self.key_transfer.destinations,
             &self.key_transfer.destinations_error,
@@ -10056,7 +10131,7 @@ impl Mobile {
                     palette,
                     Tone::Muted,
                     "NO DESTINATIONS",
-                    "No destination hosts are paired with this host yet. Pair one on the host, then refresh.",
+                    "Copy a link from ox host pair on the destination, then pair from the clipboard.",
                     cx,
                 ));
             }

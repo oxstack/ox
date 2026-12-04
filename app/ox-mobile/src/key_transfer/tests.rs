@@ -1,8 +1,36 @@
 //! The screen's request and projection must match the host's settings
-//! actions exactly. These literals are the shapes `key_transfer.rs` in
-//! `ox-host-web` writes and `settings.js` reads.
+//! actions exactly. These literals are the shapes used by `ox-host-web`.
 use super::*;
 use serde_json::json;
+
+#[test]
+fn pairs_from_the_full_destination_invitation() {
+    let origin = format!("iroh://{}", "a".repeat(64));
+    let link = format!("{origin}/#pair={}", "b".repeat(43));
+    let request = PairDestination::from_clipboard(format!(" {link}\n")).unwrap();
+    assert_eq!(
+        serde_json::to_value(request).unwrap(),
+        json!({"action":"pair_key_destination", "address":link, "code":""})
+    );
+}
+
+#[test]
+fn destination_pairing_requires_a_host_invitation() {
+    let host = "https://studio.example.ts.net:8443";
+    let scoped = format!(
+        "{host}/#pair={}&thread=session~{}",
+        "b".repeat(43),
+        "A".repeat(43)
+    );
+    assert_eq!(
+        PairDestination::from_clipboard(scoped).err(),
+        Some("Copy a host pairing link from the destination, without a conversation.")
+    );
+    assert!(PairDestination::from_clipboard(host.into()).is_err());
+    assert!(
+        PairDestination::from_clipboard("https://example.com/#pair=ABCD1234EFGH".into()).is_err()
+    );
+}
 
 fn review_reply() -> serde_json::Value {
     // `KeyAction::ReviewKeyTransfer` writes the destination, pairing id, rows
