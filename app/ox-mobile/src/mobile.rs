@@ -1127,6 +1127,9 @@ impl Mobile {
                 app.sync_platform_appearance(cx);
                 app.recovery.activated();
                 cx.notify();
+            } else {
+                #[cfg(target_os = "android")]
+                app.flush_drafts();
             }
         });
         app._subscriptions.push(appearance_changed);

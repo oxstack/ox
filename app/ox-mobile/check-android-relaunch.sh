@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# The GPUI Android platform belongs to one Activity's native thread. When that
+# Activity ends, the process must exit so a later launcher intent starts a new
+# platform instead of inheriting the spent one. Exercise that path the way a
+# user does: launch, press ordinary Back at the unpaired root, and launch
+# again. Never force-stop the package, which would hide the regression.
+set -euo pipefail
+
+apk="${1:?Provide the Android debug APK}"
+artifacts="${2:?Provide a directory for relaunch diagnostics}"
+mkdir -p "$artifacts"
+
+package=dev.ox.mobile
+component="$package/dev.gpui.mobile.GpuiInputActivity"
+adb="${ADB:-adb}"
+launch_timeout=45
+
+package_pid() {
+  timeout 5 "$adb" shell pidof "$package" 2>/dev/null | tr -d '\r' || true
+}
+
+dumpsys_activities() {
+  timeout 5 "$adb" shell dumpsys activity activities 2>/dev/null || true
+}
+
+# The fields of the top ActivityRecord, from its "topResumedActivity=" line
+# until the blank line that ends that task.
+top_record() {
+  dumpsys_activities | awk '
+    /topResumedActivity=/ && !seen_top { in_top = 1; seen_top = 1 }
+    in_top { print }
+    in_top && /^[[:space:]]*$/ { in_top = 0 }
+  '
+}
+
+top_resumed_is_app() {
+  local record
+  record="$(top_record)"
+  [[ "$record" == *"$package"* ]]
+}
+
+app_ready() {
+  local pids record
+  pids="$(package_pid)"
+  [[ -n "$pids" ]] || return 1
+  record="$(top_record)"
+  [[ "$record" == *"$package"* ]] \
+    && grep -q 'state=RESUMED' <<< "$record" \
+    && grep -q 'reportedDrawn=true' <<< "$record" \
+    && grep -q 'mVisible=true' <<< "$record"
+}
+
+wait_for() {
+  local description="$1" seconds="$2"
+  shift 2
+  local deadline=$((SECONDS + seconds))
+  while (( SECONDS < deadline )); do
+    if "$@"; then
+      printf 'OK: %s.\n' "$description"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+launch_app() {
+  timeout "$launch_timeout" "$adb" shell am start -W \
+    -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+    -n "$component" 2>&1
+}
+
+diagnose() {
+  echo "::error::$*" >&2
+  {
+    echo "at=$(date -u +%FT%TZ)"
+    echo "pid=$(package_pid)"
+    dumpsys_activities
+  } > "$artifacts/failure-activities.txt" 2>&1 || true
+  timeout 20 "$adb" logcat -d -t 1000 > "$artifacts/failure-logcat.txt" 2>/dev/null || true
+  timeout 20 "$adb" logcat -b crash -d > "$artifacts/failure-crash.txt" 2>/dev/null || true
+  exit 1
+}
+
+timeout 60 "$adb" install -r --no-incremental "$apk" > "$artifacts/install.txt" 2>&1 \
+  || diagnose "Installing the Android debug APK failed."
+timeout 20 "$adb" logcat -c > /dev/null 2>&1 || true
+timeout 20 "$adb" logcat -b crash -c > /dev/null 2>&1 || true
+
+if ! first_launch="$(launch_app)"; then
+  printf '%s\n' "$first_launch" > "$artifacts/first-launch.txt"
+  diagnose "The first Android launch command failed."
+fi
+printf '%s\n' "$first_launch" > "$artifacts/first-launch.txt"
+[[ "$first_launch" == *"Status: ok"* ]] \
+  || diagnose "The first Android launch did not report Status: ok."
+wait_for "the first launch to be resumed and drawn" 30 app_ready \
+  || diagnose "OX Mobile never became a visible resumed Activity."
+dumpsys_activities > "$artifacts/first-activities.txt"
+
+old_pid="$(package_pid)"
+[[ -n "$old_pid" ]] || diagnose "The first launch has no package process."
+printf 'First launch PID %s.\n' "$old_pid"
+
+timeout 20 "$adb" shell input keyevent KEYCODE_BACK > "$artifacts/back.txt" 2>&1 \
+  || diagnose "Pressing Back failed."
+
+old_process_gone() {
+  local pids
+  pids="$(package_pid)"
+  [[ " $pids " != *" $old_pid "* ]]
+}
+
+wait_for "the first process to end after Back" 30 old_process_gone \
+  || diagnose "Back did not end the first OX Mobile process; the spent Activity may be reused."
+top_resumed_is_app && diagnose "The first Activity is still resumed after Back."
+
+activity_loop_ended() {
+  timeout 15 "$adb" logcat -d -s ox-mobile:I 2>/dev/null \
+    | grep -F 'OX Mobile Android activity loop ended; releasing the process' > /dev/null
+}
+
+wait_for "the Activity loop exit marker" 20 activity_loop_ended \
+  || diagnose "The first process ended without the Activity loop exit marker."
+dumpsys_activities > "$artifacts/after-back-activities.txt"
+
+if ! second_launch="$(launch_app)"; then
+  printf '%s\n' "$second_launch" > "$artifacts/second-launch.txt"
+  diagnose "The second Android launch command failed."
+fi
+printf '%s\n' "$second_launch" > "$artifacts/second-launch.txt"
+[[ "$second_launch" == *"Status: ok"* ]] \
+  || diagnose "The second Android launch did not report Status: ok."
+wait_for "the second launch to be resumed and drawn" 30 app_ready \
+  || diagnose "The relaunched OX Mobile never became a visible resumed Activity."
+dumpsys_activities > "$artifacts/second-activities.txt"
+
+new_pid="$(package_pid)"
+[[ -n "$new_pid" ]] || diagnose "The relaunch has no package process."
+[[ "$new_pid" != "$old_pid" ]] \
+  || diagnose "The relaunch reused the process that Back ended."
+
+timeout 20 "$adb" logcat -d > "$artifacts/logcat.txt" 2>&1 \
+  || diagnose "Collecting Android logs failed."
+timeout 20 "$adb" logcat -b crash -d > "$artifacts/crash.txt" 2>&1 \
+  || diagnose "Collecting the Android crash buffer failed."
+if grep -Eq 'dev\.ox\.mobile|libox_mobile' "$artifacts/crash.txt"; then
+  diagnose "OX Mobile logged a crash during the relaunch regression."
+fi
+if grep -Eq \
+    'ox-mobile: PANIC|FATAL EXCEPTION.*dev\.ox\.mobile|Process: dev\.ox\.mobile|Fatal signal.*libox_mobile|duplicate init_platform|must construct App|destroyed mutex' \
+    "$artifacts/logcat.txt"; then
+  diagnose "OX Mobile logged a relevant failure during the relaunch regression."
+fi
+
+{
+  echo "first_pid=$old_pid"
+  echo "second_pid=$new_pid"
+  echo "lifecycle_marker=present"
+  echo "crash=absent"
+} > "$artifacts/relaunch.txt"
+printf 'OX Mobile ended PID %s with Back and relaunched as resumed PID %s with no crash.\n' \
+  "$old_pid" "$new_pid"

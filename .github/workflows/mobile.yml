@@ -193,15 +193,12 @@ jobs:
             echo "::error::Android emulator did not boot. $emulator_error"
             exit 1
           fi
-          if ! timeout 60 adb install --no-incremental "$CARGO_TARGET_DIR/x86_64-linux-android/OXMobile-debug.apk" ||
-             ! timeout 30 adb shell am start -W -n dev.ox.mobile/dev.gpui.mobile.GpuiInputActivity; then
-            tail -60 "$emulator_log"
-            exit 1
-          fi
-          sleep 5
-          if ! timeout 5 adb shell pidof dev.ox.mobile; then
+          if ! bash app/ox-mobile/check-android-relaunch.sh \
+              "$CARGO_TARGET_DIR/x86_64-linux-android/OXMobile-debug.apk" \
+              "$RUNNER_TEMP/android-relaunch"; then
             tail -60 "$emulator_log"
             timeout 10 adb logcat -d -t 500 || true
+            timeout 10 adb logcat -b crash -d || true
             exit 1
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -209,6 +206,7 @@ jobs:
         with:
           name: mobile-android-debug
           path: |
+            ${{ runner.temp }}/android-relaunch
             ${{ runner.temp }}/ox-android-target/x86_64-linux-android/OXMobile-debug.apk
             ${{ runner.temp }}/mobile-emulator.log
       # The release version is shared with the desktop release for this commit.

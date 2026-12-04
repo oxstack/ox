@@ -1,4 +1,4 @@
-"""Close the actual desktop during a stock tool approval, approve from a signed native client and reopen."""
+"""Close the actual desktop during a stock tool approval, approve and stream from a signed native client, and reopen."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
@@ -16,7 +16,7 @@ from mixed_runtime_window import Window
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ox-host-web/tests"))
 from browser import paired_browser
-from native_client import approve_continuity
+from native_client import approve_continuity, stream_continuity
 from tailnet_fixture import admin, wait
 
 ROUTE = {"runtime": "claude", "billing": {"api": "fixture/demo"}}
@@ -123,40 +123,68 @@ def approval_written(marker):
     return marker.read_text().strip() == "accepted"
 
 
-def live_session(window, provider, env, root):
+def native_event(process, witness, event):
+    if witness.exists() and event in witness.read_text().splitlines():
+        return True
+    if process.poll() is not None:
+        raise AssertionError(
+            f"native continuity fixture exited {process.returncode} before {event}"
+        )
+    return False
+
+
+def live_session(window, provider, env, root, harness):
     import threading
     beta = root / "Beta"
     marker = beta / "approved.txt"
     provider.release_stream = threading.Event()
+    with ExitStack() as native:
+        process, thread_file, witness = stream_continuity(
+            Path(env["OX_HOST_STATE_DIR"]), root / "native-stream", env, harness,
+            beta, ROUTE, native
+        )
+        native.callback(provider.release_stream.set)
+
+        def seen(event):
+            return native_event(process, witness, event)
+        def thread_id():
+            if thread_file.exists() and (text := thread_file.read_text().strip()):
+                return text
+            if process.poll() is not None:
+                raise AssertionError(
+                    f"native continuity fixture exited {process.returncode} before creating the thread"
+                )
+            return ""
+        thread = wait(thread_id, 30)
+        # Opening the rendered sidebar row must work while native-history discovery stays idle.
+        wait(lambda: seen("ask"), 30)
+        try:
+            window.word("Marigold", click=True)
+        except AssertionError:
+            capture(window, "native-stream-sidebar")
+            print(f"Signed native thread: {thread}, witness: {witness.read_text()}", flush=True)
+            raise
+        window.wait(lambda s:s["selected_requests"]==1 and s["visible_turn"] and s["selected_thread"]==thread,
+                    "signed-native Beta thread with the same approvable tool")
+        assert not marker.exists()
+        window.key("ctrl+alt+1")
+        wait(lambda: seen("approved"), 30)
+        wait(lambda: approval_written(marker), 30)
+        window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"], "completed signed-native thread")
+        window.prompt("LIVE-SPLIT desktop message")
+        wait(lambda: seen("first"), 30)
+        window.word("Copperstream")
+        provider.release_stream.set()
+        wait(lambda: seen("final"), 30)
+        window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"], "signed native and desktop received the final chunk")
+        window.word("Sunbeam")
+
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
         resources.callback(provider.release_stream.set)
         js, _, _ = paired_browser(Path(tmp), Path(env["OX_HOST_STATE_DIR"]), resources)
-        js("document.querySelector('#new').click()")
-        selected = js(f"""const p=document.querySelector('#project'),r=document.querySelector('#route');
-          const project=[...p.options].find(o=>o.textContent==={json.dumps(str(beta))});
-          const route=[...r.options].find(o=>o.textContent==='Claude · fixture/demo');
-          if(!project||!route)return [Array.from(p.options,o=>o.textContent),Array.from(r.options,o=>o.textContent)];
-          p.value=project.value;r.value=route.value;document.querySelector('#new-form').requestSubmit();return true;""")
-        assert selected is True, selected
-        phone_send(js,"Marigold APPROVAL shared")
-        wait(lambda: js("return document.querySelector('#asks .ask')?.innerText.includes('approved.txt')"), 30)
-        # Opening the rendered sidebar row must work while native-history discovery stays idle.
-        window.word("Marigold", click=True)
-        s=window.wait(lambda s:s["selected_requests"]==1 and s["visible_turn"], "phone-created Beta thread with the same approvable tool")
-        thread=s["selected_thread"]
-        assert not marker.exists()
-        window.key("ctrl+alt+1")
-        wait(lambda: approval_written(marker) and js("return !document.querySelector('#asks .ask')"), 30)
-        wait(lambda: js("return document.querySelector('#timeline').innerText.includes('Fixture completed.')"),30)
-        window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"], "completed phone thread")
-        window.prompt("LIVE-SPLIT desktop message")
-        wait(lambda: js("return document.querySelector('#timeline').innerText.includes('LIVE-SPLIT desktop message') && document.querySelector('#timeline').innerText.includes('Copperstream')"),30)
-        window.word("Copperstream")
-        assert not js("return document.querySelector('#timeline').innerText.includes('Sunbeam')")
-        provider.release_stream.set()
-        wait(lambda: js("return document.querySelector('#timeline').innerText.includes('Copperstream Sunbeam')"),30)
-        window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"], "both clients received the final chunk")
-        window.word("Sunbeam")
+        select = f"const item=[...document.querySelectorAll('.session')].find(b=>b.dataset.threadId==={json.dumps(thread)}); if(item){{item.click();return true}} return false;"
+        wait(lambda: js(select), 30)
+        wait(lambda: js("return document.querySelector('#timeline').innerText.includes('Marigold APPROVAL shared') && document.querySelector('#timeline').innerText.includes('Copperstream Sunbeam')"),30)
         js("document.querySelector('#access-mode').click()")
         wait(lambda: js("""const p=document.querySelector('#permission');const option=[...p.options].find(o=>o.textContent.includes('YOLO'));
             if(!option)return false;p.value=option.value;p.dispatchEvent(new Event('change'));document.querySelector('#apply-permission').click();return true;"""))
@@ -194,7 +222,7 @@ def live_session(window, provider, env, root):
         wait(lambda:any("Back from native terminal" in json.dumps(entry["messages"]) for entry in provider.requests),30)
         print("PASS signed native terminal handoff and return to the same stock Claude billing route.",flush=True)
 
-    print("PASS cross-project session appears live, bidirectional prompt and stream, approval, confirmed YOLO/restore, and phone Stop.",flush=True)
+    print("PASS signed native cross-project session and split stream, desktop approval, confirmed YOLO/restore, and phone Stop.",flush=True)
 
 
 def run(gui, claude, root, harness, capture=None):
@@ -239,9 +267,9 @@ def run(gui, claude, root, harness, capture=None):
                 restored.wait(lambda s: s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"],
                               "same completed thread after reopening")
                 local_tool_terminal(restored,provider,root,project)
-                live_session(restored,provider,env,root)
+                live_session(restored,provider,env,root,harness)
             assert not provider.errors, provider.errors
-            print("PASS stock Claude, desktop exit, signed native approval, original-project write, and desktop reopen.")
+            print("PASS stock Claude, desktop exit, signed native approval, original-project write, signed native cross-project stream, and desktop reopen.")
 
 
 if __name__ == "__main__":

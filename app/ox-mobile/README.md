@@ -338,10 +338,14 @@ app/ox-mobile/build-android.sh x86_64-linux-android
 For an ARM64 device use `aarch64-linux-android` in the target paths and
 arguments. This is a debug APK for testing the native flow.
 
-The Android 15 x86_64 emulator smoke test covered app launch, touch
-scrolling, emoji rendering, and multiline typing with the software
-keyboard. The composer stayed above the system bars and the keyboard
-reopened on tap after dismissal. Live host testing on a phone is pending.
+The Android 15 x86_64 emulator smoke test runs
+[`check-android-relaunch.sh`](check-android-relaunch.sh): it launches the app,
+presses ordinary Back at the unpaired root, and requires the first process to
+end before relaunching as a different, resumed process with no app crash. The
+smoke test also covered app launch, touch scrolling, emoji rendering, and
+multiline typing with the software keyboard. The composer stayed above the
+system bars and the keyboard reopened on tap after dismissal. Live host
+testing on a phone is pending.
 
 ### Build and sign an Android APK for direct distribution
 
