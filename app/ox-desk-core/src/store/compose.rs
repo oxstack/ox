@@ -427,7 +427,7 @@ impl Store {
             }
             return self.claude_resume_send(id, None);
         }
-        if !self.is_antigravity() && text.trim_start().starts_with('/') {
+        if !self.is_antigravity() && self.is_slash_input(Some(id), text) {
             return Err(io::Error::other("Open this command in stock Codex"));
         }
         self.ended_threads.remove(id);
@@ -585,12 +585,12 @@ impl Store {
             return Err(io::Error::other(warning));
         }
         let owner = id.map(str::to_owned);
+        if command.is_none() && self.is_slash_input(id, self.draft(id)) {
+            return Err(io::Error::other("Open this command in stock Codex"));
+        }
         let draft = self.drafts.entry(owner.clone()).or_default();
         if !from_palette && draft.text.trim().is_empty() && draft.images.is_empty() {
             return Err(io::Error::other("Enter a message"));
-        }
-        if command.is_none() && draft.text.trim_start().starts_with('/') {
-            return Err(io::Error::other("Open this command in stock Codex"));
         }
         if let Some(id) = id
             && self.held_yolo_resumes.contains_key(id)
@@ -1678,11 +1678,12 @@ mod tests {
         // The composer stays usable, and a plain send is accepted rather than refused.
         assert!(store.is_ended(&id) && !store.can_send(Some(&id)));
         assert!(store.can_compose(Some(&id)));
-        store.edit(Some(&id), "back again".into());
+        let text = "/var/log/ox.log after restart";
+        store.edit(Some(&id), text.into());
         store.submit(Some(&id)).unwrap();
         assert!(store.sending(Some(&id)), "the message waits for the resume");
         assert!(!store.is_ended(&id), "live again, so no ended marker");
-        assert_eq!(store.draft(Some(&id)), "back again");
+        assert_eq!(store.draft(Some(&id)), text);
         assert!(
             store
                 .pending
@@ -1788,6 +1789,22 @@ mod tests {
         store.edit(None, "hello".into());
         store.submit(None).unwrap();
         assert_eq!(submitted_context(&store, None), Some(None));
+    }
+
+    #[test]
+    fn a_path_at_the_start_of_a_draft_is_submitted_as_text() {
+        let mut store = ready();
+        store.edit(None, "/login".into());
+        assert!(store.submit(None).is_err());
+        assert_eq!(store.draft(None), "/login");
+
+        let text = "/var/log/ox.log is missing";
+        store.edit(None, text.into());
+        store.submit(None).unwrap();
+        assert_eq!(
+            store.drafts[&None].sent.as_ref().and_then(SentInput::text),
+            Some(text)
+        );
     }
 
     #[test]

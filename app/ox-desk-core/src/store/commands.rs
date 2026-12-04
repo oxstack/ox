@@ -191,10 +191,12 @@ impl Store {
     /// An unknown command on a cold Claude route can be an installed project skill.
     /// Only its submission asks the runtime which commands this session supports.
     pub fn parse_command(&self, id: Option<&str>, text: &str) -> Option<crate::slash::Action> {
-        if matches!(
-            self.profile.route.runtime,
-            crate::runtime::Runtime::Antigravity | crate::runtime::Runtime::OpenCode
-        ) {
+        if !text.trim_start().starts_with('/')
+            || matches!(
+                self.profile.route.runtime,
+                crate::runtime::Runtime::Antigravity | crate::runtime::Runtime::OpenCode
+            )
+        {
             return None;
         }
         let caps = self.command_caps(id);
@@ -216,6 +218,11 @@ impl Store {
         } else {
             Some(action)
         }
+    }
+
+    pub(super) fn is_slash_input(&self, id: Option<&str>, text: &str) -> bool {
+        text.trim_start().starts_with('/')
+            && crate::slash::parse(text, &self.command_caps(id)).is_some()
     }
 
     pub fn command_notice(&self) -> Option<&str> {

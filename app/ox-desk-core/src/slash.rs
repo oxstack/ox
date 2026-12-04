@@ -350,6 +350,9 @@ pub fn parse(text: &str, caps: &Capabilities) -> Option<Action> {
         {
             Action::SessionCommand
         }
+        // A leading path with another slash is ordinary input unless the
+        // runtime advertised that exact word as a command.
+        (word, _) if word[1..].contains('/') => return None,
         ("/", "") => Action::Hint("Choose a command below.".into()),
         ("/model", model) if !model.is_empty() => {
             Action::Native(NativeCommand::Model(model.into()))
@@ -587,6 +590,21 @@ mod tests {
         }
         assert_eq!(parse("review /tmp", &caps), None);
         assert_eq!(parse("/new", &caps), Some(Action::New));
+    }
+
+    #[test]
+    fn absolute_paths_are_messages_and_advertised_namespaced_commands_stay_commands() {
+        let mut caps = Capabilities::default();
+        assert_eq!(parse("  /var/log/ox.log is missing", &caps), None);
+        assert_eq!(parse("/tmp/\nShow both files", &caps), None);
+        assert_eq!(parse("/login", &caps), Some(Action::Terminal));
+        caps.session_commands = Some(Arc::new(
+            [("/project/check".into(), "Check project".into())].into(),
+        ));
+        assert_eq!(
+            parse("/project/check all", &caps),
+            Some(Action::SessionCommand)
+        );
     }
 
     #[test]
