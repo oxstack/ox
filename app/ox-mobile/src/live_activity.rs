@@ -391,6 +391,26 @@ pub(crate) mod remote {
     }
 }
 
+/// The GPUI executor provides timing and UI work. The paired client's HTTP
+/// requests use Tokio, and a dropped UI task must also cancel its request.
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+pub(crate) async fn settings(
+    client: ox_host_web::client::PairedClient,
+    request: serde_json::Value,
+) -> std::io::Result<serde_json::Value> {
+    struct AbortOnDrop<F: Fn()>(F);
+    impl<F: Fn()> Drop for AbortOnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    let task = ox_host_web::client::runtime()?.spawn(async move { client.settings(request).await });
+    let abort = task.abort_handle();
+    let _cancel = AbortOnDrop(move || abort.abort());
+    task.await.map_err(std::io::Error::other)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
