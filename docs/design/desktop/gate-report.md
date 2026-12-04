@@ -63,7 +63,7 @@ Development measurements on Oscar’s Snapdragon X Elite laptop, November 24. Th
 | G13 · Hyprland controls | Packaged window passed at 1.25× and 1.5×. Width changed from 1,270 to 632 logical pixels with a second tile and returned to 1,270. | Workspace and output power cycles restored the session. English → Norwegian → English keymap changes succeeded. Oscar reserved physical sleep/wake for his final hardware check. |
 | G14 · macOS | Recorded by the final candidate workflow on a graphical Apple Silicon runner | The macOS job archives its window result. When WindowServer, Metal and keyboard-event access are available it records startup, focused idle and memory after 30 threads. |
 
-Run the matching probe and fake server from the same directory. Pass the packaged application and OX helper paths. The X11 driver uses Xvfb or a private Xwayland server, xdotool, ImageMagick and Tesseract. The native Wayland driver uses a private single-output Sway compositor, grim, wtype and Tesseract. Both need Python 3.11 or newer. The probe reads its thresholds from the compiled copy of `desktop/gate.toml`.
+Run the matching probe and fake server from the same directory. Pass the packaged application and OX helper paths. The X11 driver uses Xvfb or a private Xwayland server, xdotool, ImageMagick and Tesseract. The native Wayland driver uses a private single-output Sway compositor, grim, wtype and Tesseract. Both need Python 3.11 or newer. The probe reads its thresholds from the compiled copy of `app/gate.toml`.
 
 ```sh
 ox-desk-probe gate --wayland --app /path/to/ox-desktop --ox /path/to/ox --out report.json

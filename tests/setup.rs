@@ -1565,8 +1565,8 @@ fn upgrade_command_matches_how_codex_was_installed() {
 
 #[test]
 fn an_old_codex_gets_the_desktop_wording_and_the_gate_floor() {
-    let gate = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("desktop/gate.toml"))
-        .unwrap();
+    let gate =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("app/gate.toml")).unwrap();
     assert!(
         gate.contains(&format!("minimum_version = \"{}\"", setup::min_codex())),
         "the CLI floor must be the desktop [codex] floor"
