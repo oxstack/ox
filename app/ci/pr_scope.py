@@ -36,7 +36,7 @@ def lanes(paths, full_ci):
         "app/gate.toml", "app/ci/linux-deps.sh", "app/ci/apt-update.sh",
         "app/ci/apt_archives.py", "app/ci/test_apt_archives.py",
         "app/ci/browser-runtime.sh",
-        "app/ci/*protocol.sh", "app/ci/test-bin.sh", "app/ci/wayland-smoke.sh",
+        "app/ci/*protocol.sh", "app/ci/test-bin.sh", "app/ci/built-tests.py", "app/ci/await-artifact.sh", "app/ci/wayland-smoke.sh",
         "app/ox-desk-probe/*", "app/tests/*_window.py", "app/tests/packaged-window*",
         "app/tests/probe_input.py", "app/tests/stock_*.py", "app/tests/gtk_drop.py",
         "app/tests/claude_stock_session.py",

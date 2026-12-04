@@ -12,7 +12,8 @@ name: OX Desktop
 #     packages are built once and published from the same run.
 #   - nightly schedule and manual runs: ubuntu-24.04, ubuntu-24.04-arm and
 #     macos-26. macos-26-intel runs for tags and release builds only (or a
-#     manual run with `intel`).
+#     manual run with `intel`). It tests and packages a build made for it on
+#     Apple silicon (job intel-build) and compiles nothing itself.
 # Pushes to feature branches do not run this workflow; their pull request does.
 #
 # macOS signing: the package job signs ad hoc and holds no secrets, because it
@@ -66,6 +67,89 @@ env:
   CARGO_TARGET_DIR: app/target
   CARGO_PROFILE_RELEASE_STRIP: symbols
 jobs:
+  # macOS Intel compiles this workspace two to three times slower than Apple
+  # silicon (15-26 minutes against 6-8 for the test build) and runs the result
+  # as fast. All five Intel runners lost in the two days to 2026-12-04 were
+  # lost while compiling. So Intel compiles nothing: this job builds the tests
+  # and the shipped binaries for x86_64-apple-darwin on Apple silicon, and the
+  # macos-26-intel leg of `package` unpacks them at the same path, tests them
+  # and assembles the package. It runs whenever that leg does.
+  intel-build:
+    name: Build macOS Intel on Apple silicon
+    if: ${{ (!contains(fromJSON('["pull_request","merge_group"]'), github.event_name) || inputs.full) && (inputs.build_version || inputs.intel) }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_TARGET: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore native dependency build
+        id: deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            app/target/release
+            app/target/x86_64-apple-darwin/release
+            !app/target/x86_64-apple-darwin/release/incremental
+            !app/target/x86_64-apple-darwin/release/ox
+            !app/target/x86_64-apple-darwin/release/ox-desktop
+            !app/target/x86_64-apple-darwin/release/ox-host
+          key: ox-desktop-v1-macos-26-for-x86_64-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: |
+            ox-desktop-v1-macos-26-for-x86_64-rust1.100-
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target x86_64-apple-darwin
+          rustup default 1.100.0
+      - name: Prepare the Metal compiler
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+      # The same two builds as the package job, in the same order: the test
+      # build's binaries carry test-only features, and the tests that start
+      # them hold their paths, so they are archived before the shipped build
+      # replaces them.
+      - name: Build every desktop test once
+        run: |
+          cargo test --workspace --locked --release --manifest-path app/Cargo.toml --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/desktop-tests.json"
+          mkdir "$RUNNER_TEMP/intel"
+          cp "$RUNNER_TEMP/desktop-tests.json" "$RUNNER_TEMP/intel/"
+          app/ci/built-tests.py pack "$RUNNER_TEMP/desktop-tests.json" "$RUNNER_TEMP/intel/tests.tar"
+      - name: Build what ships
+        env:
+          OX_PACKAGE_PHASE: build
+        run: |
+          app/package.sh -p ox-desk-probe
+          tar -cf "$RUNNER_TEMP/intel/shipped.tar" app/target/x86_64-apple-darwin/release/{ox,ox-host,ox-desktop,ox-desk-probe,fake-app-server,fake-claude}
+          file app/target/x86_64-apple-darwin/release/ox-desktop | grep -q 'x86_64'
+      # Not an `ox-*` name: the release asset check downloads that pattern.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-for-macos-26-intel
+          path: ${{ runner.temp }}/intel
+          if-no-files-found: error
+          retention-days: 1
+      - name: Cache native dependency build
+        if: "!cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && steps.deps.outputs.cache-hit != 'true' && steps.deps.outputs.cache-primary-key != ''"
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            app/target/release
+            app/target/x86_64-apple-darwin/release
+            !app/target/x86_64-apple-darwin/release/incremental
+            !app/target/x86_64-apple-darwin/release/ox
+            !app/target/x86_64-apple-darwin/release/ox-desktop
+            !app/target/x86_64-apple-darwin/release/ox-host
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
   package:
     strategy:
       fail-fast: false
@@ -78,11 +162,34 @@ jobs:
     env:
       OX_RUNNER: ${{ matrix.runner }}
     timeout-minutes: 120
+    permissions:
+      # The Intel leg reads this run's jobs and artifacts while it waits.
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The macos-26-intel leg compiles nothing (see intel-build above). The
+      # build is unpacked where it was made, below the same checkout path,
+      # and app/target/release points at it for every later step.
+      - name: Fetch the build made for this Intel runner
+        if: matrix.runner == 'macos-26-intel'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          app/ci/await-artifact.sh built-for-macos-26-intel "$RUNNER_TEMP/intel" 'Build macOS Intel on Apple silicon'
+          tar -xf "$RUNNER_TEMP/intel/tests.tar"
+          ln -s x86_64-apple-darwin/release app/target/release
+          echo "OX_TEST_ARTIFACTS=$RUNNER_TEMP/intel/desktop-tests.json" >> "$GITHUB_ENV"
+          echo "OX_PACKAGE_PHASE=assemble" >> "$GITHUB_ENV"
+      - name: Run the tests built for this Intel runner
+        if: matrix.runner == 'macos-26-intel'
+        run: |
+          app/ci/built-tests.py run "$OX_TEST_ARTIFACTS"
+          tar -xf "$RUNNER_TEMP/intel/shipped.tar"
       - name: Restore native dependency build
+        if: matrix.runner != 'macos-26-intel'
         id: deps
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -98,6 +205,7 @@ jobs:
           restore-keys: |
             ox-desktop-v1-${{ matrix.runner }}-rust1.100-
       - name: Install Rust
+        if: matrix.runner != 'macos-26-intel'
         run: |
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
@@ -128,7 +236,7 @@ jobs:
           path: ${{ runner.temp }}/ox-package-debs/*.deb
           key: ${{ steps.apt-cache.outputs.cache-primary-key }}
       - name: Prepare the Metal compiler
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.runner != 'macos-26-intel'
         run: |
           if ! xcrun -sdk macosx metal --version; then
             xcodebuild -downloadComponent MetalToolchain
@@ -143,11 +251,13 @@ jobs:
       # instead of asking cargo for one package at a time, which resolves
       # features differently and compiled the same crates again.
       - name: Build every desktop test once
+        if: matrix.runner != 'macos-26-intel'
         run: |
           cargo test --workspace --locked --release --manifest-path app/Cargo.toml --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/desktop-tests.json"
           echo "OX_TEST_ARTIFACTS=$RUNNER_TEMP/desktop-tests.json" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked --release --manifest-path app/Cargo.toml
+      - if: matrix.runner != 'macos-26-intel'
+        run: cargo test --workspace --locked --release --manifest-path app/Cargo.toml
       # The shipped binaries are a build of their own: the test build above
       # turns on test-only features (ox-host-web's fixture transport).
       - run: app/package.sh -p ox-desk-probe

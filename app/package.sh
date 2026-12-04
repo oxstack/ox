@@ -9,8 +9,17 @@ export CARGO_TARGET_DIR="$build"
 # Arguments go to this one build. CI passes "-p ox-desk-probe" so the probe
 # links the ox-desk-core the package ships; built on its own, cargo resolves
 # the shared crates' features differently and compiles ox-desk-core again.
-cargo build --release --locked --manifest-path app/Cargo.toml -p ox-desktop -p ox-host "$@"
-cargo build --release --locked --bin ox
+# OX_PACKAGE_PHASE splits the two halves across machines: `build` compiles and
+# stops, `assemble` packages binaries already in $build/release. CI builds the
+# macOS Intel package on Apple silicon (CARGO_BUILD_TARGET) and assembles and
+# tests it on Intel. Unset, this script does both.
+phase="${OX_PACKAGE_PHASE:-}"
+case "$phase" in ''|build|assemble) ;; *) echo "OX_PACKAGE_PHASE is build or assemble, not $phase." >&2; exit 2 ;; esac
+if [ "$phase" != assemble ]; then
+    cargo build --release --locked --manifest-path app/Cargo.toml -p ox-desktop -p ox-host "$@"
+    cargo build --release --locked --bin ox
+fi
+if [ "$phase" = build ]; then exit 0; fi
 mkdir -p "$out"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT

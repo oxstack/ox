@@ -219,7 +219,7 @@ you call it done.
 | The release asset list | `app/ci/release-assets.sh`, used by both publish jobs | `full-ci` runs it on the pull request's unsigned artifacts (job `release-assets`). Release signing runs on `main` and stable tags. |
 | Publishing | `publish-dev` and `publish` in `ci.yml` | The upload and the swap cannot be rehearsed. Keep changes small and watch the first `main` run. The "is a newer commit already released" test is one API call you can run by hand: `gh api repos/oxstack/ox/compare/<this commit>...<dev tag commit> --jq .status`. |
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
-| Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |
+| Intel desktop package | `intel-build` and `package (macos-26-intel)` in `desktop.yml`, `app/ci/built-tests.py`, `app/ci/await-artifact.sh` | `full-ci`, or a manual OX Desktop run with `intel`. Both jobs must run: the second only tests what the first built. |
 | Google Play internal-track upload | `app/ox-mobile/play_bundle.py`, `publish-android` in `mobile.yml`, the Play recheck in `delivery-watch.yml` | The unit tests and `check-android-play.sh` use fakes and need no credential. A real upload needs the `android-release` service account: watch the first `main` run, then `play_bundle.py verify` with that version code confirms the exact build without uploading it again. |
 | Push worker deployment | `deploy` in `mobile-push-worker.yml`, `mobile-push-worker/deploy.sh` | Pull requests run the unit tests only. Ask the maintainer to admit the branch to the `push-relay` environment and add it to the workflow's push trigger for that run; the script ends by requiring Apple's `BadDeviceToken` from the deployed worker. |
 | Automatic merging | `auto-queue.yml`, `app/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `app/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first requested pull request. |
@@ -247,6 +247,15 @@ you call it done.
   into its base at once and reach nobody. See "Stacked pull requests".
 - **A platform a pull request skips is a platform it can break.** Linux ARM
   and macOS Intel run on every integrated code candidate, full PR diagnostic and main release.
+- **macOS Intel tests and packages; it does not compile. This is deliberate.**
+  The same test build took 15-26 minutes on `macos-26-intel` and 6-8 on
+  `macos-26`, the tests ran equally fast, and every Intel runner we lost was
+  lost while compiling. `intel-build` in `desktop.yml` builds for
+  `x86_64-apple-darwin` on Apple silicon; the Intel package leg unpacks that
+  build at the same checkout path (tests hold compiled-in paths), runs it with
+  `app/ci/built-tests.py` and assembles the package. Do not add a `cargo`
+  call to a step the Intel leg runs: build it in `intel-build` and archive
+  it. The Intel leg skips documentation tests, which the other legs run.
 - **An outside download in a merge candidate fails every candidate behind it.**
   On 2026-12-03 Ubuntu Snapshot and the npm registry failed 11 of 17 red
   queue runs, none caused by its pull request. Stock clients install through
