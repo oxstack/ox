@@ -334,6 +334,168 @@ input_modalities = { fallback = "image" }
 }
 
 #[test]
+fn typed_model_reasoning_levels_keep_absent_lists_and_protected_values_distinct() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("codeox.toml"),
+        r#"[providers.demo]
+base_url = "http://127.0.0.1:9/v1"
+discovery = false
+[[providers.demo.models]]
+id = "absent"
+[[providers.demo.models]]
+id = "visible"
+reasoning_efforts = ["high", "low", "future"]
+[[providers.demo.models]]
+id = "empty"
+reasoning_efforts = []
+[[providers.demo.models]]
+id = "private"
+reasoning_efforts = ["low", "<existing private value>"]
+[[providers.demo.models]]
+id = "mixed"
+reasoning_efforts = ["low", 1]
+[[providers.demo.models]]
+id = "scalar"
+reasoning_efforts = "low"
+[[providers.demo.models]]
+id = "structured"
+reasoning_efforts = { levels = ["low"] }
+"#,
+    )
+    .unwrap();
+
+    let snapshot = row_read(&f);
+    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["lossless_reasoning_levels"], true);
+    let models = snapshot["registry"]["providers"][0]["models"]
+        .as_array()
+        .unwrap();
+    assert_eq!(models.len(), 7);
+    assert!(models[0].get("reasoning_efforts").is_none());
+    assert_eq!(
+        models[1]["reasoning_efforts"],
+        json!({"type":"list","value":["high","low","future"]})
+    );
+    assert_eq!(
+        models[2]["reasoning_efforts"],
+        json!({"type":"list","value":[]})
+    );
+    for model in &models[3..] {
+        assert_eq!(model["reasoning_efforts"], json!({"type":"private"}));
+    }
+    assert!(!snapshot.to_string().contains("<existing private value>"));
+}
+
+#[test]
+fn reasoning_level_edits_apply_in_order_and_clear_only_the_named_model() {
+    let f = Fixture::new();
+    let path = f.0.join("codeox.toml");
+    fs::write(
+        &path,
+        r#"[providers.demo]
+base_url = "http://127.0.0.1:9/v1"
+discovery = false
+[[providers.demo.models]]
+id = "ordered"
+name = "Before"
+reasoning_efforts = ["high", "low"]
+[[providers.demo.models]]
+id = "clear"
+name = "Keep"
+reasoning_efforts = ["low"]
+[[providers.demo.models]]
+id = "untouched"
+context_window = 4096
+"#,
+    )
+    .unwrap();
+    let snapshot = row_read(&f);
+    let edit = json!({
+        "section": "providers",
+        "changes": [{
+            "row": {"original": "demo", "id": "demo", "fields": {}},
+            "models": [
+                {"original": "ordered", "id": "ordered", "fields": {
+                    "reasoning_efforts": {"type": "list", "value": ["max", "medium"]}
+                }},
+                {"original": "clear", "id": "clear", "fields": {
+                    "reasoning_efforts": null
+                }}
+            ]
+        }]
+    });
+    assert_eq!(
+        row_save(&f, &snapshot["revisions"]["registry"], edit).unwrap()["status"],
+        "applied"
+    );
+    let saved = fs::read_to_string(&path).unwrap();
+    let doc: toml_edit::DocumentMut = saved.parse().unwrap();
+    let models = doc["providers"]["demo"]["models"]
+        .as_array_of_tables()
+        .unwrap();
+    let model = |id: &str| {
+        models
+            .iter()
+            .find(|model| model.get("id").and_then(|value| value.as_str()) == Some(id))
+            .unwrap()
+    };
+    let levels: Vec<_> = model("ordered")["reasoning_efforts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(levels, ["max", "medium"]);
+    assert_eq!(model("ordered")["name"].as_str(), Some("Before"));
+    assert!(model("clear").get("reasoning_efforts").is_none());
+    assert_eq!(model("clear")["name"].as_str(), Some("Keep"));
+    assert_eq!(
+        model("untouched")["context_window"].as_integer(),
+        Some(4096)
+    );
+}
+
+#[test]
+fn typed_provider_adapter_scalars_keep_absent_and_wrong_shapes_distinct() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("codeox.toml"),
+        r#"[providers.demo]
+base_url = "http://127.0.0.1:9/v1"
+discovery = false
+max_output_tokens = 4096
+max_tokens_field = "max_tokens"
+anthropic_version = 2023-06-01
+anthropic_thinking = { mode = "manual" }
+include_stream_usage = ["true"]
+"#,
+    )
+    .unwrap();
+
+    let snapshot = row_read(&f);
+    assert_eq!(snapshot["lossless_provider_scalars"], true);
+    let fields = &snapshot["registry"]["providers"][0]["fields"];
+    assert_eq!(
+        fields["max_output_tokens"],
+        json!({"type":"integer","value":4096})
+    );
+    assert_eq!(
+        fields["max_tokens_field"],
+        json!({"type":"text","value":"max_tokens"})
+    );
+    for key in [
+        "anthropic_version",
+        "anthropic_thinking",
+        "include_stream_usage",
+    ] {
+        assert_eq!(fields[key], json!({"type":"private"}), "{key}");
+    }
+    assert!(fields.get("developer_role").is_none());
+    assert!(!snapshot.to_string().contains("2023-06-01"));
+}
+
+#[test]
 fn typed_provider_merge_retries_without_disclosing_private_or_unknown_fields() {
     let f = Fixture::new();
     let path = f.0.join("codeox.toml");

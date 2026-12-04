@@ -3,19 +3,36 @@ use crate::{
     arcade::{self, Palette, Tone},
     mobile::keyboard,
     preferences::TextSize,
-    provider_setup::provider_edit,
+    provider_setup::{adapter, provider_edit},
 };
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, ParentElement as _, Styled as _,
-    Subscription, Window, px,
+    AppContext as _, Context, Entity, Focusable as _, ParentElement as _, SharedString,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, input::InputState};
+use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _, input::InputState};
+use ox_desk_core::settings_protocol::model::Key;
+use std::collections::BTreeMap;
 
 pub(super) struct Editor {
     target: provider_edit::Target,
     name: Option<Entity<InputState>>,
     base_url: Option<Entity<InputState>>,
+    advanced_open: bool,
+    advanced_inputs: BTreeMap<Key, Entity<InputState>>,
+    advanced_choices: adapter::Draft,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Editor {
+    fn adapter_draft(&self, cx: &Context<Providers>) -> adapter::Draft {
+        let mut draft = self.advanced_choices.clone();
+        draft.extend(
+            self.advanced_inputs
+                .iter()
+                .map(|(&key, input)| (key, input.read(cx).value().to_string())),
+        );
+        draft
+    }
 }
 
 impl Providers {
@@ -37,13 +54,26 @@ impl Providers {
         if !keyboard_visible {
             return None;
         }
-        editor.target.current(&self.rows, &self.revision)?;
+        let provider = editor.target.current(&self.rows, &self.revision)?;
         // Keep the focused control above the keyboard on a short, large-text
         // form. Done restores the full review and the same input's draft.
+        let advanced = provider
+            .adapter
+            .iter()
+            .filter(|_| editor.advanced_open)
+            .map(|field| {
+                (
+                    field.spec.title,
+                    editor.advanced_inputs.get(&field.spec.key),
+                )
+            });
         for (label, input) in [
             ("Display name", editor.name.as_ref()),
             ("API endpoint", editor.base_url.as_ref()),
-        ] {
+        ]
+        .into_iter()
+        .chain(advanced)
+        {
             if let Some(input) = input
                 && input.read(cx).focus_handle(cx).is_focused(window)
             {
@@ -75,12 +105,36 @@ impl Providers {
         let base_url = provider_edit::visible_base_url(provider).map(|base_url| {
             cx.new(|cx| InputState::new(window, cx).default_value(base_url.to_owned()))
         });
-        if name.is_none() && base_url.is_none() {
-            return;
-        }
+        let advanced_inputs: BTreeMap<_, _> = provider
+            .adapter
+            .iter()
+            .filter_map(|field| {
+                let adapter::Setting::Editable(value) = &field.setting else {
+                    return None;
+                };
+                if field.spec.kind.choices().is_some() {
+                    return None;
+                }
+                let initial = value.as_ref().map(adapter::as_input).unwrap_or_default();
+                let placeholder = if field.spec.kind == adapter::Kind::Date {
+                    "YYYY-MM-DD"
+                } else {
+                    "Provider default"
+                };
+                Some((
+                    field.spec.key,
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .default_value(initial)
+                            .placeholder(placeholder)
+                    }),
+                ))
+            })
+            .collect();
         let subscriptions = name
             .iter()
             .chain(base_url.iter())
+            .chain(advanced_inputs.values())
             .map(|input| {
                 cx.subscribe_in(input, window, |_, _, event, _, cx| {
                     keyboard(event);
@@ -92,6 +146,9 @@ impl Providers {
             target,
             name,
             base_url,
+            advanced_open: false,
+            advanced_inputs,
+            advanced_choices: adapter::Draft::new(),
             _subscriptions: subscriptions,
         });
         self.message = None;
@@ -133,11 +190,13 @@ impl Providers {
         };
         let name_changed = provider_edit::name_change(provider, name.as_deref());
         let base_url_changed = provider_edit::base_url_change(provider, base_url.as_deref());
-        let Some(request) = editor.target.request(
+        let advanced = editor.adapter_draft(cx);
+        let Some(request) = editor.target.request_with_adapter(
             &self.rows,
             &self.revision,
             name.as_deref(),
             base_url.as_deref(),
+            &advanced,
         ) else {
             cx.notify();
             return;
@@ -152,7 +211,7 @@ impl Providers {
                 format!("Saved endpoint for {} on {origin}: {base_url}", provider.id)
             }
             (true, None) => format!("Saved display name for {} on {origin}.", provider.id),
-            (false, None) => return,
+            (false, None) => format!("Saved advanced settings for {} on {origin}.", provider.id),
         };
         self.save_request(request, notice, SaveKind::ProviderEdit, window, cx);
     }
@@ -190,8 +249,14 @@ impl Providers {
         let base_url_valid = base_url
             .as_deref()
             .is_none_or(provider_edit::valid_base_url);
-        let can_save =
-            !self.busy && name_valid && base_url_valid && (name_changed || base_url_changed);
+        let draft = editor.adapter_draft(cx);
+        let advanced = adapter::changes(&provider.adapter, &draft);
+        let can_save = !self.busy
+            && name_valid
+            && base_url_valid
+            && advanced
+                .as_ref()
+                .is_ok_and(|fields| !fields.is_empty() || name_changed || base_url_changed);
 
         if let Some(input) = &editor.name {
             view = view.child(field("Display name", input, self.busy, cx));
@@ -220,7 +285,38 @@ impl Providers {
         } else {
             view = view.child(hint("The API endpoint stays private on the host.", cx));
         }
-        view.child(
+        let can_expand = !provider.adapter.is_empty();
+        view.when(can_expand, |view| {
+            view.child(
+                button(
+                    "provider-advanced",
+                    if editor.advanced_open {
+                        "Hide advanced settings"
+                    } else {
+                        "Advanced settings"
+                    },
+                )
+                .w_full()
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(editor) = this.provider_editor.as_mut() {
+                        editor.advanced_open = !editor.advanced_open;
+                        window.blur(cx);
+                        cx.notify();
+                    }
+                })),
+            )
+            .when(editor.advanced_open, |view| {
+                view.children(
+                    provider
+                        .adapter
+                        .iter()
+                        .map(|field| self.adapter_field(editor, field, cx)),
+                )
+            })
+        })
+        .when_some(advanced.err(), |view, error| view.child(hint(error, cx)))
+        .child(
             arcade::primary_keycap(
                 button(
                     "save-provider",
@@ -249,5 +345,64 @@ impl Providers {
                     cx.notify();
                 })),
         )
+    }
+
+    fn adapter_field(
+        &self,
+        editor: &Editor,
+        setting: &adapter::Field,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let spec = setting.spec;
+        let status = match &setting.setting {
+            adapter::Setting::Private => Some("This value stays private on the host."),
+            adapter::Setting::Unsupported => Some("This value is managed on the host."),
+            adapter::Setting::OlderHost => Some("Update OX on the host to edit this setting."),
+            adapter::Setting::Editable(_) => None,
+        };
+        if let Some(status) = status {
+            return super::column().child(spec.title).child(hint(status, cx));
+        }
+        if let Some(input) = editor.advanced_inputs.get(&spec.key) {
+            return field(spec.title, input, self.busy, cx);
+        }
+        let adapter::Setting::Editable(original) = &setting.setting else {
+            return div();
+        };
+        let value = editor
+            .advanced_choices
+            .get(&spec.key)
+            .cloned()
+            .or_else(|| original.as_ref().map(adapter::as_input))
+            .unwrap_or_default();
+        let options = spec.kind.choices().unwrap_or_default();
+        let choices = std::iter::once(("", "Provider default")).chain(options.iter().copied());
+        let target = &editor.target;
+        let buttons = choices.map(|(id, caption)| {
+            let target_id = target.id.clone();
+            let revision = target.revision.clone();
+            button(
+                SharedString::from(format!("adapter-{}-{id}", spec.key.name())),
+                caption,
+            )
+            .accessibility_label(format!("{}: {caption}", spec.title))
+            .selected(value == id)
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.busy
+                    && this.registry_readable
+                    && let Some(editor) = this.provider_editor.as_mut()
+                    && editor.target.id == target_id
+                    && editor.target.revision == revision
+                    && revision == this.revision
+                {
+                    editor.advanced_choices.insert(spec.key, id.into());
+                    cx.notify();
+                }
+            }))
+        });
+        super::column()
+            .child(spec.title)
+            .child(div().flex().flex_wrap().gap_2().children(buttons))
     }
 }
