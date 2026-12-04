@@ -119,16 +119,25 @@ device is still a live paired phone. For a credentialed relay, the alert carries
 short expiry (two minutes, or the relay client's shorter bound). A title,
 prompt, path, thread name or provider routing token stays out of the credentialed relay’s enqueue body. Its bearer credential authenticates the HTTP request.
 
-Each alert follows the phone's own notification preferences, the same ones
-Web Push uses: the master switch and the approval and question choices. A
-phone that turned approvals off gets no approval alert.
+Each alert follows the phone's notification preferences, including the master
+switch and the approval and question choices. A phone that turned approvals
+off gets no approval alert.
 
 With the stateless worker the host also sends a finished or failed session,
 and a reached goal in place of the finished alert for a phone that asked for
 goal alerts. The body names the kind (`question`, `finished`, `goal_reached`,
 `failed`; an approval leaves it out) and the worker shows its own fixed words
 for it. A session alert has a random reference and lives up to ten minutes. The host keeps a bounded, in-memory mapping to the recipient, route and thread for a signed lookup. The current APNs worker includes a reference in the phone payload only for an approval or question. A relay with a credential has copy for approvals only and is sent
-asks only.
+asks only, unless the enrollment is FCM and the phone opted in as described
+next.
+
+A relay with a credential carries a typed finished, failed or goal alert only
+for an active, confirmed FCM enrollment whose phone set the explicit
+`fcm_session_alerts` opt-in. The host asks the relay for
+`GET /v1/capabilities` before the typed enqueue and sends nothing when the
+deployment does not advertise it; it never falls back to the ordinary
+approval body. A durable APNs enrollment, a phone without the opt-in, and an
+unsupported relay get no session alert.
 
 The host reads the enrollment again immediately before each enqueue, so a
 rotation, local revocation or removed pairing in between stops that send. For an approval or question, the
@@ -171,6 +180,9 @@ pairing is refused. The existing requests keep their one-field reply:
 | `{"action":"native_push_status","routing_hint_version":1}` | Read the current state and this phone's opaque routing hint when its enrollment is enabled. |
 | `{"action":"native_push_enable","provider":"apns","routing_token":"..."}` | Record this phone's opt-in. `provider` is `apns` or `fcm`; the token is the provider routing token. |
 | `{"action":"native_push_disable"}` | Make this phone ineligible at once and revoke it at the relay. |
+| `{"action":"native_fcm_session_alerts"}` | Read whether this phone can enable typed session alerts and its stored opt-in. |
+| `{"action":"native_fcm_session_alerts","enabled":true}` | Enable the per-phone typed session-alert opt-in. Refused while the host cannot confirm delivery. |
+| `{"action":"native_fcm_session_alerts","enabled":false}` | Disable the per-phone typed session-alert opt-in, even when the relay is unreachable. |
 
 `status` is one of:
 
@@ -200,3 +212,31 @@ the installation ID `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`, the hint is
 provider token rotation and changes when a completed revocation is followed
 by a new enrollment. The phone can use it as an enrollment selector. Approval
 lookup and decisions still use the authenticated pairing and the live ask.
+
+The existing signed `push_preferences` request keeps the per-event choices and
+adds one opt-in for typed session alerts on a durable FCM relay. A paired
+phone sends `{"action":"push_preferences","change":{"event":"fcm_session_alerts","value":true}}`;
+the value defaults to false, is stored with that phone's other push
+preferences, and only a phone pairing may write it. The finished, failed and
+goal choices still decide which typed alert that phone gets, and the master
+switch still silences every kind.
+
+A phone that offers the session-alert control uses the dedicated
+`native_fcm_session_alerts` request instead of reading that preference alone.
+Its reply is exactly `{"support": bool, "enabled": bool}`: `enabled` is the
+stored per-phone opt-in, and `support` is whether this phone could enable it
+right now. The host reports support only for a confirmed, current FCM
+enrollment while the configured relay is a credentialed relay whose exact
+`GET /v1/capabilities` answer affirms `{"sessionAlerts":1}`. It reuses the
+send path's request, bearer credential, timeout and parser, and asks nothing
+for a stateless worker. A negative, unreachable or otherwise unsupported
+answer is `false`, and the phone hides the control; a manual check asks again.
+
+An explicit `enabled: false` is a local opt-out: the host stores it before any
+relay question, so it stands while the relay is unhealthy, and the reply still
+reports the freshly checked `support` so a healthy relay keeps the control
+visible and off. An `enabled: true` is refused with `support: false` and
+leaves the stored value unchanged. Every reply reads the stored value after
+the capability read, and every write rechecks that the caller is still a live
+paired phone. Neither reply carries a provider identifier, relay origin or
+diagnostic text.

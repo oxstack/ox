@@ -1,0 +1,4279 @@
+{
+  "$defs": {
+    "Access": {
+      "enum": [
+        "read_only",
+        "workspace",
+        "auto_review",
+        "yolo",
+        "configured",
+        "default",
+        "auto",
+        "accept_edits",
+        "plan",
+        "bypass_permissions"
+      ],
+      "type": "string"
+    },
+    "Action": {
+      "oneOf": [
+        {
+          "enum": [
+            "new_draft",
+            "palette_more",
+            "more_threads",
+            "dismiss_notice",
+            "read_account_limits"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "open_catalog_row": {
+              "$ref": "#/$defs/ThreadRow"
+            }
+          },
+          "required": [
+            "open_catalog_row"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "confirm_alias_and_resume": {
+              "$ref": "#/$defs/ThreadRow"
+            }
+          },
+          "required": [
+            "confirm_alias_and_resume"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "select_thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "select_thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "generate_title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "generate_title"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "rename_thread": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "rename_thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "archive_thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "archive_thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fork_thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "fork_thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "draft_edit": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "draft_edit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mention": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "mention"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "palette_search": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "palette_search"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "load_older": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "load_older"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "search_threads": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "search_threads"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "execute_command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "execute_command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "native_command": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "native_command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "palette_command": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "palette_command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "start_worker": {
+              "$ref": "#/$defs/WorkerStart"
+            }
+          },
+          "required": [
+            "start_worker"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "start_handoff": {
+              "$ref": "#/$defs/HandoffStart"
+            }
+          },
+          "required": [
+            "start_handoff"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "move_session": {
+              "$ref": "#/$defs/MoveSession"
+            }
+          },
+          "required": [
+            "move_session"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cancel_move": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cancel_move"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "check_move": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "check_move"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "retry_move": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "retry_move"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "yolo_grant": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "yolo_grant"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "inject_handoff": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": true,
+                  "type": "array"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "inject_handoff"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "terminal_text": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "terminal_text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "send_images": {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "$ref": "#/$defs/ImageInput"
+                  },
+                  "type": "array"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "send_images"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "send_text": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "send_text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "submit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "submit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "stop": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "stop"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "end_session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "end_session"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "force_end_session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "force_end_session"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "answer_ask": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "answer_ask"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "answer_questions": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "answer_questions"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "answer_open_code_questions": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "items": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "type": "array"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "answer_open_code_questions"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "set_next_access": {
+              "$ref": "#/$defs/Access"
+            }
+          },
+          "required": [
+            "set_next_access"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "model_options": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/ModelChoice"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "model_options"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "set_access": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/Access"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "set_access"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "terminal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "terminal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "resume_here": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "resume_here"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AppendTarget": {
+      "description": "What an [`Change::Append`] extends.",
+      "oneOf": [
+        {
+          "const": "reply",
+          "description": "The text of an assistant message.",
+          "type": "string"
+        },
+        {
+          "const": "output",
+          "description": "What a running command has printed.",
+          "type": "string"
+        }
+      ]
+    },
+    "ApprovalRef": {
+      "description": "The approval an alert answers: the host's request id and the exact decision\nindices it proved. The approval token is never sent in a notification; a\nclient fetches it from the catalog when the user presses a button.",
+      "properties": {
+        "decisions": {
+          "$ref": "#/$defs/LockScreenDecisions"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "reference": {
+          "default": "",
+          "description": "The opaque reference of the token the host minted for this ask generation\n(`ox_host_web::approval_ref::ask_ref`). It is never the token itself. The\nhost fills it before it sends the notification; the projection that builds\nthe notification does not know tokens and leaves it empty. A client that\nfinds it empty or malformed shows the alert without buttons.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "decisions"
+      ],
+      "type": "object"
+    },
+    "AskView": {
+      "properties": {
+        "choice_details": {
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": "array"
+        },
+        "choices": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandApproval"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "held_for_parent": {
+          "description": "True while the host is giving the parent agent time to answer this\nworker request before alerting the operator. Clients list the request\nand may answer it, but do not alert for it yet. Absent on older hosts.",
+          "type": "boolean"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "item": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lock_screen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LockScreenDecisions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The exact allow-once and deny decision indices a lock-screen action may\nsend, when the host proved that pair. Absent on older hosts and for\nevery approval that is not the stock two-decision form."
+        },
+        "questions": {
+          "items": {
+            "$ref": "#/$defs/Question"
+          },
+          "type": "array"
+        },
+        "thread": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        },
+        "turn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "token",
+        "choice_details",
+        "title",
+        "detail",
+        "choices",
+        "questions"
+      ],
+      "type": "object"
+    },
+    "Billing": {
+      "oneOf": [
+        {
+          "enum": [
+            "subscription"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "api": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Carried": {
+      "description": "A carried item, possibly cut.",
+      "properties": {
+        "cut": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/Kind"
+        },
+        "text": {
+          "type": "string"
+        },
+        "turn": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "turn",
+        "kind",
+        "text",
+        "cut"
+      ],
+      "type": "object"
+    },
+    "Change": {
+      "oneOf": [
+        {
+          "properties": {
+            "approval": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The approval this alert is about, when the host proved its pair. The\nalert answers exactly this request; it carries no token."
+            },
+            "detail": {
+              "description": "One bounded line saying what the alert is about: the request, the\nquestion, the error, or the end of the reply. Empty when the host has\nnothing to say. Phone push payloads never carry it.",
+              "type": "string"
+            },
+            "event": {
+              "$ref": "#/$defs/NotificationKind"
+            },
+            "goal_reached": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "notification",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "title",
+            "event"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "session",
+              "type": "string"
+            },
+            "session": {
+              "$ref": "#/$defs/SessionView"
+            }
+          },
+          "required": [
+            "kind",
+            "session"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "sessions",
+              "type": "string"
+            },
+            "sessions": {
+              "items": {
+                "$ref": "#/$defs/SessionView"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "sessions"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "asks": {
+              "items": {
+                "$ref": "#/$defs/AskView"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "asks",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "asks"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "transcript",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "timeline": {
+              "$ref": "#/$defs/Timeline"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "timeline"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/TimelineItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "items",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "More text for an item the client already has.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "append",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "target": {
+              "$ref": "#/$defs/AppendTarget"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "turn": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "turn",
+            "id",
+            "text",
+            "revision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Items that come before everything the client has for this thread, oldest first.",
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/TimelineItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "earlier",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "detail": true,
+            "kind": {
+              "const": "timeline_state",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "connection": {
+              "type": "string"
+            },
+            "detail": true,
+            "kind": {
+              "const": "state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "connection",
+            "capabilities",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "retired",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Choice": {
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "description"
+      ],
+      "type": "object"
+    },
+    "Client": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "hello",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The interface this connection's person uses. Send it once, after a host hello that\nlists `surface::CAPABILITY`; an older host rejects the frame. The phone bridge\ndeclares the phone itself and never forwards a phone's own declaration. A\nconnection that declares nothing is stamped as an unknown OX client.",
+          "properties": {
+            "surface": {
+              "$ref": "#/$defs/Surface"
+            },
+            "type": {
+              "const": "surface",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "surface"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ask whether the local host has OpenCode for this checkout without launching it.",
+          "properties": {
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "local_opencode_available",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Reserve a quiescent host until this same-user connection closes.",
+          "properties": {
+            "type": {
+              "const": "reserve_idle_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "watch_catalog",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "List the execution hosts linked to this host for a project. Answers WorkerReply.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "worker_hosts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "proof": {
+              "type": "string"
+            },
+            "type": {
+              "const": "watch_handoff_reads",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "broker": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "page": {
+              "$ref": "#/$defs/HandoffPage"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "source_host": {
+              "type": "string"
+            },
+            "target_host": {
+              "type": "string"
+            },
+            "transfer": {
+              "type": "string"
+            },
+            "type": {
+              "const": "read_handoff_page",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "source_host",
+            "target_host",
+            "scope",
+            "transfer",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "result": {
+              "$ref": "#/$defs/Result_of_AnyValue_or_string"
+            },
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "const": "finish_handoff_read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "token",
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "type": {
+              "const": "inspect_handoff_target",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "start": {
+              "$ref": "#/$defs/HandoffStart"
+            },
+            "target_host": {
+              "type": "string"
+            },
+            "type": {
+              "const": "prepare_remote_handoff",
+              "type": "string"
+            },
+            "window": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "start",
+            "target_host"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "packet": {
+              "$ref": "#/$defs/HandoffTransfer"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "type": {
+              "const": "receive_remote_handoff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "packet"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Opt in to host-wide samples, including when no projects are open.",
+          "properties": {
+            "type": {
+              "const": "watch_host",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "terminal_preview",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "projects": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectQuery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Request the project directory without scanning session history. Requires project_directory."
+            },
+            "type": {
+              "const": "discover",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Cursor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Scope"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "terminal": {
+              "description": "The client is a desktop window that can take a terminal handoff held for its\nscope. Phones and other gateways never set it, and the web bridge refuses it.",
+              "type": "boolean"
+            },
+            "type": {
+              "const": "subscribe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/Action"
+            },
+            "approval": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "type": {
+              "const": "act",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A same-user OX gateway that the host does not run asks it to own a worker.",
+          "properties": {
+            "caller": {
+              "$ref": "#/$defs/ExternalCaller"
+            },
+            "id": {
+              "type": "string"
+            },
+            "start": {
+              "$ref": "#/$defs/WorkerStart"
+            },
+            "type": {
+              "const": "worker_launch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "caller",
+            "start"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Queue a message from the host owner on the local CLI. Answers WorkerReply.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "thread",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ask for the live processes the host runs. Answered by `Server::Processes`.\nOnly clients that send this receive that frame, so older clients are unaffected.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "list_processes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Change the projects defined on this host. Send only to a host that lists `PROJECTS`.\nAnswered by `Server::Projects` or `Server::Error { id: Some(id) }`.",
+          "properties": {
+            "edit": {
+              "$ref": "#/$defs/ProjectEdit"
+            },
+            "id": {
+              "type": "string"
+            },
+            "revision": {
+              "description": "The `revision` the client last saw. When it differs from the host's, the edit\nis refused with \"Projects changed on the host. Refresh and try again.\" and\nnothing changes. Omit it to apply the edit to whatever the host has.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "edit_project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "edit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Make a new empty folder for a session that belongs to no project. Send only to a\nhost that lists `SCRATCH`. Answered by `Server::Scratch` or\n`Server::Error { id: Some(id) }`. The client then opens the folder like any other.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "new_scratch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The parent-agent tools of such a gateway.",
+          "properties": {
+            "call": {
+              "$ref": "#/$defs/ParentCall"
+            },
+            "caller": {
+              "$ref": "#/$defs/ExternalCaller"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "worker_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "caller",
+            "call"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "Client"
+    },
+    "CommandApproval": {
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decline": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "command",
+        "decline"
+      ],
+      "type": "object"
+    },
+    "Cursor": {
+      "properties": {
+        "epoch": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "epoch",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "Decision": {
+      "description": "How a child's starting mode was decided. Recorded in its origin stamp.",
+      "oneOf": [
+        {
+          "const": "host_policy",
+          "description": "The receiving host set the starting level within the caller’s ceiling.",
+          "type": "string"
+        },
+        {
+          "const": "inherited",
+          "description": "The source's level, mapped to the target runtime.",
+          "type": "string"
+        },
+        {
+          "const": "lowered",
+          "description": "The launcher asked for a lower level.",
+          "type": "string"
+        },
+        {
+          "const": "operator",
+          "description": "An operator chose this level in a client sheet.",
+          "type": "string"
+        },
+        {
+          "const": "capped",
+          "description": "Use the highest available level allowed under the request or runtime.",
+          "type": "string"
+        }
+      ]
+    },
+    "Earlier": {
+      "description": "An earlier session in a handoff chain, readable through read_ox_thread.",
+      "properties": {
+        "host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceHost"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        },
+        "runtime": {
+          "$ref": "#/$defs/Runtime"
+        },
+        "session": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "title",
+        "runtime",
+        "route"
+      ],
+      "type": "object"
+    },
+    "ExternalCaller": {
+      "additionalProperties": false,
+      "description": "A worker gateway the host does not run, such as `ox claude` in a terminal.\nThe host can verify only the OS user. `launch` is a random token private to\nthat gateway; the host keeps only its digest. `session` is the native session\nthe gateway has observed, from its resume arguments or the stock client's own\nMCP request metadata.",
+      "properties": {
+        "launch": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "runtime": {
+          "$ref": "#/$defs/Runtime"
+        },
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project",
+        "runtime",
+        "launch"
+      ],
+      "type": "object"
+    },
+    "HandoffPage": {
+      "description": "A position in the conversation selected by the operator for a handoff.",
+      "properties": {
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ancestor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HistoryRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "item": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HandoffSource": {
+      "description": "Where a handoff came from. Stored in the target's origin stamp.",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/Decision"
+        },
+        "history_broker": {
+          "description": "Digest of the desktop relay key for this destination pairing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceHost"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "native": {
+          "description": "The source's native session ID, when it differs from the host ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        },
+        "runtime": {
+          "$ref": "#/$defs/Runtime"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "selection": {
+          "$ref": "#/$defs/SelectionRefs"
+        },
+        "session": {
+          "type": "string"
+        },
+        "source_access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Access"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The source's confirmed mode when the handoff started."
+        },
+        "source_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "session",
+        "title",
+        "runtime",
+        "route",
+        "decision",
+        "selection"
+      ],
+      "type": "object"
+    },
+    "HandoffStart": {
+      "additionalProperties": false,
+      "description": "An operator's request to continue a session elsewhere.",
+      "properties": {
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/ModeRequest",
+          "default": "inherit"
+        },
+        "model": {
+          "description": "An OX API alias, or none for the runtime's native account.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request": {
+          "type": "string"
+        },
+        "runtime": {
+          "$ref": "#/$defs/Runtime"
+        },
+        "source": {
+          "type": "string"
+        },
+        "yolo_confirmed": {
+          "default": false,
+          "description": "The client showed the YOLO confirmation for this start.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "source",
+        "runtime",
+        "request"
+      ],
+      "type": "object"
+    },
+    "HandoffTransfer": {
+      "description": "Selected, attributed context for an operator moving a conversation between\ntwo paired hosts. Project paths in the source stamp are source-local.",
+      "properties": {
+        "carried": {
+          "items": {
+            "$ref": "#/$defs/Carried"
+          },
+          "type": "array"
+        },
+        "child_ceiling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/HandoffSource"
+        },
+        "start": {
+          "$ref": "#/$defs/HandoffStart"
+        },
+        "target_host": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "target_host",
+        "repository",
+        "start",
+        "source",
+        "carried"
+      ],
+      "type": "object"
+    },
+    "HistoryRef": {
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "session"
+      ],
+      "type": "object"
+    },
+    "HostInfo": {
+      "properties": {
+        "epoch": {
+          "type": "string"
+        },
+        "id": {
+          "description": "Stable across host restarts. Legacy hosts supply only version and epoch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resources": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostResources"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subscription_limits": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/ReportedWindow"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "epoch"
+      ],
+      "type": "object"
+    },
+    "HostPolicy": {
+      "enum": [
+        "follow_interface",
+        "always_read",
+        "always_write",
+        "always_classifier",
+        "always_yolo",
+        "yolo_asks_every_time"
+      ],
+      "type": "string"
+    },
+    "HostResources": {
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "available_memory": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cpus": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gpus": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "load_one_minute": {
+          "format": "double",
+          "type": "number"
+        },
+        "os": {
+          "type": "string"
+        },
+        "running_workers": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_memory": {
+          "description": "Memory sizes in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "os",
+        "arch",
+        "total_memory",
+        "available_memory",
+        "load_one_minute",
+        "running_workers"
+      ],
+      "type": "object"
+    },
+    "ImageInput": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clipboard": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "clipboard"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Kind": {
+      "oneOf": [
+        {
+          "enum": [
+            "user",
+            "assistant",
+            "plan"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "outcome",
+          "description": "A command or tool result as short attributed text.",
+          "type": "string"
+        }
+      ]
+    },
+    "Level": {
+      "description": "Ordered permission levels. `Ord` is \"more permissive than\".",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "Reads the project. Anything else asks a person.",
+          "type": "string"
+        },
+        {
+          "const": "write",
+          "description": "Edits the workspace without asking about each edit.",
+          "type": "string"
+        },
+        {
+          "const": "classifier",
+          "description": "A classifier reviews actions instead of a person.",
+          "type": "string"
+        },
+        {
+          "const": "yolo",
+          "description": "Nothing reviews actions.",
+          "type": "string"
+        }
+      ]
+    },
+    "LockScreenDecisions": {
+      "description": "Exact decision indices a lock-screen approval action may send: the one that\nallows this action once and the one that denies it. The host sets this only\nwhen the runtime offered exactly those two machine decisions and no other\nchoice, and never by reading their labels.",
+      "properties": {
+        "allow_once": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deny": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "allow_once",
+        "deny"
+      ],
+      "type": "object"
+    },
+    "ModeRequest": {
+      "description": "What a launcher asks for. `Inherit` is the default. On the wire it is a\nstring: `inherit`, a level name or a native preset name.",
+      "type": "string"
+    },
+    "ModelChoice": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "model": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "model"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effort": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "effort"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "speed": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "speed"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MoveSession": {
+      "additionalProperties": false,
+      "properties": {
+        "after_turn": {
+          "type": "boolean"
+        },
+        "destination": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "thread": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "destination",
+        "operation",
+        "after_turn"
+      ],
+      "type": "object"
+    },
+    "NotificationKind": {
+      "enum": [
+        "finished",
+        "failed",
+        "approval",
+        "question"
+      ],
+      "type": "string"
+    },
+    "Omitted": {
+      "description": "A run of consecutive source items that were not carried.",
+      "properties": {
+        "count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "first": {
+          "type": "string"
+        },
+        "last": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "first",
+        "last",
+        "count"
+      ],
+      "type": "object"
+    },
+    "ParentCall": {
+      "description": "The only operations a parent agent has on its workers. Permission changes\nbelong to the human operator and have no variant here. A parent answers a\nworker's approval or question only where the host's policy lets it stand in\nfor the operator.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "list_hosts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "list_sessions",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "message_session",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "thread",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "job_id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "op": {
+              "const": "status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "job_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "job_id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "op": {
+              "const": "steer",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "job_id",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "job_id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "op": {
+              "const": "cancel",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "job_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Answer one open request of the worker: `choice` picks one of its listed\nchoices, `answers` fills its questions in order.",
+          "properties": {
+            "answers": {
+              "default": null,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "choice": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "job_id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "op": {
+              "const": "answer",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            }
+          },
+          "required": [
+            "op",
+            "job_id",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Read this session's own handoff sources, read-only. `session` names a\nsource in the caller's chain; absent means the nearest one. Pages by item\nID: `after` starts after that item, `item` returns one item in full.",
+          "properties": {
+            "after": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "item": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "read_thread",
+              "type": "string"
+            },
+            "session": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Sent by a terminal gateway, never by the agent: the gateway observed its\nown native session. The host records it once on the launch's workers so\na later resume of that session can reach them.",
+          "properties": {
+            "op": {
+              "const": "bind",
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "session"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProcessView": {
+      "description": "One live process the host runs for a project and billing route.\n\nA Claude process serves one thread. A Codex app-server serves a scope and lists\nevery thread subscribed on it. To end a process, send `Action::EndSession(thread)`\nfor each id in `threads` (scoped to `scope`). The host refuses `EndSession` on a busy\nthread; `Action::ForceEndSession(thread)` ends it anyway, after the user confirmed.",
+      "properties": {
+        "draft": {
+          "description": "The blank process kept warm for new sessions (the sign-in and version probe), not a\nconversation. `kind` stays `claude`. End all idle skips it, since it respawns.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "`antigravity`, `claude`, `codex` or `worker` (every thread of the last kind is host-owned).",
+          "type": "string"
+        },
+        "last_activity": {
+          "description": "Unix seconds of the last event or action on any of its threads.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "type": "string"
+        },
+        "route": {
+          "description": "The scope's billing route label, such as the model alias.",
+          "type": "string"
+        },
+        "running": {
+          "description": "A turn is in progress or an approval is pending, so ending would lose work.",
+          "type": "boolean"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "started_at": {
+          "description": "Unix seconds when the host started or first saw the process.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "threads": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "scope",
+        "project",
+        "threads",
+        "route",
+        "started_at",
+        "last_activity",
+        "running"
+      ],
+      "type": "object"
+    },
+    "Project": {
+      "description": "A project defined on one host: a name, an optional repository and the folders it covers.\nA session belongs to the project with the longest folder that contains its working\ndirectory (`crate::projects::owner`).",
+      "properties": {
+        "folders": {
+          "description": "Absolute paths on the reporting host. Never empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Stable and opaque. Unique on its host only.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "pinned_at": {
+          "description": "Unix milliseconds when the project was pinned.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repository": {
+          "description": "For display, such as `github.com/owner/repo`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository_id": {
+          "description": "The `ox-repository-v1` identity of `repository`, equal to `ProjectCheckout::repository`\nfor a checkout of it, so clients can match projects across hosts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectWorkers"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "yolo_grant_folders": {
+          "description": "Reported by the host, never stored: entries of the host's `[workers]\nyolo_grant_projects` (in `codeox.toml`) that lie inside this project's folders.\nThey grant YOLO to sessions working in exactly that folder, whatever\n`workers.yolo_grant` says. Read-only; an edit ignores it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "folders"
+      ],
+      "type": "object"
+    },
+    "ProjectCheckout": {
+      "description": "Operator-visible checkouts. The path belongs to the reporting host.",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ProjectDirectory": {
+      "properties": {
+        "checkouts": {
+          "description": "Every checkout the host knows: workspace history, project folders and session scopes.\nA client that reads `projects` shows a checkout outside every project folder as an\nunassigned folder (`crate::projects::unassigned`).",
+          "items": {
+            "$ref": "#/$defs/ProjectCheckout"
+          },
+          "type": "array"
+        },
+        "new_thread_route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The route a new thread starts on: the harness and its billing. Stored by the host\nwith its projects and filled with `projects` for `ProjectQuery::List` by hosts that\nadvertise `NEW_THREAD_ROUTE`. Absent when none is set; clients then start a new\nthread on the route they used last, or ask. It can name a route `routes` no longer\noffers (the runtime was uninstalled, the alias removed): clients then show it as\nunavailable and ask, and the host keeps it until it is changed."
+        },
+        "projects": {
+          "description": "The projects defined on this host. Filled for `ProjectQuery::List` by hosts that\nadvertise `PROJECTS`; older hosts omit it.",
+          "items": {
+            "$ref": "#/$defs/Project"
+          },
+          "type": "array"
+        },
+        "projects_error": {
+          "description": "Why the host could not read its projects file, as a sentence for the user. Filled\nfor `ProjectQuery::List` by hosts that advertise `PROJECTS_REPAIR`; such a host\naccepts `ProjectEdit::Repair`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projects_revision": {
+          "description": "The revision of the host's projects file, raised by every saved edit. 0 before the\nfirst save. Filled with `projects` for `ProjectQuery::List`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "routes": {
+          "items": {
+            "$ref": "#/$defs/Route"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "checkouts",
+        "routes"
+      ],
+      "type": "object"
+    },
+    "ProjectEdit": {
+      "description": "A change to the projects defined on a host. Answered by `Server::Projects`, or by\n`Server::Error` with the request id and a sentence for the user. Deleting a project\nremoves only its definition, never files or sessions.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Without a repository the host reads the first folder's `origin` remote.",
+          "properties": {
+            "folders": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "name": {
+              "type": "string"
+            },
+            "repository": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "create",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "folders"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Changes only the fields that are present. `repository: null` clears it.",
+          "properties": {
+            "folders": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            },
+            "repository": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "update",
+              "type": "string"
+            },
+            "workers": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectWorkers"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "pinned": {
+              "type": "boolean"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "pin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "project",
+            "pinned"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "delete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Make an unreadable projects file usable again. The host keeps the file as\n`projects.json.broken-<unix ms>`, saves every project and rule it can recover, and\nsays in `Server::Projects::notes` what it dropped. A readable file is left as it is.",
+          "properties": {
+            "type": {
+              "const": "repair",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Set the route a new thread starts on, or clear it with `route: null`. Send only to\na host that lists `NEW_THREAD_ROUTE`. The host refuses a runtime it cannot run,\nand OpenCode, which it offers only to OX Desktop on the same computer.\nLike every edit it raises the projects revision.",
+          "properties": {
+            "route": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Route"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "type": {
+              "const": "new_thread_route",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProjectPlacement": {
+      "description": "A project's placement rules, the same keys as `[workers.placement]` in `codeox.toml`.",
+      "properties": {
+        "default": {
+          "description": "A host selector for workers that name no rule, such as a host name or `label:big`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "named": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Rules a request names with `placement`. `default` and `os` are not rule names.",
+          "type": "object"
+        },
+        "os": {
+          "description": "The operating system workers need, such as `linux` or `macos`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ProjectQuery": {
+      "description": "A checkout query revalidates a specific known path after a user selects it.",
+      "oneOf": [
+        {
+          "enum": [
+            "list"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "checkout": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "checkout"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProjectResults": {
+      "description": "Where a remote worker's results are kept: a branch, a ref, or on the tailnet.",
+      "enum": [
+        "branch",
+        "ref",
+        "tailnet"
+      ],
+      "type": "string"
+    },
+    "ProjectWorkers": {
+      "additionalProperties": true,
+      "description": "Worker rules for a project. They govern the OX workers started from a session whose\nworking directory is in the project's folders. With nested projects each setting\ncomes from the innermost project that sets it (`crate::projects::owners`), and\n`yolo_grant: true` on any of them grants. Every field is optional;\na missing field leaves the host's behaviour as it is without project rules. Fields a\nnewer host or client writes are kept unchanged through every edit.\n\nPrecedence for each setting: an explicit value in the worker request, then this rule,\nthen the repository's `codeox.toml`, then the host's global configuration or\nenvironment, then the built-in default.",
+      "properties": {
+        "allowed_routes": {
+          "description": "Guardrail, opt-in: the only routes an agent may start workers on. Never empty when\nset. A worker the operator starts from a client is not limited by it.",
+          "items": {
+            "$ref": "#/$defs/Route"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "approvals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerApprovals"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who answers worker approvals and questions. Replaces the Desktop preference\nfor this project."
+        },
+        "default_max_minutes": {
+          "description": "Wall-clock limit in minutes, 1 to 10080, for a worker whose request sets none.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "default_route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Advice for the agent: the route to use when the task does not call for another.\nReported with the worker hosts; never enforced."
+        },
+        "max_per_parent": {
+          "description": "Guardrail, opt-in: how many workers one parent session may have running at once.\nReplaces `OX_WORKER_MAX_PER_PARENT` for this project. 1 or more.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Guardrail, opt-in: the most permissive mode an agent's worker may get. A worker\nthat inherits is lowered to it; a request above it is refused. A worker the\noperator starts from a client is not limited by it."
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectPlacement"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where workers run when the request names no host and no hardware needs. Each key\nreplaces the same key of the repository's `[workers.placement]`."
+        },
+        "result_max_age_days": {
+          "description": "Days a remote worker's result is kept before it may be removed. 1 or more.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "results": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectResults"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a remote worker's results are kept."
+        },
+        "yolo_grant": {
+          "description": "True grants YOLO to the workers and handoffs of every session in the project's\nfolders and their subdirectories, like `yolo_grant_projects` does for one exact\nfolder. False or missing leaves `yolo_grant_projects` to decide; it never removes\na grant from that list.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Question": {
+      "properties": {
+        "header": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "isOther": {
+          "default": false,
+          "type": "boolean"
+        },
+        "isSecret": {
+          "default": false,
+          "type": "boolean"
+        },
+        "multiSelect": {
+          "default": false,
+          "type": "boolean"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/Choice"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "question",
+        "header"
+      ],
+      "type": "object"
+    },
+    "ReportedWindow": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "observed_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "resets_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "used_percent": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label",
+        "observed_at"
+      ],
+      "type": "object"
+    },
+    "RequestId": {
+      "anyOf": [
+        {
+          "format": "int64",
+          "type": "integer"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "Result_of_AnyValue_or_string": {
+      "oneOf": [
+        {
+          "properties": {
+            "Ok": true
+          },
+          "required": [
+            "Ok"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "Err": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Err"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Route": {
+      "properties": {
+        "billing": {
+          "$ref": "#/$defs/Billing"
+        },
+        "runtime": {
+          "$ref": "#/$defs/Runtime"
+        }
+      },
+      "required": [
+        "runtime",
+        "billing"
+      ],
+      "type": "object"
+    },
+    "Runtime": {
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "opencode"
+      ],
+      "type": "string"
+    },
+    "Scope": {
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        }
+      },
+      "required": [
+        "project",
+        "route"
+      ],
+      "type": "object"
+    },
+    "ScopeState": {
+      "properties": {
+        "asks": {
+          "items": {
+            "$ref": "#/$defs/AskView"
+          },
+          "type": "array"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "connection": {
+          "type": "string"
+        },
+        "detail": true,
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/SessionView"
+          },
+          "type": "array"
+        },
+        "transcripts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Timeline"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "scope",
+        "connection",
+        "capabilities",
+        "sessions",
+        "asks",
+        "transcripts",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "SelectionRefs": {
+      "description": "References to a selection. This, never message text, is what the stamp keeps.",
+      "properties": {
+        "attachments": {
+          "description": "Attachments in the source items (carried or omitted). They are never\ncarried as content, only named by path in the message text.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "carried": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cut": {
+          "description": "Carried items that were cut. Their full text is in the source.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "earlier": {
+          "description": "When the source itself was a handoff target: its own sources, nearest\nfirst. read_ox_thread reads them; their messages are not carried again.",
+          "items": {
+            "$ref": "#/$defs/Earlier"
+          },
+          "type": "array"
+        },
+        "includes_plans": {
+          "description": "The selection and its source IDs include visible plans.",
+          "type": "boolean"
+        },
+        "items": {
+          "description": "Carried item IDs in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "omitted": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ranges": {
+          "items": {
+            "$ref": "#/$defs/Omitted"
+          },
+          "type": "array"
+        },
+        "stripped": {
+          "description": "The source's first user item, whose carried context block was stripped\nto its request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total": {
+          "description": "Source items considered (after dropping reasoning and internals).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_known": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "total",
+        "carried",
+        "omitted",
+        "items",
+        "cut",
+        "ranges",
+        "window",
+        "window_known"
+      ],
+      "type": "object"
+    },
+    "Server": {
+      "oneOf": [
+        {
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/HandoffPage"
+            },
+            "target_host": {
+              "type": "string"
+            },
+            "token": {
+              "type": "string"
+            },
+            "transfer": {
+              "type": "string"
+            },
+            "type": {
+              "const": "relay_handoff_read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "token",
+            "transfer",
+            "target_host",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "host": {
+              "$ref": "#/$defs/HostInfo"
+            },
+            "type": {
+              "const": "host_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ready": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "idle_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "ready"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "opened",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "host": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HostInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The host's build version and boot epoch. Older hosts omit it."
+            },
+            "projects": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "routes": {
+              "items": {
+                "$ref": "#/$defs/Route"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "hello",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "type",
+            "version",
+            "capabilities",
+            "routes",
+            "projects"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "available": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "local_opencode_available",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "available"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "rows": {
+              "items": {
+                "$ref": "#/$defs/SessionView"
+              },
+              "type": "array"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "type": {
+              "const": "discovered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "rows"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "directory": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectDirectory"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "errors": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "discovered_end",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "errors"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cursor": {
+              "$ref": "#/$defs/Cursor"
+            },
+            "scopes": {
+              "items": {
+                "$ref": "#/$defs/ScopeState"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "snapshot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "cursor",
+            "scopes"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "changes": {
+              "items": {
+                "$ref": "#/$defs/Change"
+              },
+              "type": "array"
+            },
+            "cursor": {
+              "$ref": "#/$defs/Cursor"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "type": {
+              "const": "delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "cursor",
+            "scope",
+            "changes"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "argv": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "terminal_preview",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "thread",
+            "argv"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "argv": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "thread": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "handoff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "ack",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "result": true,
+            "type": {
+              "const": "worker_reply",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The live processes of this host, newest first by start. Answers `Client::ListProcesses`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "processes": {
+              "items": {
+                "$ref": "#/$defs/ProcessView"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "processes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "processes"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Every project defined on the host after an edit. Answers `Client::EditProject`;\n`project` names the project created or changed, and is absent after a delete.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "new_thread_route": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Route"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The default route for new threads after this edit, from a host that lists\n`NEW_THREAD_ROUTE`; absent when none is set."
+            },
+            "notes": {
+              "description": "Sentences for the user after `ProjectEdit::Repair`: where the old file was kept\nand what was dropped from each project. Empty for every other edit.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "projects": {
+              "items": {
+                "$ref": "#/$defs/Project"
+              },
+              "type": "array"
+            },
+            "revision": {
+              "description": "The projects file's revision after this edit. A reply with a lower revision\nthan one already seen is out of date.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "projects",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "projects"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A new empty scratch folder on the host, listed as an unassigned checkout from now\non. Answers `Client::NewScratch`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "const": "scratch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "Server"
+    },
+    "SessionView": {
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "detail": true,
+        "id": {
+          "type": "string"
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "status",
+        "updated_at",
+        "capabilities",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "SourceHost": {
+      "description": "A host-local session or path is meaningful only on its owning machine.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Status": {
+      "properties": {
+        "activeFlags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "Surface": {
+      "description": "The interface a person is using. Declared by the desktop for itself, and by the\nauthenticated phone bridge on behalf of the phone.",
+      "enum": [
+        "desktop",
+        "phone"
+      ],
+      "type": "string"
+    },
+    "ThreadRow": {
+      "properties": {
+        "agentNickname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelProvider": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentThreadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preview": {
+          "default": "",
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Status"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updatedAt": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "cwd",
+        "modelProvider"
+      ],
+      "type": "object"
+    },
+    "Timeline": {
+      "properties": {
+        "detail": true,
+        "items": {
+          "items": {
+            "$ref": "#/$defs/TimelineItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "TimelineItem": {
+      "properties": {
+        "detail": true,
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "turn": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "id",
+        "role",
+        "text",
+        "revision",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "WorkerApprovals": {
+      "description": "Who answers the approvals and questions of a worker an agent started.",
+      "oneOf": [
+        {
+          "const": "parent",
+          "description": "The parent agent answers what the host's policy lets it; the rest waits\nfor a person.",
+          "type": "string"
+        },
+        {
+          "const": "operator",
+          "description": "Every request waits for a person.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkerMode": {
+      "enum": [
+        "session",
+        "goal",
+        "workflow"
+      ],
+      "type": "string"
+    },
+    "WorkerNeeds": {
+      "additionalProperties": false,
+      "description": "Minimum installed hardware. Available memory and load rank eligible machines.",
+      "properties": {
+        "cpus": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gpu": {
+          "default": false,
+          "type": "boolean"
+        },
+        "memory_gb": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "os": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "WorkerStart": {
+      "additionalProperties": false,
+      "description": "An operator's request to start a worker attached to a session in the subscribed scope.",
+      "properties": {
+        "checkout": {
+          "description": "Execution directory, independent of the parent session identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "A paired worker host name or stable ID. Omit to run on the parent's host.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_minutes": {
+          "description": "Wall-clock limit in minutes. Absent means no limit unless the host sets `OX_WORKER_MAX_MINUTES`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/WorkerMode"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "needs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerNeeds"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent": {
+          "type": "string"
+        },
+        "permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModeRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The requested permission mode. Wins over `write`. Absent means inherit."
+        },
+        "placement": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runtime": {
+          "$ref": "#/$defs/Runtime"
+        },
+        "subscription_model": {
+          "description": "An exact Claude subscription model to pin before the first inference,\nsuch as `claude-fable-5-2`. Needs a Claude worker without an API alias.\nThe host refuses the launch when the account's picker does not offer it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task": {
+          "type": "string"
+        },
+        "write": {
+          "default": null,
+          "description": "Legacy access request: false is read, true is write. Absent means inherit.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "yolo_confirmed": {
+          "default": false,
+          "description": "An operator start whose client showed the YOLO confirmation.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "parent",
+        "runtime",
+        "mode",
+        "task"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Client"
+    },
+    {
+      "$ref": "#/$defs/Server"
+    }
+  ]
+}

@@ -1,0 +1,705 @@
+//! Desktop-owned display and input preferences.
+use super::{Page, Preferences};
+use crate::appearance::Palette;
+use crate::appearance::Step;
+use gpui::{prelude::*, *};
+use ox_desk_core::desktop_behavior::{self, Outcome, Snapshot};
+pub use ox_desk_core::desktop_behavior::{Behavior, ThemeSource, WorkerApprovals};
+use ox_desk_core::runtime::{Access, Runtime};
+pub struct Active(pub Behavior);
+impl Global for Active {}
+impl std::ops::Deref for Active {
+    type Target = Behavior;
+    fn deref(&self) -> &Behavior {
+        &self.0
+    }
+}
+/// "Same as terminal" plus every native preset of `runtime`, as start-mode choices.
+fn start_choices(runtime: Runtime, b: Behavior) -> Vec<(&'static str, Behavior)> {
+    if runtime == Runtime::OpenCode {
+        return Vec::new();
+    }
+    let with = |start: Option<Access>| match runtime {
+        Runtime::OpenCode => b,
+        Runtime::Claude => Behavior {
+            claude_start: start,
+            ..b
+        },
+        Runtime::Codex => Behavior {
+            codex_start: start,
+            ..b
+        },
+        Runtime::Antigravity => Behavior {
+            antigravity_start: start,
+            ..b
+        },
+    };
+    std::iter::once(("Same as terminal", with(None)))
+        .chain(Access::choices(runtime).iter().map(|&mode| {
+            let label = match mode {
+                Access::Default => "Ask before edits",
+                other => other.label(),
+            };
+            (label, with(Some(mode)))
+        }))
+        .collect()
+}
+impl Preferences {
+    pub(super) fn refresh_remote_behavior(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.link.remote().cloned() else {
+            return;
+        };
+        self.remote_behavior = None;
+        let read = cx.background_spawn(async move {
+            host.settings(serde_json::json!({"action":"read_behavior"}))
+                .and_then(|v| Ok(serde_json::from_value::<Snapshot>(v)?.behavior))
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |view, cx| {
+            let result = read.await;
+            let _ = view.update(cx, |s, cx| {
+                s.remote_behavior = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn preference_choices(
+        &self,
+        label: &'static str,
+        options: &[(&'static str, Behavior)],
+        current: Behavior,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut controls = div().flex().gap_1().flex_wrap();
+        for &(caption, next) in options {
+            controls = controls.child(super::rail::segmented_button(
+                p,
+                SharedString::from(format!("{label}:{caption}")),
+                caption,
+                next == current,
+                !self.saving,
+                cx.listener(move |s, _, _, cx| s.save_behavior(current, next, cx)),
+            ));
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .w(px(162.))
+                    .flex_shrink_0()
+                    .text_size(p.text(Step::Ui))
+                    .text_color(rgb(p.muted))
+                    .child(label),
+            )
+            .child(controls.flex_1().min_w_0())
+    }
+    pub(super) fn save_behavior(
+        &mut self,
+        current: Behavior,
+        next: Behavior,
+        cx: &mut Context<Self>,
+    ) {
+        if current == next || self.saving {
+            return;
+        }
+        self.saving = true;
+        self.saved = false;
+        self.message.clear();
+        self.error = false;
+        cx.notify();
+        let host = if self.page == Page::Accounts {
+            self.link.remote().cloned()
+        } else {
+            None
+        };
+        let remote = host.is_some();
+        let write = cx.background_spawn(async move {
+            let revision = desktop_behavior::revision(current);
+            let outcome = match host {
+                Some(host) => serde_json::from_value(host.settings(serde_json::json!({
+                    "action":"save_behavior", "revision":revision, "behavior":next
+                }))?)?,
+                None => desktop_behavior::write(&revision, next)?,
+            };
+            match outcome {
+                Outcome::Applied => Ok(()),
+                Outcome::ChangedOnDisk { .. } => Err(std::io::Error::other(
+                    "Preferences changed on another device. Review the current setting.",
+                )),
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            let result = write.await;
+            let _ = view.update(cx, |s, cx| {
+                s.saving = false;
+                match result {
+                    Ok(()) if remote => {
+                        s.remote_behavior = Some(Ok(next));
+                        s.message.clear();
+                        s.error = false;
+                        s.saved = true;
+                        cx.notify();
+                    }
+                    Ok(()) => {
+                        cx.set_global(Active(next));
+                        crate::appearance::refresh(cx);
+                        crate::sky::reload(cx);
+                        s.message.clear();
+                        s.error = false;
+                        s.saved = true;
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        if remote {
+                            s.refresh_remote_behavior(cx);
+                        }
+                        s.report(Err(format!("Could not save preference: {e}")), "", cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+    /// How agents start and who answers their workers, on the Accounts page.
+    pub(super) fn agents_card(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let b = if self.link.remote().is_some() {
+            match self.remote_behavior.as_ref() {
+                Some(Ok(b)) => *b,
+                Some(Err(e)) => {
+                    return div().child(format!("Could not read host agent settings: {e}"));
+                }
+                None => return div().child("Loading host agent settings…"),
+            }
+        } else {
+            cx.global::<Active>().0
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .border_1()
+            .border_color(rgb(p.line))
+            .rounded_lg()
+            .bg(rgb(p.panel))
+            .child(div().text_size(p.text(Step::Title)).child("Agents"))
+            .child(self.preference_choices(
+                "New Claude sessions",
+                &start_choices(Runtime::Claude, b),
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "New Codex sessions",
+                &start_choices(Runtime::Codex, b),
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "New Antigravity sessions",
+                &start_choices(Runtime::Antigravity, b),
+                b,
+                p,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(p.text(Step::Meta))
+                    .text_color(rgb(p.muted))
+                    .child("Same as terminal uses the agent’s own permissions. A mode you pick in the composer applies to that one session."),
+            )
+            .child(self.preference_choices(
+                "Worker requests",
+                &[
+                    (
+                        "Parent agent answers",
+                        Behavior {
+                            worker_approvals: WorkerApprovals::Parent,
+                            ..b
+                        },
+                    ),
+                    (
+                        "I answer",
+                        Behavior {
+                            worker_approvals: WorkerApprovals::Operator,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(p.text(Step::Meta))
+                    .text_color(rgb(p.muted))
+                    .child("A parent agent answers its workers' questions, and approves their actions when its own mode runs without asking you (Auto, Auto-review or YOLO). Read-only workers and mode changes always ask you. You can still answer any request yourself."),
+            )
+    }
+    pub(super) fn notification_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        use crate::app::notifications::Settings;
+        use gpui_component::switch::Switch;
+        use ox_desk_core::host_protocol::NotificationKind;
+
+        let current = *cx.default_global::<Settings>();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(p.text(Step::Title))
+                    .child("Desktop notifications"),
+            )
+            .child(
+                div()
+                    .text_size(p.text(Step::Ui))
+                    .text_color(rgb(p.muted))
+                    .child("Alerts from connected hosts appear on this computer when OX is in the background."),
+            )
+            .child(
+                Switch::new("desktop-alerts-enabled")
+                    .label("Receive desktop notifications")
+                    .checked(current.enabled)
+                    .color(rgb(p.accent))
+                    .on_change(cx.listener(|s, checked: &bool, _, cx| {
+                        let mut settings = *cx.default_global::<Settings>();
+                        settings.enabled = *checked;
+                        s.save_notifications(settings, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .pt_4()
+                    .children([
+                        ("desktop-alert-approval", "Approval needed", NotificationKind::Approval),
+                        ("desktop-alert-question", "Question asked", NotificationKind::Question),
+                        ("desktop-alert-finished", "Turn done", NotificationKind::Finished),
+                        ("desktop-alert-failed", "Failed", NotificationKind::Failed),
+                    ].into_iter().map(|(id, label, kind)| {
+                        Switch::new(id)
+                            .label(label)
+                            .checked(current.selected(kind))
+                            .color(rgb(p.accent))
+                            .on_change(cx.listener(move |s, checked: &bool, _, cx| {
+                                let mut settings = *cx.default_global::<Settings>();
+                                settings.set(kind, *checked);
+                                s.save_notifications(settings, cx);
+                            }))
+                    }))
+                    .child(
+                        Switch::new("desktop-alert-goal")
+                            .label("Goal reached")
+                            .checked(current.goal)
+                            .color(rgb(p.accent))
+                            .on_change(cx.listener(|s, checked: &bool, _, cx| {
+                                let mut settings = *cx.default_global::<Settings>();
+                                settings.goal = *checked;
+                                s.save_notifications(settings, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child("When Codex completes a goal and a turn together, OX sends one alert."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .pt_4()
+                    .child(
+                        Switch::new("desktop-alert-titles")
+                            .label("Include thread titles")
+                            .checked(current.titles)
+                            .color(rgb(p.accent))
+                            .on_change(cx.listener(|s, checked: &bool, _, cx| {
+                                let mut settings = *cx.default_global::<Settings>();
+                                settings.titles = *checked;
+                                s.save_notifications(settings, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child("Titles may appear on your lock screen."),
+                    )
+                    .child(
+                        Switch::new("desktop-alert-details")
+                            .label("Include request and result details")
+                            .checked(current.details)
+                            .color(rgb(p.accent))
+                            .on_change(cx.listener(|s, checked: &bool, _, cx| {
+                                let mut settings = *cx.default_global::<Settings>();
+                                settings.details = *checked;
+                                s.save_notifications(settings, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child("Commands, questions, errors and replies may appear on your lock screen."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .pt_4()
+                    .child(
+                        Switch::new("desktop-alert-actions")
+                            .label("Allow once or deny from the notification")
+                            .checked(current.actions)
+                            .color(rgb(p.accent))
+                            .on_change(cx.listener(|s, checked: &bool, _, cx| {
+                                let mut settings = *cx.default_global::<Settings>();
+                                settings.actions = *checked;
+                                s.save_notifications(settings, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child("Buttons appear only for requests that offer exactly “allow once” and “deny”."),
+                    ),
+            )
+    }
+    fn save_notifications(
+        &mut self,
+        next: crate::app::notifications::Settings,
+        cx: &mut Context<Self>,
+    ) {
+        match next.save(cx) {
+            Ok(()) => {
+                self.message.clear();
+                self.error = false;
+                self.saved = true;
+            }
+            Err(e) => {
+                self.message = e.to_string();
+                self.error = true;
+                self.saved = false;
+            }
+        }
+        cx.notify();
+    }
+    pub(super) fn behavior_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let b = cx.global::<Active>().0;
+        let idle_override = std::env::var("OX_HOST_IDLE_MINUTES")
+            .ok()
+            .filter(|value| value.trim().parse::<u64>().is_ok());
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .when_some(idle_override, |view, value| {
+                view.child(
+                    div()
+                        .text_size(p.text(Step::Ui))
+                        .text_color(rgb(p.warning))
+                        .child(format!(
+                            "OX_HOST_IDLE_MINUTES={} overrides End idle sessions for this OX process. Unset it before starting OX to use the saved choice.",
+                            value.trim()
+                        )),
+                )
+            })
+            .child(self.preference_choices(
+                "Send messages",
+                &[
+                    (
+                        "Ctrl/Cmd+Enter sends · Enter for newline",
+                        Behavior {
+                            enter_sends: false,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Enter sends · Shift+Enter for newline (default)",
+                        Behavior {
+                            enter_sends: true,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "Theme",
+                &[
+                    (
+                        "Follow system",
+                        Behavior {
+                            theme: ThemeSource::System,
+                            ..b
+                        },
+                    ),
+                    (
+                        "OX Arcade light",
+                        Behavior {
+                            theme: ThemeSource::Light,
+                            ..b
+                        },
+                    ),
+                    (
+                        "OX Arcade dark",
+                        Behavior {
+                            theme: ThemeSource::Dark,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "Text size",
+                &[
+                    ("Small", Behavior { font_size: 14, ..b }),
+                    ("Default", Behavior { font_size: 16, ..b }),
+                    ("Large", Behavior { font_size: 18, ..b }),
+                    ("Extra large", Behavior { font_size: 20, ..b }),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "Animation",
+                &[
+                    (
+                        "Follow system",
+                        Behavior {
+                            reduce_motion: false,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Reduce motion",
+                        Behavior {
+                            reduce_motion: true,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "OX updates",
+                &[
+                    (
+                        if crate::updates::finder_install(cx) {
+                            "Install when idle"
+                        } else {
+                            "Download automatically"
+                        },
+                        Behavior {
+                            background_updates: true,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Check manually",
+                        Behavior {
+                            background_updates: false,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "Automatic session titles",
+                &[
+                    (
+                        "Generate after first turn",
+                        Behavior {
+                            automatic_titles: true,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Manual only",
+                        Behavior {
+                            automatic_titles: false,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "End idle sessions",
+                &[
+                    (
+                        "After 30 minutes",
+                        Behavior {
+                            idle_minutes: 30,
+                            ..b
+                        },
+                    ),
+                    (
+                        "After 2 hours",
+                        Behavior {
+                            idle_minutes: 120,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Never",
+                        Behavior {
+                            idle_minutes: 0,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "Terminal worker permission ceiling",
+                &ox_desk_core::modes::Level::ALL.map(|level| {
+                    (
+                        level.name(),
+                        Behavior {
+                            terminal_worker_ceiling: level,
+                            ..b
+                        },
+                    )
+                }),
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "Live weather (MET Norway)",
+                &[
+                    (
+                        "Use timezone",
+                        Behavior {
+                            live_weather: true,
+                            weather_coordinates: None,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Weather off",
+                        Behavior {
+                            live_weather: false,
+                            weather_coordinates: None,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(162.))
+                            .flex_shrink_0()
+                            .text_size(p.text(Step::Ui))
+                            .text_color(rgb(p.muted))
+                            .child("Weather coordinates"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().min_w(px(180.)).flex_1().child(
+                                gpui_component::input::Input::new(&self.weather_coordinates),
+                            ))
+                            .child(crate::kit::button(
+                                p,
+                                "save-weather-location",
+                                "Use coordinates",
+                                false,
+                                !self.saving,
+                                cx.listener(move |s, _, _, cx| s.manual_location(b, cx)),
+                            ))
+                            .child(crate::kit::button(
+                                p,
+                                "locate-weather",
+                                "Use my location",
+                                false,
+                                !self.saving,
+                                cx.listener(move |s, _, _, cx| s.locate_weather(b, cx)),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(174.))
+                    .text_size(p.text(Step::Meta))
+                    .text_color(rgb(p.muted))
+                    .child(match b.weather_coordinates {
+                        Some([lat, lon]) if b.live_weather => format!(
+                            "Forecast at {:.2}, {:.2} from MET Norway.",
+                            f64::from(lat) / 100.,
+                            f64::from(lon) / 100.
+                        ),
+                        _ => {
+                            "MET Norway receives city-level coordinates when weather is on.".into()
+                        }
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Behavior;
+
+    #[test]
+    fn enter_sends_by_default_and_saved_newline_preference_wins() {
+        assert!(Behavior::default().enter_sends);
+        assert!(serde_json::from_str::<Behavior>("{}").unwrap().enter_sends);
+        assert!(
+            !serde_json::from_str::<Behavior>(r#"{"enter_sends":false}"#)
+                .unwrap()
+                .enter_sends
+        );
+    }
+}

@@ -1,0 +1,1878 @@
+//! Project the authoritative store onto the device protocol. Credentials, process
+//! handles and the runtime-specific payload of an approval never leave the owner.
+use super::{Connection, Store, ThreadRow, moves::History};
+use crate::{
+    changed::Changed,
+    host_protocol::*,
+    transcript::{Entry, ItemKey, Row, Transcript, item::Item},
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+
+fn keys(t: &Transcript) -> impl Iterator<Item = &ItemKey> {
+    (0..t.len())
+        .filter_map(|index| t.row(index))
+        .flat_map(|row| {
+            let (first, second) = match row {
+                Row::Message(key) => (std::slice::from_ref(key), &[][..]),
+                Row::Tools(group) => group.as_slices(),
+            };
+            first.iter().chain(second)
+        })
+}
+fn item_view(k: &ItemKey, e: &Entry) -> TimelineItem {
+    let (role, text, detail) = match &e.item {
+        Item::AgentMessage { text, is_update } => {
+            ("assistant", text.clone(), json!({"update":is_update}))
+        }
+        Item::Plan { text } => ("plan", text.clone(), Value::Null),
+        Item::UserMessage { content } => (
+            "user",
+            content
+                .iter()
+                .filter_map(|p| p.text.as_deref().or(p.path.as_deref()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            json!(e.item),
+        ),
+        Item::Reasoning { summary } => ("thinking", summary.join("\n"), json!(e.item)),
+        Item::CommandExecution {
+            command,
+            status,
+            aggregated_output,
+            exit_code,
+            ..
+        } => (
+            "tool",
+            format!(
+                "{command}\n{}",
+                aggregated_output.as_deref().unwrap_or(&e.output)
+            ),
+            json!({"item":e.item,"output":e.output,"status":status,"exit":exit_code}),
+        ),
+        item => {
+            let label = match item {
+                Item::FileChange { .. } => "File changes",
+                Item::AgentOperation { tool, .. }
+                | Item::ToolCall { tool, .. }
+                | Item::McpToolCall { tool, .. } => tool,
+                Item::WebSearch { query } => query,
+                Item::Unknown { kind, .. } => kind,
+                _ => unreachable!(),
+            };
+            ("tool", label.into(), json!({"item":item,"output":e.output}))
+        }
+    };
+    TimelineItem {
+        turn: k.turn.clone(),
+        id: k.item.clone(),
+        role: role.into(),
+        text,
+        detail,
+        revision: e.revision,
+    }
+}
+fn timeline_detail(t: &Transcript, prior: Option<&History>) -> Value {
+    let mut detail = timeline_detail_without_reviews(t, prior);
+    detail["reviews"] = json!(t.reviews);
+    detail
+}
+/// Everything in the detail but the reviews, which hold every loaded turn's diffs.
+fn timeline_detail_without_reviews(t: &Transcript, prior: Option<&History>) -> Value {
+    let older = t.has_older() || prior.is_some_and(|history| history.previous.is_some());
+    json!({"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":null,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
+}
+/// The current detail, and whether it differs from the one in `previous`. Reviews
+/// that `previous` was already built from are moved across instead of being
+/// serialized and compared again: a streamed reply changes nothing in them.
+fn next_timeline_detail(
+    t: &Transcript,
+    prior: Option<&History>,
+    previous: &mut Timeline,
+) -> (Value, bool) {
+    let stamp = t.reviews.stamp();
+    if previous.synced.reviews == 0 || previous.synced.reviews != stamp {
+        // A new stamp says the reviews may have changed, not that they did.
+        previous.synced.reviews = stamp;
+        let detail = timeline_detail(t, prior);
+        let changed = detail != previous.detail;
+        return (detail, changed);
+    }
+    let mut detail = timeline_detail_without_reviews(t, prior);
+    let reviews = previous.detail["reviews"].take();
+    let changed = detail != previous.detail;
+    detail["reviews"] = reviews;
+    (detail, changed)
+}
+fn timeline(t: &Transcript, prior: Option<&History>) -> Timeline {
+    Timeline {
+        items: prior
+            .into_iter()
+            .flat_map(|history| history.items.iter().cloned())
+            .chain(keys(t).filter_map(|k| t.entry(k).map(|e| item_view(k, e))))
+            .collect(),
+        detail: timeline_detail(t, prior),
+        synced: Synced {
+            reviews: t.reviews.stamp(),
+            items: t.items_stamp(),
+            prior: prior.map_or(0, |history| history.items.len()),
+        },
+    }
+}
+/// Bring the host's copy `old` of one item up to `entry`, whose revision differs,
+/// and say what a client needs for the same: the text added to a reply, what a
+/// command printed, or else the item.
+fn update_item(
+    thread: &str,
+    old: &mut TimelineItem,
+    k: &ItemKey,
+    entry: &Entry,
+    out: &mut Vec<Change>,
+    items: &mut Vec<TimelineItem>,
+) {
+    let (suffix, target) = if let Item::AgentMessage { text, is_update } = &entry.item
+        && old.role == "assistant"
+        && old.detail["update"] == *is_update
+        && let Some(suffix) = text.strip_prefix(&old.text)
+    {
+        (suffix, AppendTarget::Reply)
+    } else if let Some(suffix) = printed_since(old, entry) {
+        if let Value::String(output) = &mut old.detail["item"][COMMAND][AGGREGATED_OUTPUT] {
+            output.push_str(suffix);
+        }
+        (suffix, AppendTarget::Output)
+    } else {
+        let item = item_view(k, entry);
+        *old = item.clone();
+        items.push(item);
+        return;
+    };
+    old.text.push_str(suffix);
+    old.revision = entry.revision;
+    out.push(Change::Append {
+        thread: thread.to_owned(),
+        turn: k.turn.clone(),
+        id: k.item.clone(),
+        text: suffix.to_owned(),
+        revision: entry.revision,
+        target,
+    });
+}
+/// Where a tool row's detail keeps a command and, inside it, what it printed.
+const COMMAND: &str = "CommandExecution";
+const AGGREGATED_OUTPUT: &str = "aggregated_output";
+/// What a running command printed since `old` was sent, when that is all that
+/// changed in it. A build log grows by a line at a time; sending the item again
+/// for each line costs the whole log each time.
+fn printed_since<'a>(old: &TimelineItem, entry: &'a Entry) -> Option<&'a str> {
+    let Item::CommandExecution {
+        cwd,
+        command,
+        status,
+        aggregated_output: Some(output),
+        exit_code,
+    } = &entry.item
+    else {
+        return None;
+    };
+    let sent = &old.detail["item"][COMMAND];
+    let before = sent[AGGREGATED_OUTPUT].as_str()?;
+    let same = old.role == "tool"
+        && old.text.len() == command.len() + 1 + before.len()
+        && old.text.starts_with(command.as_str())
+        && old.detail["status"] == *status
+        && old.detail["exit"] == json!(exit_code)
+        && old.detail["output"] == entry.output
+        && sent["cwd"] == json!(cwd)
+        && sent["command"] == *command;
+    if !same {
+        return None;
+    }
+    if Transcript::only_printed_since(entry, old.revision) {
+        // Comparing megabytes of a build log on every line it prints is the cost
+        // this avoids. The end of what was sent is still checked.
+        let rest = output.get(before.len()..)?;
+        let end = before.len().saturating_sub(64);
+        if output.as_bytes()[end..before.len()] == before.as_bytes()[end..] {
+            return Some(rest);
+        }
+    }
+    output.strip_prefix(before)
+}
+/// The items of `t` that come before `sent`, when `sent` is exactly the end of
+/// what `t` now holds. Empty when nothing was put in front, or when the rest
+/// differs and the comparison below has to decide.
+fn earlier_items(t: &Transcript, sent: &[TimelineItem]) -> Vec<TimelineItem> {
+    let Some(first) = sent.first() else {
+        return Vec::new();
+    };
+    if keys(t)
+        .next()
+        .is_none_or(|k| k.turn == first.turn && k.item == first.id)
+    {
+        return Vec::new();
+    }
+    let now: Vec<_> = keys(t).filter(|k| t.entry(k).is_some()).collect();
+    let Some(added) = now.len().checked_sub(sent.len()).filter(|added| *added > 0) else {
+        return Vec::new();
+    };
+    if !now[added..]
+        .iter()
+        .zip(sent)
+        .all(|(k, old)| k.turn == old.turn && k.item == old.id)
+    {
+        return Vec::new();
+    }
+    now[..added]
+        .iter()
+        .filter_map(|k| t.entry(k).map(|e| item_view(k, e)))
+        .collect()
+}
+// Send the same top-level completions the desktop composer displays. Individual
+// sessions can have a different command inventory, particularly Claude skills.
+#[derive(serde::Serialize)]
+struct ComposerSchema {
+    #[serde(flatten)]
+    caps: crate::slash::Capabilities,
+    choices: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    goal_choices: Vec<(String, String)>,
+}
+fn composer_schema(caps: crate::slash::Capabilities) -> ComposerSchema {
+    let choices = crate::slash::completions("/", &caps);
+    let goal_choices = if caps.supports_goal() {
+        crate::slash::completions("/goal", &caps)
+    } else {
+        Vec::new()
+    };
+    ComposerSchema {
+        caps,
+        choices,
+        goal_choices,
+    }
+}
+impl Store {
+    fn scope_status(&self) -> String {
+        match self.state() {
+            Connection::Connecting => "connecting",
+            Connection::Ready => "ready",
+            Connection::SignInRequired => "sign_in_required",
+            Connection::Closed(_) => "closed",
+        }
+        .into()
+    }
+    fn composer_caps(&self, id: Option<&str>, caps: &mut Vec<String>) {
+        let schema = self.command_caps(id);
+        if schema.methods.contains("fuzzyFileSearch") {
+            caps.push("mention".into());
+        }
+        if !self.is_antigravity()
+            && !self.is_session_scoped()
+            && schema
+                .models
+                .get(&self.options(id).model)
+                .and_then(|m| m.input_modalities.as_ref())
+                .is_none_or(|kinds| kinds.iter().any(|kind| kind == "image"))
+        {
+            caps.push("attach_image".into());
+        }
+    }
+    fn scope_caps(&self) -> Vec<String> {
+        let mut caps = Vec::new();
+        if self.is_opencode() {
+            return if self.can_send(None) {
+                vec!["start".into()]
+            } else {
+                caps
+            };
+        }
+        if self.can_send(None) {
+            caps.extend(["start".into(), "access".into()]);
+            self.composer_caps(None, &mut caps);
+            if self.has_command_schema() && !self.commands_loading() {
+                caps.extend(["model_options".into(), "native_commands".into()]);
+            }
+        }
+        if self.can_edit_thread_metadata() {
+            caps.push("edit_metadata".into());
+        }
+        caps
+    }
+    fn host_detail(&self) -> Value {
+        let closed = match self.state() {
+            Connection::Closed(e) => Some(e),
+            _ => None,
+        };
+        json!({"provider":self.profile.provider,"selected":self.selected(),"error":closed,"notice":self.notice(),
+           "starting_ceiling":self.host_start,
+           "next_access":self.next_access(),"applied_draft_access":self.applied_access(None),"default_options":self.options(None),"schema":self.has_command_schema(),"loading_commands":self.commands_loading(),
+           "commands":composer_schema(self.command_caps(None)),"usage":self.usage,"archived":self.archived_threads(),"mention":self.mention,
+           "palette_query":self.palette_query(),"palette_more":self.palette_has_more(),"palette_error":self.palette_search_error(),"palette_rows":self.palette_rows(),
+           "more":self.has_more(),"next_sending":self.sending(None),"author":self.runtime_name(),"access_choices":crate::runtime::Access::choices(self.profile.route.runtime)})
+    }
+    fn host_asks(&self) -> Vec<AskView> {
+        self.asks()
+            .iter()
+            .map(|a| AskView {
+                command: a.command.clone(),
+                id: a.id.clone(),
+                token: String::new(),
+                thread: a.thread.clone(),
+                turn: a.turn.clone(),
+                item: a.item.clone(),
+                choice_details: a.decisions().iter().map(|v| v.detail.clone()).collect(),
+                title: a.title().into(),
+                detail: a.detail.clone(),
+                choices: a.decisions().iter().map(|v| v.label.clone()).collect(),
+                questions: a.questions.clone(),
+                // Core does not know workers; the host decorates a held row.
+                held_for_parent: false,
+                lock_screen: a.lock_screen(),
+            })
+            .collect()
+    }
+    fn session_view(&self, r: &ThreadRow) -> SessionView {
+        if self.is_opencode() {
+            return self.opencode_session_view(r);
+        }
+        let id = r.id.as_str();
+        let t = self.transcript(id);
+        let running = t.is_some_and(|t| t.active_turn().is_some());
+        let mut caps = vec!["open".to_owned()];
+        let status = {
+            if self.can_send(Some(id)) {
+                caps.push(if running { "steer" } else { "send" }.into());
+                self.composer_caps(Some(id), &mut caps);
+            } else if self.can_resume_send(id) {
+                // An ended thread keeps its composer: a send reopens it, so what the
+                // composer could attach before the reap stays attachable.
+                caps.push("send".into());
+                self.composer_caps(Some(id), &mut caps);
+            }
+            if running {
+                caps.push("stop".into());
+            }
+            if self.is_native_live(id) {
+                caps.push("native_live".into());
+            }
+            if self.has_live_session(id) {
+                caps.push("end".into());
+            } else if self.is_ended(id) {
+                caps.push("ended".into());
+            }
+            if (self.can_send(Some(id)) || self.can_configure_saved_claude(id))
+                && self.has_command_schema()
+                && !self.commands_loading()
+            {
+                caps.push("native_commands".into());
+                if !self.changing_options(id)
+                    && (self.is_session_scoped()
+                        || self
+                            .command_caps(Some(id))
+                            .methods
+                            .contains("thread/settings/update"))
+                {
+                    caps.push("model_options".into());
+                }
+            }
+            if self.is_antigravity()
+                && self.can_send(Some(id))
+                && !self.command_caps(Some(id)).models.is_empty()
+            {
+                caps.push("model_options".into());
+            }
+            if r.parent_thread_id.is_none() && self.can_change_access(id) {
+                caps.push("access".into());
+            }
+            if self.can_manage_thread(id) {
+                caps.push("fork".into());
+                if self.can_edit_thread_metadata() {
+                    // Codex accepts a rename from a non-owner but refuses Archive.
+                    if !self.is_native_live(id) {
+                        caps.push("archive".into());
+                    }
+                    caps.push("rename".into());
+                }
+            }
+            if self.can_generate_title(id) {
+                caps.push("generate_title".into());
+            }
+            if self.is_native_live(id) {
+                "native_live"
+            } else if self.asks().iter().any(|a| a.thread.as_deref() == Some(id)) {
+                "needs_input"
+            } else if running || r.status.as_ref().is_some_and(|s| s.kind == "active") {
+                "running"
+            } else if t.and_then(|t| t.error()).is_some()
+                || r.status.as_ref().is_some_and(|s| s.kind == "systemError")
+            {
+                "failed"
+            } else {
+                "idle"
+            }
+        };
+        let resume_access = self.resume_access.get(id).copied().or_else(|| {
+            (self.is_session_scoped()
+                && self.moved_history.contains_key(id)
+                && !self.has_live_session(id))
+            .then(|| t.and_then(|transcript| transcript.access()))
+            .flatten()
+        });
+        let detail = json!({"row":r,"worker":r.worker,"unread":r.unread,"order":r.activity_order.to_string(),"generated":r.generated_title,
+            "owned":t.is_some(),"native_live":self.is_native_live(id).then(||self.native_app()),"changing":self.changing_options(id),"terminal":self.in_terminal(id),"sending":self.sending(Some(id)),
+            "route":self.thread_route(Some(id)),"options":t.map(|_|self.options(Some(id))),"access":self.applied_access(Some(id)),"resume_access":resume_access,"restored_draft":self.restored_drafts.get(id).map(|(message,text)|json!({"message":message,"text":text})),"command_caps":((self.is_session_scoped() || self.is_antigravity()) && t.is_some()).then(||composer_schema(self.command_caps(Some(id))))});
+        let mut detail = detail;
+        if self.is_antigravity() {
+            detail["access_choices"] = json!(self.antigravity_access_choices(id));
+        }
+        let mut parent = r.parent_thread_id.clone();
+        if let Some((nest, extra)) = self.host_annotations.get(id) {
+            if let (Some(target), Some(fields)) = (detail.as_object_mut(), extra.as_object()) {
+                target.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            parent = parent.or_else(|| nest.clone());
+        }
+        if let Some(attachment) = self.memory_attachments.get(id) {
+            detail["memory_attachment"] = json!(attachment);
+        }
+        if let Some(activity) = self.memory_activity.get(id) {
+            detail["memory_activity"] = crate::memory::project_activity(activity);
+        }
+        if let Some(result) = t.and_then(|t| t.last_result.as_ref()) {
+            detail["last_result"] = json!(result);
+        }
+        SessionView {
+            id: r.id.clone(),
+            title: r.title().into(),
+            parent,
+            status: status.into(),
+            updated_at: r.updated_at,
+            capabilities: caps,
+            detail,
+        }
+    }
+    pub fn host_snapshot(&self, scope: &Scope) -> ScopeState {
+        ScopeState {
+            scope: scope.clone(),
+            connection: self.scope_status(),
+            capabilities: self.scope_caps(),
+            sessions: self
+                .threads()
+                .iter()
+                .filter(|row| !self.move_writer_is_unpublished(&row.id))
+                .map(|r| self.session_view(r))
+                .collect(),
+            asks: self.host_asks(),
+            transcripts: self
+                .transcripts
+                .iter()
+                .filter(|(id, _)| !self.move_writer_is_unpublished(id))
+                .map(|(id, t)| (id.clone(), timeline(t, self.moved_history.get(id))))
+                .collect::<BTreeMap<_, _>>(),
+            detail: self.host_detail(),
+        }
+    }
+    pub fn host_project(
+        &self,
+        _scope: &Scope,
+        changed: &Changed,
+        state: &mut ScopeState,
+    ) -> Vec<Change> {
+        self.host_project_rows(changed, state, |_| Ok::<_, std::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    /// Include host-owned row metadata in the comparison before emitting a delta.
+    pub fn host_project_rows<E>(
+        &self,
+        changed: &Changed,
+        state: &mut ScopeState,
+        mut decorate: impl FnMut(&mut SessionView) -> Result<(), E>,
+    ) -> Result<Vec<Change>, E> {
+        let mut out = Vec::new();
+        let scopes_changed = changed.surfaces() != 0;
+        if scopes_changed {
+            let detail = self.host_detail();
+            let capabilities = self.scope_caps();
+            let connection = self.scope_status();
+            if detail != state.detail
+                || connection != state.connection
+                || capabilities != state.capabilities
+            {
+                state.detail = detail.clone();
+                state.capabilities = capabilities.clone();
+                state.connection = connection.clone();
+                out.push(Change::State {
+                    detail,
+                    connection,
+                    capabilities,
+                });
+            }
+            let asks = self.host_asks();
+            if asks.len() != state.asks.len()
+                || asks.iter().zip(&state.asks).any(|(a, b)| {
+                    a.id != b.id
+                        || a.thread != b.thread
+                        || a.command != b.command
+                        || a.choices != b.choices
+                        || a.questions != b.questions
+                        || a.detail != b.detail
+                        || a.lock_screen != b.lock_screen
+                })
+            {
+                for ask in &asks {
+                    if !state.asks.iter().any(|a| a.id == ask.id)
+                        && let Some(thread) = ask.thread.as_ref()
+                    {
+                        let (event, detail) = if ask.questions.is_empty() {
+                            (NotificationKind::Approval, approval_detail(ask))
+                        } else {
+                            (NotificationKind::Question, question_detail(ask))
+                        };
+                        let approval = (event == NotificationKind::Approval)
+                            .then(|| approval_ref(ask))
+                            .flatten();
+                        out.push(self.note(thread, event, false, detail, approval));
+                    }
+                }
+                state.asks = asks.clone();
+                out.push(Change::Asks { asks });
+            }
+        }
+        let refresh_sessions =
+            changed.affects_catalog() || self.threads().len() != state.sessions.len();
+        if refresh_sessions {
+            let previous_results: HashMap<_, _> = state
+                .sessions
+                .iter()
+                .filter_map(|row| row.detail.get("last_result").map(|r| (&row.id, r)))
+                .collect();
+            let sessions: Vec<_> = self
+                .threads()
+                .iter()
+                .filter(|row| !self.move_writer_is_unpublished(&row.id))
+                .map(|r| {
+                    let mut row = self.session_view(r);
+                    if let Some(previous) = previous_results.get(&row.id) {
+                        carry_result(&mut row, previous);
+                    }
+                    decorate(&mut row)?;
+                    Ok(row)
+                })
+                .collect::<Result<_, E>>()?;
+            if sessions != state.sessions {
+                out.extend(session_changes(&state.sessions, &sessions));
+                state.sessions = sessions;
+            }
+        }
+        for id in changed.dirty_threads() {
+            if self.move_writer_is_unpublished(id) {
+                if state.transcripts.remove(id).is_some() {
+                    out.push(Change::Retired { thread: id.clone() });
+                }
+                continue;
+            }
+            let prior = self.moved_history.get(id);
+            let Some(t) = self.transcript(id) else {
+                if state.transcripts.remove(id).is_some() {
+                    out.push(Change::Retired { thread: id.clone() });
+                }
+                continue;
+            };
+            if !refresh_sessions
+                && let Some(row) = self.catalog_row(id)
+                && let Some(prev) = state.sessions.iter_mut().find(|r| r.id == *id)
+            {
+                let mut next = self.session_view(row);
+                carry_result(&mut next, &prev.detail["last_result"]);
+                decorate(&mut next)?;
+                if next != *prev {
+                    *prev = next.clone();
+                    out.push(Change::Session { session: next });
+                }
+            }
+            let Some(previous) = state.transcripts.get_mut(id) else {
+                let timeline = timeline(t, prior);
+                state.transcripts.insert(id.clone(), timeline.clone());
+                out.push(Change::Transcript {
+                    thread: id.clone(),
+                    timeline,
+                });
+                continue;
+            };
+            if changed.replaced_threads().contains(id) {
+                // A reread can correct text with the same message ID and revision.
+                let current = timeline(t, prior);
+                if *previous != current {
+                    *previous = current.clone();
+                    out.push(Change::Transcript {
+                        thread: id.clone(),
+                        timeline: current,
+                    });
+                } else {
+                    previous.synced = current.synced;
+                }
+                t.items_read();
+                continue;
+            }
+            let (detail, detail_changed) = next_timeline_detail(t, prior, previous);
+            if previous.detail["last_finished"] != detail["last_finished"]
+                && !detail["last_finished"].is_null()
+            {
+                // The turn's own recorded result decides the alert. `error` is a
+                // sticky banner that an unrelated request or an earlier turn can
+                // still hold when this turn completed or was stopped.
+                let failed = t
+                    .last_result
+                    .as_ref()
+                    .filter(|result| Some(result.turn.as_str()) == t.last_finished())
+                    .is_some_and(|result| result.outcome == SessionOutcome::Failed);
+                // A child thread's failure is delivered to the parent agent as a
+                // tool result; the parent's own turn is what the operator hears
+                // about, so the child raises no failure alert of its own.
+                let reports_to_parent = self
+                    .catalog_row(id)
+                    .is_some_and(|row| row.parent_thread_id.is_some());
+                if !(failed && reports_to_parent) {
+                    let (event, text) = if failed {
+                        (
+                            NotificationKind::Failed,
+                            t.error().map(detail_line).unwrap_or_default(),
+                        )
+                    } else {
+                        (NotificationKind::Finished, finished_excerpt(t))
+                    };
+                    out.push(self.note(
+                        id,
+                        event,
+                        event == NotificationKind::Finished && t.finished_goal(),
+                        text,
+                        None,
+                    ));
+                }
+            }
+            previous.detail = detail;
+            if detail_changed {
+                out.push(Change::TimelineState {
+                    thread: id.clone(),
+                    detail: previous.detail.clone(),
+                });
+            }
+            let prior_items = prior.map_or(0, |history| history.items.len());
+            let mut items = Vec::new();
+            let listed = t.items_changed_since(previous.synced.items).filter(|_| {
+                previous.synced.prior == prior_items && previous.items.len() >= prior_items
+            });
+            previous.synced.items = t.items_stamp();
+            previous.synced.prior = prior_items;
+            t.items_read();
+            if let Some(changed) = listed {
+                // Only these changed, or were added at the end. A streamed reply
+                // touches its own item, which is at or near the end.
+                for k in &changed {
+                    let Some(entry) = t.entry(k) else {
+                        continue;
+                    };
+                    match previous.items[prior_items..]
+                        .iter_mut()
+                        .rfind(|old| old.turn == k.turn && old.id == k.item)
+                    {
+                        Some(old) if old.revision != entry.revision => {
+                            update_item(id, old, k, entry, &mut out, &mut items)
+                        }
+                        Some(_) => (),
+                        None => {
+                            let item = item_view(k, entry);
+                            previous.items.push(item.clone());
+                            items.push(item);
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    out.push(Change::Items {
+                        thread: id.clone(),
+                        items,
+                    });
+                }
+                continue;
+            }
+            let mut count = prior_items;
+            let mut reset = false;
+            // A page of earlier history puts new items in front of the ones already
+            // sent. Send that page alone; the items after it are compared below.
+            // A client puts such a page in front of everything it holds, which is
+            // the wrong place after a moved thread's archived source history.
+            let earlier = if prior_items == 0 {
+                earlier_items(t, &previous.items)
+            } else {
+                Vec::new()
+            };
+            if !earlier.is_empty() {
+                previous.items.splice(0..0, earlier.iter().cloned());
+                out.push(Change::Earlier {
+                    thread: id.clone(),
+                    items: earlier,
+                });
+            }
+            for k in keys(t) {
+                let Some(entry) = t.entry(k) else {
+                    continue;
+                };
+                match previous.items.get_mut(count) {
+                    Some(old) if old.turn != k.turn || old.id != k.item => {
+                        reset = true;
+                        break;
+                    }
+                    Some(old) if old.revision != entry.revision => {
+                        update_item(id, old, k, entry, &mut out, &mut items)
+                    }
+                    Some(_) => (),
+                    None => {
+                        let item = item_view(k, entry);
+                        previous.items.push(item.clone());
+                        items.push(item);
+                    }
+                }
+                count += 1;
+            }
+            if reset || count < previous.items.len() {
+                let timeline = timeline(t, prior);
+                *previous = timeline.clone();
+                out.push(Change::Transcript {
+                    thread: id.clone(),
+                    timeline,
+                });
+            } else if !items.is_empty() {
+                out.push(Change::Items {
+                    thread: id.clone(),
+                    items,
+                });
+            }
+        }
+        Ok(out)
+    }
+    fn note(
+        &self,
+        thread: &str,
+        event: NotificationKind,
+        goal_reached: bool,
+        detail: String,
+        approval: Option<ApprovalRef>,
+    ) -> Change {
+        let title = self
+            .catalog_row(thread)
+            .and_then(|r| r.name.as_ref().or(r.generated_title.as_ref()))
+            .map_or("OX session", String::as_str);
+        Change::Notification {
+            thread: thread.into(),
+            title: title.into(),
+            event,
+            goal_reached,
+            detail,
+            approval,
+        }
+    }
+}
+
+/// Longest notification detail, in characters, including the ellipsis.
+const DETAIL_CHARS: usize = 240;
+
+/// One bounded display line: control characters become spaces, runs of
+/// whitespace collapse, and anything past `DETAIL_CHARS` ends in an ellipsis.
+fn detail_line(text: &str) -> String {
+    let line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= DETAIL_CHARS {
+        return line;
+    }
+    let mut cut: String = line.chars().take(DETAIL_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// The ask's title and what it asks to run: the command when there is one,
+/// otherwise the first non-empty line of its detail.
+fn approval_detail(ask: &AskView) -> String {
+    let what = match &ask.command {
+        Some(command) => command.command.as_str(),
+        None => ask
+            .detail
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default(),
+    };
+    detail_line(
+        &[ask.title.as_str(), what]
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(": "),
+    )
+}
+
+/// The approval an alert of this ask answers: its id and the pair the host
+/// validated for it. Absent when the ask has no proven allow-once and deny pair.
+fn approval_ref(ask: &AskView) -> Option<ApprovalRef> {
+    let decisions = ask
+        .lock_screen?
+        .validate(ask.choices.len(), ask.questions.len())?;
+    Some(ApprovalRef {
+        id: ask.id.clone(),
+        decisions,
+        // Only the host knows the token; it fills the reference before sending.
+        reference: String::new(),
+    })
+}
+
+fn question_detail(ask: &AskView) -> String {
+    ask.questions
+        .first()
+        .map(|question| detail_line(&question.question))
+        .unwrap_or_default()
+}
+
+/// The last assistant message of the turn that just finished, if the transcript
+/// holds it.
+fn finished_excerpt(t: &Transcript) -> String {
+    let Some(turn) = t.last_finished() else {
+        return String::new();
+    };
+    keys(t)
+        .filter(|key| key.turn == turn)
+        .filter_map(|key| match &t.entry(key)?.item {
+            Item::AgentMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .last()
+        .map(detail_line)
+        .unwrap_or_default()
+}
+
+// A reopen can replace the runtime's transcript while the catalog remains live.
+// Retain the last result and its original timestamp across catalog refreshes.
+fn carry_result(row: &mut SessionView, previous: &Value) {
+    if !previous.is_null()
+        && (row.detail["last_result"].is_null()
+            || row.detail["last_result"]["turn"] == previous["turn"])
+    {
+        row.detail["last_result"] = previous.clone();
+    }
+}
+
+/// The changes that turn `old` into `new`. A page of older threads only appends
+/// rows, so when every old row keeps its place, send just the appended and
+/// edited rows: each client inserts an unknown row at the end, in order. Any
+/// other change (a removal or a reorder) sends the whole list. Re-sending the
+/// whole list for every page made catalog traffic grow with the square of its
+/// length, tens of megabytes for 5,000 threads. A desktop that fell behind
+/// reloaded its catalog from the first page and paged everything again (the
+/// G6 gate's intermittent failure).
+fn session_changes(old: &[SessionView], new: &[SessionView]) -> Vec<Change> {
+    let appended_only = new.len() >= old.len()
+        && old
+            .iter()
+            .zip(new)
+            .all(|(before, after)| before.id == after.id);
+    if !appended_only || old.is_empty() {
+        return vec![Change::Sessions {
+            sessions: new.to_vec(),
+        }];
+    }
+    new.iter()
+        .enumerate()
+        .filter(|(i, row)| old.get(*i) != Some(*row))
+        .map(|(_, row)| Change::Session {
+            session: row.clone(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod session_change_tests {
+    use super::*;
+
+    fn row(id: &str, title: &str) -> SessionView {
+        SessionView {
+            id: id.into(),
+            title: title.into(),
+            parent: None,
+            updated_at: 0,
+            status: "idle".into(),
+            capabilities: vec![],
+            detail: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn streaming_text_does_not_republish_a_decorated_session_row() {
+        use crate::{links::codex, runtime::Route, store::Profile, transcript::DeltaTarget};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        store.catalog.insert(
+            serde_json::from_value(json!({
+                "id":"lead","cwd":scope.project,"modelProvider":"openai","name":"Project lead",
+            }))
+            .unwrap(),
+        );
+        let transcript = store.transcripts.entry("lead".into()).or_default();
+        transcript.ready = true;
+        transcript.verified = true;
+        transcript.observe_delta(
+            "turn".into(),
+            "reply".into(),
+            DeltaTarget::Agent,
+            "First".into(),
+        );
+        let mut state = store.host_snapshot(&scope);
+        let decorate = |row: &mut SessionView| {
+            row.capabilities.push("move_session".into());
+            row.detail["logical_session_id"] = json!("existing-move");
+            Ok::<_, std::convert::Infallible>(())
+        };
+        let mut catalog = Changed::default();
+        catalog.mark(Changed::THREADS);
+        store
+            .host_project_rows(&catalog, &mut state, decorate)
+            .unwrap();
+        let transcript = store.transcripts.get_mut("lead").unwrap();
+        transcript.observe_delta(
+            "turn".into(),
+            "reply".into(),
+            DeltaTarget::Agent,
+            " more".into(),
+        );
+        let mut streaming = Changed::default();
+        streaming.transcript("lead");
+        let changes = store
+            .host_project_rows(&streaming, &mut state, decorate)
+            .unwrap();
+        assert!(matches!(changes.as_slice(), [Change::Append { text, .. }] if text == " more"));
+        assert!(
+            state.sessions[0]
+                .capabilities
+                .iter()
+                .any(|cap| cap == "move_session")
+        );
+    }
+
+    fn lead_store() -> (Store, Scope) {
+        use crate::{links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        store.catalog.insert(
+            serde_json::from_value(json!({
+                "id":"lead","cwd":scope.project,"modelProvider":"openai","name":"Project lead",
+            }))
+            .unwrap(),
+        );
+        let transcript = store.transcripts.entry("lead".into()).or_default();
+        transcript.ready = true;
+        transcript.verified = true;
+        (store, scope)
+    }
+    fn project_lead(store: &mut Store, state: &mut ScopeState) -> Vec<Change> {
+        let mut changed = Changed::default();
+        changed.transcript("lead");
+        store
+            .host_project_rows(&changed, state, |_| Ok::<_, std::convert::Infallible>(()))
+            .unwrap()
+    }
+    /// The rows and items a client shows after the host's changes, in order.
+    fn shown(t: &Transcript) -> Vec<(usize, String, String, String, String)> {
+        (0..t.len())
+            .flat_map(|row| {
+                let keys: Vec<_> = match t.row(row).unwrap() {
+                    Row::Message(key) => vec![key.clone()],
+                    Row::Tools(group) => group.iter().cloned().collect(),
+                };
+                keys.into_iter().map(move |key| (row, key))
+            })
+            .map(|(row, key)| {
+                let entry = t.entry(&key).unwrap();
+                (
+                    row,
+                    key.turn,
+                    key.item,
+                    serde_json::to_string(&entry.item).unwrap(),
+                    entry.output.clone(),
+                )
+            })
+            .collect()
+    }
+    fn command(output: Option<&str>, status: &str) -> Item {
+        Item::CommandExecution {
+            cwd: Some("/test".into()),
+            command: "make".into(),
+            status: status.into(),
+            aggregated_output: output.map(str::to_owned),
+            exit_code: None,
+        }
+    }
+
+    #[test]
+    fn a_running_command_sends_only_what_it_printed() {
+        use crate::transcript::DeltaTarget;
+        let (mut store, scope) = lead_store();
+        let print = |store: &mut Store, text: &str| {
+            store.transcripts.get_mut("lead").unwrap().observe_delta(
+                "turn".into(),
+                "build".into(),
+                DeltaTarget::Command,
+                text.into(),
+            )
+        };
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "turn".into(),
+            "build".into(),
+            command(None, "inProgress"),
+            false,
+            None,
+        );
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        // The first line turns "no output" into output: the item itself changes.
+        print(&mut store, "one\n");
+        let first = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(first.as_slice(), [Change::Items { .. }]),
+            "{first:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, first);
+        print(&mut store, "two\n");
+        print(&mut store, "three\n");
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { text, target: AppendTarget::Output, .. }] if text == "two\nthree\n"),
+            "{changes:?}"
+        );
+        // An older client is sent the item, complete.
+        let older = changes_before_incremental_timeline(&changes, &state).unwrap();
+        assert!(
+            matches!(older.as_slice(), [Change::Items { items, .. }] if items[0].text == "make\none\ntwo\nthree\n"),
+            "{older:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, changes);
+        let host = store.transcripts.get("lead").unwrap();
+        assert_eq!(shown(&client), shown(host));
+        assert_eq!(state.transcripts["lead"], timeline(host, None));
+        // Anything but more output sends the item: here the command finishes.
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "turn".into(),
+            "build".into(),
+            command(Some("one\ntwo\nthree\n"), "completed"),
+            true,
+            None,
+        );
+        let done = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(done.as_slice(), [Change::Items { .. }]),
+            "{done:?}"
+        );
+    }
+
+    /// Every way a thread grows or changes, projected after each step. The host's
+    /// copy and a client's must equal the thread whether the projection looked at
+    /// the listed items only or compared them all.
+    #[test]
+    fn projecting_only_the_changed_items_gives_the_same_as_comparing_them_all() {
+        use crate::transcript::DeltaTarget;
+        let (mut store, scope) = lead_store();
+        let say = |text: &str| Item::AgentMessage {
+            text: text.into(),
+            is_update: false,
+        };
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        let mut check = |store: &mut Store, state: &mut ScopeState, step: &str| {
+            let changes = project_lead(store, state);
+            crate::store::replica::tests_support::apply(&mut client, changes.clone());
+            let host = store.transcripts.get("lead").unwrap();
+            assert_eq!(shown(&client), shown(host), "{step}");
+            assert_eq!(state.transcripts["lead"], timeline(host, None), "{step}");
+            assert!(project_lead(store, state).is_empty(), "{step}");
+            // What changed in the items; a new turn also changes the detail.
+            changes
+                .into_iter()
+                .filter(|change| !matches!(change, Change::TimelineState { .. }))
+                .collect::<Vec<_>>()
+        };
+        fn t(store: &mut Store) -> &mut Transcript {
+            store.transcripts.get_mut("lead").unwrap()
+        }
+        t(&mut store).observe_item("a".into(), "ask".into(), say("first"), true, None);
+        check(&mut store, &mut state, "the first item");
+        // From here the host knows what it last compared.
+        for step in 0..3 {
+            t(&mut store).observe_delta(
+                "a".into(),
+                "reply".into(),
+                DeltaTarget::Agent,
+                format!("word {step} "),
+            );
+            let changes = check(&mut store, &mut state, "a streamed reply");
+            assert_eq!(changes.len(), 1, "{changes:?}");
+            assert_eq!(
+                matches!(changes[0], Change::Append { .. }),
+                step > 0,
+                "{changes:?}"
+            );
+        }
+        // Tools join one row; an earlier item changes while a later one is added.
+        t(&mut store).observe_item(
+            "a".into(),
+            "tool-1".into(),
+            command(None, "inProgress"),
+            false,
+            None,
+        );
+        t(&mut store).observe_item(
+            "a".into(),
+            "tool-2".into(),
+            command(Some("x"), "completed"),
+            true,
+            None,
+        );
+        t(&mut store).observe_item("a".into(), "ask".into(), say("edited"), true, None);
+        t(&mut store).observe_item(
+            "a".into(),
+            "tool-1".into(),
+            command(Some("done"), "completed"),
+            true,
+            None,
+        );
+        let changes = check(&mut store, &mut state, "tools and an edit");
+        let [Change::Items { items, .. }] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["tool-1", "tool-2", "ask"]
+        );
+        // More items than are listed: everything is compared, and nothing is lost.
+        for n in 0..200 {
+            t(&mut store).observe_item("b".into(), format!("m{n}"), say("x"), true, None);
+        }
+        let changes = check(&mut store, &mut state, "many items");
+        assert!(
+            matches!(changes.as_slice(), [Change::Items { items, .. }] if items.len() == 200),
+            "{changes:?}"
+        );
+        // An earlier page, then a reply: listed changes resume after it.
+        t(&mut store).prepend_host_item(
+            ItemKey {
+                turn: "0".into(),
+                item: "old".into(),
+            },
+            say("older"),
+            None,
+            0,
+        );
+        t(&mut store).observe_delta(
+            "b".into(),
+            "m199".into(),
+            DeltaTarget::Agent,
+            " more".into(),
+        );
+        let changes = check(&mut store, &mut state, "an earlier page");
+        assert!(
+            matches!(
+                changes.as_slice(),
+                [Change::Earlier { .. }, Change::Append { .. }]
+            ),
+            "{changes:?}"
+        );
+        t(&mut store).observe_delta(
+            "b".into(),
+            "m199".into(),
+            DeltaTarget::Agent,
+            " again".into(),
+        );
+        let changes = check(&mut store, &mut state, "a reply after the page");
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { text, .. }] if text == " again"),
+            "{changes:?}"
+        );
+        // A state that was not the one last compared is compared in full.
+        let mut other = store.host_snapshot(&scope);
+        t(&mut store).observe_item("c".into(), "late".into(), say("late"), true, None);
+        check(&mut store, &mut state, "the first state");
+        let changes = project_lead(&mut store, &mut other);
+        assert!(
+            matches!(changes.last(), Some(Change::Items { items, .. }) if items.len() == 1),
+            "{changes:?}"
+        );
+        assert_eq!(other.transcripts["lead"], state.transcripts["lead"]);
+    }
+
+    #[test]
+    fn an_earlier_page_sends_only_its_items_and_a_client_shows_the_same_rows() {
+        let (mut store, scope) = lead_store();
+        let say = |text: &str| Item::AgentMessage {
+            text: text.into(),
+            is_update: false,
+        };
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.observe_item(
+            "b".into(),
+            "tool-2".into(),
+            command(Some("x"), "completed"),
+            true,
+            None,
+        );
+        t.observe_item("b".into(), "reply".into(), say("newest"), true, None);
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        // The page ends with a tool of the same turn as the oldest row held.
+        let key = |turn: &str, item: &str| ItemKey {
+            turn: turn.into(),
+            item: item.into(),
+        };
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.prepend_host_item(key("b", "tool-1"), command(Some("w"), "completed"), None, 0);
+        t.prepend_host_item(key("a", "reply"), say("older"), None, 0);
+        t.prepend_host_item(key("a", "tool"), command(Some("v"), "completed"), None, 0);
+        let changes = project_lead(&mut store, &mut state);
+        let [Change::Earlier { items, .. }] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["tool", "reply", "tool-1"]
+        );
+        let older = changes_before_incremental_timeline(&changes, &state).unwrap();
+        assert!(
+            matches!(older.as_slice(), [Change::Transcript { timeline, .. }] if timeline.items.len() == 5),
+            "{older:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, changes);
+        let host = store.transcripts.get("lead").unwrap();
+        assert_eq!(shown(&client), shown(host));
+        assert_eq!(client.len(), 4);
+        assert_eq!(client.prepended(), 2);
+        // The same rows as a client that opens the thread now.
+        let fresh = crate::store::replica::tests_support::client(&state, "lead");
+        assert_eq!(shown(&client), shown(&fresh));
+        assert_eq!(state.transcripts["lead"], timeline(host, None));
+        assert!(project_lead(&mut store, &mut state).is_empty());
+    }
+
+    #[test]
+    fn an_earlier_page_of_a_moved_thread_sends_the_thread_with_the_source_history_first() {
+        let (mut store, scope) = lead_store();
+        let say = |text: &str| Item::AgentMessage {
+            text: text.into(),
+            is_update: false,
+        };
+        let key = |turn: &str, item: &str| ItemKey {
+            turn: turn.into(),
+            item: item.into(),
+        };
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "b".into(),
+            "reply".into(),
+            say("newest"),
+            true,
+            None,
+        );
+        let source = item_view(
+            &key("source", "reply"),
+            store
+                .transcripts
+                .get("lead")
+                .unwrap()
+                .entry(&key("b", "reply"))
+                .unwrap(),
+        );
+        store.show_moved_history("lead", vec![source], None);
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        let order = |t: &Transcript| {
+            shown(t)
+                .into_iter()
+                .map(|(_, turn, ..)| turn)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&client), ["source", "b"]);
+        store
+            .transcripts
+            .get_mut("lead")
+            .unwrap()
+            .prepend_host_item(key("a", "reply"), say("older"), None, 0);
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Transcript { .. }]),
+            "{changes:?}"
+        );
+        client = crate::store::replica::tests_support::client(&state, "lead");
+        assert_eq!(order(&client), ["source", "a", "b"]);
+        // A reply streamed after it is still found behind the source history.
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "b".into(),
+            "reply".into(),
+            crate::transcript::DeltaTarget::Agent,
+            " more".into(),
+        );
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { text, .. }] if text == " more"),
+            "{changes:?}"
+        );
+        assert_eq!(
+            state.transcripts["lead"],
+            timeline(
+                store.transcripts.get("lead").unwrap(),
+                store.moved_history.get("lead")
+            )
+        );
+    }
+
+    #[test]
+    fn a_streamed_reply_does_not_send_the_reviews_again_and_a_changed_diff_does() {
+        use crate::transcript::DeltaTarget;
+        let (mut store, scope) = lead_store();
+        let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n";
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.reviews.turn("turn", false).diff(diff.into());
+        t.observe_delta(
+            "turn".into(),
+            "reply".into(),
+            DeltaTarget::Agent,
+            "First".into(),
+        );
+        let mut state = store.host_snapshot(&scope);
+        let sent = state.transcripts["lead"].detail["reviews"].clone();
+        assert!(sent.to_string().contains("diff --git"));
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.observe_delta(
+            "turn".into(),
+            "reply".into(),
+            DeltaTarget::Agent,
+            " more".into(),
+        );
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { .. }]),
+            "{changes:?}"
+        );
+        assert_eq!(state.transcripts["lead"].detail["reviews"], sent);
+        // Touching a turn without changing it sends nothing either.
+        store
+            .transcripts
+            .get_mut("lead")
+            .unwrap()
+            .reviews
+            .turn("turn", false);
+        assert!(project_lead(&mut store, &mut state).is_empty());
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.reviews.turn("turn", false).diff(diff.replace("+b", "+c"));
+        let changes = project_lead(&mut store, &mut state);
+        let [Change::TimelineState { detail, .. }] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert!(detail["reviews"].to_string().contains("+c"));
+        assert_eq!(state.transcripts["lead"].detail, *detail);
+        assert_eq!(
+            state.transcripts["lead"].detail,
+            timeline_detail(store.transcripts.get("lead").unwrap(), None)
+        );
+    }
+
+    #[test]
+    fn a_catalog_refresh_keeps_a_result_until_a_different_turn_finishes() {
+        let mut next = row("a", "A");
+        next.detail = json!({});
+        let saved = json!({"turn":"first","completed_at":12,"outcome":"completed"});
+        carry_result(&mut next, &saved);
+        assert_eq!(next.detail["last_result"], saved);
+        next.detail["last_result"]["completed_at"] = 13.into();
+        carry_result(&mut next, &saved);
+        assert_eq!(next.detail["last_result"], saved);
+        next.detail["last_result"] = json!({"turn":"second","completed_at":14,"outcome":"failed"});
+        carry_result(&mut next, &saved);
+        assert_eq!(next.last_result().unwrap().turn, "second");
+    }
+
+    #[test]
+    fn a_new_page_sends_only_its_rows_and_anything_else_sends_the_list() {
+        let first = vec![row("a", "A"), row("b", "B")];
+        let paged = vec![row("a", "A"), row("b", "B"), row("c", "C"), row("d", "D")];
+        let ids = |changes: Vec<Change>| -> Vec<String> {
+            changes
+                .into_iter()
+                .map(|c| match c {
+                    Change::Session { session } => session.id,
+                    Change::Sessions { sessions } => format!("all:{}", sessions.len()),
+                    _ => "other".into(),
+                })
+                .collect()
+        };
+        assert_eq!(ids(session_changes(&first, &paged)), ["c", "d"]);
+        let renamed = vec![row("a", "A"), row("b", "B2"), row("c", "C")];
+        assert_eq!(ids(session_changes(&first, &renamed)), ["b", "c"]);
+        let reordered = vec![row("b", "B"), row("a", "A")];
+        assert_eq!(ids(session_changes(&first, &reordered)), ["all:2"]);
+        let removed = vec![row("a", "A")];
+        assert_eq!(ids(session_changes(&first, &removed)), ["all:1"]);
+        assert_eq!(ids(session_changes(&[], &first)), ["all:2"]);
+    }
+
+    #[test]
+    fn a_completed_turn_is_finished_even_when_a_stale_error_is_still_set() {
+        use crate::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let t = store.transcripts.entry("thread".into()).or_default();
+        t.verified = true;
+        t.ready = true;
+        let mut state = store.host_snapshot(&scope);
+        let mut notices = |events: Vec<Value>| -> (Vec<NotificationKind>, bool) {
+            for event in events {
+                let frame = Frame::decode(&serde_json::to_vec(&event).unwrap(), |_| None).unwrap();
+                store.apply(codex::LinkEvent::Frame(frame));
+            }
+            let events = store
+                .host_project(&scope, &store.changed, &mut state)
+                .into_iter()
+                .filter_map(|change| match change {
+                    Change::Notification { event, .. } => Some(event),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let errored = store
+                .transcript("thread")
+                .is_some_and(|t| t.error.is_some());
+            (events, errored)
+        };
+        let complete = |turn: &str, status: &str| json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":turn,"status":status}}});
+        use NotificationKind::{Failed, Finished};
+        let (events, errored) = notices(vec![complete("broken", "failed")]);
+        assert_eq!(events, [Failed]);
+        assert!(errored);
+        // The failed turn leaves its error banner in place. The next turn
+        // completed, which the recorded result reports as a success.
+        let (events, errored) = notices(vec![complete("recovered", "completed")]);
+        assert_eq!(events, [Finished]);
+        assert!(errored);
+        // A turn the user stopped is not a failure either, with the same stale
+        // error still set.
+        let (events, errored) = notices(vec![complete("stopped", "interrupted")]);
+        assert_eq!(events, [Finished]);
+        assert!(errored);
+    }
+
+    #[test]
+    fn a_subagent_child_that_fails_raises_no_failure_alert() {
+        use crate::{links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        for (id, parent) in [("parent", None), ("child", Some("parent"))] {
+            store.catalog.insert(
+                serde_json::from_value(json!({
+                    "id":id,"cwd":scope.project,"modelProvider":"openai","name":id,
+                    "parentThreadId":parent,
+                }))
+                .unwrap(),
+            );
+            store.transcripts.entry(id.into()).or_default();
+        }
+        // Take the initial state before the turns finish, so the projection has
+        // an unfinished previous value to compare against.
+        let mut state = store.host_snapshot(&scope);
+        for id in ["parent", "child"] {
+            let transcript = store.transcripts.get_mut(id).unwrap();
+            transcript.record_result("turn", true, false);
+            transcript.last_finished = Some("turn".into());
+            transcript.error = Some("the turn failed".into());
+        }
+        let mut changed = Changed::default();
+        changed.transcript("parent");
+        changed.transcript("child");
+        let changes = store.host_project(&scope, &changed, &mut state);
+        let notified: Vec<_> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Notification { thread, event, .. } => Some((thread.as_str(), *event)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notified, [("parent", NotificationKind::Failed)]);
+    }
+
+    #[test]
+    fn only_a_confirmed_goal_on_the_matching_successful_turn_changes_the_alert() {
+        use crate::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let t = store.transcripts.entry("thread".into()).or_default();
+        t.verified = true;
+        t.ready = true;
+        let mut state = store.host_snapshot(&scope);
+        let mut notices = |events: Vec<Value>| {
+            for event in events {
+                let frame = Frame::decode(&serde_json::to_vec(&event).unwrap(), |_| None).unwrap();
+                store.apply(codex::LinkEvent::Frame(frame));
+            }
+            store
+                .host_project(&scope, &store.changed, &mut state)
+                .into_iter()
+                .filter_map(|change| match change {
+                    Change::Notification {
+                        event,
+                        goal_reached,
+                        ..
+                    } => Some((event, goal_reached)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let update = |turn: Option<&str>, status: &str| json!({"method":"thread/goal/updated","params":{"threadId":"thread","turnId":turn,"goal":{"status":status}}});
+        let clear = || json!({"method":"thread/goal/cleared","params":{"threadId":"thread"}});
+        let complete = |turn: &str, status: &str| json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":turn,"status":status}}});
+        use NotificationKind::{Failed, Finished};
+        assert_eq!(
+            notices(vec![
+                update(None, "complete"),
+                complete("resume", "completed")
+            ]),
+            [(Finished, false)]
+        );
+        assert!(notices(vec![clear(), update(Some("goal"), "complete")]).is_empty());
+        assert_eq!(
+            notices(vec![
+                update(Some("goal"), "complete"),
+                complete("goal", "completed")
+            ]),
+            [(Finished, true)]
+        );
+        assert!(notices(vec![complete("goal", "completed")]).is_empty());
+        assert_eq!(
+            notices(vec![
+                update(Some("later"), "complete"),
+                complete("later", "completed")
+            ]),
+            [(Finished, false)],
+        );
+        assert_eq!(
+            notices(vec![
+                clear(),
+                update(Some("another"), "complete"),
+                complete("unrelated", "completed")
+            ]),
+            [(Finished, false)],
+        );
+        assert_eq!(
+            notices(vec![
+                clear(),
+                update(Some("stop"), "complete"),
+                complete("stop", "interrupted")
+            ]),
+            [(Finished, false)],
+        );
+        assert_eq!(
+            notices(vec![
+                update(None, "active"),
+                update(Some("failed"), "complete"),
+                complete("failed", "failed")
+            ]),
+            [(Failed, false)],
+        );
+    }
+
+    #[test]
+    fn host_projection_carries_only_a_validated_lock_screen_pair() {
+        use crate::{
+            asks::{Ask, Decision, LockScreenDecisions},
+            links::codex,
+            runtime::{RequestId, Route},
+            store::Profile,
+        };
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let pair = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        store.asks.push(Ask {
+            command: None,
+            id: RequestId::Number(1),
+            thread: Some("thread".into()),
+            turn: None,
+            item: None,
+            title: "Run command".into(),
+            detail: String::new(),
+            questions: vec![],
+            decisions: vec![
+                Decision::new("Allow once", json!({})),
+                Decision::new("Deny", json!({})),
+            ],
+            lock_screen: Some(pair),
+        });
+        assert_eq!(store.host_snapshot(&scope).asks[0].lock_screen, Some(pair));
+
+        store.asks[0]
+            .decisions
+            .push(Decision::new("Cancel turn", json!({})));
+        assert_eq!(
+            store.host_snapshot(&scope).asks[0].lock_screen,
+            None,
+            "a third decision is never projected with a two-decision pair"
+        );
+        store.asks[0].decisions.pop();
+        store.asks[0].lock_screen = Some(LockScreenDecisions {
+            allow_once: 2,
+            deny: 1,
+        });
+        assert_eq!(
+            store.host_snapshot(&scope).asks[0].lock_screen,
+            None,
+            "an out-of-bounds pair is never projected"
+        );
+    }
+
+    #[test]
+    fn a_new_approval_notice_names_its_request_only_with_a_proven_pair() {
+        use crate::{
+            asks::{Ask, Decision, LockScreenDecisions},
+            changed::Changed,
+            links::codex,
+            runtime::{RequestId, Route},
+            store::Profile,
+        };
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let pair = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        let approvals = |store: &mut Store, lock_screen: Option<LockScreenDecisions>| {
+            store.asks.clear();
+            let mut state = store.host_snapshot(&scope);
+            store.asks.push(Ask {
+                command: None,
+                id: RequestId::Number(7),
+                thread: Some("thread".into()),
+                turn: None,
+                item: None,
+                title: "Run command".into(),
+                detail: String::new(),
+                questions: vec![],
+                decisions: vec![
+                    Decision::new("Allow once", json!({})),
+                    Decision::new("Deny", json!({})),
+                ],
+                lock_screen,
+            });
+            store.changed.mark(Changed::ASK);
+            store
+                .host_project(&scope, &store.changed, &mut state)
+                .into_iter()
+                .filter_map(|change| match change {
+                    Change::Notification {
+                        event: NotificationKind::Approval,
+                        approval,
+                        ..
+                    } => Some(approval),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            approvals(&mut store, Some(pair)),
+            [Some(ApprovalRef {
+                id: RequestId::Number(7),
+                decisions: pair,
+                // The projection knows no tokens; the host fills the reference.
+                reference: String::new(),
+            })]
+        );
+        assert_eq!(
+            approvals(&mut store, None),
+            [None],
+            "an approval without a proven pair alerts without a reference"
+        );
+    }
+
+    #[test]
+    fn detail_line_is_one_bounded_line() {
+        assert_eq!(detail_line(" run\tcargo\n  test\u{7} "), "run cargo test");
+        assert_eq!(detail_line(&"é".repeat(300)).chars().count(), DETAIL_CHARS);
+        let long = detail_line(&"word ".repeat(100));
+        assert_eq!(long.chars().count(), DETAIL_CHARS);
+        assert!(long.ends_with('…') && !long.contains('\n'));
+        assert_eq!(detail_line(&"x".repeat(DETAIL_CHARS)).len(), DETAIL_CHARS);
+    }
+
+    #[test]
+    fn approval_and_question_details_name_what_is_asked() {
+        let mut ask = AskView {
+            command: Some(crate::asks::CommandApproval {
+                command: "cargo test --locked".into(),
+                cwd: None,
+                decline: 1,
+            }),
+            id: crate::runtime::RequestId::Number(1),
+            token: String::new(),
+            thread: Some("thread".into()),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: "Run command".into(),
+            detail: "ignored when a command is set".into(),
+            choices: vec![],
+            questions: vec![],
+            lock_screen: None,
+            held_for_parent: false,
+        };
+        assert_eq!(approval_detail(&ask), "Run command: cargo test --locked");
+        ask.command = None;
+        ask.detail = "\n  Write to src/lib.rs\nsecond line".into();
+        assert_eq!(approval_detail(&ask), "Run command: Write to src/lib.rs");
+        ask.detail.clear();
+        assert_eq!(approval_detail(&ask), "Run command");
+        ask.questions = vec![crate::asks::Question {
+            id: "q".into(),
+            question: "Which branch?".into(),
+            header: "Branch".into(),
+            is_other: false,
+            is_secret: false,
+            multi_select: false,
+            options: None,
+        }];
+        assert_eq!(question_detail(&ask), "Which branch?");
+    }
+
+    #[test]
+    fn a_finished_alert_quotes_the_last_message_of_its_turn() {
+        use crate::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let t = store.transcripts.entry("thread".into()).or_default();
+        t.verified = true;
+        t.ready = true;
+        let mut state = store.host_snapshot(&scope);
+        for event in [
+            json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"first","type":"agentMessage","text":"Starting"}}}),
+            json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"last","type":"agentMessage","text":"All tests\npass."}}}),
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+        ] {
+            let frame = Frame::decode(&serde_json::to_vec(&event).unwrap(), |_| None).unwrap();
+            store.apply(codex::LinkEvent::Frame(frame));
+        }
+        let details = store
+            .host_project(&scope, &store.changed, &mut state)
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Notification { detail, .. } => Some(detail),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(details, ["All tests pass."]);
+    }
+}

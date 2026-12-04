@@ -46,9 +46,9 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 ## What OX is
 
 - **The relay (`ox`).** One small binary between the stock clients and your model provider. Add a provider key once and both clients get the same models, picker and web search. Any model in either client: a Claude model in Codex, a GPT model in Claude Code, OpenRouter or a self-hosted model in both. [Relay and CLI](docs/relay.md)
-- **OX Desktop (`ox-desktop`).** A native Linux and macOS workbench for Codex, Claude Code and Antigravity sessions across projects and billing routes. [Desktop guide](desktop/README.md)
+- **OX Desktop (`ox-desktop`).** A native Linux and macOS workbench for Codex, Claude Code and Antigravity sessions across projects and billing routes. [Desktop guide](app/README.md)
 - **The session host (`ox-host`).** A per-user background process that owns every session, its approvals and its workers. Closing the desktop does not stop a turn. It starts on demand, or at login with `ox host install`. [Host design](docs/design/desktop/host-notes.md)
-- **OX Mobile.** The [native iPhone and Android app](desktop/ox-mobile/README.md) connects to your host over private Tailscale. Scan a pairing QR code to follow turns, answer approvals and questions, and start sessions. OX refuses Tailscale Funnel.
+- **OX Mobile.** The [native iPhone and Android app](app/ox-mobile/README.md) connects to your host over private Tailscale. Scan a pairing QR code to follow turns, answer approvals and questions, and start sessions. OX refuses Tailscale Funnel.
 - **Workers.** A session can start a background Codex goal, Claude Code workflow or plain session as a separate job, on an API model or a subscription. Workers appear under their parent on both screens. Without the session host, workers start read-only unless the main agent asks for write, and classifier or YOLO workers are refused.
 - **Design reviews.** Ask Codex or Claude for a second opinion from Antigravity. The answer comes back to the same thread. [Design review setup](docs/configuration.md#ask-antigravity-for-a-design-review)
 - **Handoffs.** Continue a conversation in another runtime, billing route, model or paired host. Use **Continue in…** to choose where it goes. The new session receives selected messages and the latest visible plan. [Handoff setup](docs/configuration.md#continue-a-session-in-another-runtime-route-or-model)
@@ -56,12 +56,12 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 
 ### Pair a phone
 
-1. Install OX Mobile on your phone. Use the [iPhone TestFlight beta](#install-and-first-run) or the [Android build guide](desktop/ox-mobile/README.md#run-on-android).
+1. Install OX Mobile on your phone. Use the [iPhone TestFlight beta](#install-and-first-run) or the [Android build guide](app/ox-mobile/README.md#run-on-android).
 2. Connect the host and phone to the same Tailscale network with MagicDNS and HTTPS enabled. On the host, open **Settings → Remote access → Enable Tailscale Serve**, then **Pair a device**.
 3. Open OX Mobile and choose **Scan pairing QR code**. Scan the QR shown on the host. You can also paste the invitation or enter the host address and code under **Add host**.
 4. On iPhone, open **Host settings → Notifications** to turn alerts on and choose which events send them.
 
-[Native phone setup](desktop/ox-mobile/README.md#try-a-live-conversation) · [Migrating from the browser app](desktop/README.md#migrating-from-the-browser-app)
+[Native phone setup](app/ox-mobile/README.md#try-a-live-conversation) · [Migrating from the browser app](app/README.md#migrating-from-the-browser-app)
 
 ### Pair a headless host
 
@@ -88,7 +88,7 @@ to use the same OX API providers from OpenCode's terminal interface. Run
 
 ## Upgrade
 
-For a macOS DMG install, choose **Settings → Appearance & input → OX updates → Check manually** to turn off automatic updates. You can still use **Settings → Accounts → Check for updates**. [macOS update details](desktop/README.md#install-on-macos)
+For a macOS DMG install, choose **Settings → Appearance & input → OX updates → Check manually** to turn off automatic updates. You can still use **Settings → Accounts → Check for updates**. [macOS update details](app/README.md#install-on-macos)
 
 Installer-managed copies of OX Desktop download and verify a complete release in the background. Choose **Restart to update** to switch the desktop, CLI, session host and bundled phone interface together, **Restart when idle** to switch automatically once all host-managed agents finish, or **Later** to defer the decision. You can bring the prompt back from **Settings → Accounts → Restart to update**.
 
@@ -109,4 +109,4 @@ To remove the login service, run `ox host uninstall`. It keeps your sessions and
 
 ## Documentation
 
-[Find a guide by task, its implementation and its tests](docs/README.md). For providers and billing, start with [configuration](docs/configuration.md). For sessions, start with the [desktop guide](desktop/README.md) or the [native mobile guide](desktop/ox-mobile/README.md).
+[Find a guide by task, its implementation and its tests](docs/README.md). For providers and billing, start with [configuration](docs/configuration.md). For sessions, start with the [desktop guide](app/README.md) or the [native mobile guide](app/ox-mobile/README.md).

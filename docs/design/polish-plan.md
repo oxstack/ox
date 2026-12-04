@@ -1,7 +1,7 @@
 # OX polish plan: desktop and phone
 
 Status: proposal, 2026-11-25, revision 2. Verified against `main` at `2708f55` plus the uncommitted favorites change in this worktree.
-Scope: `desktop/ox-desktop` (GPUI) and `desktop/ox-host-web/assets` (phone web app).
+Scope: `app/ox-desktop` (GPUI) and `app/ox-host-web/assets` (phone web app).
 Brief: keep the 80s arcade theme, make it look designed and finished, and keep it fun.
 
 Read from source only. Nothing here was checked against a running build. The nesting diagnosis in 3.4 is a hypothesis to confirm on a current build before fixing.
@@ -129,7 +129,7 @@ Size: S is under 1 h agentic, M is 1 to 3 h, L is over 3 h or crosses the host p
 
 ### 3.2 Favorites and model choice (owner finding a)
 
-Decided and implemented in the uncommitted diff: **any catalog model can be used; stars only order lists**. The host no longer refuses unstarred API routes (`desktop/ox-host/src/runtime.rs:188-195`), and `list_ox_models` returns the whole catalog with starred models first and a `starred` flag (`src/workers.rs:699-716`). What remains is the UI: every picker should show starred models first and let the user search and pick anything.
+Decided and implemented in the uncommitted diff: **any catalog model can be used; stars only order lists**. The host no longer refuses unstarred API routes (`app/ox-host/src/runtime.rs:188-195`), and `list_ox_models` returns the whole catalog with starred models first and a `starred` flag (`src/workers.rs:699-716`). What remains is the UI: every picker should show starred models first and let the user search and pick anything.
 
 | # | Where | Problem | Fix | Size |
 |---|---|---|---|---|

@@ -1,0 +1,1839 @@
+//! Same-user, paired-device settings. Separate from session actions and their durable receipts:
+//! configuration documents, credentials and pairing codes must never enter the event journal.
+use super::{App, DENY, ErrCode, Proof, device, login};
+use axum::{
+    Json,
+    extract::State as Extract,
+    http::{HeaderMap, StatusCode},
+};
+use ox_desk_core::{
+    ports::ox,
+    settings_protocol::{self as protocol, Request},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use tokio::sync::Semaphore;
+pub(super) static HELPERS: Semaphore = Semaphore::const_new(3);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Envelope {
+    proof: Proof,
+    request: protocol::model::Secret,
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum DeviceAction {
+    HostModePolicy {
+        set: Option<ox_desk_core::host_policy::HostPolicy>,
+        before: Option<ox_desk_core::host_policy::HostPolicy>,
+    },
+    HostProfile {
+        edit: Option<crate::host_profile::Edit>,
+    },
+    PushService {
+        edit: Option<crate::push_service::Edit>,
+    },
+    PushPreferences {
+        change: Option<crate::push::PreferenceEdit>,
+    },
+    Devices,
+    PairDevice,
+    InviteWorkerHost,
+    OpenPairingWindow,
+    ClosePairingWindow,
+    ApprovePending {
+        id: String,
+    },
+    DenyPending {
+        id: String,
+    },
+    /// Read-only address for one tapped approval. Only a phone may ask.
+    LookupApproval {
+        reference: String,
+    },
+    /// Read-only address for a session alert sent to the paired phone.
+    LookupSessionAlert {
+        reference: String,
+    },
+    EditWorkerLink {
+        id: String,
+        before: crate::admin::WorkerGrant,
+        may_launch: bool,
+        ceiling: ox_desk_core::modes::Level,
+        /// `None` leaves the link's memory-sync grant unchanged.
+        #[serde(default)]
+        may_sync_memory: Option<bool>,
+        #[serde(default)]
+        may_accept_moves: Option<bool>,
+    },
+    HostUpdate {
+        command: crate::host_updates::Command,
+    },
+    RevokeDevice {
+        id: String,
+    },
+    /// Status for this caller's own paired phone, with an opt-in hint version.
+    NativePushStatus {
+        routing_hint_version: Option<u8>,
+    },
+    /// Opt in this caller's own paired phone. There is deliberately no device
+    /// field: the authenticated paired id is the only one that can be bound.
+    NativePushEnable {
+        provider: crate::push_relay::Provider,
+        routing_token: String,
+        #[serde(default)]
+        approval_actions: bool,
+    },
+    /// Disable this caller's own paired phone and revoke it at the relay.
+    NativePushDisable,
+    /// Read or change the authenticated phone's typed session-alert opt-in.
+    /// The reply is the capability the host can promise and the stored value.
+    NativeFcmSessionAlerts {
+        enabled: Option<bool>,
+    },
+    /// Read or change the authenticated phone's notification-action opt-in.
+    NativePushApprovalActions {
+        enabled: Option<bool>,
+        /// Ask the reply to state whether the configured relay can deliver
+        /// the fixed approval-action category. Absent keeps the reply's
+        /// original `{"enabled": bool}` shape for older callers.
+        include_support: Option<bool>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum BehaviorAction {
+    ReadBehavior,
+    SaveBehavior {
+        revision: String,
+        behavior: ox_desk_core::desktop_behavior::Behavior,
+    },
+}
+
+/// The native push lifecycle requested by one authenticated paired phone.
+enum NativePush {
+    Status {
+        routing_hint_version: Option<u8>,
+    },
+    Enable {
+        provider: crate::push_relay::Provider,
+        routing_token: String,
+        approval_actions: bool,
+    },
+    Disable,
+    SessionAlerts {
+        enabled: Option<bool>,
+    },
+}
+
+impl NativePush {
+    fn from_device_action(action: &DeviceAction) -> Option<Self> {
+        match action {
+            DeviceAction::NativePushStatus {
+                routing_hint_version,
+            } => Some(Self::Status {
+                routing_hint_version: *routing_hint_version,
+            }),
+            DeviceAction::NativePushEnable {
+                provider,
+                routing_token,
+                approval_actions,
+            } => Some(Self::Enable {
+                provider: *provider,
+                routing_token: routing_token.clone(),
+                approval_actions: *approval_actions,
+            }),
+            DeviceAction::NativePushDisable => Some(Self::Disable),
+            DeviceAction::NativeFcmSessionAlerts { enabled } => {
+                Some(Self::SessionAlerts { enabled: *enabled })
+            }
+            _ => None,
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", deny_unknown_fields)]
+enum MemoryAction {
+    #[serde(rename = "read_project_memory")]
+    Read { project: PathBuf },
+    #[serde(rename = "add_project_memory")]
+    Add { project: PathBuf, text: String },
+    #[serde(rename = "edit_project_memory")]
+    Edit {
+        project: PathBuf,
+        id: String,
+        expected_seq: u64,
+        text: String,
+    },
+}
+impl MemoryAction {
+    fn apply(self, path: PathBuf, host: &str) -> Result<Value, ox_memory::MemoryError> {
+        use ox_memory::{EditOutcome, Kind, MemoryStore, NewMemory, Scope, Sensitivity};
+
+        let project = match &self {
+            Self::Read { project } | Self::Add { project, .. } | Self::Edit { project, .. } => {
+                project
+            }
+        };
+        if !project.is_absolute() {
+            return Err(ox_memory::MemoryError::InvalidInput(
+                "Open a project before using OX Memory.".into(),
+            ));
+        }
+        let project = ox_memory::canonical_project_id(project);
+        let store = MemoryStore::open(path);
+        let edit_status = match self {
+            Self::Read { .. } => None,
+            Self::Add { text, .. } => {
+                store.upsert(NewMemory {
+                    id: None,
+                    scope: Scope::Project(project.clone()),
+                    kind: Kind::Preference,
+                    sensitivity: Sensitivity::Private,
+                    text,
+                    tags: Vec::new(),
+                    pin: false,
+                    source_host: host.to_owned(),
+                })?;
+                None
+            }
+            Self::Edit {
+                id,
+                expected_seq,
+                text,
+                ..
+            } => Some(
+                match store.edit_project_preference(&project, &id, expected_seq, &text, host)? {
+                    EditOutcome::Saved(_) => "saved",
+                    EditOutcome::Stale => "stale",
+                    EditOutcome::Unavailable => "unavailable",
+                },
+            ),
+        };
+        let entries = store.list_for_project_id(&project, host, Sensitivity::Private)?;
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|entry| {
+                let mut row = json!({
+                    "text": entry.text, "scope": entry.scope.short_label(),
+                    "kind": entry.kind.as_str(), "sensitivity": entry.sensitivity.as_str(),
+                    "pinned": entry.pin, "saved_here": entry.source_host == host,
+                });
+                if entry.is_editable_project_preference(&project, host) {
+                    row["edit"] = json!({"id":entry.id,"seq":entry.seq});
+                }
+                row
+            })
+            .collect();
+        let mut result = json!({"entries": entries});
+        if let Some(status) = edit_status {
+            result["status"] = status.into();
+        }
+        Ok(result)
+    }
+}
+
+pub(super) async fn settings(
+    Extract(app): Extract<App>,
+    headers: HeaderMap,
+    body: Result<Json<Envelope>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ErrCode> {
+    let id = device(&app, &headers)?;
+    let Json(body) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let text = body.request.expose();
+    let identity = login(&headers).ok_or(DENY)?;
+    let device_action = serde_json::from_str::<DeviceAction>(text).ok();
+    let native_push = device_action
+        .as_ref()
+        .and_then(NativePush::from_device_action);
+    {
+        let mut state = app.state.lock().unwrap();
+        if !state.prove_settings(&id, &body.proof.nonce, &body.proof.signature, text) {
+            return Err(DENY);
+        }
+        if native_push.is_some() {
+            // Native push is a phone lifecycle. A paired desktop or worker
+            // host has no provider token to enroll, and an expired or removed
+            // pairing must not reach the enrollment file at all.
+            if !state.alive(&id)
+                || state.device_class(&id) != Some(crate::admin::DeviceClass::Phone)
+            {
+                return Err(DENY);
+            }
+        } else if let Some(op) = &device_action {
+            let data = match op {
+                DeviceAction::HostUpdate { .. } => None,
+                DeviceAction::PushPreferences { change } => Some(json!(
+                    state.push_preferences(&id, *change).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            DENY
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    })?
+                )),
+                DeviceAction::NativePushApprovalActions {
+                    enabled,
+                    include_support,
+                } => {
+                    let support = if include_support.unwrap_or(false) {
+                        Some(
+                            state
+                                .push_service(None)
+                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                                .supports_approval_actions(),
+                        )
+                    } else {
+                        None
+                    };
+                    // A phone that asked for the capability may not persist
+                    // an enable the configured relay cannot honor. Disable
+                    // stays available, and a legacy caller keeps its old
+                    // behavior.
+                    if support == Some(false) && *enabled == Some(true) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    let enabled = state
+                        .approval_actions(&id, *enabled)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                        .ok_or(DENY)?;
+                    let mut reply = json!({ "enabled": enabled });
+                    if let Some(support) = support {
+                        reply["support"] = support.into();
+                    }
+                    Some(reply)
+                }
+                DeviceAction::HostModePolicy { set, before } => {
+                    let policy = match (set, before) {
+                        (Some(set), Some(before)) => state.save_mode_policy(*set, *before),
+                        (_, None) => state.mode_policy(*set),
+                        (None, Some(_)) => return Err(StatusCode::BAD_REQUEST),
+                    }
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    })?;
+                    Some(json!({"policy": policy}))
+                }
+                DeviceAction::PushService { edit } => {
+                    Some(json!(state.push_service(edit.clone()).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        }
+                    })?))
+                }
+                DeviceAction::HostProfile { edit } => {
+                    Some(json!(state.host_profile(edit.clone()).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        }
+                    })?))
+                }
+                DeviceAction::Devices => {
+                    let reply = state.reply(None);
+                    let devices = reply
+                        .devices
+                        .into_iter()
+                        .filter(|d| d.login == identity)
+                        .collect::<Vec<_>>();
+                    let worker_hosts: Vec<_> = reply
+                        .worker_hosts
+                        .into_iter()
+                        .filter(|d| d.login == identity)
+                        .collect();
+                    Some(
+                        json!({"devices":devices,"worker_hosts":worker_hosts,"self":id,"origin":reply.origin,"window":reply.window,"pending":reply.pending.into_iter().filter(|p| p.login == identity).collect::<Vec<_>>()}),
+                    )
+                }
+                // A paired device speaks for the login it is paired under, so
+                // a window it opens admits only that login.
+                DeviceAction::OpenPairingWindow => Some(
+                    serde_json::to_value(
+                        state
+                            .open_window(Some(identity.to_owned()))
+                            .map_err(|_| StatusCode::CONFLICT)?,
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                ),
+                DeviceAction::ClosePairingWindow => {
+                    state.close_window();
+                    Some(json!({"status":"closed"}))
+                }
+                DeviceAction::ApprovePending { id } => {
+                    if state.pending_login(id).as_deref() != Some(identity) {
+                        return Err(DENY);
+                    }
+                    state.approve_pending(id).ok_or(StatusCode::CONFLICT)?;
+                    Some(json!({"status":"approved"}))
+                }
+                DeviceAction::DenyPending { id } => {
+                    if state.pending_login(id).as_deref() != Some(identity) {
+                        return Err(DENY);
+                    }
+                    state.deny_pending(id);
+                    Some(json!({"status":"denied"}))
+                }
+                DeviceAction::LookupApproval { reference }
+                | DeviceAction::LookupSessionAlert { reference } => {
+                    if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
+                        return Err(DENY);
+                    }
+                    if !crate::approval_ref::is_ref(reference) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    // The signed request is authentic; the lookup itself runs
+                    // outside the state lock and rechecks the device after.
+                    None
+                }
+                DeviceAction::PairDevice => Some(
+                    serde_json::to_value(
+                        state.device_invite(&id).map_err(|_| StatusCode::CONFLICT)?,
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                ),
+                DeviceAction::InviteWorkerHost => Some(json!(
+                    state.worker_invite(&id).map_err(|_| StatusCode::CONFLICT)?
+                )),
+                DeviceAction::EditWorkerLink {
+                    id: target,
+                    before,
+                    may_launch,
+                    ceiling,
+                    may_sync_memory,
+                    may_accept_moves,
+                } => {
+                    if !state.belongs_to_login(target, identity) {
+                        return Err(DENY);
+                    }
+                    Some(
+                        match state.edit_worker(
+                            target,
+                            before,
+                            *may_launch,
+                            *ceiling,
+                            *may_sync_memory,
+                            *may_accept_moves,
+                        ) {
+                            Ok(()) => json!({"status":"applied"}),
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                json!({"error": e.to_string()})
+                            }
+                            Err(_) => return Err(StatusCode::CONFLICT),
+                        },
+                    )
+                }
+                DeviceAction::RevokeDevice { id: target } => {
+                    if !state.belongs_to_login(target, identity) {
+                        return Err(DENY);
+                    }
+                    state
+                        .revoke(target)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    Some(json!({"status":"applied"}))
+                }
+                // Handled after this lock is released.
+                DeviceAction::NativePushStatus { .. }
+                | DeviceAction::NativePushEnable { .. }
+                | DeviceAction::NativePushDisable
+                | DeviceAction::NativeFcmSessionAlerts { .. } => {
+                    unreachable!("native push after proof")
+                }
+            };
+            if let Some(data) = data {
+                return Ok(Json(data));
+            }
+        }
+    }
+    if let Some(action) = native_push {
+        return match action {
+            NativePush::SessionAlerts { enabled } => {
+                apply_native_fcm_session_alerts(&app, &id, enabled).await
+            }
+            action => apply_native_push(&app, &id, action).await,
+        };
+    }
+    if let Some(DeviceAction::LookupApproval { reference }) = &device_action {
+        // Bound the global-snapshot work before opening the host socket. The
+        // shared helper slots keep a phone from multiplying host connections.
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let data = match super::approval_lookup::lookup(&app, reference).await {
+            Ok(data) => data,
+            // A host that is offline, slow or speaking another version gets
+            // one fixed answer; no OS error or reference crosses the boundary.
+            Err(_) => json!({"error": super::approval_lookup::OFFLINE}),
+        };
+        if !app.state.lock().unwrap().alive(&id) {
+            return Err(DENY);
+        }
+        return Ok(Json(data));
+    }
+    if let Some(DeviceAction::LookupSessionAlert { reference }) = &device_action {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let data = match crate::push::lookup_session_alert(&app, &id, reference).await {
+            Ok(Some(target)) => json!({
+                "status": "available",
+                "scope": target.scope,
+                "thread": target.thread,
+            }),
+            Ok(None) => json!({"status": "unavailable"}),
+            Err(_) => json!({"error": super::approval_lookup::OFFLINE}),
+        };
+        let state = app.state.lock().unwrap();
+        if !state.alive(&id) || state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
+            return Err(DENY);
+        }
+        return Ok(Json(data));
+    }
+    // Project definitions, worker rules included, are host configuration: the
+    // signature above covers this exact edit, and the session host applies it.
+    if let Ok(request) = serde_json::from_str::<super::project_edits::ProjectRequest>(text) {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        return super::project_edits::apply(&app, &id, request).await;
+    }
+    if let Ok(action) = serde_json::from_str::<super::worker_links::Action>(text) {
+        return super::worker_links::apply(app, id, action).await;
+    }
+    if let Ok(action) = serde_json::from_str::<super::key_transfer::KeyAction>(text) {
+        return super::key_transfer::apply(app, id, identity.to_owned(), action).await;
+    }
+    if let Some(DeviceAction::HostUpdate { command }) = device_action {
+        let active = app.state.clone();
+        return tokio::task::spawn_blocking(move || {
+            if !active.lock().unwrap().alive(&id) {
+                return Err(DENY);
+            }
+            let status = crate::host_updates::control(command).map_err(|_| StatusCode::CONFLICT)?;
+            Ok(Json(
+                serde_json::to_value(status).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            ))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    // Type-check and allowlist before a helper can open files. In particular raw v1 Read/Save/Key
+    // and profile-directory requests are unavailable through the phone.
+    if let Ok(action) = serde_json::from_str::<super::project_picker::ProjectAction>(text) {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        return super::project_picker::apply(&app, &id, action).await;
+    }
+    if let Ok(memory) = serde_json::from_str::<MemoryAction>(text) {
+        let slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let active = app.state.clone();
+        let requester = id.clone();
+        let data = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let (path, host) = {
+                let state = active.lock().unwrap();
+                if !state.alive(&requester) {
+                    return Err(DENY);
+                }
+                let host = state
+                    .host_id()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                (state.memory_path(), host)
+            };
+            Ok(memory
+                .apply(path, &host)
+                .unwrap_or_else(|err| json!({"error":safe_error(&err.to_string())})))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        if !app.state.lock().unwrap().alive(&id) {
+            return Err(DENY);
+        }
+        return Ok(Json(data));
+    }
+    let behavior = serde_json::from_str::<BehaviorAction>(text).ok();
+    let request = if behavior.is_some() {
+        None
+    } else {
+        let request: Request = serde_json::from_str(text).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if !matches!(
+            &request,
+            Request::ReadRows
+                | Request::ReadAdvanced
+                | Request::SaveAdvanced { .. }
+                | Request::Edit { .. }
+                | Request::EditKey { .. }
+                | Request::ImportKeys { .. }
+                | Request::Models
+                | Request::ProviderModels { .. }
+                | Request::TestProvider { .. }
+                | Request::DiscoverProviderModels { .. }
+        ) {
+            return Err(DENY);
+        }
+        Some(request)
+    };
+    let slot = HELPERS
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let active = app.state.clone();
+    let requester = id.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        if !active.lock().unwrap().alive(&requester) {
+            return Err(DENY);
+        }
+        let data = match behavior {
+            Some(BehaviorAction::ReadBehavior) => ox_desk_core::desktop_behavior::read()
+                .and_then(|v| serde_json::to_value(v).map_err(std::io::Error::from))
+                .map_err(|e| e.to_string()),
+            Some(BehaviorAction::SaveBehavior { revision, behavior }) => {
+                ox_desk_core::desktop_behavior::write(&revision, behavior)
+                    .and_then(|v| serde_json::to_value(v).map_err(std::io::Error::from))
+                    .map_err(|e| e.to_string())
+            }
+            None => helper(request.expect("typed helper request")),
+        };
+        Ok(data.unwrap_or_else(|e| json!({"error":safe_error(&e)})))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    if !app.state.lock().unwrap().alive(&id) {
+        return Err(DENY);
+    }
+    Ok(Json(data))
+}
+
+pub(super) fn binary() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("OX_TEST_SETTINGS_OX") {
+        let p = PathBuf::from(path);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    std::env::current_exe()
+        .map(|path| path.with_file_name("ox"))
+        .map_err(|e| e.to_string())
+}
+
+fn helper(request: Request) -> Result<Value, String> {
+    let companion = binary()?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let encode = |result: serde_json::Result<Value>| {
+        result.map_err(|_| "Incompatible settings response".to_owned())
+    };
+    match request {
+        Request::ReadRows => encode(serde_json::to_value(ox::snapshot(&companion, &path)?)),
+        Request::ReadAdvanced => {
+            let mut docs: Vec<protocol::Document> = ox::request(&companion, &path, request)?;
+            // Malformed favorites can contain arbitrary text; the native Favorites form repairs
+            // them using the same file revision without disclosing that content to the phone.
+            docs.retain(|d| {
+                !d.id.contains("favorites") || serde_json::from_str::<Vec<String>>(&d.text).is_ok()
+            });
+            encode(serde_json::to_value(docs))
+        }
+        Request::Edit { .. }
+        | Request::EditKey { .. }
+        | Request::ImportKeys { .. }
+        | Request::SaveAdvanced { .. } => {
+            let result: protocol::model::Outcome = ox::request(&companion, &path, request)?;
+            encode(serde_json::to_value(result))
+        }
+        Request::Models
+        | Request::ProviderModels { .. }
+        | Request::DiscoverProviderModels { .. } => {
+            let models: Vec<String> = ox::request(&companion, &path, request)?;
+            Ok(json!(models))
+        }
+        Request::TestProvider { .. } => {
+            let count: usize = ox::request(&companion, &path, request)?;
+            Ok(json!(count))
+        }
+        _ => Err("Unsupported settings operation".into()),
+    }
+}
+
+fn safe_error(message: &str) -> &'static str {
+    // TOML parser diagnostics, remote provider errors and OS error paths can quote private
+    // input. Only fixed messages cross the device boundary.
+    let s = message.to_lowercase();
+    if s.contains("changed") || s.contains("reload") {
+        "Settings changed on the laptop. Reload and review your edits."
+    } else if s.contains("credential") || s.contains("api key") {
+        "Check the provider credential name and value."
+    } else if s.contains("provider") || s.contains("model") {
+        "Check the provider and model settings on the laptop."
+    } else {
+        "The laptop could not apply this request. Review the settings and try again."
+    }
+}
+
+/// Answer one native push action with the fixed four-value status object.
+///
+/// The caller's paired id comes from the authenticated request, never from
+/// the body, and the service only ever writes that device's record. No reply
+/// carries a routing token, installation id, generation or error text.
+async fn apply_native_push(
+    app: &App,
+    id: &str,
+    action: NativePush,
+) -> Result<Json<Value>, ErrCode> {
+    if matches!(
+        action,
+        NativePush::Status { routing_hint_version: Some(version) } if version != 1
+    ) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(service) = app.push_relay.clone() else {
+        return Ok(Json(json!({"status": "not_configured"})));
+    };
+    let (status, hint) = match action {
+        NativePush::Status {
+            routing_hint_version: None,
+        } => (service.status(id).await, None),
+        NativePush::Status {
+            routing_hint_version: Some(_),
+        } => service.status_with_hint(id).await,
+        NativePush::Enable {
+            provider,
+            routing_token,
+            approval_actions,
+        } => {
+            let token = crate::push_relay::RoutingToken::new(&routing_token)
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            let status = if approval_actions {
+                if provider != crate::push_relay::Provider::Fcm {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let Some(relay) = service.relay().await else {
+                    return Ok(Json(json!({"status": "not_configured"})));
+                };
+                if !relay
+                    .supports_fcm_approval_actions()
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?
+                {
+                    return Ok(Json(json!({"status": "not_configured"})));
+                }
+                service
+                    .enable_with_approval_actions(id, provider, token, true)
+                    .await
+            } else {
+                service.enable(id, provider, token).await
+            }
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (status, None)
+        }
+        NativePush::Disable => {
+            let status = service
+                .disable(id)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (status, None)
+        }
+        NativePush::SessionAlerts { .. } => {
+            unreachable!("session alerts have their own settings action")
+        }
+    };
+    // The pairing may have expired or been removed while the file work or
+    // status read ran. Do not confirm anything to a device that is no longer
+    // a live paired phone; the background pass will revoke it.
+    {
+        let state = app.state.lock().unwrap();
+        if !state.alive(id) || state.device_class(id) != Some(crate::admin::DeviceClass::Phone) {
+            return Err(DENY);
+        }
+    }
+    let reply = match hint {
+        Some(hint) => json!({"status": status.as_str(), "routing_hint": hint}),
+        None => json!({"status": status.as_str()}),
+    };
+    Ok(Json(reply))
+}
+
+/// Read or change one authenticated phone's typed session-alert opt-in.
+///
+/// The stored `enabled` value is the only thing saved. The `support` value is
+/// whether this phone could enable it right now: a confirmed, current FCM
+/// enrollment and the configured credentialed relay's exact session-alert
+/// capability, read with the same request and parser as a real send. No reply
+/// ever carries a provider identifier, relay origin or error text, and a
+/// stateless worker is never probed.
+///
+/// An explicit disable is a local opt-out and is saved before any relay
+/// question, so it stands even when the relay is unreachable. The reply still
+/// carries the freshly checked capability, so a healthy relay keeps the
+/// control visible and off. An enable is refused while unsupported. Every
+/// reply reads the stored value after the asynchronous capability read and
+/// the live-pairing check, and every write rechecks the pairing under its own
+/// lock.
+async fn apply_native_fcm_session_alerts(
+    app: &App,
+    id: &str,
+    enabled: Option<bool>,
+) -> Result<Json<Value>, ErrCode> {
+    // The dispatch above has already refused a caller that is not a live
+    // paired phone.
+    let service = app.push_relay.clone();
+    // Persist an explicit opt-out before asking the relay, so the local
+    // opt-out stands however the probe turns out.
+    if enabled == Some(false) {
+        fcm_session_alerts(app, id, Some(false))?;
+    }
+    let support = match service {
+        Some(service) => service.supports_fcm_session_alerts(id).await,
+        None => false,
+    };
+    // Read the stored value after the probe and the pairing check, so the
+    // reply cannot carry a snapshot from before either. This helper rechecks
+    // that the caller is still a live paired phone under its own lock, so a
+    // pairing removed during the await is never written or answered.
+    let stored = fcm_session_alerts(app, id, None)?;
+    if enabled == Some(true) {
+        if !support {
+            return Ok(Json(json!({"support": false, "enabled": stored})));
+        }
+        let stored = fcm_session_alerts(app, id, Some(true))?;
+        return Ok(Json(json!({"support": true, "enabled": stored})));
+    }
+    Ok(Json(json!({"support": support, "enabled": stored})))
+}
+
+/// Read or change one live phone's stored session-alert opt-in under one
+/// lock. `None` reads, and `Some` edits and returns the stored value. The
+/// pairing is checked under the same lock as the read or write.
+fn fcm_session_alerts(app: &App, id: &str, enabled: Option<bool>) -> Result<bool, ErrCode> {
+    let mut state = app.state.lock().unwrap();
+    if !state.alive(id) || state.device_class(id) != Some(crate::admin::DeviceClass::Phone) {
+        return Err(DENY);
+    }
+    let change = enabled.map(|value| crate::push::PreferenceEdit {
+        event: crate::push::Preference::FcmSessionAlerts,
+        value,
+    });
+    state
+        .push_preferences(id, change)
+        .map(|state| state.preferences.stored_fcm_session_alerts())
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                DENY
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use ox_memory::{Kind, MemoryStore, NewMemory, Scope, Sensitivity};
+
+    #[test]
+    fn paired_memory_excludes_local_only_and_other_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("memory.json");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let store = MemoryStore::open(&path);
+        for (scope, sensitivity, text) in [
+            (Scope::Global, Sensitivity::LocalOnly, "Local-only fixture"),
+            (
+                Scope::Project("different-project".into()),
+                Sensitivity::Public,
+                "Other project fixture",
+            ),
+            (Scope::Global, Sensitivity::Private, "Shared fixture"),
+        ] {
+            store
+                .upsert(NewMemory {
+                    id: None,
+                    scope,
+                    kind: Kind::Fact,
+                    sensitivity,
+                    text: text.into(),
+                    tags: Vec::new(),
+                    pin: false,
+                    source_host: "fixture".into(),
+                })
+                .unwrap();
+        }
+        let result = MemoryAction::Add {
+            project: project.clone(),
+            text: "Use the staging API".into(),
+        }
+        .apply(path.clone(), "fixture")
+        .unwrap();
+        let entries = result["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["text"] == "Shared fixture")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["text"] == "Use the staging API" && entry["scope"] == "project")
+        );
+        assert_eq!(
+            MemoryAction::Read { project }
+                .apply(path, "fixture")
+                .unwrap(),
+            result
+        );
+    }
+
+    #[test]
+    fn paired_memory_only_projects_and_edits_local_private_project_preferences() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("memory.json");
+        let project = tmp.path().join("project");
+        let copy = tmp.path().join("copy");
+        let other = tmp.path().join("other");
+        for checkout in [&project, &copy] {
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+            std::fs::write(
+                checkout.join(".git/config"),
+                "[remote \"origin\"]\nurl = https://git.example/repo.git\n",
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(&other).unwrap();
+        let scope = Scope::Project(ox_memory::canonical_project_id(&project));
+        let store = MemoryStore::open(&path);
+        let mut ineligible = Vec::new();
+        for (scope, kind, sensitivity, source, text) in [
+            (
+                Scope::Global,
+                Kind::Preference,
+                Sensitivity::Private,
+                "local",
+                "Global",
+            ),
+            (
+                Scope::Host("local".into()),
+                Kind::Preference,
+                Sensitivity::Private,
+                "local",
+                "This host",
+            ),
+            (
+                scope.clone(),
+                Kind::Preference,
+                Sensitivity::Public,
+                "local",
+                "Public",
+            ),
+            (
+                scope.clone(),
+                Kind::Preference,
+                Sensitivity::LocalOnly,
+                "local",
+                "Local only",
+            ),
+            (
+                scope.clone(),
+                Kind::Preference,
+                Sensitivity::Private,
+                "remote",
+                "Synced",
+            ),
+            (
+                scope.clone(),
+                Kind::Fact,
+                Sensitivity::Private,
+                "local",
+                "Fact",
+            ),
+            (
+                Scope::Project(ox_memory::canonical_project_id(&other)),
+                Kind::Preference,
+                Sensitivity::Private,
+                "local",
+                "Other project",
+            ),
+        ] {
+            ineligible.push(
+                store
+                    .upsert(NewMemory {
+                        id: None,
+                        scope,
+                        kind,
+                        sensitivity,
+                        text: text.into(),
+                        tags: vec!["fixture-tag".into()],
+                        pin: true,
+                        source_host: source.into(),
+                    })
+                    .unwrap()
+                    .entry()
+                    .clone(),
+            );
+        }
+        let added = MemoryAction::Add {
+            project: project.clone(),
+            text: "Local project preference".into(),
+        }
+        .apply(path.clone(), "local")
+        .unwrap();
+        assert!(added.get("status").is_none());
+        let rows = added["entries"].as_array().unwrap();
+        let editable = rows
+            .iter()
+            .find(|row| row["text"] == "Local project preference")
+            .unwrap();
+        let id = editable["edit"]["id"].as_str().unwrap();
+        let seq = editable["edit"]["seq"].as_u64().unwrap();
+        assert_eq!(
+            editable,
+            &json!({
+                "text":"Local project preference", "scope":"project", "kind":"preference",
+                "sensitivity":"private", "pinned":false, "saved_here":true, "edit":{"id":id,"seq":seq},
+            })
+        );
+        for row in rows
+            .iter()
+            .filter(|row| row["text"] != "Local project preference")
+        {
+            assert_eq!(row.as_object().unwrap().len(), 6);
+            assert!(row.get("edit").is_none());
+        }
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row["text"].as_str(), Some("Local only" | "Other project")))
+        );
+        let edit = |project, id: &str, expected_seq| {
+            MemoryAction::Edit {
+                project,
+                id: id.into(),
+                expected_seq,
+                text: "Updated project preference".into(),
+            }
+            .apply(path.clone(), "local")
+            .unwrap()
+        };
+        let before = std::fs::read(&path).unwrap();
+        for row in ineligible {
+            assert_eq!(
+                edit(project.clone(), &row.id, row.seq)["status"],
+                "unavailable"
+            );
+        }
+        assert_eq!(edit(other, id, seq)["status"], "unavailable");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let saved = edit(copy, id, seq);
+        assert_eq!(saved["status"], "saved");
+        let updated = saved["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["edit"]["id"] == id)
+            .unwrap();
+        assert_eq!(updated["text"], "Updated project preference");
+        assert!(updated["edit"]["seq"].as_u64().unwrap() > seq);
+        let stale = edit(project.clone(), id, seq);
+        assert_eq!(stale["status"], "stale");
+        assert_eq!(stale["entries"], saved["entries"]);
+        store.forget(id, "local").unwrap();
+        let gone = edit(project, id, updated["edit"]["seq"].as_u64().unwrap());
+        assert_eq!(gone["status"], "unavailable");
+        assert!(
+            !gone["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row.get("edit").is_some())
+        );
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use crate::state::Purpose;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    use ox_desk_core::host_protocol::{Client, Cursor, Server, VERSION};
+    use p256::{
+        ecdsa::{Signature, SigningKey, signature::Signer},
+        elliptic_curve::rand_core::OsRng,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+    use tokio::{io::BufReader, net::UnixListener, sync::Semaphore};
+
+    const LOGIN: &str = "owner@example.test";
+    const ORIGIN: &str = "https://machine.test.ts.net:8443";
+
+    fn sign(key: &SigningKey, message: &str) -> String {
+        let signature: Signature = key.sign(message.as_bytes());
+        B64.encode(signature.to_bytes())
+    }
+
+    fn public(key: &SigningKey) -> String {
+        B64.encode(key.verifying_key().to_encoded_point(false).as_bytes())
+    }
+
+    fn pair(
+        state: &mut crate::state::State,
+        key: &SigningKey,
+        label: &str,
+        class: crate::admin::DeviceClass,
+    ) -> (String, String) {
+        let invite = state.invite(Some(LOGIN.into()), false).unwrap();
+        let code = invite.url.split_once("#pair=").unwrap().1;
+        let cookie = state
+            .pair(LOGIN, code, &public(key), &sign(key, code), label, class)
+            .unwrap();
+        let id = state.identity(LOGIN, &cookie).unwrap();
+        (id, cookie)
+    }
+
+    fn app(dir: &Path, host: PathBuf) -> App {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut state = crate::state::State::load(dir).unwrap();
+        state.set_origin(Some(ORIGIN.into()), 0).unwrap();
+        App {
+            jobs: None,
+            moves: None,
+            state: Arc::new(Mutex::new(state)),
+            host: Arc::new(host),
+            slots: Arc::new(Semaphore::new(1)),
+            inventory: Default::default(),
+            discovered: Default::default(),
+            push_relay: None,
+        }
+    }
+
+    fn headers(cookie: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("tailscale-user-login", LOGIN.parse().unwrap());
+        headers.insert(
+            "cookie",
+            format!("__Host-ox-device={cookie}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn signed(app: &App, id: &str, key: &SigningKey, request: &str) -> Envelope {
+        let nonce = app
+            .state
+            .lock()
+            .unwrap()
+            .challenge(id, Purpose::Settings)
+            .unwrap();
+        let digest = B64.encode(Sha256::digest(request.as_bytes()));
+        Envelope {
+            proof: Proof {
+                nonce: nonce.clone(),
+                signature: sign(key, &format!("{nonce}.{digest}")),
+            },
+            request: request.to_owned().into(),
+        }
+    }
+
+    fn reference() -> String {
+        crate::approval_ref::ask_ref(&"0a".repeat(16)).unwrap()
+    }
+
+    async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
+        settings(Extract(app), headers(cookie), Ok(Json(envelope))).await
+    }
+
+    #[tokio::test]
+    async fn approval_action_opt_in_requires_the_phones_signed_request() {
+        use crate::admin::DeviceClass;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let phone_key = SigningKey::random(&mut OsRng);
+        let desktop_key = SigningKey::random(&mut OsRng);
+        let ((phone, phone_cookie), (desktop, desktop_cookie)) = {
+            let mut state = app.state.lock().unwrap();
+            (
+                pair(&mut state, &phone_key, "Phone", DeviceClass::Phone),
+                pair(&mut state, &desktop_key, "Desktop", DeviceClass::Desktop),
+            )
+        };
+        let read = r#"{"action":"native_push_approval_actions"}"#;
+        let enable = r#"{"action":"native_push_approval_actions","enabled":true}"#;
+        let mut tampered = signed(&app, &phone, &phone_key, read);
+        tampered.request = enable.to_owned().into();
+        assert_eq!(
+            call(app.clone(), &phone_cookie, tampered)
+                .await
+                .unwrap_err(),
+            DENY
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                &desktop_cookie,
+                signed(&app, &desktop, &desktop_key, enable)
+            )
+            .await
+            .unwrap_err(),
+            DENY
+        );
+        for (request, enabled) in [(read, false), (enable, true), (read, true)] {
+            let reply = call(
+                app.clone(),
+                &phone_cookie,
+                signed(&app, &phone, &phone_key, request),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.0, json!({ "enabled": enabled }));
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_action_support_follows_the_configured_relay() {
+        use crate::admin::DeviceClass;
+        use crate::push_service::{DEFAULT_ORIGIN, Edit, PushService};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let (phone, cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &key,
+            "Phone",
+            DeviceClass::Phone,
+        );
+        let ask = |request: &str| signed(&app, &phone, &key, request);
+        let read = r#"{"action":"native_push_approval_actions","include_support":true}"#;
+        let enable =
+            r#"{"action":"native_push_approval_actions","enabled":true,"include_support":true}"#;
+        let disable =
+            r#"{"action":"native_push_approval_actions","enabled":false,"include_support":true}"#;
+        let set_push = |change: &dyn Fn(&mut PushService)| {
+            let state = app.state.lock().unwrap();
+            let before = state.push_service(None).unwrap();
+            let mut after = before.clone();
+            change(&mut after);
+            state.push_service(Some(Edit { before, after })).unwrap();
+        };
+
+        // The built-in service is the verified path: it advertises support and
+        // stores an enable.
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": false, "support": true})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap().0,
+            json!({"enabled": true, "support": true})
+        );
+
+        // A disabled service advertises nothing, but stays changeable.
+        set_push(&|service| service.enabled = false);
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": true, "support": false})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(disable)).await.unwrap().0,
+            json!({"enabled": false, "support": false})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // A custom stateless relay is not verified; an enable is refused
+        // before it reaches the device record.
+        set_push(&|service| {
+            service.enabled = true;
+            service.origin = "https://push.example".into();
+        });
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": false, "support": false})
+        );
+
+        // A relay with a host credential is another alert path.
+        let path = dir.path().join(crate::push_relay::host_config::FILE_NAME);
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"origin":"https://relay.example","credential":"{}"}}"#,
+                "A".repeat(43)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": false, "support": false})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Back on the built-in service, support and the opt-in return.
+        set_push(&|service| service.origin = DEFAULT_ORIGIN.into());
+        assert_eq!(
+            call(app.clone(), &cookie, ask(read)).await.unwrap().0,
+            json!({"enabled": false, "support": true})
+        );
+        assert_eq!(
+            call(app.clone(), &cookie, ask(enable)).await.unwrap().0,
+            json!({"enabled": true, "support": true})
+        );
+
+        // A malformed capability field is refused by the request shape.
+        assert_eq!(
+            call(
+                app.clone(),
+                &cookie,
+                ask(r#"{"action":"native_push_approval_actions","include_support":"yes"}"#)
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn project_memory_edit_requires_the_signature_for_the_exact_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let host = "d956d815-5a3d-46f1-bd82-952ef08ed5f8";
+        std::fs::write(dir.path().join("host-id"), host).unwrap();
+        let (device, cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &key,
+            "Phone",
+            crate::admin::DeviceClass::Phone,
+        );
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = app.state.lock().unwrap().memory_path();
+        let signed_request = |request: Value| signed(&app, &device, &key, &request.to_string());
+        let add = json!({"action":"add_project_memory", "project":project, "text":"Initial note"});
+        let seeded = call(app.clone(), &cookie, signed_request(add))
+            .await
+            .unwrap()
+            .0;
+        let read = json!({"action":"read_project_memory", "project":project});
+        assert_eq!(
+            call(app.clone(), &cookie, signed_request(read))
+                .await
+                .unwrap()
+                .0,
+            seeded,
+        );
+        let target = &seeded["entries"][0]["edit"];
+        let request = json!({"action":"edit_project_memory", "project":project, "id":target["id"], "expected_seq":target["seq"], "text":"Signed edit"});
+        let mut tampered = signed_request(request.clone());
+        let mut altered = request.clone();
+        altered["text"] = "Unapproved edit".into();
+        tampered.request = altered.to_string().into();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            call(app.clone(), &cookie, tampered).await.unwrap_err(),
+            DENY
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let reply = call(app.clone(), &cookie, signed_request(request))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reply["status"], "saved");
+        assert_eq!(reply["entries"][0]["text"], "Signed edit");
+    }
+
+    #[tokio::test]
+    async fn only_a_phone_may_look_up_a_tapped_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let phone_key = SigningKey::random(&mut OsRng);
+        let desktop_key = SigningKey::random(&mut OsRng);
+        let (phone, phone_cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(
+                &mut state,
+                &phone_key,
+                "Phone",
+                crate::admin::DeviceClass::Phone,
+            )
+        };
+        let (desktop, desktop_cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(
+                &mut state,
+                &desktop_key,
+                "Desktop",
+                crate::admin::DeviceClass::Desktop,
+            )
+        };
+        let request = json!({"action":"lookup_approval","reference":reference()}).to_string();
+        assert_eq!(
+            call(
+                app.clone(),
+                &desktop_cookie,
+                signed(&app, &desktop, &desktop_key, &request),
+            )
+            .await
+            .unwrap_err(),
+            DENY
+        );
+        // The phone gets past the class check; this host is offline, so it gets
+        // the one fixed error rather than a transport detail.
+        let reply = call(
+            app.clone(),
+            &phone_cookie,
+            signed(&app, &phone, &phone_key, &request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["error"], super::super::approval_lookup::OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_reference_is_rejected_and_no_reference_reaches_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let request = r#"{"action":"lookup_approval","reference":"not-a-reference"}"#;
+        assert_eq!(
+            call(app.clone(), &cookie, signed(&app, &id, &key, request),)
+                .await
+                .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        // A valid reference on an offline host produces a fixed message that
+        // does not repeat the reference.
+        let reference = reference();
+        let request = json!({"action":"lookup_approval","reference":reference}).to_string();
+        let reply = call(app.clone(), &cookie, signed(&app, &id, &key, &request))
+            .await
+            .unwrap()
+            .0;
+        let message = reply["error"].as_str().unwrap();
+        assert_eq!(message, super::super::approval_lookup::OFFLINE);
+        assert!(!message.contains(&reference));
+    }
+
+    #[tokio::test]
+    async fn session_alert_lookup_requires_a_phone_signature_for_the_exact_reference() {
+        use crate::admin::DeviceClass;
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let phone_key = SigningKey::random(&mut OsRng);
+        let desktop_key = SigningKey::random(&mut OsRng);
+        let (phone, phone_cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &phone_key,
+            "Phone",
+            DeviceClass::Phone,
+        );
+        let (desktop, desktop_cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &desktop_key,
+            "Desktop",
+            DeviceClass::Desktop,
+        );
+        let request = json!({"action":"lookup_session_alert","reference":reference()}).to_string();
+        assert_eq!(
+            call(
+                app.clone(),
+                &desktop_cookie,
+                signed(&app, &desktop, &desktop_key, &request)
+            )
+            .await
+            .unwrap_err(),
+            DENY
+        );
+        let altered = json!({"action":"lookup_session_alert","reference":"invalid"}).to_string();
+        let mut tampered = signed(&app, &phone, &phone_key, &request);
+        tampered.request = altered.clone().into();
+        assert_eq!(
+            call(app.clone(), &phone_cookie, tampered)
+                .await
+                .unwrap_err(),
+            DENY
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                &phone_cookie,
+                signed(&app, &phone, &phone_key, &altered)
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                &phone_cookie,
+                signed(&app, &phone, &phone_key, &request)
+            )
+            .await
+            .unwrap()
+            .0,
+            json!({"status": "unavailable"})
+        );
+    }
+
+    /// A host that answers the lookup handshake, then waits so the test can
+    /// revoke the device while the request is in flight.
+    async fn serve(
+        socket: PathBuf,
+        connected: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            assert!(matches!(
+                serde_json::from_slice::<Client>(
+                    &crate::bridge::line(&mut reader, &mut buf).await.unwrap()
+                )
+                .unwrap(),
+                Client::Hello { .. }
+            ));
+            crate::bridge::write(
+                &mut writer,
+                &Server::Hello {
+                    version: VERSION,
+                    capabilities: vec![],
+                    routes: vec![],
+                    projects: vec![],
+                    host: None,
+                },
+            )
+            .await
+            .unwrap();
+            let _ = connected.send(());
+            let _ = release.await;
+            buf.clear();
+            assert!(matches!(
+                serde_json::from_slice::<Client>(
+                    &crate::bridge::line(&mut reader, &mut buf).await.unwrap()
+                )
+                .unwrap(),
+                Client::Subscribe { scope: None, .. }
+            ));
+            crate::bridge::write(
+                &mut writer,
+                &Server::Snapshot {
+                    cursor: Cursor {
+                        epoch: "fixture".into(),
+                        seq: 1,
+                    },
+                    scopes: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    /// A session host that stores projects: it answers one hello and one edit,
+    /// and hands the test the edit it received.
+    async fn serve_projects(socket: PathBuf) -> tokio::task::JoinHandle<Client> {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            let hello: Client =
+                serde_json::from_slice(&crate::bridge::line(&mut reader, &mut buf).await.unwrap())
+                    .unwrap();
+            assert!(matches!(hello, Client::Hello { .. }));
+            crate::bridge::write(
+                &mut writer,
+                &Server::Hello {
+                    version: VERSION,
+                    capabilities: vec!["projects".into()],
+                    routes: vec![],
+                    projects: vec![],
+                    host: None,
+                },
+            )
+            .await
+            .unwrap();
+            let edit: Client =
+                serde_json::from_slice(&crate::bridge::line(&mut reader, &mut buf).await.unwrap())
+                    .unwrap();
+            let Client::EditProject {
+                id, edit: change, ..
+            } = &edit
+            else {
+                panic!("an edit");
+            };
+            // A host that stores a new-thread route reports the one just saved.
+            let new_thread_route = match change {
+                ox_desk_core::host_protocol::ProjectEdit::NewThreadRoute { route } => route.clone(),
+                _ => None,
+            };
+            crate::bridge::write(
+                &mut writer,
+                &Server::Projects {
+                    id: id.clone(),
+                    project: Some("p1".into()),
+                    projects: vec![],
+                    notes: vec!["kept".into()],
+                    revision: Some(4),
+                    new_thread_route,
+                },
+            )
+            .await
+            .unwrap();
+            edit
+        })
+    }
+
+    #[tokio::test]
+    async fn a_signed_worker_rule_edit_reaches_the_host_once() {
+        use ox_desk_core::host_protocol::{ProjectEdit, ProjectWorkers};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let host = serve_projects(socket).await;
+        let edit = ProjectEdit::Update {
+            project: "p1".into(),
+            name: None,
+            repository: None,
+            folders: None,
+            workers: Some(ProjectWorkers {
+                yolo_grant: Some(true),
+                ..Default::default()
+            }),
+        };
+        let request = json!({"action":"edit_project","edit":edit,"revision":3}).to_string();
+        let envelope = signed(&app, &id, &key, &request);
+        let replay = Envelope {
+            proof: Proof {
+                nonce: envelope.proof.nonce.clone(),
+                signature: envelope.proof.signature.clone(),
+            },
+            request: request.clone().into(),
+        };
+        // A signature for other text does not carry this edit.
+        let mut tampered = signed(&app, &id, &key, &request);
+        tampered.request = request.replace("true", "false").into();
+        assert_eq!(
+            call(app.clone(), &cookie, tampered).await.unwrap_err(),
+            DENY
+        );
+        let reply = call(app.clone(), &cookie, envelope).await.unwrap().0;
+        assert_eq!(
+            reply,
+            json!({"project":"p1","projects":[],"notes":["kept"],"revision":4})
+        );
+        let Client::EditProject {
+            edit: received,
+            revision,
+            ..
+        } = host.await.unwrap()
+        else {
+            panic!("an edit");
+        };
+        assert_eq!(received, edit, "the host gets the edit exactly as signed");
+        assert_eq!(revision, Some(3));
+        // The challenge was used up: the same signed request is refused.
+        assert_eq!(call(app.clone(), &cookie, replay).await.unwrap_err(), DENY);
+        // The client helper reads the same answer.
+        let reply: crate::client::ProjectEditReply = serde_json::from_value(reply).unwrap();
+        assert_eq!(reply.revision, Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_signed_new_thread_route_reaches_the_host_and_comes_back() {
+        use ox_desk_core::{host_protocol::ProjectEdit, runtime::Runtime};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let host = serve_projects(socket).await;
+        let route = Runtime::Claude.route(Some("fixture/demo".into()));
+        let edit = ProjectEdit::NewThreadRoute {
+            route: Some(route.clone()),
+        };
+        let request = json!({"action":"edit_project","edit":edit,"revision":3}).to_string();
+        let reply = call(app.clone(), &cookie, signed(&app, &id, &key, &request))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reply["new_thread_route"],
+            json!({"runtime":"claude","billing":{"api":"fixture/demo"}})
+        );
+        let Client::EditProject {
+            edit: received,
+            revision,
+            ..
+        } = host.await.unwrap()
+        else {
+            panic!("an edit");
+        };
+        assert_eq!((received, revision), (edit, Some(3)));
+        let reply: crate::client::ProjectEditReply = serde_json::from_value(reply).unwrap();
+        assert_eq!(reply.new_thread_route, Some(route));
+    }
+
+    /// A host that answers one hello listing `route`, for the phone's route check.
+    async fn serve_hello(socket: PathBuf, route: ox_desk_core::runtime::Route) {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            crate::bridge::line(&mut reader, &mut buf).await.unwrap();
+            crate::bridge::write(
+                &mut writer,
+                &Server::Hello {
+                    version: VERSION,
+                    capabilities: vec![],
+                    routes: vec![route],
+                    projects: vec![],
+                    host: None,
+                },
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    /// "New thread" makes a scratch folder after the phone's sockets said hello.
+    /// Opening it goes through the signed `choose_project`, which makes the scope
+    /// reachable on every bridge connection, including one whose hello predates it.
+    #[tokio::test]
+    async fn a_folder_made_after_the_hello_opens_on_an_existing_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let route = ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION;
+        let existing = crate::bridge::Access::for_phone(
+            Default::default(),
+            [route.clone()].into_iter().collect(),
+        );
+        let scratch = dir.path().join("scratch").join("2026-11-30-0a1b2c3d");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let scope = ox_desk_core::host_protocol::Scope {
+            project: scratch.canonicalize().unwrap(),
+            route: route.clone(),
+        };
+        assert!(!existing.reachable(&app, &scope));
+        serve_hello(socket, route.clone()).await;
+        let request = json!({"action":"choose_project","path":scratch,"route":route}).to_string();
+        let reply = call(app.clone(), &cookie, signed(&app, &id, &key, &request))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reply["project"], json!(scope.project));
+        assert!(existing.reachable(&app, &scope));
+    }
+
+    #[tokio::test]
+    async fn the_device_is_checked_again_after_the_async_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let (connected, accepted) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        serve(socket, connected, released).await;
+        let request = json!({"action":"lookup_approval","reference":reference()}).to_string();
+        let envelope = signed(&app, &id, &key, &request);
+        let task_app = app.clone();
+        let task = tokio::spawn(async move { call(task_app, &cookie, envelope).await });
+        accepted.await.unwrap();
+        app.state.lock().unwrap().revoke(&id).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err(), DENY);
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use crate::host_updates::{self, Channel, Command, Mode};
+
+    #[test]
+    fn the_phone_update_envelope_is_the_signed_device_action_the_host_handles() {
+        // The phone sends `host_updates::request(...)` as the settings body.
+        let action: DeviceAction =
+            serde_json::from_value(host_updates::request(Command::SetMode {
+                mode: Mode::Automatic,
+            }))
+            .unwrap();
+        assert!(matches!(
+            action,
+            DeviceAction::HostUpdate {
+                command: Command::SetMode {
+                    mode: Mode::Automatic
+                }
+            }
+        ));
+        let action: DeviceAction =
+            serde_json::from_value(host_updates::request(Command::SetChannel {
+                channel: Channel::Dev,
+            }))
+            .unwrap();
+        assert!(matches!(
+            action,
+            DeviceAction::HostUpdate {
+                command: Command::SetChannel {
+                    channel: Channel::Dev
+                }
+            }
+        ));
+    }
+}
