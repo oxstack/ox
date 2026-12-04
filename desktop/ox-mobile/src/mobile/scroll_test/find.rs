@@ -155,14 +155,14 @@ impl Mobile {
             }))
             .unwrap(),
         ]);
-        let history = (0..SESSIONS)
+        let history: Vec<_> = (0..SESSIONS)
             .map(|index| {
                 (
                     scope.clone(),
                     SessionView {
                         id: format!("history-{index}"),
                         title: format!("Historical conversation {index}"),
-                        parent: None,
+                        parent: (index == 500).then(|| "history-499".into()),
                         status: "idle".into(),
                         updated_at: index as i64,
                         capabilities: vec!["open".into()],
@@ -171,7 +171,23 @@ impl Mobile {
                 )
             })
             .collect();
+        let lead = history[499].1.clone();
+        self.catalog.receive_fixture_event(
+            ox_desk_core::live_catalog::LiveCatalogEvent::Replace(scope.clone(), vec![lead]),
+            cx,
+        );
         let list = self.projects_ui.scroll_fixture_history(history);
+        let project_rows = self.project_threads(&self.directory.defined.as_ref().unwrap()[0]);
+        let child = project_rows
+            .iter()
+            .find(|row| row.id == "history-500")
+            .unwrap();
+        assert!(!child.live);
+        assert_eq!(child.role, crate::session_tree::Role::Subagent);
+        assert_eq!(
+            child.parent_hint.as_deref(),
+            Some("Under Historical conversation 499")
+        );
         BUILT.with(|built| built.set(Some((0, 0))));
         self.open_project_screen(project.into(), window, cx);
         let view = cx.weak_entity();

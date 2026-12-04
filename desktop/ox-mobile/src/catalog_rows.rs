@@ -96,6 +96,7 @@ pub(crate) struct Row {
 /// Put `rows` in the chosen order. A title comparison ignores case, the way
 /// the search box does, and ties fall back to the title as written and then
 /// the session id, so the list never reshuffles between frames.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn order(rows: &mut [Row], sort: Sort) {
     rows.sort_by(|a, b| match sort {
         Sort::Recent => b

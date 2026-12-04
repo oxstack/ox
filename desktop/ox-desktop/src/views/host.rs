@@ -92,6 +92,7 @@ enum CatalogEntry {
         timestamp: i64,
         ordinal: usize,
         depth: usize,
+        is_last_child: bool,
         result: Option<SessionOutcome>,
         in_finished_shelf: bool,
     },
@@ -208,7 +209,7 @@ pub struct Host {
     api_provider: Option<String>,
     native_account: bool,
     favorite_models: Vec<String>,
-    catalog_versions: Vec<(usize, u64)>,
+    catalog_versions: Vec<discovery::PaneCatalogVersion>,
     catalog: Vec<CatalogEntry>,
     seen_results: SeenResults,
     fleet_tree: crate::app::fleet::tree::Tree,
@@ -2719,23 +2720,34 @@ impl Host {
         let mut measured = 0;
         let mut rows = Vec::with_capacity(range.len());
         let now = chrono::Local::now();
+        let raw_filter = self.filter.read(cx).value().trim().to_lowercase();
+        let (status_filter, query_text) = discovery::split_status_filter(&raw_filter);
+        let filtering = !query_text.is_empty() || status_filter.is_some();
         let entries: Vec<CatalogEntry> =
             self.catalog.get(range.clone()).unwrap_or_default().to_vec();
         for entry in entries {
-            let (depth, timestamp, result, in_finished_shelf) = match &entry {
+            let (loc, depth, is_last_child, timestamp, result, in_finished_shelf) = match &entry {
                 CatalogEntry::Thread {
+                    loc,
                     ordinal,
                     depth,
+                    is_last_child,
                     timestamp,
                     result,
                     in_finished_shelf,
-                    ..
                 } => {
                     if self.stats {
                         measured += 1;
                         self.furthest_row = self.furthest_row.max(*ordinal + 1);
                     }
-                    (*depth, *timestamp, *result, *in_finished_shelf)
+                    (
+                        *loc,
+                        *depth,
+                        *is_last_child,
+                        *timestamp,
+                        *result,
+                        *in_finished_shelf,
+                    )
                 }
                 CatalogEntry::JustFinished | CatalogEntry::NoRunning => {
                     let (id, label) = if matches!(entry, CatalogEntry::JustFinished) {
@@ -3433,16 +3445,35 @@ impl Host {
             };
             let fold_key = (project.clone(), t.id.clone());
             let folders = self.sidebar.grouping == GroupingMode::Folders && !in_finished_shelf;
-            let folded = folders
-                && tree.as_ref().is_some_and(|tree| tree.children > 0)
-                && self.discovery.collapsed.contains(&fold_key);
+            let expanded = tree
+                .as_ref()
+                .filter(|tree| folders && tree.children > 0)
+                .is_some_and(|tree| {
+                    self.discovery
+                        .is_branch_expanded(&fold_key, tree, filtering)
+                });
+            let folded =
+                folders && tree.as_ref().is_some_and(|tree| tree.children > 0) && !expanded;
             // A folded parent speaks for the children that need attention.
             let status = match tree.as_ref() {
                 Some(tree) if folded && tree.waiting > 0 => Some("Needs you"),
                 Some(tree) if folded && tree.running > 0 => status.or(Some("Running")),
                 _ => status,
             };
-            let cartridge = if depth > 0 || t.worker || t.parent_thread_id.is_some() {
+            let origin = self.origin_at(loc, cx);
+            let is_handoff = origin.as_ref().is_some_and(|o| {
+                o.relation == ox_desk_core::origin::Relation::Handoff || o.handoff.is_some()
+            });
+            let subordinate = if is_handoff {
+                None
+            } else if t.worker || origin.is_some() {
+                Some(crate::kit::SubordinateKind::Worker)
+            } else if t.parent_thread_id.is_some() || depth > 0 {
+                Some(crate::kit::SubordinateKind::Subagent)
+            } else {
+                None
+            };
+            let cartridge = if subordinate.is_some() {
                 activity::Cartridge::Worker
             } else if api {
                 activity::Cartridge::Api
@@ -3462,6 +3493,26 @@ impl Host {
             // Rows in the flat unassigned group name their folder in the secondary line and
             // tooltip, as a folder group's rows do. A tag would cut the title short.
             let show_project_tag = pinned || thread_section.is_some() || !folders;
+            let branch = tree
+                .as_ref()
+                .filter(|tree| folders && tree.children > 0)
+                .map(|tree| {
+                    let toggle_key = fold_key.clone();
+                    crate::kit::BranchBadge {
+                        count: tree.descendants.max(tree.children),
+                        running: tree.running,
+                        waiting: tree.waiting,
+                        expanded,
+                        toggle: std::rc::Rc::new(cx.listener(move |s, _, _, cx| {
+                            s.discovery.toggle(
+                                toggle_key.0.clone(),
+                                toggle_key.1.clone(),
+                                expanded,
+                            );
+                            cx.notify();
+                        })),
+                    }
+                });
             let model = crate::kit::ListRow {
                 cartridge,
                 title: display_title,
@@ -3470,20 +3521,20 @@ impl Host {
                         && let Some(hint) = parent_hint
                     {
                         format!("{hint} · {project_name} · {badge}")
-                    } else if !t.worker && t.parent_thread_id.is_some() {
+                    } else if subordinate == Some(crate::kit::SubordinateKind::Subagent) {
                         format!("Subagent · {badge}")
                     } else {
                         format!("{project_name} · {badge}")
                     };
                     if let Some(tree) = tree.as_ref().filter(|tree| tree.children > 0) {
-                        let noun = if tree.children == 1 {
-                            "worker"
-                        } else {
-                            "workers"
-                        };
-                        route.push_str(&format!(" · {} {noun}", tree.children));
+                        let count = tree.descendants.max(tree.children);
+                        let noun = if count == 1 { "worker" } else { "workers" };
+                        route.push_str(&format!(" · {count} {noun}"));
                         if tree.running > 0 {
                             route.push_str(&format!(", {} running", tree.running));
+                        }
+                        if tree.waiting > 0 {
+                            route.push_str(&format!(", {} waiting", tree.waiting));
                         }
                     }
                     if let Some(update) = worker_notice {
@@ -3511,14 +3562,16 @@ impl Host {
                     && scope.matches(&active_route)
                     && active_selected.as_deref() == Some(t.id.as_str()),
                 depth,
+                is_last_child,
+                subordinate,
+                branch,
                 pinned,
                 accent: effective_accent,
-                project_tag: if t.worker {
-                    Some(execution_host.clone())
-                } else {
-                    (show_project_tag && depth == 0 && !project_name.is_empty())
-                        .then_some(project_name)
-                },
+                project_tag: (subordinate.is_none()
+                    && show_project_tag
+                    && depth == 0
+                    && !project_name.is_empty())
+                .then_some(project_name),
             };
             // The disclosure is a sibling of the row in the gutter, so it folds without
             // selecting and the row keeps the sidebar keyline.
@@ -3526,12 +3579,12 @@ impl Host {
                 .as_ref()
                 .filter(|tree| folders && tree.children > 0)
                 .map(|tree| {
+                    let count = tree.descendants.max(tree.children);
                     let glyph = if folded { "▸" } else { "▾" };
                     let label = format!(
-                        "{} {} worker{}",
+                        "{} {count} worker{}",
                         if folded { "Show" } else { "Hide" },
-                        tree.children,
-                        if tree.children == 1 { "" } else { "s" }
+                        if count == 1 { "" } else { "s" }
                     );
                     gpui::div()
                         .id(SharedString::from(format!(
@@ -3557,7 +3610,8 @@ impl Host {
                             gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.discovery.toggle(fold_key.0.clone(), fold_key.1.clone());
+                            s.discovery
+                                .toggle(fold_key.0.clone(), fold_key.1.clone(), expanded);
                             cx.notify();
                         }))
                 });
@@ -3641,7 +3695,8 @@ impl Host {
             self.max_range = self.max_range.max(measured);
         }
         if range.end > 0 && range.end + 3 >= self.catalog.len() {
-            for &(i, _) in &self.catalog_versions {
+            for version in &self.catalog_versions {
+                let i = version.pane;
                 let pane = self.panes[i].clone();
                 if pane.read(cx).store.as_ref().is_some_and(|s| s.has_more()) {
                     cx.defer(move |cx| {
