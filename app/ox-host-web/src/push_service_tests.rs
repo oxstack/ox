@@ -25,7 +25,7 @@ fn a_host_without_a_file_uses_the_built_in_service() {
         PushService::read(dir.path()).unwrap(),
         PushService::default()
     );
-    assert_eq!(PushService::default().origin, DEFAULT_ORIGIN);
+    assert_eq!(PushService::default().origin, "https://push.ox.oxstack.eu");
     assert!(PushService::default().enabled);
 }
 
@@ -51,6 +51,30 @@ fn only_the_enabled_built_in_service_supports_approval_actions() {
         !PushService {
             credential: true,
             ..PushService::default()
+        }
+        .supports_approval_actions()
+    );
+}
+
+#[test]
+fn a_saved_legacy_origin_keeps_its_approval_actions_across_an_off_on_cycle() {
+    let dir = dir();
+    let saved = edit(dir.path(), |s| s.origin = LEGACY_ORIGIN.into()).unwrap();
+    assert!(saved.supports_approval_actions());
+    assert!(
+        !edit(dir.path(), |s| s.enabled = false)
+            .unwrap()
+            .supports_approval_actions()
+    );
+    assert_eq!(edit(dir.path(), |s| s.enabled = true).unwrap(), saved);
+    assert_eq!(
+        file(dir.path()).unwrap(),
+        serde_json::json!({"origin": LEGACY_ORIGIN})
+    );
+    assert!(
+        !PushService {
+            credential: true,
+            ..saved
         }
         .supports_approval_actions()
     );

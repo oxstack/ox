@@ -447,7 +447,7 @@ turned them on, and through which service. The built-in service is used
 unless another HTTPS origin is named.";
 
 pub fn push(paths: &Paths, args: &[String]) -> io::Result<()> {
-    use ox_host_web::push_service::{DEFAULT_ORIGIN, Edit};
+    use ox_host_web::push_service::{DEFAULT_ORIGIN, Edit, is_built_in_origin};
     if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
         println!("{PUSH_HELP}");
         return Ok(());
@@ -486,10 +486,10 @@ pub fn push(paths: &Paths, args: &[String]) -> io::Result<()> {
     println!(
         "Service: {}{}",
         service.origin,
-        if service.origin == DEFAULT_ORIGIN {
-            " (built in)"
-        } else if service.credential {
+        if service.credential {
             " (relay with a host credential)"
+        } else if is_built_in_origin(&service.origin) {
+            " (built in)"
         } else {
             ""
         }

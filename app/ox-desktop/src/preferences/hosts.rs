@@ -634,8 +634,7 @@ impl Render for Hosts {
                         cx.listener(move |s, _, _, cx| s.edit_push(Some(after.clone()), cx)),
                     ));
                 }
-                let built_in = current.origin == push_service::DEFAULT_ORIGIN;
-                if !built_in {
+                if current.origin != push_service::DEFAULT_ORIGIN {
                     let after = PushService {
                         origin: push_service::DEFAULT_ORIGIN.into(),
                         credential: false,
@@ -656,10 +655,10 @@ impl Render for Hosts {
                     .child(format!(
                         "Service: {}{}",
                         current.origin,
-                        if built_in {
-                            " (built in)"
-                        } else if current.credential {
+                        if current.credential {
                             " (relay with a host credential)"
+                        } else if push_service::is_built_in_origin(&current.origin) {
+                            " (built in)"
                         } else {
                             ""
                         }
