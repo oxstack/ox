@@ -1,6 +1,7 @@
 //! Worker link fields returned for a signed settings request. The host scopes
 //! incoming registrations to the phone's login.
-use ox_desk_core::modes::Level;
+use ox_desk_core::{modes::Level, settings_protocol::model::Secret};
+use ox_host_web::client::Invitation;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -20,8 +21,87 @@ struct Inventory {
 
 #[derive(Deserialize)]
 struct Outgoing {
+    id: Option<String>,
     name: String,
     origin: String,
+}
+
+#[derive(Clone)]
+struct Link {
+    id: String,
+    origin: String,
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+impl Outgoing {
+    fn link(&self) -> Option<Link> {
+        Some(Link {
+            id: self.id.as_ref().filter(|id| !id.trim().is_empty())?.clone(),
+            origin: self.origin.clone(),
+        })
+    }
+}
+
+enum LinkEdit {
+    Add { address: Secret, origin: String },
+    Remove(Link),
+}
+
+impl LinkEdit {
+    fn from_clipboard(text: String) -> Result<Self, &'static str> {
+        let text = Secret::from(text);
+        let address = text.expose().trim();
+        let invite = Invitation::parse(address, "")
+            .map_err(|_| "Copy a full worker invitation from the receiving host and try again.")?;
+        if invite.target().is_some() {
+            return Err(
+                "Copy a worker invitation from the receiving host, without a conversation.",
+            );
+        }
+        Ok(Self::Add {
+            address: Secret::from(address.to_owned()),
+            origin: invite.origin,
+        })
+    }
+
+    fn request(&self) -> Value {
+        match self {
+            Self::Add { address, .. } => {
+                json!({"action": "add_worker_link", "address": address, "code": ""})
+            }
+            Self::Remove(link) => json!({"action": "remove_worker_link", "host": link.id}),
+        }
+    }
+
+    fn verified(&self, reply: &Value, inventory: &Inventory) -> Result<&'static str, &'static str> {
+        match self {
+            Self::Add { origin, .. } => {
+                let link = reply["id"].as_str().map(|id| Link {
+                    id: id.into(),
+                    origin: origin.clone(),
+                });
+                if reply["origin"].as_str() == Some(origin.as_str())
+                    && link.as_ref().is_some_and(|link| inventory.contains(link))
+                {
+                    return Ok("Worker host linked.");
+                }
+            }
+            Self::Remove(link)
+                if reply["removed"] == true
+                    && !inventory.outgoing.iter().any(|row| {
+                        row.id.as_deref() == Some(link.id.as_str()) || row.origin == link.origin
+                    }) =>
+            {
+                return if reply["revoked"] == true {
+                    Ok("Worker link removed.")
+                } else {
+                    Err("Removed here. Revoke the incoming worker grant on the receiving host.")
+                };
+            }
+            Self::Remove(_) => {}
+        }
+        Err("The change could not be confirmed. Review the refreshed links before trying again.")
+    }
 }
 
 #[derive(Deserialize)]
@@ -62,6 +142,15 @@ impl Incoming {
 }
 
 impl Inventory {
+    fn contains(&self, link: &Link) -> bool {
+        let mut matches = self.outgoing.iter().filter(|host| {
+            host.id.as_deref() == Some(link.id.as_str()) || host.origin == link.origin
+        });
+        matches.next().is_some_and(|host| {
+            host.id.as_deref() == Some(link.id.as_str()) && host.origin == link.origin
+        }) && matches.next().is_none()
+    }
+
     fn matches(&self, binding: &MemoryEdit) -> bool {
         let mut registered = self
             .incoming
@@ -102,6 +191,56 @@ mod tests {
     use super::*;
     const SOURCE: &str = "673a874d-a552-4db0-83d2-ec67e1e1ce4a";
     const REPLACEMENT: &str = "d9852581-0de3-4116-82b2-e24b0109eb34";
+
+    #[test]
+    fn clipboard_request_adds_a_worker_link_and_checks_the_refreshed_host() {
+        let origin = format!("iroh://{}", "a".repeat(64));
+        let invitation = format!("{origin}/#pair={}", "b".repeat(43));
+        let edit = LinkEdit::from_clipboard(format!(" {invitation}\n")).unwrap();
+        assert_eq!(
+            edit.request(),
+            json!({"action":"add_worker_link", "address":invitation, "code":""})
+        );
+        let row = json!({"id":SOURCE, "origin":origin, "name":"Builder"});
+        let view: Inventory =
+            serde_json::from_value(json!({"hosts":[row], "incoming":[]})).unwrap();
+        assert_eq!(edit.verified(&row, &view), Ok("Worker host linked."));
+        assert!(edit.verified(&row, &inventory(vec![])).is_err());
+        let different = json!({"id":REPLACEMENT, "origin":origin, "name":"Other"});
+        assert!(edit.verified(&different, &view).is_err());
+        assert!(LinkEdit::from_clipboard(origin).is_err());
+    }
+
+    #[test]
+    fn outgoing_removal_requires_a_unique_link_and_reports_remote_revocation() {
+        let origin = "https://builder.example.ts.net";
+        let link = Link {
+            id: SOURCE.into(),
+            origin: origin.into(),
+        };
+        let row = json!({"id":SOURCE, "origin":origin, "name":"Builder"});
+        let replacement =
+            json!({"id":SOURCE, "origin":"https://other.example.ts.net", "name":"Other"});
+        let rows: Inventory = serde_json::from_value(json!({
+            "hosts":[row, replacement], "incoming":[]
+        }))
+        .unwrap();
+        assert!(!rows.contains(&link));
+
+        let edit = LinkEdit::Remove(link);
+        let empty = inventory(vec![]);
+        assert_eq!(
+            edit.request(),
+            json!({"action":"remove_worker_link", "host":SOURCE})
+        );
+        let revoked = json!({"removed":true, "revoked":true});
+        assert!(edit.verified(&revoked, &rows).is_err());
+        assert_eq!(edit.verified(&revoked, &empty), Ok("Worker link removed."));
+        assert_eq!(
+            edit.verified(&json!({"removed":true, "revoked":false}), &empty),
+            Err("Removed here. Revoke the incoming worker grant on the receiving host.")
+        );
+    }
 
     #[test]
     fn linked_hosts_and_saved_grants_use_the_worker_links_projection() {

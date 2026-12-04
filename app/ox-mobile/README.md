@@ -924,6 +924,17 @@ this preference after verifying the device owner. On Android, enable
 **Require device lock for key transfer** to verify the device owner before
 sending selected keys.
 
+## Link a worker host
+
+On the receiving host, run `ox host pair --worker-host` and copy the invitation.
+Add `--iroh` to reach that host by its key. In the source host's mobile settings,
+open **Worker links** and tap **Pair from clipboard**. The linked host then
+appears under **Outgoing links**. Access follows the receiving host's grants
+and mode policy.
+
+Use **Remove link** to disconnect that outgoing link. If the receiving host
+was unavailable, revoke the incoming grant on that host when it is reachable.
+
 ## Parity and retirement
 
 [docs/mobile-parity.md](../../docs/mobile-parity.md) maps every phone-web
