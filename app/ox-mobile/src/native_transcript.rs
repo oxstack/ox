@@ -4,6 +4,7 @@ use ox_desk_core::{
     session_message::{self, Message},
     transcript::{Row, Transcript, item::Item},
 };
+#[cfg(any(target_os = "android", test))]
 use std::collections::VecDeque;
 
 const MAX_MESSAGES: usize = 24;
@@ -16,6 +17,7 @@ pub(crate) struct Snapshot {
     pub(crate) limited: bool,
 }
 
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn has_draft_input(text: &str, attachments: usize) -> bool {
     !text.trim().is_empty() || attachments != 0
 }
@@ -94,6 +96,7 @@ fn excerpt<'a>(role: &str, parts: impl IntoIterator<Item = &'a str>) -> Option<(
     (!text.is_empty()).then(|| (format!("{role}\n{text}"), false))
 }
 
+#[cfg(any(target_os = "android", test))]
 #[derive(Default)]
 struct PanelClock {
     request: i64,
@@ -101,6 +104,7 @@ struct PanelClock {
     open: bool,
 }
 
+#[cfg(any(target_os = "android", test))]
 impl PanelClock {
     fn begin(&mut self, request: i64) -> bool {
         if self.open || request <= self.request {
@@ -127,6 +131,7 @@ impl PanelClock {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
 pub(crate) struct Event {
     pub(crate) ticket: i64,
     pub(crate) request: i64,
@@ -134,6 +139,7 @@ pub(crate) struct Event {
     pub(crate) kind: EventKind,
 }
 
+#[cfg(any(target_os = "android", test))]
 pub(crate) enum EventKind {
     Open,
     Edit(String),
@@ -143,6 +149,7 @@ pub(crate) enum EventKind {
 
 /// Preserve text typed before the active entry was cleared. A queued Send
 /// preserves its text as a draft, so leaving never dispatches a host action.
+#[cfg(any(target_os = "android", test))]
 fn pending_draft(
     events: &mut VecDeque<Event>,
     ticket: i64,

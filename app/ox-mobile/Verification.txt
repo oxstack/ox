@@ -38,8 +38,12 @@ Results against the five questions
 4. Touch: device verification pending. There is code for raw touch,
    momentum, safe areas and traits. Test scroll/fling and interruption,
    tap targets, long press in text and in the list, rotation, and dark mode.
-5. Maturity: open. No VoiceOver or Dynamic Type bridge was identified in
-   the inspected gpui-mobile iOS platform code. Confirm with VoiceOver and
+5. Maturity: open. The pinned gpui-mobile iOS platform does not publish a
+   VoiceOver tree for the GPUI screens. With VoiceOver on, the UIKit composer
+   offers Read conversation transcript for the active thread. It reads the
+   recent loaded messages from the same bounded Rust snapshot as Android.
+   The simulator launch check exercises the UIKit row labels and order.
+   Confirm actual spoken navigation and reading on a physical iPhone with
    a large system font. No App Store or TestFlight validation was performed.
 
 Tools and source

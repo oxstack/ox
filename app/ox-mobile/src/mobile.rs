@@ -1267,6 +1267,11 @@ impl Mobile {
             return app;
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--transcript-reader-test") {
+            app.open_transcript_reader_fixture();
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
         if std::env::args_os().any(|arg| arg == "--find-navigation-test") {
             app.run_find_navigation_test(window, cx);
             return app;
@@ -2011,6 +2016,11 @@ impl Mobile {
             ComposerOwner::Gallery => true,
             ComposerOwner::Probe | ComposerOwner::Hidden => false,
         };
+        let can_read_transcript = matches!(self.composer_owner, ComposerOwner::Conversation(..))
+            && self
+                .owner()
+                .and_then(|owner| self.store()?.transcript(owner))
+                .is_some();
         // The phone editor runs below the GPUI view, so UIKit draws the
         // command and file list above it. The input test has neither.
         let suggestions = if conversation && self.screen == Screen::Conversation {
@@ -2029,6 +2039,7 @@ impl Mobile {
                 enter_sends: conversation && self.enter_key == EnterKey::Send,
                 attachments,
                 can_attach,
+                can_read_transcript,
             },
             text,
             &suggestions,
@@ -2123,6 +2134,20 @@ impl Mobile {
             }
             NativeAction::Attach(source) if self.screen == Screen::Conversation => {
                 self.pick_image(source, window, cx);
+            }
+            NativeAction::ReadTranscript if self.screen == Screen::Conversation => {
+                if let Some(store) = self.store()
+                    && let Some(owner) = self.owner()
+                    && let Some(transcript) = store.transcript(owner)
+                {
+                    let sent = store
+                        .session_mark(owner, "session_messages")
+                        .map(ox_desk_core::session_message::recorded)
+                        .unwrap_or_default();
+                    let snapshot = crate::native_transcript::snapshot(transcript, sent);
+                    ios_composer::show_transcript(event.epoch, snapshot);
+                }
+                return;
             }
             _ => {}
         }

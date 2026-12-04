@@ -1,8 +1,10 @@
 #import "Composer.h"
+#import "ArcadeColors.h"
 #import "Embedding.h"
 #include <stdio.h>
 
 extern void ox_ios_haptic(uint8_t kind);
+extern UIViewController *OXMakeTranscriptReader(NSArray<NSString *> *rows, BOOL limited);
 
 typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerEdit,
@@ -10,6 +12,7 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerStop,
     OXComposerFiles,
     OXComposerPhotos,
+    OXComposerReadTranscript,
 };
 
 // One suggestion row is an array of these fields. A command row has an empty
@@ -35,8 +38,10 @@ enum {
           enterSends:(BOOL)enterSends
          attachments:(BOOL)attachments
            canAttach:(BOOL)canAttach
+   canReadTranscript:(BOOL)canReadTranscript
                 text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions;
+- (void)showTranscript:(NSArray<NSString *> *)rows limited:(BOOL)limited epoch:(uint64_t)epoch;
 @end
 
 // The actions stack can change the editor width after the composer's layout
@@ -58,32 +63,19 @@ enum {
 }
 @end
 
-static UIColor *OXComposerDynamicColor(uint32_t darkHex, uint32_t lightHex, CGFloat alpha) {
-    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
-        uint32_t hex = traits.userInterfaceStyle == UIUserInterfaceStyleDark ? darkHex : lightHex;
-        return [UIColor colorWithRed:((hex >> 16) & 0xff) / 255.0
-                               green:((hex >> 8) & 0xff) / 255.0
-                                blue:(hex & 0xff) / 255.0
-                               alpha:alpha];
-    }];
-}
-
-static UIColor *OXCNav(void) { return OXComposerDynamicColor(0x12131f, 0xffffff, 1.0); }
-static UIColor *OXCPanel(void) { return OXComposerDynamicColor(0x222538, 0xeceef8, 1.0); }
-static UIColor *OXCRaised(void) { return OXComposerDynamicColor(0x2d3149, 0xe3e6f4, 1.0); }
-static UIColor *OXCLine(void) { return OXComposerDynamicColor(0x3d415a, 0xa9b0c7, 1.0); }
-static UIColor *OXCLineStrong(void) { return OXComposerDynamicColor(0x494c6c, 0x6875a6, 1.0); }
-static UIColor *OXCFg(void) { return OXComposerDynamicColor(0xf0eff8, 0x191d32, 1.0); }
-static UIColor *OXCMuted(void) { return OXComposerDynamicColor(0xb4b7ce, 0x47516d, 1.0); }
-static UIColor *OXCAccent(void) { return OXComposerDynamicColor(0xa6b9ff, 0x465d9c, 1.0); }
-static UIColor *OXCOnAccent(void) { return OXComposerDynamicColor(0x12131f, 0xffffff, 1.0); }
-static UIColor *OXCError(void) { return OXComposerDynamicColor(0xf3a598, 0xa82f35, 1.0); }
-static UIColor *OXCErrorFill(void) { return OXComposerDynamicColor(0xf3a598, 0xa82f35, 0.16); }
+static UIColor *OXCRaised(void) { return OXArcadeDynamicColor(0x2d3149, 0xe3e6f4, 1.0); }
+static UIColor *OXCLineStrong(void) { return OXArcadeDynamicColor(0x494c6c, 0x6875a6, 1.0); }
+static UIColor *OXCMuted(void) { return OXArcadeDynamicColor(0xb4b7ce, 0x47516d, 1.0); }
+static UIColor *OXCOnAccent(void) { return OXArcadeDynamicColor(0x12131f, 0xffffff, 1.0); }
+static UIColor *OXCError(void) { return OXArcadeDynamicColor(0xf3a598, 0xa82f35, 1.0); }
+static UIColor *OXCErrorFill(void) { return OXArcadeDynamicColor(0xf3a598, 0xa82f35, 0.16); }
 
 // OX embeds a single GPUI window and composer on the main thread.
 static __weak OXComposer *composer;
 
 @implementation OXComposer {
+    UIButton *_readTranscript;
+    __weak UIViewController *_transcriptReader;
     UIView *_topHairline;
     UITextView *_editor;
     UIToolbar *_keyboardBar;
@@ -112,11 +104,14 @@ static __weak OXComposer *composer;
     BOOL _enterSends;
     BOOL _hasAttachments;
     BOOL _canAttach;
+    BOOL _canReadTranscript;
     BOOL _mentionRows;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
 #if TARGET_OS_SIMULATOR
     BOOL _verifyActiveLayout;
+    BOOL _verifyTranscriptReader;
+    BOOL _openedTranscriptFixture;
 #endif
 }
 
@@ -127,15 +122,16 @@ static __weak OXComposer *composer;
     composer = self;
 #if TARGET_OS_SIMULATOR
     _verifyActiveLayout = [NSProcessInfo.processInfo.arguments containsObject:@"--sessions-scroll-test"];
+    _verifyTranscriptReader = [NSProcessInfo.processInfo.arguments containsObject:@"--transcript-reader-test"];
 #endif
     _deliveredText = @"";
     _suggestionsCaret = NSNotFound;
     self.hidden = YES;
-    self.backgroundColor = OXCNav();
+    self.backgroundColor = OXArcadeNav();
     self.layoutMargins = UIEdgeInsetsMake(8, 12, 10, 12);
 
     _topHairline = [[UIView alloc] init];
-    _topHairline.backgroundColor = OXCLine();
+    _topHairline.backgroundColor = OXArcadeLine();
     _topHairline.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:_topHairline];
 
@@ -148,8 +144,8 @@ static __weak OXComposer *composer;
     _editor.autocorrectionType = UITextAutocorrectionTypeDefault;
     _editor.accessibilityLabel = @"Message";
     _editor.backgroundColor = UIColor.clearColor;
-    _editor.textColor = OXCFg();
-    _editor.tintColor = OXCAccent();
+    _editor.textColor = OXArcadeForeground();
+    _editor.tintColor = OXArcadeAccent();
     _editor.textContainerInset = UIEdgeInsetsMake(12, 4, 12, 4);
     _editor.textContainer.lineFragmentPadding = 0;
     _editorHeight = [_editor.heightAnchor constraintEqualToConstant:48];
@@ -159,11 +155,11 @@ static __weak OXComposer *composer;
     UIToolbar *keyboardBar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
     UIToolbarAppearance *barAppearance = [[UIToolbarAppearance alloc] init];
     [barAppearance configureWithOpaqueBackground];
-    barAppearance.backgroundColor = OXCNav();
-    barAppearance.shadowColor = OXCLine();
+    barAppearance.backgroundColor = OXArcadeNav();
+    barAppearance.shadowColor = OXArcadeLine();
     keyboardBar.standardAppearance = barAppearance;
     keyboardBar.compactAppearance = barAppearance;
-    keyboardBar.tintColor = OXCAccent();
+    keyboardBar.tintColor = OXArcadeAccent();
     UIBarButtonItem *keyboardSpace =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
                                                       target:nil
@@ -192,7 +188,7 @@ static __weak OXComposer *composer;
     sendConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     sendConfig.background.cornerRadius = 12;
     sendConfig.contentInsets = NSDirectionalEdgeInsetsMake(8, 12, 8, 12);
-    sendConfig.baseBackgroundColor = OXCAccent();
+    sendConfig.baseBackgroundColor = OXArcadeAccent();
     sendConfig.baseForegroundColor = OXCOnAccent();
     sendConfig.titleTextAttributesTransformer =
         ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
@@ -211,7 +207,7 @@ static __weak OXComposer *composer;
         if (!updated) {
             return;
         }
-        updated.baseBackgroundColor = button.isEnabled ? OXCAccent() : OXCRaised();
+        updated.baseBackgroundColor = button.isEnabled ? OXArcadeAccent() : OXCRaised();
         updated.baseForegroundColor = button.isEnabled ? OXCOnAccent() : OXCMuted();
         BOOL pressed = button.isHighlighted && !UIAccessibilityIsReduceMotionEnabled();
         button.transform = pressed ? CGAffineTransformMakeScale(0.94, 0.94) : CGAffineTransformIdentity;
@@ -238,7 +234,7 @@ static __weak OXComposer *composer;
     [_stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside];
 
     UIButtonConfiguration *attachConfig = [UIButtonConfiguration plainButtonConfiguration];
-    attachConfig.baseForegroundColor = OXCAccent();
+    attachConfig.baseForegroundColor = OXArcadeAccent();
     attachConfig.contentInsets = NSDirectionalEdgeInsetsMake(8, 8, 8, 8);
     UIImageSymbolConfiguration *symbolConfig =
         [UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleBody
@@ -260,7 +256,7 @@ static __weak OXComposer *composer;
     [_actions setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _actions]];
     _footer.spacing = 4;
-    _footer.backgroundColor = OXCPanel();
+    _footer.backgroundColor = OXArcadePanel();
     _footer.layer.cornerRadius = 16;
     _footer.layer.cornerCurve = kCACornerCurveContinuous;
     _footer.layer.borderWidth = 1;
@@ -268,6 +264,17 @@ static __weak OXComposer *composer;
     _footer.layoutMarginsRelativeArrangement = YES;
     _footer.alignment = UIStackViewAlignmentBottom;
     _footer.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _readTranscript = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *readerConfiguration = [UIButtonConfiguration plainButtonConfiguration];
+    readerConfiguration.title = @"Read conversation transcript";
+    readerConfiguration.titleLineBreakMode = NSLineBreakByWordWrapping;
+    readerConfiguration.baseForegroundColor = OXArcadeAccent();
+    _readTranscript.configuration = readerConfiguration;
+    _readTranscript.hidden = YES;
+    [_readTranscript addTarget:self action:@selector(openTranscript) forControlEvents:UIControlEventTouchUpInside];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(voiceOverChanged:)
+        name:UIAccessibilityVoiceOverStatusDidChangeNotification object:nil];
 
     // A bounded list sits between the transcript and the editor. Rows are
     // easier to read at thumb width than wrapped chips, and a fixed height
@@ -286,7 +293,7 @@ static __weak OXComposer *composer;
     // is scrollable, so a shorter window keeps every row reachable.
     _suggestionsHeight.priority = UILayoutPriorityRequired - 1;
 
-    _content = [[UIStackView alloc] initWithArrangedSubviews:@[_suggestionsScroll, _footer]];
+    _content = [[UIStackView alloc] initWithArrangedSubviews:@[_suggestionsScroll, _readTranscript, _footer]];
     _content.axis = UILayoutConstraintAxisVertical;
     _content.spacing = 8;
     _content.translatesAutoresizingMaskIntoConstraints = NO;
@@ -302,12 +309,14 @@ static __weak OXComposer *composer;
     NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *stopWidth = [_stop.widthAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *sendWidth = [_send.widthAnchor constraintGreaterThanOrEqualToConstant:48];
+    NSLayoutConstraint *readerHeight = [_readTranscript.heightAnchor constraintGreaterThanOrEqualToConstant:44];
     sendWidth.priority = stopWidth.priority = UILayoutPriorityRequired - 1;
     footerBottom.priority = UILayoutPriorityRequired - 1;
     attachHeight.priority = UILayoutPriorityRequired - 1;
     attachWidth.priority = UILayoutPriorityRequired - 1;
     sendHeight.priority = UILayoutPriorityRequired - 1;
     stopHeight.priority = UILayoutPriorityRequired - 1;
+    readerHeight.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
         [_topHairline.topAnchor constraintEqualToAnchor:self.topAnchor],
         [_topHairline.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
@@ -326,6 +335,7 @@ static __weak OXComposer *composer;
         stopHeight,
         stopWidth,
         sendWidth,
+        readerHeight,
         _editorHeight,
         _suggestionsHeight,
         [_suggestionsStack.topAnchor constraintEqualToAnchor:_suggestionsScroll.contentLayoutGuide.topAnchor],
@@ -370,7 +380,7 @@ static __weak OXComposer *composer;
 #endif
 
 - (void)updateArcadeLayerColors {
-    UIColor *border = _editor.isFirstResponder ? OXCAccent() : OXCLineStrong();
+    UIColor *border = _editor.isFirstResponder ? OXArcadeAccent() : OXCLineStrong();
     _footer.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
     [_send setNeedsUpdateConfiguration];
 }
@@ -480,9 +490,9 @@ static __weak OXComposer *composer;
         configuration.cornerStyle = UIButtonConfigurationCornerStyleFixed;
         configuration.background.cornerRadius = 6;
         configuration.background.strokeWidth = 1;
-        configuration.background.strokeColor = OXCLine();
-        configuration.baseBackgroundColor = OXCPanel();
-        configuration.baseForegroundColor = OXCAccent();
+        configuration.background.strokeColor = OXArcadeLine();
+        configuration.baseBackgroundColor = OXArcadePanel();
+        configuration.baseForegroundColor = OXArcadeAccent();
         configuration.titleAlignment = UIButtonConfigurationTitleAlignmentLeading;
         configuration.titleLineBreakMode = NSLineBreakByTruncatingTail;
         configuration.subtitleLineBreakMode = NSLineBreakByTruncatingTail;
@@ -493,7 +503,7 @@ static __weak OXComposer *composer;
                 updated[NSFontAttributeName] =
                     [UIFont monospacedSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline].pointSize
                                                  weight:UIFontWeightSemibold];
-                updated[NSForegroundColorAttributeName] = OXCAccent();
+                updated[NSForegroundColorAttributeName] = OXArcadeAccent();
                 return updated;
             };
         configuration.subtitleTextAttributesTransformer =
@@ -605,9 +615,14 @@ static __weak OXComposer *composer;
           enterSends:(BOOL)enterSends
          attachments:(BOOL)attachments
            canAttach:(BOOL)canAttach
+   canReadTranscript:(BOOL)canReadTranscript
                 text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions {
     BOOL menuChanged = epoch != _epoch || !_attach.menu;
+    if (_epoch != epoch || !canReadTranscript) {
+        [_transcriptReader dismissViewControllerAnimated:NO completion:nil];
+        _transcriptReader = nil;
+    }
     if (_epoch != epoch) {
         if (!visible) {
             [_editor resignFirstResponder];
@@ -637,6 +652,14 @@ static __weak OXComposer *composer;
     _enterSends = enterSends;
     _hasAttachments = attachments;
     _canAttach = canAttach;
+    _canReadTranscript = canReadTranscript;
+    [self voiceOverChanged:nil];
+#if TARGET_OS_SIMULATOR
+    if (_verifyTranscriptReader && !_openedTranscriptFixture && !_readTranscript.hidden) {
+        _openedTranscriptFixture = YES;
+        [_readTranscript sendActionsForControlEvents:UIControlEventTouchUpInside];
+    }
+#endif
     if (menuChanged) {
         __weak OXComposer *weakSelf = self;
         UIAction *photos = [UIAction actionWithTitle:@"Photos" image:[UIImage systemImageNamed:@"photo.on.rectangle"]
@@ -683,6 +706,32 @@ static __weak OXComposer *composer;
 
 - (void)dismissKeyboard {
     [_editor resignFirstResponder];
+}
+
+- (void)voiceOverChanged:(NSNotification *)notification {
+    (void)notification;
+    BOOL voiceOver = UIAccessibilityIsVoiceOverRunning();
+#if TARGET_OS_SIMULATOR
+    voiceOver |= _verifyTranscriptReader;
+#endif
+    _readTranscript.hidden = !_canReadTranscript || !voiceOver;
+}
+
+- (void)openTranscript {
+    if (!self.hidden && !_readTranscript.hidden) {
+        [self emit:OXComposerReadTranscript text:nil];
+    }
+}
+
+- (void)showTranscript:(NSArray<NSString *> *)rows limited:(BOOL)limited epoch:(uint64_t)epoch {
+    if (_epoch != epoch || _readTranscript.hidden || self.hidden) return;
+    UIViewController *root = self.window.rootViewController;
+    if (!root || root.presentedViewController) return;
+    UIViewController *reader = OXMakeTranscriptReader(rows, limited);
+    reader.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
+    _transcriptReader = reader;
+    [_editor resignFirstResponder];
+    [root presentViewController:reader animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
 }
 
 - (void)textViewDidChange:(UITextView *)textView {
@@ -793,7 +842,7 @@ static __weak OXComposer *composer;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
                           bool conversation, bool can_submit, bool running, bool enter_sends,
-                          bool attachments, bool can_attach,
+                          bool attachments, bool can_attach, bool can_read_transcript,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count) {
     NSString *value = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
@@ -822,8 +871,20 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
                       canSubmit:can_submit running:running enterSends:enter_sends
-                    attachments:attachments canAttach:can_attach
+                    attachments:attachments canAttach:can_attach canReadTranscript:can_read_transcript
                            text:value ?: @"" suggestions:rows];
+    });
+}
+
+void ox_ios_show_transcript(uint64_t epoch, const OXTranscriptRow *rows, size_t count, bool limited) {
+    NSMutableArray<NSString *> *messages = [NSMutableArray arrayWithCapacity:count];
+    for (size_t index = 0; index < count; index++) {
+        NSString *text = [[NSString alloc] initWithBytes:rows[index].text length:rows[index].len
+                                                 encoding:NSUTF8StringEncoding];
+        if (text) [messages addObject:text];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [composer showTranscript:messages limited:limited epoch:epoch];
     });
 }
 
