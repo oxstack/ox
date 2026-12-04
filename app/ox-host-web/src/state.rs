@@ -112,6 +112,11 @@ struct Disk {
     /// The host also answers on its own key, without Tailscale.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     iroh: bool,
+    /// The host has answered on its key at some time. Unlike `iroh`, turning
+    /// the key off does not clear it: worker hosts paired on the key stay
+    /// registered for when it is turned on again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    iroh_known: bool,
 }
 impl Disk {
     /// What the worker-host registry is bound to: the Serve origin, or the
@@ -120,7 +125,7 @@ impl Disk {
         self.last_origin
             .clone()
             .or_else(|| self.origin.clone())
-            .or_else(|| self.iroh.then(|| "iroh".to_owned()))
+            .or_else(|| (self.iroh || self.iroh_known).then(|| "iroh".to_owned()))
     }
     fn split(mut self) -> (Self, WorkerDisk) {
         let (hosts, devices) = self
@@ -416,8 +421,11 @@ impl State {
     /// start leaves it saved for the next start.
     pub fn set_iroh(&mut self, origin: Option<String>) -> io::Result<()> {
         let enabled = origin.is_some();
-        if enabled != self.disk.iroh {
-            self.update(|d| d.iroh = enabled)?;
+        if enabled != self.disk.iroh || (enabled && !self.disk.iroh_known) {
+            self.update(|d| {
+                d.iroh = enabled;
+                d.iroh_known |= enabled;
+            })?;
         }
         if origin != self.iroh {
             self.iroh = origin;
@@ -2206,7 +2214,68 @@ mod tests {
         assert!(state.window().is_none() && state.invites.is_empty());
         assert!(state.identity(IROH, &phone).is_none());
         assert!(!state.alive(&phone_id));
-        assert!(!State::load(tmp.path()).unwrap().iroh_enabled());
+        // Off is not forgotten: a restart keeps it off and keeps the worker
+        // host paired on the key, which works again once the key is back on.
+        let mut state = State::load(tmp.path()).unwrap();
+        assert!(!state.iroh_enabled());
+        assert!(state.identity(IROH, &host).is_none());
+        state
+            .set_iroh(Some(format!("iroh://{}", "0a".repeat(32))))
+            .unwrap();
+        assert!(state.identity(IROH, &host).is_some());
+        assert!(state.identity(IROH, &phone).is_some());
+    }
+
+    /// A host that never had a Serve origin keeps the worker hosts paired on
+    /// its key while the key is off, across a restart.
+    #[test]
+    fn turning_the_host_key_off_keeps_its_worker_hosts_for_later() {
+        use crate::iroh_link::LOGIN as IROH;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(
+            tmp.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("host-id"),
+            "b302b350-a07d-435d-bb7b-b675156681db",
+        )
+        .unwrap();
+        let source = "74b2c731-b9f0-4b05-8672-3c42062b190a";
+        let address = format!("iroh://{}", "0a".repeat(32));
+        let key = SigningKey::random(&mut OsRng);
+        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let mut state = State::load(tmp.path()).unwrap();
+        state.set_iroh(Some(address.clone())).unwrap();
+        let code = state
+            .local_worker_invite(Some(IROH.into()))
+            .unwrap()
+            .short_code
+            .unwrap();
+        let host = state
+            .pair(
+                IROH,
+                &code,
+                &public,
+                &sign(&key, &format!("{code}.host.{source}")),
+                "Studio",
+                Enrollment {
+                    class: DeviceClass::Host,
+                    source: Some(source),
+                },
+            )
+            .unwrap();
+        state.set_iroh(None).unwrap();
+        let mut state = State::load(tmp.path()).unwrap();
+        assert!(!state.iroh_enabled());
+        assert!(state.identity(IROH, &host).is_none());
+        // A second restart while off must not lose it either.
+        let mut again = State::load(tmp.path()).unwrap();
+        again.set_iroh(Some(address.clone())).unwrap();
+        assert!(again.identity(IROH, &host).is_some());
+        state.set_iroh(Some(address)).unwrap();
+        assert!(state.identity(IROH, &host).is_some());
     }
 
     #[test]
