@@ -116,11 +116,17 @@ jobs:
           path: ${{ runner.temp }}/ox-package-debs/*.deb
           key: ox-apt-v1-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('app/ci/linux-deps.sh', 'app/ci/apt_archives.py', '.github/workflows/desktop.yml') }}-${{ steps.apt-image.outputs.version }}
           restore-keys: ox-apt-v1-${{ matrix.runner }}-${{ runner.arch }}-
+      # ARM64 only: the index main saved today or yesterday, so the install
+      # below needs neither snapshot.ubuntu.com nor ports.ubuntu.com.
+      - uses: ./.github/actions/apt-index
       - name: Install Linux development libraries
         if: runner.os == 'Linux'
         env:
           OX_CACHE_PACKAGE_DEBS: '1'
         run: app/ci/linux-deps.sh bubblewrap imagemagick tesseract-ocr fonts-dejavu-core sway grim wtype wl-clipboard fcitx5 fcitx5-chinese-addons dbus-daemon python3-dbus python3-gi
+      - uses: ./.github/actions/apt-index
+        with:
+          step: save
       - name: Save current Ubuntu archives for subsequent builds
         if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && steps.apt-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
