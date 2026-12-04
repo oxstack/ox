@@ -110,8 +110,8 @@ install code that is not ours.
   minutes or eight devices, when the operator closes it, on a restart, or
   when remote access or the Serve origin changes. `--for LOGIN` narrows who
   may ask.
-- Device keys are non-extractable in the browser, in the Secure Enclave or
-  Keychain on macOS, and in Secret Service or a 0600 file on Linux.
+- OX Desktop uses the Secure Enclave or Keychain on macOS and Secret
+  Service or a 0600 file on Linux for its device key.
 - OX Mobile generates a software P-256 signing key. Its saved credential
   contains that private key, the paired origin and the host's session token.
   On iPhone, OX stores it as an app-scoped generic password in the iOS
@@ -127,20 +127,19 @@ install code that is not ours.
 ### What is reachable from where
 
 - With `ox host pair --iroh` or `ox host iroh on`, the host also answers on
-  its own key over QUIC (iroh), reachable from other networks. That door
-  serves only the API, never the browser client, and takes no identity from
-  any header. The connection is encrypted and authenticated end to end to the
-  host's key, which the paired device pinned from the invitation. The key is
-  in `iroh-key.json` in the host's state directory, mode 0600. `ox host iroh
-  off` closes the door; devices paired on it stop working until it is on
-  again. It is off until the user turns it on.
+  its own key over QUIC (iroh), reachable from other networks. It provides
+  the host API and takes no identity from headers. The connection is
+  encrypted and authenticated end to end to the host's key, which the paired
+  device pinned from the invitation. The host stores the key in
+  `iroh-key.json` in its state directory with mode 0600. `ox host iroh off`
+  closes this route until the user enables it again. It defaults to off.
 - The relay, gateway and host web server bind their TCP listeners to loopback.
   Tailscale Serve targets a Unix socket in an owner-private directory. The host uses its state directory when the socket path fits, or a private per-user directory under `/tmp` for long paths.
   Existing TCP mappings migrate on startup or through Remote access when
   Tailscale needs sudo. The legacy mapping requires migration to protect a stopped host.
-- The host web server is published only through Tailscale Serve. OX refuses
-  Tailscale Funnel, so nothing is reachable from the public internet. Requests
-  must carry the Serve origin and exactly one Tailscale login.
+- HTTPS remote access uses private Tailscale Serve. OX refuses Tailscale
+  Funnel. Requests on this path must carry the Serve origin and exactly one
+  Tailscale login.
 - The relay uses a random token for each launch. The shared gateway uses one
   static key for all its routes; who can reach it is the tailnet's decision.
 

@@ -118,28 +118,61 @@ The OX MCP gateway exposes `read_ox_thread` beside the worker tools. Hosted API-
 
 ### Trust model
 
-The carried text goes only to the target runtime and its provider, never to the ledger, Web Push or logs. A handoff to another provider sends that provider real earlier messages, which the clients say before sending. Handoffs start only from a person on a paired device or the desktop. Agents can start workers, lower their mode and read their own handoff chain; they cannot start handoffs, raise any mode, answer a YOLO request, or read sessions outside their chain. Explicit YOLO requests use the operator’s acceptance or an existing grant. A hosted worker can inherit its parent’s verified YOLO level.
+The carried text goes only to the target runtime and its provider, and stays out of the ledger, push alerts and logs. A handoff to another provider sends that provider real earlier messages, which the clients say before sending. Handoffs start only from a person on a paired device or the desktop. Agents can start workers, lower their mode and read their own handoff chain; they cannot start handoffs, raise any mode, answer a YOLO request, or read sessions outside their chain. Explicit YOLO requests use the operator’s acceptance or an existing grant. A hosted worker can inherit its parent’s verified YOLO level.
 
 ## Remote access and privacy
 
-Enable Remote access in Desktop settings and use a private HTTPS Tailscale Serve origin. Tailscale Serve proxies to an owner-private Unix socket. A separate TCP listener binds to loopback for on-host use. A Tailscale login header, by itself, grants no session access. Initial pairing starts from a same-user local administration socket. A paired operator may sign a request to create another short-lived invitation bound to their own Tailscale identity. Revoking the issuer withdraws its unredeemed invitations. The QR fragment carries a short-lived, single-use invitation. On a host without a desktop session, `ox host pair` prints that same invitation as a QR code, a link, and an address and 12-character code, so a phone can scan it or the operator can type it. An operator may instead open a five-minute pairing window on the host; while it is open, a device that reaches the Serve origin asks to pair, and the operator accepts that request on the host in the desktop, on a paired phone or with `ox host pending` and `ox host approve`. `ox host pair --window` prints the window address as a QR code for a device with no code to carry. The desktop and phone list each other's open windows, so neither side has to type a code or an address. The browser client creates a non-exportable signing key. The native app stores its pairing credential in the iOS Keychain or app-private Android storage. The registration binds the device to the Tailscale login that redeemed it, its expected HTTPS origin, secure cookie and public key. A host's own invitation is open to any login Tailscale Serve authenticated on that origin, because a tagged machine has no user of its own; `ox host pair --for LOGIN` binds one login where that matters. Opening the live connection requires signing a fresh challenge. Cross-origin requests, unpaired clients, expired challenges and revoked devices are refused. Revoking a device also disconnects its live stream. Unused pairings expire after 30 days. The PWA caches its shell assets. Transcripts, invitation secrets and approval content stay out of the offline cache.
+Enable Remote access in OX Desktop or run `ox host pair` on a headless host.
+Tailscale Serve proxies private HTTPS to an owner-private Unix socket. A
+separate TCP listener binds to loopback for on-host use. Access requires a
+registered device as well as the identity forwarded by Serve.
+
+The host issues invitations through its local administration socket.
+`ox host pair` prints a QR code, an invitation link, and the host address and
+12-character code. Scan with OX Mobile or enter the link or code. A paired
+operator can issue another single-use invitation bound to their Tailscale
+identity. Revoking the issuer also withdraws its unused invitations.
+
+`ox host pair --window` opens a five-minute pairing window. The waiting phone
+gets a credential after acceptance in OX Desktop, on a paired phone, or
+through `ox host pending` and `ox host approve <id>`. A host-issued invitation
+is redeemable by an authenticated tailnet login. Use
+`ox host pair --for LOGIN` to bind it to a specific login.
+
+OX Mobile stores its pairing credential in the iOS Keychain or Android's
+app-private storage. The host binds the device to the login that redeemed
+the invitation, the expected origin, the session token and the public key.
+Each live connection requires a signed challenge. The host refuses
+cross-origin requests, unknown or revoked devices, and expired challenges.
+Revocation closes the live stream. Unused phone and desktop pairings expire
+after 30 days.
 
 ### Remote access by host key
 
 `ox host pair --iroh` pairs without Tailscale. The host creates its own key once (`iroh-key.json` in its state directory) and answers on it over QUIC through [iroh](https://iroh.computer); its address is `iroh://<key>`. The invitation is the same five-minute, single-use code, printed as a QR code, a link, and an address and 12-character code. `--terminal`, `--worker-host` and `--window` work as they do for Serve. `ox host iroh` shows the address, and `ox host iroh off` stops answering on it.
 
-A paired device pins the key from the invitation, so the connection is encrypted and authenticated to that host end to end. It goes directly between the two devices when their networks allow, and through a relay that sees only ciphertext when they do not. By default the relays and the address lookup are Number 0's public iroh service. Each request and each socket is one QUIC stream carrying the same HTTP API that Serve carries, with the same device credential, signed challenges, grants, expiry and revocation. The browser client is not served there.
+A paired device pins the key from the invitation, so the connection is encrypted and authenticated to that host end to end. It goes directly between the two devices when their networks allow, and through a relay that sees only ciphertext when they do not. By default the relays and the address lookup are Number 0's public iroh service. Each request and each socket is one QUIC stream carrying the same HTTP API that Serve carries, with the same device credential, signed challenges, grants, expiry and revocation.
 
 There is no Tailscale login on this path. Requests on the key carry one fixed identity that no header can set, an invitation or window made for the key is redeemable only on the key, and a device paired through Tailscale is not accepted there. Both ways in can be on at once, each with its own devices. Native phones, the desktop's remote hosts, worker links, session moves and key copying all use a host's `iroh://` address the same way they use a `.ts.net` one. The desktop's Remote access settings and its list of open pairing windows still describe Tailscale only: turn the key on with the CLI.
 
-The installed iPhone web app keeps its non-exportable key in IndexedDB. WebKit gives Home Screen installations their own storage. Open the installed app and use its camera to scan a fresh same-origin invitation. QR frames are decoded on the phone with the bundled jsQR 1.4.0 decoder. No external script or camera upload is involved. [WebKit storage behavior](https://webkit.org/blog/14787/webkit-features-in-safari-17-2/)
+The iPhone and Android camera adapters decode invitations on the phone.
 
-Settings reads and writes require the device to sign a fresh challenge bound to the request body. The host invokes the matching local OX helper with typed operations and revision checks. Key entry goes through that helper’s stdin and stays out of the session protocol. Each terminal connection additionally requires an explicit grant for this device, set through the local administration socket. A purpose-bound proof covers the operator’s requested launch. Terminal data travels on its own authenticated WebSocket and never enters the agent conversation, event replay buffer or Web Push payload. Disabling the grant or revoking the device invalidates active terminal connections. Invitations do not convey terminal access.
+Settings reads and writes require the device to sign a fresh challenge bound to the request body. The host invokes the matching local OX helper with typed operations and revision checks. Key entry goes through that helper’s stdin and stays out of the session protocol. Each terminal connection additionally requires an explicit grant for this device, set through the local administration socket. A purpose-bound proof covers the operator’s requested launch. Terminal data travels on its own authenticated WebSocket and never enters the agent conversation, event replay buffer or push alert. Disabling the grant or revoking the device invalidates active terminal connections. A regular pairing leaves terminal access off. A terminal invitation from `ox host pair --terminal` grants it explicitly.
 
 The phone derives input visibility from the PTY echo flag and masks unknown or no-echo input. Its Show/Hide override is local to the current prompt.
 
 The operator reviews the host directory and program before choosing Run. The fixed sign-in commands launch the stock client. For an idle conversation, the host supplies the verified native session ID, billing route and launch arguments privately to the requesting device. The host releases that conversation when the operator chooses Run and resumes it after the terminal process exits.
 
-The host sends encrypted Web Push directly with its VAPID identity to supported HTTPS push services. A notification contains the scoped thread identifier, a session title and an event kind. An unnamed session uses a generic label. Notifications never include message bodies, commands, tool arguments or diffs. Tapping a notification opens the corresponding session after the device reconnects.
+An opted-in host sends native alerts over outbound HTTPS through the
+configured relay. The relay routes generic text and an opaque event
+reference to APNs or FCM. The phone uses its existing pairing to look up
+the live approval or session. Commands, prompts, session titles and
+decisions stay on the paired path. See the [native relay trust model](../../threat-model.md#native-approval-push-relay).
 
-The browser tests use a disposable TLS reverse proxy with a simulated Tailscale identity. They exercise the real browser's pairing, WebSocket authentication and revocation paths. The stock continuity fixture additionally starts Claude in the packaged desktop, closes the desktop with an approval pending, answers from paired Chromium, verifies the native command's relative file write and reopens the desktop. Testing with Oscar's phone, actual tailnet and OS notification delivery requires those devices and accounts. The manual procedure for that run is in [Remote access: real-tailnet check](tailnet-check.md).
+The automated native transport fixtures use a disposable TLS reverse proxy
+with a simulated Tailscale identity. They exercise signed pairing and session
+access with the Rust client. The continuity fixture starts a stock Claude
+session and checks that the packaged desktop and host preserve pending
+approvals and the live transcript across reconnects. The
+[real-tailnet check](tailnet-check.md) covers the physical phone, tailnet and
+notification steps.

@@ -1,6 +1,6 @@
 # Remote access: real-tailnet check
 
-The automated tests cover the remote access rules in [OX session host](host-notes.md#remote-access-and-privacy) without a browser or a tailnet. This procedure repeats those checks on a real tailnet with a real phone. Run it before a release that changes `app/ox-host-web`, `app/ox-desktop/src/platform/remote.rs` or the Tailscale setup steps.
+The automated tests cover the remote access rules in [OX session host](host-notes.md#remote-access-and-privacy) without a live tailnet. This procedure checks the same behavior with OX Mobile on a physical phone. Run it before a release that changes `app/ox-host-web`, `app/ox-desktop/src/platform/remote.rs` or the Tailscale setup steps.
 
 ## Automated coverage
 
@@ -11,15 +11,15 @@ From the repository root, run these checks with `cargo test --manifest-path app/
 3. Invitation and pairing expiry: `ox-host-web` `state::tests::pairing_invitations_and_unused_pairings_expire_on_a_pinned_clock`
 4. Revocation cuts the live socket: `ox-host-web` `server::tests::revoking_a_device_closes_its_live_socket_immediately`
 5. Funnel refused: `ox-host-web` `access::tests::funnel_in_serve_status_fixture_refuses_remote_access` (fixture `app/ox-desktop/tests/fixtures/serve-status.json`)
-6. Push payloads hold only thread, title and kind: `ox-host-web` `push::tests::push_payloads_carry_only_scoped_thread_title_and_kind`
+6. The host queues a generic alert with an opaque reference for each eligible phone. See `native_sender_queues_one_generic_alert_for_each_live_phone_only` in [native push tests](../../../app/ox-host-web/src/push/native_tests.rs).
 
 ## Prerequisites
 
-- The host computer runs OX Desktop and `ox host`. `ox host status` reports it running.
+- The test computer runs `ox host`. `ox host status` reports it running. OX Desktop is optional. The equivalent host and phone controls are noted below.
 - Tailscale is signed in on the host and the phone, under the same user. MagicDNS and HTTPS certificates are enabled for the tailnet.
 - A second tailnet machine (a laptop is fine) for requests from another node.
 - A way to reach the host from outside the tailnet: the phone on cellular with Tailscale turned off works.
-- Remote access is enabled in OX Desktop, Settings, Remote access, and the phone’s browser app is paired and has Web Push notifications turned on.
+- Enable remote access with `ox host pair` or **Settings → Remote access** in OX Desktop. Pair OX Mobile using a Tailscale invitation. Use a second unpaired phone for the single-use check and a push-enabled build for the notification check.
 
 Below, `HOST` is the host's MagicDNS name, for example `work.tail1234.ts.net`, and `TSIP` is its tailnet IPv4 address from `tailscale ip -4`. By default, OX uses HTTPS port 8443 on the tailnet and port 48162 on loopback (`ox host pair --port <port> --listen-port <port>` overrides them when a port is already taken).
 
@@ -74,16 +74,16 @@ Expected: `403`. Serve attaches a real login header, but without a paired device
 
 ## 3. Pairing invitations expire and are single use
 
-1. In OX Desktop, Settings, Remote access, create a pairing code. Wait six minutes. Scan it from a second browser profile or device on the tailnet. Expected: pairing fails.
-2. Create a fresh code and pair one browser with it. Scan the same code from a second browser. Expected: the second pairing fails.
-3. Unused pairings expire after 30 days. The unit test covers the boundary. To check it by hand, stop the host (quit OX Desktop; if the host runs as a login service, run `ox host uninstall` and `ox host install` again afterwards), then in `~/.local/state/ox/host/remote.json` (macOS: `~/Library/Application Support/ox/host/remote.json`) set one device's `last_used` to a Unix time 31 days ago. Keep the file mode `0600`. Start the host again. Expected: the device is gone from the Desktop list and that browser is asked to pair again.
+1. Generate an invitation with `ox host pair` or **Settings → Remote access** in OX Desktop. Wait six minutes and try it from OX Mobile on an unpaired phone. Pairing should fail.
+2. Use a fresh invitation to pair one phone. Try the same invitation on the second phone. Pairing on that phone should fail.
+3. Unused pairings expire after 30 days. The unit test covers the boundary. To repeat the check on a disposable test host, stop the host and set the test phone's `last_used` in `remote.json` in the host state directory to a Unix time 31 days ago. Keep the file mode `0600`. Start the host again. `ox host devices` should omit the expired device, and OX Mobile should require a new pairing.
 
 ## 4. Revoking a device cuts its live connection
 
 1. Open a session on the paired phone and leave the screen on.
-2. In OX Desktop, Settings, Remote access, revoke the phone.
+2. Find the test phone using `ox host devices` and disconnect it with `ox host revoke <device-id>`. OX Desktop's **Settings → Remote access** can also revoke the phone.
 
-Expected: within about a second, without touching the phone, the session stops updating and the phone shows it is disconnected or asks to pair again. Reloading shows the pairing screen. If a terminal was open on the phone, it closes too.
+The session should stop updating within about a second and any open terminal should close. Reopen OX Mobile and verify that a fresh connection is refused until the phone pairs again.
 
 ## 5. Funnel is refused
 
@@ -110,11 +110,11 @@ If the Serve mapping is gone, enable Remote access again in OX Desktop.
 
 ## 6. Notifications carry no content
 
-1. On the host, start a session and ask it to run a command that needs approval and contains a marker, for example `echo OX-PUSH-MARKER-4821 > marker.txt`.
-2. Lock the phone before the approval arrives.
-3. Let a second session finish and make a third one fail, so that the approval, finished and failed notifications all arrive. Ask a question through the agent for the question kind.
+1. Enable alerts for this host in OX Mobile. On the host, start a test session and ask it to run a command that needs approval and contains a unique marker.
+2. Close OX Mobile and lock the phone before the approval arrives. Tap the alert and verify that the app fetches the exact pending approval from the paired host.
+3. Repeat with an agent question. If the build offers session alerts, also enable them and repeat with a finished, failed or goal-reached session. Record the device build, relay, and whether the app was locked and closed when tapped.
 
-Expected: each notification shows only the session title (or a generic label) and the event kind. The marker, the command, file names and diff text never appear on the lock screen or in the notification centre. Tapping a notification opens that session after the phone reconnects.
+Each notification should show generic text for its event. The marker, command, session title, file names and diff text should stay out of the lock screen and notification centre. Repeat with the approval already resolved and with the host offline. OX Mobile should report that it cannot open the approval without presenting a stale decision. See [native production verification](../../mobile-parity.md#production-verification).
 
 ## Recording results
 
