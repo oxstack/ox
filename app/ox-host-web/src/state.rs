@@ -258,6 +258,7 @@ impl Pending {
         crate::admin::PendingPair {
             id: id.to_owned(),
             label: self.label.clone(),
+            login: crate::iroh_link::LOGIN.to_owned(),
             class: self.class,
             role: if self.class == DeviceClass::Host {
                 Role::Worker
@@ -483,6 +484,7 @@ impl State {
             profile: None,
             push_service: None,
             enabled: self.iroh.is_some(),
+            port: 0,
             iroh: self.iroh.clone(),
             iroh_sockets: Vec::new(),
             iroh_relay: None,
@@ -1458,6 +1460,21 @@ mod tests {
             .unwrap();
         let host = s.identity(&host).unwrap();
         assert!(s.device_invite(&host, Grants::DEVICE).is_err());
+    }
+
+    #[test]
+    fn a_reply_keeps_the_fields_the_previous_desktop_requires() {
+        let dir = private();
+        let mut s = open(dir.path());
+        let (_, public) = device_key();
+        s.open_window().unwrap();
+        s.request_window(&public, "Laptop", DeviceClass::Desktop)
+            .unwrap();
+        let reply = serde_json::to_value(s.reply(None)).unwrap();
+        // The previous release's admin::Reply and PendingPair have no default
+        // for these, so a reply without them fails to read there.
+        assert_eq!(reply["port"], 0);
+        assert_eq!(reply["pending"][0]["login"], crate::iroh_link::LOGIN);
     }
 
     #[test]

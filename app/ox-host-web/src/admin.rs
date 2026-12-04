@@ -179,6 +179,9 @@ pub struct PairingWindow {
 pub struct PendingPair {
     pub id: String,
     pub label: String,
+    /// Required by Desktop of the previous release; always the key login now.
+    #[serde(default)]
+    pub login: String,
     pub class: DeviceClass,
     /// The role the device asked for, which the operator approves.
     pub role: Role,
@@ -199,6 +202,10 @@ pub struct Reply {
     pub update: Option<crate::host_updates::Status>,
     /// Whether the host answers on its key.
     pub enabled: bool,
+    /// Always 0. Desktop of the previous release requires this field in every
+    /// reply, so it is still sent; remove it with that release's support.
+    #[serde(default)]
+    pub port: u16,
     /// The host's key address (`iroh://…`) while it answers on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh: Option<String>,
