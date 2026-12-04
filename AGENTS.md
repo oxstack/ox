@@ -64,6 +64,14 @@ decides.
 - **A red check is yours until you have shown otherwise.** Read the log. If the
   failure is in code you did not touch, say so on the pull request with the
   job, the test and the evidence.
+- **Before you fix a red job, look for someone already on it.** Search open
+  pull requests and issues for the job or test name
+  (`gh pr list --search "<test name>"`, `gh issue list --search "<test name>"`).
+  If one exists, add your evidence there and do not open a second fix. If
+  none does, open the issue or the pull request first, with the failed job's
+  link, and then investigate, so the next agent finds it. `main` only shows
+  what has landed: on 2026-12-04 two agents fixed the same Intel test failure
+  37 minutes apart (#453, #455), and one fix then had to be removed.
 - **One re-run per job, at most.** "Flaky" is not a cause. A test that fails
   and then passes on the same code has a bug: find it and fix the test or the
   product. Reproduce by running the test a few hundred times on the platform
