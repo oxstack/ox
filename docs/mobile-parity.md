@@ -199,6 +199,15 @@ old installations that reconnect after the cutover. Keep the
 [signed native integration suite](../app/ox-host-web/tests/native_client.py) in
 CI to verify pairings and preferences across the upgrade.
 
+The released Linux x86-64 desktop package `0.0.1-dev.2489` was checked
+against its public release checksum and rehearsed against the cutover host
+with #434 included. With the old host stopped, Chromium reopened the
+installed shell offline. On reconnect, the same origin served the migration
+page, cleared the old OX shell cache and preserved unrelated browser data.
+The existing native device grant survived the host upgrade and was usable
+for signed reconnect and self-revocation.
+[Desktop release run](https://github.com/oxstack/ox/actions/runs/47307491759).
+
 `python3 app/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
 loopback-only Chromium profile and runs in
 [`app/ox-host-web/tests/check.sh`](../app/ox-host-web/tests/check.sh).
