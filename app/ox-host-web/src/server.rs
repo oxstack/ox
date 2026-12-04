@@ -1758,7 +1758,7 @@ mod tests {
             .expect("device authenticated over the host key")
             .unwrap();
         tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_secs(30),
             receive_large_history(&mut host, session.try_clone().unwrap()),
         )
         .await
