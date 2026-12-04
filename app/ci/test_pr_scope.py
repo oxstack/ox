@@ -108,7 +108,8 @@ class PullRequestLanes(unittest.TestCase):
                 self.assertCountEqual(flags["focused"], ["macos-26", "ubuntu-24.04"])
 
     def test_stock_client_download_changes_run_every_package_runner(self):
-        for path in ("app/ci/npm.sh", ".github/actions/stock-client-downloads/action.yml"):
+        for path in ("app/ci/npm.sh", ".github/actions/stock-client-downloads/action.yml",
+                     ".github/actions/upload-artifact/action.yml"):
             with self.subTest(path=path):
                 flags = lanes([path], False)
                 self.assertTrue(flags["packages"] and flags["mac_package"])

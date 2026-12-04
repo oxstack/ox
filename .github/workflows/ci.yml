@@ -738,7 +738,7 @@ jobs:
           test ! -e "${prefix}/rejected/ox"
 
       - name: Upload ox archive and SHA-256 checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: ./.github/actions/upload-artifact
         with:
           name: ox-${{ matrix.target }}
           path: dist/ox-*
