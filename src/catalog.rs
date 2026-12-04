@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::provider::ModelEntry;
 
-#[path = "reasoning_levels.rs"]
+#[path = "settings_protocol/reasoning_levels.rs"]
 mod reasoning_levels;
 pub use reasoning_levels::REASONING_LEVELS;
 
