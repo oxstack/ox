@@ -1,7 +1,7 @@
 //! Exercise the real session and transcript render paths with long fixtures.
 use super::{Mobile, Screen, model_picker};
 use crate::remote;
-use gpui::{Context, ListOffset, Window, px};
+use gpui::{Context, Div, ListOffset, Pixels, Point, Window, px};
 use ox_desk_core::{
     actions::Action,
     host_protocol::{Cursor, Scope, ScopeState, Server, SessionView, Timeline, TimelineItem},
@@ -87,6 +87,17 @@ fn activity_items() -> [TimelineItem; 6] {
 
 thread_local! {
     static BUILT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static MEASURE_ROW: Cell<Option<usize>> = const { Cell::new(None) };
+    static ROW_CENTER: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
+}
+
+/// A bottom-aligned list can display its final rows with a logical scroll
+/// position one past the last item. Measure the painted child in that case.
+pub(super) fn observe(index: usize, row: Div) -> Div {
+    if MEASURE_ROW.get() != Some(index) {
+        return row;
+    }
+    row.on_children_prepainted(|children, _, _| ROW_CENTER.set(Some(children[0].center())))
 }
 
 pub(super) fn record_row(index: usize) {
@@ -344,13 +355,17 @@ impl Mobile {
                     assert_eq!(rows[0].0, key);
                     assert!(rows[0].1.contains(NEEDLE));
                     let binding = app.find_binding().unwrap();
+                    let index = app.store().unwrap().transcript(THREAD).unwrap().row_index(&key).unwrap();
+                    MEASURE_ROW.set(Some(index));
+                    ROW_CENTER.set(None);
                     app.select_find_result(&binding, &key, window, cx);
                 });
                 window.on_next_frame(move |window, cx| entity.update(cx, |app, cx| {
                     assert!(app.screen == Screen::Conversation && app.find_highlight(&key));
-                    let index = app.store().unwrap().transcript(THREAD).unwrap().row_index(&key).unwrap();
-                    let bounds = app.list.bounds_for_item(index).expect("streamed command row laid out");
-                    assert!(app.list.viewport_bounds().contains(&bounds.center()));
+                    MEASURE_ROW.set(None);
+                    let center = ROW_CENTER.take().expect("streamed command row was painted");
+                    let viewport = app.list.viewport_bounds();
+                    assert!(viewport.contains(&center), "command center {center:?} outside {viewport:?}");
                     eprintln!("OX Mobile open Find gained a streamed output match and jumped to its command");
                     app.check_project_hub(window, cx);
                 }));
