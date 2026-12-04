@@ -83,9 +83,9 @@ jobs:
     if: inputs.build_ios
     name: Launch on an iOS 27 simulator
     runs-on: xcode-27
-    # A cold build and simulator install can consume the old 20-minute budget
-    # before the app reaches the smoke checks.
-    timeout-minutes: 30
+    # The job takes about 23 minutes on an ordinary runner. A slow one has
+    # passed every smoke check and then been cancelled at 30 minutes.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
