@@ -5,9 +5,11 @@ use ox_desk_core::host_protocol::{
     supported,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
+    future::{Future, poll_fn},
     io,
     sync::Mutex,
+    task::Poll,
     time::{Duration, Instant},
 };
 use tokio::io::BufReader;
@@ -81,6 +83,13 @@ struct Lease {
     expires: Instant,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct Completion {
+    device: String,
+    id: String,
+    token: RoutingToken,
+}
+
 #[derive(Default)]
 pub(crate) struct Leases {
     state: Mutex<Registry>,
@@ -90,6 +99,7 @@ pub(crate) struct Leases {
 #[derive(Default)]
 struct Registry {
     devices: HashMap<String, Lease>,
+    completing: HashMap<String, HashSet<String>>,
     // A lost or delayed signed request must not revive a stopped activity.
     stopped: VecDeque<(String, String, Instant)>,
 }
@@ -151,6 +161,10 @@ impl Leases {
             .stopped
             .iter()
             .any(|(who, id, _)| who == device && id == &lease.id)
+            || state
+                .completing
+                .get(device)
+                .is_some_and(|ids| ids.contains(&lease.id))
             || (state.devices.len() >= MAX_DEVICES && !state.devices.contains_key(device))
         {
             return false;
@@ -177,6 +191,9 @@ impl Leases {
 
     pub(crate) fn clear(&self, device: &str, id: &str) {
         let mut state = self.state.lock().unwrap();
+        if let Some(ids) = state.completing.get_mut(device) {
+            ids.remove(id);
+        }
         if state
             .devices
             .get(device)
@@ -207,7 +224,7 @@ impl Leases {
         !state.devices.is_empty()
     }
 
-    fn completed(&self, scope: &Scope, rows: &[SessionView]) -> Vec<(String, RoutingToken)> {
+    fn completed(&self, scope: &Scope, rows: &[SessionView]) -> Vec<Completion> {
         let mut state = self.state.lock().unwrap();
         let mut completed = Vec::new();
         let now = Instant::now();
@@ -223,12 +240,42 @@ impl Leases {
                             .is_some_and(|result| result.turn == lease.turn)
                 })
             {
-                completed.push((device.clone(), lease.token.clone()));
+                completed.push(Completion {
+                    device: device.clone(),
+                    id: lease.id.clone(),
+                    token: lease.token.clone(),
+                });
                 return false;
             }
             true
         });
+        for completion in &completed {
+            state
+                .completing
+                .entry(completion.device.clone())
+                .or_default()
+                .insert(completion.id.clone());
+        }
         completed
+    }
+
+    async fn deliver_completion(&self, completion: &Completion, send: impl Future) {
+        let mut send = std::pin::pin!(send);
+        poll_fn(|cx| {
+            // Serialize each poll with StopLiveActivity. A request that has
+            // already reached the relay cannot be recalled.
+            let state = self.state.lock().unwrap();
+            if state
+                .completing
+                .get(&completion.device)
+                .is_some_and(|ids| ids.contains(&completion.id))
+            {
+                send.as_mut().poll(cx).map(|_| ())
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
     }
 }
 
@@ -300,13 +347,16 @@ async fn watch_catalog(app: &App, leases: &Leases) -> io::Result<()> {
             _ => {}
         }
         if !matches.is_empty() {
-            send_completions(app, matches).await;
+            send_completions(app, leases, matches).await;
+            // This watcher owns the whole batch, including discarded sends
+            // when relay configuration was unavailable.
+            leases.state.lock().unwrap().completing.clear();
         }
     }
     Ok(())
 }
 
-async fn send_completions(app: &App, matches: Vec<(String, RoutingToken)>) {
+async fn send_completions(app: &App, leases: &Leases, matches: Vec<Completion>) {
     use futures_util::{StreamExt, stream};
 
     let Some(service) = app.push_relay.as_ref() else {
@@ -320,14 +370,16 @@ async fn send_completions(app: &App, matches: Vec<(String, RoutingToken)>) {
         return;
     };
     stream::iter(matches)
-        .for_each_concurrent(4, |(device, token)| {
+        .for_each_concurrent(4, |completion| {
             let relay = &relay;
             async move {
-                if live_phone(app, &device)
+                if live_phone(app, &completion.device)
                     && service.still_configured_for(relay).await
-                    && live_phone(app, &device)
+                    && live_phone(app, &completion.device)
                 {
-                    let _ = relay.end_live_activity(&token).await;
+                    leases
+                        .deliver_completion(&completion, relay.end_live_activity(&completion.token))
+                        .await;
                 }
             }
         })
@@ -389,7 +441,11 @@ mod tests {
         let finished = row("exact-thread", "selected-turn");
         assert_eq!(
             leases.completed(&target, std::slice::from_ref(&finished)),
-            vec![("device".into(), lease("activity", "a").token)]
+            vec![Completion {
+                device: "device".into(),
+                id: "activity".into(),
+                token: lease("activity", "a").token,
+            }]
         );
         assert!(leases.completed(&target, &[finished]).is_empty());
     }
@@ -407,7 +463,60 @@ mod tests {
         leases.clear("device", "old");
         assert_eq!(
             leases.completed(&scope("/fixture"), &[row("exact-thread", "selected-turn")]),
-            vec![("device".into(), lease("new", "c").token)]
+            vec![Completion {
+                device: "device".into(),
+                id: "new".into(),
+                token: lease("new", "c").token,
+            }]
         );
+    }
+
+    #[tokio::test]
+    async fn stopping_one_drained_activity_prevents_its_relay_request() {
+        let leases = Leases::default();
+        assert!(leases.set("phone", lease("old", "a")));
+        let finished = [row("exact-thread", "selected-turn")];
+        let old = leases
+            .completed(&scope("/fixture"), &finished)
+            .pop()
+            .unwrap();
+        assert!(leases.set("phone", lease("replacement", "b")));
+        let replacement = leases
+            .completed(&scope("/fixture"), &finished)
+            .pop()
+            .unwrap();
+
+        leases.clear("phone", "old");
+        assert!(!leases.set("phone", lease("old", "a")));
+        leases
+            .deliver_completion(&old, async { panic!("stopped delivery reached the relay") })
+            .await;
+        let mut sent = false;
+        leases
+            .deliver_completion(&replacement, async { sent = true })
+            .await;
+        assert!(sent);
+    }
+
+    #[tokio::test]
+    async fn stopped_delivery_is_not_polled_again_while_waiting_for_the_relay() {
+        let leases = Leases::default();
+        assert!(leases.set("phone", lease("activity", "a")));
+        let completion = leases
+            .completed(&scope("/fixture"), &[row("exact-thread", "selected-turn")])
+            .pop()
+            .unwrap();
+        let mut polls = 0;
+        {
+            let send = poll_fn(|_| {
+                polls += 1;
+                Poll::<()>::Pending
+            });
+            let mut delivery = std::pin::pin!(leases.deliver_completion(&completion, send));
+            assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+            leases.clear("phone", "activity");
+            assert!(futures_util::poll!(delivery.as_mut()).is_ready());
+        }
+        assert_eq!(polls, 1);
     }
 }

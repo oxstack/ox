@@ -230,9 +230,10 @@ alerts on.
   only that activity’s token and a short expiry. It sends an APNs `end` event
   with the fixed ended state and no conversation address. The activity token
   can end the paired display and does not authorize a session action.
-- Stopping the activity ends it locally and clears its matching host binding.
-  A host restart discards in-memory bindings. An offline host or relay can
-  leave a stale display until iOS retires it.
+- Stopping the activity ends it locally and clears its matching host binding,
+  including authorization for a queued completion. A request already handed
+  to the relay can still finish. A host restart discards in-memory bindings.
+  An offline host or relay can leave a stale display until iOS retires it.
 
 ### The release pipeline
 
