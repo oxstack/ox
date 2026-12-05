@@ -348,15 +348,17 @@ struct SaveMemory {
     tags: Vec<String>,
 }
 
-/// Scratch threads can target a repository checked out inside their workspace.
+/// An explicit checkout can be absolute or relative to the session workspace.
 fn memory_project(workspace: &Path, project_dir: Option<&Path>) -> Result<String, String> {
     let Some(dir) = project_dir else {
         return Ok(ox_memory::canonical_project_id(workspace));
     };
-    let root = workspace.canonicalize().map_err(|e| e.to_string())?;
-    let dir = root.join(dir).canonicalize().map_err(|e| e.to_string())?;
-    if !dir.starts_with(root) || !dir.is_dir() {
-        return Err("project_dir must be a directory inside the session workspace.".into());
+    let dir = workspace
+        .join(dir)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !dir.is_dir() {
+        return Err("project_dir must name a directory.".into());
     }
     Ok(ox_memory::canonical_project_id(&dir))
 }
@@ -1494,7 +1496,7 @@ fn tools() -> Value {
                 "description": "Search persistent OX memories (provider routing policies, user preferences, project facts). Omit query to list pinned/top memories for this workspace.",
                 "inputSchema": {"type":"object","properties":{
                     "query":{"type":"string"},
-                    "project_dir":{"type":"string","description":"When working in a checkout inside the session directory, use its path to recall that project’s memories."},
+                    "project_dir":{"type":"string","description":"Checkout path, absolute or relative to the session directory. Omit to recall for the session workspace."},
                     "scope":{"enum":["all","global","project","host"]},
                     "kind":{"enum":["routing_policy","preference","fact"]},
                     "limit":{"type":"integer","minimum":1,"maximum":20,"default":6}
@@ -1508,7 +1510,7 @@ fn tools() -> Value {
                     "text":{"type":"string"},
                     "id":{"type":"string"},
                     "forget":{"type":"boolean"},
-                    "project_dir":{"type":"string","description":"For a checkout inside the session directory, use its path to save under that repository."},
+                    "project_dir":{"type":"string","description":"Checkout path, absolute or relative to the session directory. Omit to use the session workspace."},
                     "scope":{"enum":["global","project","host"],"default":"project","description":"Where this applies: global for user-wide preferences, project for workspace conventions, host for machine-specific facts."},
                     "kind":{"enum":["routing_policy","preference","fact"],"default":"fact"},
                     "sensitivity":{"enum":["public","private","local_only"],"default":"private"},

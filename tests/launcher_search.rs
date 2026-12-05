@@ -789,6 +789,8 @@ fn standalone_clients_share_memory_and_can_consult_an_installed_antigravity_mode
         .unwrap();
     std::os::unix::fs::symlink(python, bin.0.join("python3")).unwrap();
     fs::create_dir(home.0.join("atlas")).unwrap();
+    let scratch = home.0.join("thread");
+    fs::create_dir(&scratch).unwrap();
     for args in [["claude", "--native"], ["codex", "--chatgpt"]] {
         let mut command = Command::new(binary());
         command.env_clear();
@@ -797,7 +799,7 @@ fn standalone_clients_share_memory_and_can_consult_an_installed_antigravity_mode
         }
         let output = command
             .args(args)
-            .current_dir(&home.0)
+            .current_dir(&scratch)
             .env("HOME", &home.0)
             .env("CODEX_HOME", &home.0)
             .env("PATH", &bin.0)

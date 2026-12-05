@@ -35,7 +35,7 @@ if os.environ.get("FIXTURE_MEMORY_ONLY"):
         assert rpc("tools/call", name="recall_ox_memory", arguments={})["structuredContent"]["memories"] == []
         for args in [
             {"text": "Use nautical miles.", "scope": "global", "kind": "preference"},
-            {"text": "Table name: Tide Ledger.", "scope": "project", "project_dir": "atlas"},
+            {"text": "Table name: Tide Ledger.", "scope": "project", "project_dir": "../atlas"},
         ]:
             assert rpc("tools/call", name="save_ox_memory", arguments=args)["structuredContent"]["action"] == "created"
     else:
@@ -44,7 +44,7 @@ if os.environ.get("FIXTURE_MEMORY_ONLY"):
             rows = rpc("tools/call", name="recall_ox_memory", arguments=args)["structuredContent"]["memories"]
             return {row["text"] for row in rows}
         assert recall({}) == {"Use nautical miles."}
-        assert recall({"project_dir": "atlas"}) == {"Use nautical miles.", "Table name: Tide Ledger."}
+        assert recall({"project_dir": "../atlas"}) == {"Use nautical miles.", "Table name: Tide Ledger."}
     sys.exit()
 
 assert names == {"ask_ox_antigravity", "list_ox_models", "recall_ox_memory", "save_ox_memory"}

@@ -25,7 +25,7 @@ pub fn agent_guidance() -> &'static str {
     if std::env::var_os("OX_MEMORY_AUTO_LEARN").as_deref() == Some(std::ffi::OsStr::new("0")) {
         "Use recall_ox_memory for relevant saved context. Save to OX Memory only when the user asks."
     } else {
-        "Use recall_ox_memory when saved context could guide the task. Use save_ox_memory as you learn lasting preferences from the user or verify reusable facts. Choose global for cross-project user preferences, project for repo conventions (set project_dir for a nested checkout), or host for machine facts. Pin only standing instructions needed at session start. Skip secrets, guesses and one-off task details."
+        "Use recall_ox_memory when saved context could guide the task. Use save_ox_memory as you learn lasting preferences from the user or verify reusable facts. Choose global for cross-project user preferences, project for repo conventions (set project_dir when working in another checkout), or host for machine facts. Pin only standing instructions needed at session start. Skip secrets, guesses and one-off task details."
     }
 }
 
