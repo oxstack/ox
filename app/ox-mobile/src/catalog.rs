@@ -68,6 +68,7 @@ pub(crate) struct Catalog {
     sessions: HashMap<Scope, HashMap<String, SessionView>>,
     archived: HashMap<Scope, HashSet<String>>,
     waiting: HashMap<Scope, HashSet<String>>,
+    draft_waiting: HashSet<Scope>,
     /// The chips this catalog was last left on. Both reset with the watch, so
     /// they describe only the list currently on screen.
     filter: Filter,
@@ -112,6 +113,7 @@ impl Catalog {
             sessions: HashMap::new(),
             archived: HashMap::new(),
             waiting: HashMap::new(),
+            draft_waiting: HashSet::new(),
             filter: Filter::All,
             sort: Sort::Recent,
             fold: FoldState::default(),
@@ -242,27 +244,31 @@ impl Catalog {
         if !matches!(self.state, State::Ready) {
             return 0;
         }
-        self.waiting
-            .iter()
-            .map(|(scope, ids)| {
-                catalog_rows::visible_waiting(
-                    ids.iter().map(String::as_str),
-                    |id| {
-                        self.sessions
-                            .get(scope)
-                            .is_some_and(|sessions| sessions.contains_key(id))
-                    },
-                    |id| self.archived_id(scope, id),
-                )
-            })
-            .sum()
+        self.draft_waiting.len()
+            + self
+                .waiting
+                .iter()
+                .map(|(scope, ids)| {
+                    catalog_rows::visible_waiting(
+                        ids.iter().map(String::as_str),
+                        |id| {
+                            self.sessions
+                                .get(scope)
+                                .is_some_and(|sessions| sessions.contains_key(id))
+                        },
+                        |id| self.archived_id(scope, id),
+                    )
+                })
+                .sum::<usize>()
     }
 
     fn count_approvals(&self) -> usize {
-        self.waiting
-            .iter()
-            .map(|(scope, ids)| ids.iter().filter(|id| !self.archived_id(scope, id)).count())
-            .sum()
+        self.draft_waiting.len()
+            + self
+                .waiting
+                .iter()
+                .map(|(scope, ids)| ids.iter().filter(|id| !self.archived_id(scope, id)).count())
+                .sum::<usize>()
     }
 
     /// Whether a catalog watch or startup handshake is currently active.
@@ -403,6 +409,7 @@ impl Catalog {
         self.sessions.clear();
         self.archived.clear();
         self.waiting.clear();
+        self.draft_waiting.clear();
         self.approval_count = 0;
         self.filter = Filter::All;
         self.sort = Sort::Recent;
@@ -548,6 +555,7 @@ impl Catalog {
                 self.sessions.clear();
                 self.archived.clear();
                 self.waiting.clear();
+                self.draft_waiting.clear();
                 self.fold.clear();
             }
             LiveCatalogEvent::Archived(scope, ids) => {
@@ -568,10 +576,18 @@ impl Catalog {
                     .or_default()
                     .insert(row.id.clone(), row);
             }
-            // The screen lists sessions; a draft approval has no thread to open.
-            LiveCatalogEvent::DraftWaiting(..) => {}
+            LiveCatalogEvent::DraftWaiting(scope, true) => {
+                self.draft_waiting.insert(scope);
+            }
+            LiveCatalogEvent::DraftWaiting(scope, false) => {
+                self.draft_waiting.remove(&scope);
+            }
             LiveCatalogEvent::Notice(_) => {}
         }
+    }
+
+    pub(crate) fn has_draft_approval(&self, scope: &Scope) -> bool {
+        matches!(self.state, State::Ready) && self.draft_waiting.contains(scope)
     }
 
     pub(crate) fn screen(
@@ -731,11 +747,41 @@ impl Catalog {
                 let rows = &self.display_rows;
                 // Keep the chips on screen while they are what empties the
                 // list, so the user can switch back.
-                if self.has_sessions {
+                if self.has_sessions || !self.draft_waiting.is_empty() {
                     view =
                         view.child(arcade::card(palette).child(self.controls(entity, window, cx)));
                 }
-                if rows.is_empty() {
+                let query = self.search.read(cx).value().to_lowercase();
+                let mut drafts: Vec<_> = self
+                    .draft_waiting
+                    .iter()
+                    .filter(|scope| {
+                        self.filter != Filter::Running
+                            && scope
+                                .project
+                                .to_string_lossy()
+                                .to_lowercase()
+                                .contains(query.trim())
+                    })
+                    .collect();
+                drafts.sort_by_cached_key(|scope| (&scope.project, scope.route.label()));
+                let no_drafts = drafts.is_empty();
+                view = view.children(drafts.into_iter().enumerate().map(|(index, scope)| {
+                    let scope = scope.clone();
+                    let title = format!("{} · {}", scope.project.display(), scope.route.label());
+                    arcade::tappable_card(("draft-approval", index), palette, false)
+                        .child(arcade::status_pill(
+                            palette,
+                            Tone::Warning,
+                            "NEEDS APPROVAL",
+                            cx,
+                        ))
+                        .child(div().text_sm().text_color(rgb(palette.fg)).child(title))
+                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                            app.open_catalog_draft_approval(scope.clone(), window, cx);
+                        }))
+                }));
+                if rows.is_empty() && no_drafts {
                     let searching = !self.search.read(cx).value().trim().is_empty();
                     let filtered = self.filter != Filter::All || searching;
                     view = view.child(
