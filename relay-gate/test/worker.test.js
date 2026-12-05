@@ -357,7 +357,22 @@ async function host() {
     const signature = new Uint8Array(await subtle.sign({ name: 'Ed25519' }, keys.privateKey, message));
     return { endpointId, issuedAt, signature: base64url(signature) };
   };
-  return { endpointId, request };
+  const sign = async (text) =>
+    base64url(new Uint8Array(await subtle.sign({ name: 'Ed25519' }, keys.privateKey, encoder.encode(text))));
+  /** The body of an endpoint vouch for `endpointIds`, signed by this key. */
+  const endpointVouch = async (endpointIds, { issuedAt = NOW, signedIds = endpointIds, signedAt = issuedAt } = {}) => ({
+    endpointId,
+    issuedAt,
+    endpointIds,
+    signature: await sign(`ox-relay-gate/endpoint-vouch/1\n${endpointId}\n${signedAt}\n${signedIds.join(',')}`),
+  });
+  /** The body of a status question, signed by this key. */
+  const status = async ({ issuedAt = NOW, context = 'ox-relay-gate/status/1' } = {}) => ({
+    endpointId,
+    issuedAt,
+    signature: await sign(`${context}\n${endpointId}\n${issuedAt}`),
+  });
+  return { endpointId, request, endpointVouch, status };
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +385,7 @@ test('an unknown path is not found and only POST is allowed', async () => {
     assert.equal(response.status, 404, path);
     assert.deepEqual(await response.json(), { status: 'not_found' });
   }
-  for (const path of ['/v1/admit', '/v1/pairing', '/v1/attest/challenge', '/v1/attest/register', '/v1/vouch', '/v1/operator/vouch']) {
+  for (const path of ['/v1/admit', '/v1/pairing', '/v1/attest/challenge', '/v1/attest/register', '/v1/vouch', '/v1/operator/vouch', '/v1/endpoint/vouch', '/v1/endpoint/status']) {
     const response = await send(new Request(`https://gate.example${path}`));
     assert.equal(response.status, 405, path);
     assert.equal(response.headers.get('allow'), 'POST');
@@ -1306,6 +1321,289 @@ test('an operator vouch lengthens other admissions, frees pairing places and is 
   assert.equal((await operator(stage.post, { endpointIds: [machine.endpointId] })).body.admittedUntil, NOW + 31 * DAY);
   stage.clock.now = NOW + 31 * DAY - 1;
   assert.deepEqual(await stage.admits(machine.endpointId), TRUE);
+});
+
+// ---------------------------------------------------------------------------
+// /v1/endpoint/vouch and /v1/endpoint/status
+
+const statusOf = async (stage, machine, options) => stage.post('/v1/endpoint/status', await machine.status(options));
+const endpointVouch = async (stage, machine, ids, options) =>
+  stage.post('/v1/endpoint/vouch', await machine.endpointVouch(ids, options));
+const NOT_ADMITTED = { status: 403, body: { status: 'not_admitted' } };
+
+test('an endpoint learns its own admission and where it came from', async () => {
+  const stage = world();
+  const machine = await host();
+  assert.deepEqual(await statusOf(stage, machine), {
+    status: 200,
+    body: { status: 'not_admitted', admittedUntil: null },
+  });
+  await stage.post('/v1/pairing', await machine.request());
+  assert.deepEqual(await statusOf(stage, machine), {
+    status: 200,
+    body: { status: 'admitted', admittedUntil: NOW + 15 * MINUTE, source: 'pairing' },
+  });
+  const phone = await stage.registered();
+  await stage.vouch(phone, [machine.endpointId]);
+  assert.deepEqual((await statusOf(stage, machine)).body, {
+    status: 'admitted',
+    admittedUntil: NOW + 30 * DAY,
+    source: 'phone',
+  });
+  const other = await host();
+  await operator(stage.post, { endpointIds: [other.endpointId] });
+  assert.equal((await statusOf(stage, other)).body.source, 'operator');
+  stage.clock.now = NOW + 30 * DAY;
+  assert.deepEqual((await statusOf(stage, machine, { issuedAt: stage.clock.now })).body, {
+    status: 'not_admitted',
+    admittedUntil: null,
+  });
+});
+
+test('a status question must be signed by the endpoint, recently, and nothing else', async () => {
+  const stage = world();
+  const machine = await host();
+  const other = await host();
+  await operator(stage.post, { endpointIds: [machine.endpointId] });
+  // A pairing signature is not a status signature.
+  assert.deepEqual(await statusOf(stage, machine, { context: 'ox-relay-gate/pairing/1' }), {
+    status: 401,
+    body: { status: 'unauthorized' },
+  });
+  const forged = { ...(await other.status()), endpointId: machine.endpointId };
+  assert.deepEqual(await stage.post('/v1/endpoint/status', forged), { status: 401, body: { status: 'unauthorized' } });
+  assert.deepEqual(await statusOf(stage, machine, { issuedAt: NOW - 5 * MINUTE - 1 }), {
+    status: 422,
+    body: { status: 'expired' },
+  });
+  const invalid = { status: 400, body: { status: 'invalid_request' } };
+  const good = await machine.status();
+  for (const body of [{}, { ...good, extra: 1 }, { ...good, issuedAt: '1' }, { ...good, signature: 'x' }, 'x']) {
+    assert.deepEqual(await stage.post('/v1/endpoint/status', body), invalid, JSON.stringify(body));
+  }
+});
+
+test('the iPhone, a host and its worker host: the whole chain is admitted until the phone vouch ends', async () => {
+  const stage = world();
+  const phone = await stage.registered();
+  const yoga = await host();
+  const yogaClient = await host();
+  const n0rpan = await host();
+  const desktop = await host();
+  // The phone vouches for itself and the host it uses.
+  assert.equal((await stage.vouch(phone, ['0a'.repeat(32), yoga.endpointId])).status, 200);
+  // The host vouches for the key it dials with, its desktop and the worker host it links to.
+  const ids = [yogaClient.endpointId, desktop.endpointId, n0rpan.endpointId];
+  stage.clock.now = NOW + DAY;
+  assert.deepEqual(await endpointVouch(stage, yoga, ids, { issuedAt: stage.clock.now }), {
+    status: 200,
+    body: { status: 'admitted', admittedUntil: NOW + 30 * DAY },
+  });
+  for (const id of ids) assert.deepEqual(await stage.admits(id), TRUE);
+  assert.deepEqual((await statusOf(stage, n0rpan, { issuedAt: stage.clock.now })).body, {
+    status: 'admitted',
+    admittedUntil: NOW + 30 * DAY,
+    source: 'endpoint',
+  });
+  // The worker host vouches further, never past the phone's vouch.
+  const n0rpanClient = await host();
+  assert.deepEqual(await endpointVouch(stage, n0rpan, [n0rpanClient.endpointId], { issuedAt: stage.clock.now }), {
+    status: 200,
+    body: { status: 'admitted', admittedUntil: NOW + 30 * DAY },
+  });
+  // Vouching back around the chain lengthens nothing.
+  assert.equal((await endpointVouch(stage, n0rpanClient, [yoga.endpointId, n0rpan.endpointId], { issuedAt: stage.clock.now })).body.admittedUntil, NOW + 30 * DAY);
+  assert.equal((await statusOf(stage, yoga, { issuedAt: stage.clock.now })).body.admittedUntil, NOW + 30 * DAY);
+
+  stage.clock.now = NOW + 30 * DAY - 1;
+  for (const id of [...ids, n0rpanClient.endpointId, yoga.endpointId]) assert.deepEqual(await stage.admits(id), TRUE);
+  stage.clock.now = NOW + 30 * DAY;
+  for (const id of [...ids, n0rpanClient.endpointId, yoga.endpointId]) assert.deepEqual(await stage.admits(id), FALSE);
+  // With the phone's vouch over, the chain cannot vouch again.
+  assert.deepEqual(await endpointVouch(stage, yoga, ids, { issuedAt: stage.clock.now }), NOT_ADMITTED);
+  assert.deepEqual(await endpointVouch(stage, n0rpan, [n0rpanClient.endpointId], { issuedAt: stage.clock.now }), NOT_ADMITTED);
+});
+
+test('a phone vouching again lets the chain be renewed for as long', async () => {
+  const stage = world();
+  const phone = await stage.registered();
+  const yoga = await host();
+  const n0rpan = await host();
+  await stage.vouch(phone, [yoga.endpointId]);
+  await endpointVouch(stage, yoga, [n0rpan.endpointId]);
+  stage.clock.now = NOW + 10 * DAY;
+  await stage.vouch(phone, [yoga.endpointId]);
+  // Until the host vouches again its peer keeps the old end.
+  assert.equal((await statusOf(stage, n0rpan, { issuedAt: stage.clock.now })).body.admittedUntil, NOW + 30 * DAY);
+  assert.equal((await endpointVouch(stage, yoga, [n0rpan.endpointId], { issuedAt: stage.clock.now })).body.admittedUntil, NOW + 40 * DAY);
+  assert.equal((await statusOf(stage, n0rpan, { issuedAt: stage.clock.now })).body.admittedUntil, NOW + 40 * DAY);
+});
+
+test('an endpoint vouch keeps a longer admission the peer already has', async () => {
+  const stage = world();
+  const phone = await stage.registered();
+  const yoga = await host();
+  const peer = await host();
+  await stage.vouch(phone, [yoga.endpointId]);
+  stage.clock.now = NOW + 20 * DAY;
+  await operator(stage.post, { endpointIds: [peer.endpointId] });
+  assert.equal((await endpointVouch(stage, yoga, [peer.endpointId], { issuedAt: stage.clock.now })).body.admittedUntil, NOW + 30 * DAY);
+  assert.deepEqual((await statusOf(stage, peer, { issuedAt: stage.clock.now })).body, {
+    status: 'admitted',
+    admittedUntil: NOW + 50 * DAY,
+    source: 'operator',
+  });
+  stage.clock.now = NOW + 50 * DAY - 1;
+  assert.deepEqual(await stage.admits(peer.endpointId), TRUE);
+});
+
+test('an endpoint admitted by a pairing alone, or by nothing, cannot vouch', async () => {
+  const stage = world();
+  const lonely = await host();
+  const paired = await host();
+  assert.deepEqual(await endpointVouch(stage, lonely, [OTHER_ID]), NOT_ADMITTED);
+  assert.equal((await stage.post('/v1/pairing', await paired.request())).status, 200);
+  assert.deepEqual(await endpointVouch(stage, paired, [OTHER_ID]), NOT_ADMITTED);
+  assert.deepEqual(await stage.admits(OTHER_ID), FALSE);
+  // Its pairing does not lengthen what it may vouch for once a phone has.
+  const phone = await stage.registered();
+  stage.clock.now = NOW + 30 * DAY - 5 * MINUTE;
+  await stage.vouch(phone, [paired.endpointId]);
+  assert.equal((await stage.post('/v1/pairing', await paired.request({ issuedAt: stage.clock.now }))).status, 200);
+  assert.equal((await endpointVouch(stage, paired, [OTHER_ID], { issuedAt: stage.clock.now })).body.admittedUntil, NOW + 60 * DAY - 5 * MINUTE);
+});
+
+test('an expired signer cannot vouch, and a pairing on top does not help', async () => {
+  const stage = world();
+  const yoga = await host();
+  await operator(stage.post, { endpointIds: [yoga.endpointId] });
+  stage.clock.now = NOW + 30 * DAY;
+  assert.equal((await stage.post('/v1/pairing', await yoga.request({ issuedAt: stage.clock.now }))).status, 200);
+  assert.deepEqual(await endpointVouch(stage, yoga, [OTHER_ID], { issuedAt: stage.clock.now }), NOT_ADMITTED);
+  assert.deepEqual(await stage.admits(OTHER_ID), FALSE);
+});
+
+test('an endpoint vouch is signed by the endpoint over exactly its ids and time', async () => {
+  const stage = world();
+  const yoga = await host();
+  const other = await host();
+  await operator(stage.post, { endpointIds: [yoga.endpointId] });
+  const unauthorized = { status: 401, body: { status: 'unauthorized' } };
+  // The list was changed after signing.
+  assert.deepEqual(await endpointVouch(stage, yoga, [OTHER_ID, 'ef'.repeat(32)], { signedIds: [OTHER_ID] }), unauthorized);
+  assert.deepEqual(await endpointVouch(stage, yoga, [OTHER_ID], { signedAt: NOW + 1 }), unauthorized);
+  // Signed by another key in the name of the admitted one.
+  const forged = { ...(await other.endpointVouch([OTHER_ID])), endpointId: yoga.endpointId };
+  assert.deepEqual(await stage.post('/v1/endpoint/vouch', forged), unauthorized);
+  // A pairing signature is not a vouch.
+  const pairing = await yoga.request();
+  assert.deepEqual(await stage.post('/v1/endpoint/vouch', { ...pairing, endpointIds: [OTHER_ID] }), unauthorized);
+  for (const issuedAt of [NOW - 5 * MINUTE - 1, NOW + 5 * MINUTE + 1]) {
+    assert.deepEqual(await endpointVouch(stage, yoga, [OTHER_ID], { issuedAt }), {
+      status: 422,
+      body: { status: 'expired' },
+    });
+  }
+  assert.deepEqual(await stage.admits(OTHER_ID), FALSE);
+});
+
+test('an endpoint vouch takes one to 64 distinct ids and nothing else', async () => {
+  const stage = world();
+  const yoga = await host();
+  await operator(stage.post, { endpointIds: [yoga.endpointId] });
+  const invalid = { status: 400, body: { status: 'invalid_request' } };
+  const good = await yoga.endpointVouch([OTHER_ID]);
+  for (const body of [
+    {},
+    await yoga.endpointVouch([]),
+    await yoga.endpointVouch(operatorIds(65)),
+    await yoga.endpointVouch([OTHER_ID, OTHER_ID]),
+    await yoga.endpointVouch(['AB'.repeat(32)]),
+    { ...good, endpointIds: OTHER_ID },
+    { ...good, platform: 'ios' },
+    { ...good, endpointId: 'AB'.repeat(32) },
+    { ...good, issuedAt: 1.5 },
+    { ...good, signature: 'short' },
+    'not json',
+  ]) {
+    assert.deepEqual(await stage.post('/v1/endpoint/vouch', body), invalid, JSON.stringify(body).slice(0, 80));
+  }
+  const all = operatorIds(64);
+  assert.equal((await endpointVouch(stage, yoga, all)).status, 200);
+  for (const id of [all[0], all[63]]) assert.deepEqual(await stage.admits(id), TRUE);
+});
+
+test('an endpoint vouches 50 times in 24 hours, and a refusal does not count', async () => {
+  const stage = world();
+  const yoga = await host();
+  const lonely = await host();
+  for (let count = 0; count < 3; count += 1) assert.deepEqual(await endpointVouch(stage, lonely, [OTHER_ID]), NOT_ADMITTED);
+  await operator(stage.post, { endpointIds: [yoga.endpointId, lonely.endpointId] });
+  assert.equal((await endpointVouch(stage, lonely, [OTHER_ID])).status, 200);
+  for (let count = 0; count < 50; count += 1) {
+    stage.clock.now = NOW + count * MINUTE;
+    assert.equal((await endpointVouch(stage, yoga, [OTHER_ID], { issuedAt: stage.clock.now })).status, 200, `vouch ${count + 1}`);
+  }
+  stage.clock.now = NOW + 50 * MINUTE;
+  assert.deepEqual(await endpointVouch(stage, yoga, [OTHER_ID], { issuedAt: stage.clock.now }), {
+    status: 429,
+    body: { status: 'rate_limited' },
+  });
+  stage.clock.now = NOW + DAY + 1;
+  assert.equal((await endpointVouch(stage, yoga, [OTHER_ID], { issuedAt: stage.clock.now })).status, 200);
+});
+
+test('endpoint vouches and status ask the rate limiter by address', async () => {
+  const keys = [];
+  const stage = world({ RATE_LIMIT: { limit: async ({ key }) => (keys.push(key), { success: false }) } });
+  const yoga = await host();
+  const from = { 'cf-connecting-ip': '203.0.113.5' };
+  const limited = { status: 429, body: { status: 'rate_limited' } };
+  assert.deepEqual(await stage.post('/v1/endpoint/vouch', await yoga.endpointVouch([OTHER_ID]), from), limited);
+  assert.deepEqual(await stage.post('/v1/endpoint/status', await yoga.status(), from), limited);
+  assert.deepEqual(keys, ['203.0.113.5', '203.0.113.5']);
+});
+
+test('an endpoint vouch frees the pairing places of the ids it admits', async () => {
+  const stage = world();
+  const yoga = await host();
+  const peer = await host();
+  await operator(stage.post, { endpointIds: [yoga.endpointId] });
+  await stage.post('/v1/pairing', await peer.request());
+  assert.deepEqual(Object.keys(await stage.storage.get('open')), [peer.endpointId]);
+  await endpointVouch(stage, yoga, [peer.endpointId]);
+  assert.deepEqual(await stage.storage.get('open'), {});
+});
+
+test('admissions stored before endpoint vouches keep their meaning', async () => {
+  const stage = world();
+  const vouched = await host();
+  const paired = await host();
+  const expired = await host();
+  // What the previous gate stored: the end alone, and the pairing places.
+  stage.storage.values.set(`admit:${vouched.endpointId}`, NOW + 20 * DAY);
+  stage.storage.values.set(`admit:${paired.endpointId}`, NOW + 10 * MINUTE);
+  stage.storage.values.set(`admit:${expired.endpointId}`, NOW - 1);
+  stage.storage.values.set('open', { [paired.endpointId]: NOW + 10 * MINUTE });
+  for (const machine of [vouched, paired]) assert.deepEqual(await stage.admits(machine.endpointId), TRUE);
+  assert.deepEqual(await stage.admits(expired.endpointId), FALSE);
+  assert.deepEqual((await statusOf(stage, vouched)).body, { status: 'admitted', admittedUntil: NOW + 20 * DAY, source: 'phone' });
+  assert.deepEqual((await statusOf(stage, paired)).body, { status: 'admitted', admittedUntil: NOW + 10 * MINUTE, source: 'pairing' });
+  assert.deepEqual((await statusOf(stage, expired)).body, { status: 'not_admitted', admittedUntil: null });
+  // A phone-vouched host from before may vouch; a paired one may not.
+  assert.equal((await endpointVouch(stage, vouched, [OTHER_ID])).body.admittedUntil, NOW + 20 * DAY);
+  assert.deepEqual(await endpointVouch(stage, paired, [OTHER_ID]), NOT_ADMITTED);
+  // A new grant keeps the old end as its own source.
+  await operator(stage.post, { endpointIds: [paired.endpointId] });
+  assert.deepEqual(stage.storage.values.get(`admit:${paired.endpointId}`), {
+    until: NOW + 30 * DAY,
+    grants: { pairing: NOW + 10 * MINUTE, operator: NOW + 30 * DAY },
+  });
+  // The sweep reads both formats.
+  stage.clock.now = NOW + 25 * DAY;
+  await stage.gate.alarm();
+  assert.equal(stage.storage.values.has(`admit:${vouched.endpointId}`), false);
+  assert.equal(stage.storage.values.has(`admit:${paired.endpointId}`), true);
 });
 
 // ---------------------------------------------------------------------------

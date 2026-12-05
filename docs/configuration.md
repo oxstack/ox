@@ -1163,22 +1163,39 @@ value in `config.toml`. For a new session, choose the qualified alias explicitly
 To resume a legacy session, keep its original mode and model slug available. A
 `model_catalog_json` override prevents legacy startup.
 
-## Use your own iroh relay
+## Choose the iroh relay
 
-A host reaches paired devices directly when the networks allow and otherwise through an iroh relay that cannot read the traffic. Without a setting it uses iroh's public relays. To make your own relay the host's home:
+A host reaches paired devices directly when the networks allow and otherwise through an iroh relay that cannot read the traffic. Each host chooses its relay: in OX Desktop under Settings → Remote access, on the phone under the host's details, or here:
 
 ```sh
-printf '%s\n' "$OX_RELAY_OPERATOR_TOKEN" | ox host relay set https://relay-hel1.oxstack.eu --token-stdin
-ox host relay          # relay, gate, last vouch and how long the admission lasts
-ox host relay off      # back to iroh's public relays
+ox host relay              # the choice, the admission and the last vouch
+ox host relay use ox       # the OX relay in Helsinki (the default)
+ox host relay use public   # iroh's public relays, and no request to any gate
 ```
 
-Without `--token-stdin` the command asks for the operator token without echo. A relay other than `relay-hel1.oxstack.eu` needs its gate: `--gate https://gate.example`. [Relay gate](../relay-gate/README.md)
+- **The OX relay in Helsinki** (`https://relay-hel1.oxstack.eu`, gate `https://gate.oxstack.eu`). The relay carries only keys its gate admits. The host asks the gate how long its key is admitted (`/v1/endpoint/status`) at start, every 15 minutes, and soon after a device connects while it is not yet admitted. While it is admitted it makes the OX relay its home; until then it uses iroh's public relays, and it switches without restarting. A host is admitted when OX on an iPhone vouches for it with App Attest, for 30 days from the phone's last use, or when an admitted host vouches for it. An admitted host vouches with its own key (`/v1/endpoint/vouch`) for the keys its paired devices and incoming worker links connected with, the key it dials linked hosts with and the worker hosts it links to: at start, whenever one is new, and twice a day. Those last until the host's own admission ends, so the whole network around one phone in use, including a headless worker host that the phone never talks to, uses the OX relay, and stops when the phone has not vouched for 30 days. The host publishes the gate's origin in its address record from the start, so a device that pairs admits itself there for 15 minutes.
+- **Public relays.** iroh's public relays only. The host sends nothing to any gate.
+- **Your own relay**, below.
+
+With the OX relay or your own, when the relay has not been connected for a minute the listener also uses iroh's public relays, and returns once the relay answers and the host is still admitted, checked every 15 minutes. `ox host doctor` shows the home relay and the admission.
+
+## Use your own iroh relay
+
+To make your own relay the host's home:
+
+```sh
+printf '%s\n' "$OX_RELAY_OPERATOR_TOKEN" | ox host relay set https://relay.example --gate https://gate.example --token-stdin
+ox host relay          # relay, gate, last vouch and how long the admission lasts
+ox host relay use own  # back to this relay after choosing another
+ox host relay off      # iroh's public relays, the same as use public
+```
+
+Without `--token-stdin` the command asks for the operator token without echo. A relay other than `relay-hel1.oxstack.eu` needs its gate: `--gate https://gate.example`. Settings show this choice but do not take the token: set it in a terminal on the host. [Relay gate](../relay-gate/README.md)
 
 - **What the host does.** The key listener uses only your relay as its home and publishes the gate's origin in its address record. It vouches at the gate (`/v1/operator/vouch`) for its own key, the key it dials linked hosts with, the keys its paired devices and incoming worker links last connected with, and the keys of the worker hosts it links to. It vouches at start, whenever a device connects with a key it has not vouched for, and every day; each vouch admits for 30 days. When your relay has not been connected for a minute, the listener also uses iroh's public relays, and returns to yours when it answers and the last vouch holds, checked every 15 minutes. `ox host doctor` shows the home relay and the vouch.
 - **What a device does.** Desktop, the phone and the host keep their iroh endpoint key between starts. Desktop keeps it in `iroh-endpoint-key.json` in its state directory, the phone in its app-private storage (excluded from backups on iOS), and the host in `iroh-client-key.json` in its state directory, each private to the user. Before it pairs, or after a failed connection, a device reads the host's address record; when it names a gate, the device admits its own key there for 15 minutes with a request signed by that key (`/v1/pairing`). Once it is paired and connected, the host vouches for it.
-- **What is stored.** The relay URL, the gate and the operator token are in `relay.json` in the host state directory, mode 0600. The token is never printed and is sent only to the gate.
-- **Mixed versions.** A host of the previous release refuses `ox host relay`; update it first. Devices of the previous release start with a new endpoint key each time, so the host cannot vouch for them; they reach a host on your relay only directly or while it falls back to the public relays. A device paired before this release is vouched for after its first connection on this release; connect each device once before you switch the relay on, or pair it again.
+- **What is stored.** The choice is in `relay.json` in the host state directory, mode 0600: `{"choice":"ox"}`, `{"choice":"public"}`, or your relay's URL, gate and operator token. A `relay.json` written by the first release with this setting holds only the relay, gate and token and is read as your own relay. Without the file the host uses the OX relay. The token is never printed and is sent only to the gate.
+- **Mixed versions.** A host of the previous release refuses `ox host relay` and the relay choice in Settings; update it first. Devices of the previous release start with a new endpoint key each time, so the host cannot vouch for them; they reach a host on a gated relay only directly or while it falls back to the public relays. A device paired before this release is vouched for after its first connection on this release; connect each device once, or pair it again.
 
 ### The iPhone vouches with App Attest
 
@@ -1189,5 +1206,5 @@ OX Mobile on iOS admits itself and its hosts to the OX relay without the operato
 - **Which gate.** Always the OX gate, for every paired host, whatever gate a host names in its address record. Only the OX gate accepts this app's App Attest key, and an id admitted at a relay its host does not use costs nothing and is ready if the host switches to the OX relay.
 - **What is stored.** The App Attest key id, whether it is registered, and the ids and time of the last vouch, in `relay-vouch.json` in the app's private storage. The key itself stays in the iPhone's Secure Enclave.
 - **When the gate refuses.** An unknown key (`409 unknown_key`), or a key App Attest no longer has, is replaced and registered again at once. A refused attestation (`403 attestation_rejected`) waits a week before a new key is tried. A device without App Attest, such as the simulator, does nothing.
-- **Not on Android.** Android has no App Attest; Play Integrity comes later. Android devices are admitted by the host's operator vouch or their own pairing admission.
+- **Not on Android.** Android has no App Attest; Play Integrity comes later. Android devices are admitted by their host: its endpoint vouch on the OX relay, or its operator vouch on your own relay.
 - **Signing.** TestFlight and App Store builds use Apple's production App Attest environment. The signing step adds `com.apple.developer.devicecheck.appattest-environment = production` when the App Store Connect profile allows it, which needs the App Attest capability on the App ID; `OX_IOS_REQUIRE_APP_ATTEST=1` makes signing fail without it. The gate's `APPLE_APP_IDS` must list `<team id>.dev.ox.mobile`.

@@ -146,6 +146,7 @@ The table covers the standalone CLI. On a managed desktop installation, `ox upda
 | Resume a session, switch models, or keep my usual ChatGPT sign-in | [Sessions and sign-in](configuration.md#sessions-and-sign-in) |
 | Keep my subscription and delegate to an API model | [API workers](configuration.md#subscription-main-session-with-api-workers) |
 | Share one ox gateway with other machines, or connect desktop clients and T3 Code | [Home-server setup](shared-gateway.md) |
+| Choose the OX relay in Helsinki, iroh's public relays or my own for remote access | [Choose the iroh relay](configuration.md#choose-the-iroh-relay) |
 | Use my own iroh relay for remote access instead of iroh's public relays | [Own iroh relay](configuration.md#use-your-own-iroh-relay) |
 | Let my iPhone admit itself and its hosts to the OX iroh relay | [App Attest vouching](configuration.md#the-iphone-vouches-with-app-attest) |
 | Install by hand, switch channels, or build from source | [Install options](configuration.md#install-options) |
