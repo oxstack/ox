@@ -88,8 +88,14 @@ echo "The gate issues challenges"
 # An id of zeros was admitted by nobody: with the hook token the answer is
 # the text false, and without it the hook is closed.
 zeros="$(printf '0%.0s' $(seq 1 64))"
-answer="$(curl --silent --max-time 20 --config "$tmp/hook" -X POST "${origin}/v1/admit" \
-  -H "X-Iroh-Endpoint-Id: ${zeros}" || true)"
+# A new secret takes a few seconds to reach every location; only that wait is repeated.
+answer=""
+for attempt in $(seq 1 12); do
+  answer="$(curl --silent --max-time 20 --config "$tmp/hook" -X POST "${origin}/v1/admit" \
+    -H "X-Iroh-Endpoint-Id: ${zeros}" || true)"
+  [[ "$answer" == false ]] && break
+  sleep 5
+done
 if [[ "$answer" != false ]]; then
   echo "Expected the text false from the relay hook." >&2
   exit 1

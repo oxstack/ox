@@ -331,17 +331,6 @@ pub fn banner_tone_dismiss(
 ) -> gpui::Stateful<gpui::Div> {
     banner_tone(p, id, color, message).child(icon_button(p, dismiss_id, "×", "Dismiss", dismiss))
 }
-/// A dismissable error notice: error-coloured text, a 1 px error rule and a close control.
-pub fn banner(
-    p: Palette,
-    id: &'static str,
-    dismiss_id: &'static str,
-    message: impl Into<SharedString>,
-    dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    banner_tone_dismiss(p, id, dismiss_id, p.error, message, dismiss)
-}
-
 /// Fixed-width leading column for starred rows, so names line up whether or not they are starred.
 pub fn star_column(p: Palette, starred: bool) -> gpui::Div {
     gpui::div()
@@ -366,6 +355,98 @@ pub fn copy_message(p: Palette, id: &'static str, message: &str) -> Button {
     )
     .accessibility_label("Copy message")
     .tooltip("Copy message")
+}
+
+/// Error text and its paired recovery actions. Copy keeps the original text.
+pub fn error_banner<T: 'static>(
+    p: Palette,
+    (id, copy_label): (&'static str, &'static str),
+    message: &str,
+    source: (&str, Option<std::path::PathBuf>),
+    send: impl Fn(&mut T, ox_desk_core::error_report::ErrorReport, &mut Window, &mut gpui::Context<T>)
+    + 'static,
+    cx: &mut gpui::Context<T>,
+) -> gpui::Stateful<gpui::Div> {
+    col()
+        .id(id)
+        .gap(px(SPACE_XS))
+        .p(px(SPACE_S))
+        .min_w_0()
+        .border_1()
+        .border_color(rgb(p.error))
+        .bg(rgb(p.panel))
+        .child(
+            gpui::div()
+                .text_size(p.text(Step::Ui))
+                .text_color(rgb(p.error))
+                .child(message.to_owned()),
+        )
+        .child(diagnostic_actions(
+            p,
+            ("error-actions", copy_label),
+            message,
+            source,
+            send,
+            cx,
+        ))
+}
+
+pub fn send_to_agent(
+    p: Palette,
+    id: impl Into<ElementId>,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    toolbar_button(p, id, "Send to agent", true, click)
+}
+
+pub fn diagnostic_actions<T: 'static>(
+    p: Palette,
+    (id, copy_label): (&'static str, &'static str),
+    message: &str,
+    source: (&str, Option<std::path::PathBuf>),
+    send: impl Fn(&mut T, ox_desk_core::error_report::ErrorReport, &mut Window, &mut Context<T>)
+    + 'static,
+    cx: &mut Context<T>,
+) -> gpui::Stateful<gpui::Div> {
+    let (location, project) = source;
+    use std::hash::{Hash, Hasher};
+    let mut digest = std::hash::DefaultHasher::new();
+    (cx.entity_id(), message, location, &project).hash(&mut digest);
+    let copy_key = format!("{id}:{}", digest.finish());
+    let original = message.to_owned();
+    let copy_text = original.clone();
+    let where_it_appeared = location.to_owned();
+    let copy_label = if copied_recently(&copy_key) {
+        "Copied ✓"
+    } else {
+        copy_label
+    };
+    row()
+        .id(id)
+        .flex_wrap()
+        .gap(px(SPACE_XS))
+        .child(toolbar_button(
+            p,
+            "copy",
+            copy_label,
+            true,
+            move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
+                mark_copied(copy_key.clone(), cx);
+            },
+        ))
+        .child(send_to_agent(
+            p,
+            "send-to-agent",
+            cx.listener(move |view, _, window, cx| {
+                let report = ox_desk_core::error_report::ErrorReport::new(
+                    &original,
+                    &where_it_appeared,
+                    project.clone(),
+                );
+                send(view, report, window, cx);
+            }),
+        ))
 }
 
 /// How long an inline copy confirmation stays up.

@@ -73,7 +73,8 @@ impl HostLink {
             .name("ox-host-catalog".into())
             .spawn(move || {
                 let read = || -> io::Result<()> {
-                    let ((mut input, mut stream, caps, _), host_name) = link.named_handshake()?;
+                    let ((mut input, mut stream, caps, _), host) = link.handshake_with_host()?;
+                    let host_name = host.and_then(|host| host.name);
                     {
                         let mut active = connection.lock().unwrap();
                         if cancelled.try_recv() != Err(mpsc::TryRecvError::Empty) {

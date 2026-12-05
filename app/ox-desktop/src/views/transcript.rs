@@ -712,6 +712,24 @@ impl Workbench {
                                     cx.notify();
                                 })
                             };
+                            let report = {
+                                let (id, item) = (id.clone(), item.clone());
+                                cx.listener(move |s, _, _, cx| {
+                                    if let Some(entry) = s
+                                        .store
+                                        .as_ref()
+                                        .and_then(|store| store.transcript(&id))
+                                        .and_then(|transcript| transcript.entry(&item))
+                                    {
+                                        let report = ox_desk_core::error_report::ErrorReport::new(
+                                            &cards::full_text(entry),
+                                            "Desktop → Session transcript → Failed tool",
+                                            Some(s.project.clone()),
+                                        );
+                                        cx.emit(report);
+                                    }
+                                })
+                            };
                             group = group.child(cards::detail(
                                 entry,
                                 offset,
@@ -739,6 +757,7 @@ impl Workbench {
                                         ));
                                     }
                                 },
+                                report,
                             ));
                             if let Some(review) = local_review {
                                 let source = super::terminal_review::Source::Failed {

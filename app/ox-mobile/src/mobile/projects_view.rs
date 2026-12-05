@@ -726,6 +726,10 @@ impl Mobile {
         let Some(project) = self.project.clone() else {
             return;
         };
+        if let Some(report) = self.error_report_route.take() {
+            self.open_error_report(project, route, report, window, cx);
+            return;
+        }
         self.interrupt_tap();
         if self.route_pick == RoutePick::Draft {
             // What was typed moves with the draft to the new route.
@@ -756,6 +760,67 @@ impl Mobile {
     /// Without a usable default or remembered route, or when `choose` is set,
     /// the Routes screen asks.
     fn start_new_thread(&mut self, choose: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_scratch_thread(choose, None, window, cx);
+    }
+
+    pub(crate) fn send_error_report(
+        &mut self,
+        report: ox_desk_core::error_report::ErrorReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.client.is_none() {
+            return;
+        }
+        if let Some(project) = report.project().map(PathBuf::from) {
+            self.choose_error_report_route(project, report, window, cx);
+        } else {
+            self.start_scratch_thread(false, Some(report), window, cx);
+        }
+    }
+
+    fn open_error_report(
+        &mut self,
+        project: PathBuf,
+        route: Route,
+        report: ox_desk_core::error_report::ErrorReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.interrupt_tap();
+        self.connect(
+            Scope { project, route },
+            SessionOpen::ErrorReport(report),
+            window,
+            cx,
+        );
+    }
+
+    fn choose_error_report_route(
+        &mut self,
+        project: PathBuf,
+        report: ox_desk_core::error_report::ErrorReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.new_thread_route() {
+            Start::Open(route, _) => self.open_error_report(project, route, report, window, cx),
+            Start::Ask { .. } => {
+                self.project = Some(project);
+                self.error_report_route = Some(report);
+                self.route_pick = RoutePick::NewThread;
+                self.navigate(Screen::Routes, window, cx);
+            }
+        }
+    }
+
+    fn start_scratch_thread(
+        &mut self,
+        choose: bool,
+        report: Option<ox_desk_core::error_report::ErrorReport>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
@@ -764,12 +829,13 @@ impl Mobile {
         self.busy = true;
         self.error = None;
         self.notice = None;
+        let from = self.screen;
         let task = cx.background_spawn(async move { remote::new_scratch(client) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
-                if app.screen != Screen::Projects
+                if app.screen != from
                     || app
                         .client
                         .as_ref()
@@ -780,6 +846,10 @@ impl Mobile {
                 }
                 match result {
                     Ok(path) => {
+                        if let Some(report) = report {
+                            app.choose_error_report_route(path, report, window, cx);
+                            return;
+                        }
                         app.start_thread_in = Some(path.clone());
                         match app.new_thread_route() {
                             Start::Open(route, _) if !choose => app.connect_scope(

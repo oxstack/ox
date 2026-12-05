@@ -117,6 +117,10 @@ impl Preferences {
             None
         };
         let remote = host.is_some();
+        let location = match self.page {
+            Page::Accounts => "Desktop → Settings → Accounts → Save agent preferences",
+            _ => "Desktop → Settings → Appearance & input → Save preferences",
+        };
         let write = cx.background_spawn(async move {
             let revision = desktop_behavior::revision(current);
             let outcome = match host {
@@ -154,10 +158,13 @@ impl Preferences {
                         cx.notify();
                     }
                     Err(e) => {
+                        let message = format!("Could not save preference: {e}");
                         if remote {
                             s.refresh_remote_behavior(cx);
+                            s.report(Err(message), "", cx);
+                        } else {
+                            s.report_local_error(message, location, cx);
                         }
-                        s.report(Err(format!("Could not save preference: {e}")), "", cx);
                     }
                 }
             });
@@ -399,9 +406,11 @@ impl Preferences {
                 self.saved = true;
             }
             Err(e) => {
-                self.message = e.to_string();
-                self.error = true;
-                self.saved = false;
+                self.report_local_error(
+                    e.to_string(),
+                    "Desktop → Settings → Notifications → Save preferences",
+                    cx,
+                );
             }
         }
         cx.notify();

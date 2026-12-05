@@ -252,9 +252,14 @@ impl HostLink {
         Ok((reader, socket, caps, version))
     }
     fn handshake(&self) -> io::Result<StreamHello> {
-        self.named_handshake().map(|(stream, _)| stream)
+        self.handshake_with_host().map(|(stream, _)| stream)
     }
-    fn named_handshake(&self) -> io::Result<(StreamHello, Option<String>)> {
+    pub(crate) fn host_info(&self) -> io::Result<Option<ox_desk_core::host_protocol::HostInfo>> {
+        self.handshake_with_host().map(|(_, host)| host)
+    }
+    fn handshake_with_host(
+        &self,
+    ) -> io::Result<(StreamHello, Option<ox_desk_core::host_protocol::HostInfo>)> {
         match self {
             Self::Local => {
                 let paths = Paths::discover()?;
@@ -530,11 +535,11 @@ fn open_handshake(paths: &Paths) -> io::Result<StreamHello> {
 fn handshake_stream(
     mut socket: UnixStream,
     remote_id: Option<&str>,
-) -> io::Result<(StreamHello, Option<String>)> {
+) -> io::Result<(StreamHello, Option<ox_desk_core::host_protocol::HostInfo>)> {
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     write_frame(&mut socket, &Client::Hello { version: VERSION })?;
     let mut input = BufReader::new(socket.try_clone()?);
-    let (caps, name, version) = match read_frame(&mut input)? {
+    let (caps, host, version) = match read_frame(&mut input)? {
         Server::Hello {
             version,
             capabilities,
@@ -548,7 +553,7 @@ fn handshake_stream(
                     "Host identity changed. Pair this host again.",
                 ));
             }
-            (capabilities, host.and_then(|h| h.name), version)
+            (capabilities, host, version)
         }
         Server::Hello { version, .. } => {
             return Err(io::Error::new(
@@ -568,7 +573,7 @@ fn handshake_stream(
     if remote_id.is_none() {
         declare_surface(&mut socket, &caps)?;
     }
-    Ok(((input, socket, caps, version), name))
+    Ok(((input, socket, caps, version), host))
 }
 /// Tell a host that negotiates it that a person on OX Desktop uses this connection. An
 /// older host rejects the frame, so it is sent only when the hello lists the capability.
