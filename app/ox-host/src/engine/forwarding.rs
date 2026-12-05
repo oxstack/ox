@@ -1071,11 +1071,14 @@ impl Engine {
                 id
             }
         };
-        if let Some((call, reply)) = self
-            .forward
-            .queue
-            .get_mut(&id)
-            .and_then(VecDeque::pop_front)
+        // A queued answer can be refused locally if the parent's authority changed.
+        // Keep draining until a call is in flight or the queue is empty.
+        while !self.forward.busy.contains(&id)
+            && let Some((call, reply)) = self
+                .forward
+                .queue
+                .get_mut(&id)
+                .and_then(VecDeque::pop_front)
         {
             self.remote_control(id, call, Some(reply))?;
         }
@@ -1105,10 +1108,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A worker forwarded to another host keeps its requests there: the parent agent on
-    /// this host is refused before anything crosses the link, so no `approvals` setting
-    /// of either host can be bypassed through it, and the receiving host's own operators
-    /// answer.
     #[test]
     fn a_terminal_parent_cannot_answer_a_forwarded_workers_request_through_the_link() {
         let dir = tempfile::tempdir().unwrap();
@@ -1136,6 +1135,7 @@ mod tests {
         let mut job = saved_job(21, &scope, "lead");
         job.origin.parent.scope = None;
         job.origin.parent.session = None;
+        job.origin.by_operator = false;
         job.origin.launch = crate::workers::launch_digest("terminal", "terminal-1");
         job.status = "running".into();
         engine
@@ -1150,25 +1150,47 @@ mod tests {
             session: None,
             launch: "terminal-1".into(),
         });
+        let answer = ParentCall::Answer {
+            job_id: 21,
+            request: ox_desk_core::runtime::RequestId::Number(1),
+            choice: Some(0),
+            answers: None,
+        };
         let (reply, answered) = std::sync::mpsc::sync_channel(1);
         engine
-            .dispatch_parent_call(
-                &caller,
-                ParentCall::Answer {
-                    job_id: 21,
-                    request: ox_desk_core::runtime::RequestId::Number(1),
-                    choice: Some(0),
-                    answers: None,
-                },
-                Replier::Channel(reply),
-            )
+            .dispatch_parent_call(&caller, answer.clone(), Replier::Channel(reply))
             .unwrap();
         let refused = answered.try_recv().unwrap().unwrap_err();
         assert_eq!(
             refused,
             "A linked worker’s requests need a verified hosted parent."
         );
-        assert!(engine.forward.queue.get(&21).is_none_or(|q| q.is_empty()));
+
+        // Both queued answers receive the same refusal even if the in-flight status
+        // ends the job and there will be no subsequent poll to drain another call.
+        engine.forward.busy.insert(21);
+        let queued: Vec<_> = (0..2)
+            .map(|_| {
+                let (reply, answered) = std::sync::mpsc::sync_channel(1);
+                engine
+                    .dispatch_parent_call(&caller, answer.clone(), Replier::Channel(reply))
+                    .unwrap();
+                answered
+            })
+            .collect();
+        assert_eq!(engine.forward.queue[&21].len(), 2);
+        engine
+            .outbound(Event::Reply(
+                21,
+                Kind::Status,
+                None,
+                Ok(Ok(json!({"job_id":21, "status":"completed"}))),
+            ))
+            .unwrap();
+        for answered in queued {
+            assert_eq!(answered.try_recv().unwrap().unwrap_err(), refused);
+        }
+        assert!(engine.forward.queue[&21].is_empty());
     }
 
     #[test]

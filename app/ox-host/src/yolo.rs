@@ -1,8 +1,8 @@
 //! YOLO and bypass children need a person. A child that would start in YOLO
 //! waits for the operator, who sees an ask on the desktop and on paired phones
-//! (with the usual badge and Web Push) on the parent session: Accept YOLO, Start
-//! in the highest non-YOLO mode within the ceiling, or Decline. The parent agent
-//! has no operation that answers it; it sees `waiting_for_operator`.
+//! on the local parent session or in the linked worker’s receiving checkout.
+//! The operator can accept YOLO, start in the highest non-YOLO mode within the
+//! ceiling, or decline. The parent agent sees `waiting_for_operator`.
 use crate::engine::Asking;
 use ox_desk_core::{
     host_protocol::{AskView, Change, NotificationKind, Scope},
