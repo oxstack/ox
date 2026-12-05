@@ -26,7 +26,7 @@ dumpsys_activities() {
 # The fields of the top ActivityRecord, from its "topResumedActivity=" line
 # until the blank line that ends that task.
 top_record() {
-  dumpsys_activities | awk '
+  awk '
     /topResumedActivity=/ && !seen_top { in_top = 1; seen_top = 1 }
     in_top { print }
     in_top && /^[[:space:]]*$/ { in_top = 0 }
@@ -35,15 +35,18 @@ top_record() {
 
 top_resumed_is_app() {
   local record
-  record="$(top_record)"
+  record="$(dumpsys_activities | top_record)"
   [[ "$record" == *"$package"* ]]
 }
 
 app_ready() {
-  local pids record
+  local pids activities record focus
   pids="$(package_pid)"
   [[ -n "$pids" ]] || return 1
-  record="$(top_record)"
+  activities="$(dumpsys_activities)"
+  record="$(top_record <<< "$activities")"
+  focus="$(awk '/mCurrentFocus=/ { print }' <<< "$activities")"
+  [[ "$focus" == *" $component}"* ]] || return 1
   [[ "$record" == *"$package"* ]] \
     && grep -q 'state=RESUMED' <<< "$record" \
     && grep -q 'reportedDrawn=true' <<< "$record" \
@@ -94,7 +97,7 @@ fi
 printf '%s\n' "$first_launch" > "$artifacts/first-launch.txt"
 [[ "$first_launch" == *"Status: ok"* ]] \
   || diagnose "The first Android launch did not report Status: ok."
-wait_for "the first launch to be resumed and drawn" 30 app_ready \
+wait_for "the first launch to be resumed, drawn and focused" 30 app_ready \
   || diagnose "OX Mobile never became a visible resumed Activity."
 dumpsys_activities > "$artifacts/first-activities.txt"
 
@@ -131,7 +134,7 @@ fi
 printf '%s\n' "$second_launch" > "$artifacts/second-launch.txt"
 [[ "$second_launch" == *"Status: ok"* ]] \
   || diagnose "The second Android launch did not report Status: ok."
-wait_for "the second launch to be resumed and drawn" 30 app_ready \
+wait_for "the second launch to be resumed, drawn and focused" 30 app_ready \
   || diagnose "The relaunched OX Mobile never became a visible resumed Activity."
 dumpsys_activities > "$artifacts/second-activities.txt"
 
