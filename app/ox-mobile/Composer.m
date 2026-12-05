@@ -180,7 +180,7 @@ static __weak OXComposer *composer;
     _send = [UIButton buttonWithConfiguration:sendConfig primaryAction:nil];
     _send.layer.masksToBounds = NO;
     _send.accessibilityLabel = @"Send";
-    [_send setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_send setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     [_send setContentCompressionResistancePriority:UILayoutPriorityRequired
                                            forAxis:UILayoutConstraintAxisHorizontal];
     __weak OXComposer *weakSelf = self;
@@ -213,7 +213,7 @@ static __weak OXComposer *composer;
         };
     _stop = [UIButton buttonWithConfiguration:stopConfig primaryAction:nil];
     _stop.accessibilityLabel = @"Stop turn";
-    [_stop setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_stop setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     [_stop setContentCompressionResistancePriority:UILayoutPriorityRequired
                                            forAxis:UILayoutConstraintAxisHorizontal];
     [_stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside];
@@ -231,7 +231,7 @@ static __weak OXComposer *composer;
     _attach = [UIButton buttonWithConfiguration:attachConfig primaryAction:nil];
     _attach.accessibilityLabel = @"Add attachment";
     _attach.hidden = YES;
-    [_attach setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_attach setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     [_attach setContentCompressionResistancePriority:UILayoutPriorityRequired
                                              forAxis:UILayoutConstraintAxisHorizontal];
     _attach.showsMenuAsPrimaryAction = YES;
@@ -251,7 +251,7 @@ static __weak OXComposer *composer;
     _dismissKeyboard.accessibilityHint = @"Keeps your draft";
     _dismissKeyboard.hidden = YES;
     _dismissKeyboard.alpha = 0.0;
-    [_dismissKeyboard setContentHuggingPriority:UILayoutPriorityRequired
+    [_dismissKeyboard setContentHuggingPriority:UILayoutPriorityDefaultHigh
                                         forAxis:UILayoutConstraintAxisHorizontal];
     [_dismissKeyboard setContentCompressionResistancePriority:UILayoutPriorityRequired
                                                       forAxis:UILayoutConstraintAxisHorizontal];
@@ -284,7 +284,7 @@ static __weak OXComposer *composer;
     _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_actionsSpacer, _stop, _send]];
     _actions.spacing = 4;
     _actions.alignment = UIStackViewAlignmentBottom;
-    [_actions setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_actions setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _dismissKeyboard, _actions]];
     _footer.spacing = 4;
     [_footer setCustomSpacing:2 afterView:_editor];
@@ -409,6 +409,7 @@ static __weak OXComposer *composer;
             fabs(CGRectGetMaxY(attach) - CGRectGetMaxY(stop)) <= 1 &&
             fabs(CGRectGetMaxY(stop) - CGRectGetMaxY(steer)) <= 1 &&
             fabs(attach.size.height - steer.size.height) <= 1 &&
+            CGRectGetWidth(attach) >= 47.5 && CGRectGetWidth(stop) >= 47.5 && CGRectGetWidth(steer) >= 47.5 &&
             CGRectGetWidth(editor) >= 120 && _attach.menu.children.count == 2 &&
             _editor.inputAccessoryView == nil && _dismissKeyboard.hidden) {
             _verifyActiveLayout = NO;
@@ -449,7 +450,7 @@ static __weak OXComposer *composer;
         _footer.axis = axis;
         _footer.alignment = stacked ? UIStackViewAlignmentFill : UIStackViewAlignmentBottom;
         _actionsSpacer.hidden = !stacked;
-        [_actions setContentHuggingPriority:stacked ? UILayoutPriorityDefaultLow : UILayoutPriorityRequired
+        [_actions setContentHuggingPriority:stacked ? UILayoutPriorityDefaultLow : UILayoutPriorityDefaultHigh
                                     forAxis:UILayoutConstraintAxisHorizontal];
         if (stacked) {
             if (_attach.superview != _actions) {
@@ -520,6 +521,15 @@ static __weak OXComposer *composer;
                      }];
 }
 
+- (void)reportInputTestIfReady {
+    if (_showingInputTest && !_reportedInputTest && !self.hidden && self.window
+        && CGRectGetHeight(self.bounds) > 0 && CGRectGetWidth(_editor.bounds) > 0
+        && CGRectGetHeight(_editor.bounds) > 0) {
+        _reportedInputTest = YES;
+        fputs("OX Mobile native input test laid out\n", stderr);
+    }
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     [self updateFooterLayout];
@@ -530,11 +540,10 @@ static __weak OXComposer *composer;
         dispatch_async(dispatch_get_main_queue(), ^{ [self verifyActiveLayout]; });
     }
 #endif
-    if (_showingInputTest && !_reportedInputTest && !self.hidden && self.window
-        && CGRectGetHeight(self.bounds) > 0 && CGRectGetWidth(_editor.bounds) > 0
-        && CGRectGetHeight(_editor.bounds) > 0) {
-        _reportedInputTest = YES;
-        fputs("OX Mobile native input test laid out\n", stderr);
+    [self reportInputTestIfReady];
+    if (_showingInputTest && !_reportedInputTest) {
+        // Nested stack views lay out _editor after OXComposer's own layoutSubviews pass.
+        dispatch_async(dispatch_get_main_queue(), ^{ [self reportInputTestIfReady]; });
     }
 }
 
