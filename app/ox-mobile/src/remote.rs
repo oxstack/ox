@@ -76,6 +76,9 @@ pub(crate) fn cached_client() -> io::Result<Option<(String, String, PairedClient
     let Some((pairing, credential)) = credential else {
         return Ok(None);
     };
+    // Vouch at the relay gate in the background once credentials are loaded.
+    #[cfg(target_os = "ios")]
+    crate::relay_vouch::wake(false);
     let identity = credential.identity();
     match paired_client(&credential) {
         Ok((origin, client)) => Ok(Some((pairing, origin, client, identity))),
@@ -285,6 +288,9 @@ pub(crate) fn pair(address: String, code: String) -> io::Result<Pairing> {
             return Err(error);
         }
     };
+    // Vouch for the new host at the relay gate in the background.
+    #[cfg(target_os = "ios")]
+    crate::relay_vouch::wake(true);
     Ok(Pairing {
         pairing,
         origin,

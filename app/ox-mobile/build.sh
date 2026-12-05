@@ -100,6 +100,13 @@ key_prompt_object="$out/ProviderKeyPrompt.o"
   -c ProviderKeyPrompt.m -o "$key_prompt_object"
 objects+=("$key_prompt_object")
 
+# App Attest proves to the OX relay gate that this is the signed OX app.
+app_attest_object="$out/AppAttest.o"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c AppAttest.m -o "$app_attest_object"
+objects+=("$app_attest_object")
+native_libraries+=(-framework DeviceCheck)
+
 transcript_reader_object="$out/TranscriptReader.o"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
   -c TranscriptReader.m -o "$transcript_reader_object"

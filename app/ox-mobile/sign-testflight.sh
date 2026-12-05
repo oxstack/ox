@@ -95,7 +95,13 @@ from pathlib import Path
 
 
 sys.path.insert(0, sys.argv[3])
-from ios_provisioning import apns_entitlement_state, distribution_entitlements, live_activity_signing
+from ios_provisioning import (
+    APP_ATTEST_KEY,
+    apns_entitlement_state,
+    app_attest_entitlement_state,
+    distribution_entitlements,
+    live_activity_signing,
+)
 
 bundle = os.environ["OX_IOS_BUNDLE_ID"]
 work = Path(sys.argv[2])
@@ -127,6 +133,20 @@ if require_apns == "1":
     if profile_apns_state != "production":
         sys.exit("The APNs pilot requires an App Store Connect profile with aps-environment=production.")
     signing_entitlements["aps-environment"] = "production"
+
+# App Attest proves to the OX relay gate that this is the signed OX app.
+# TestFlight and App Store builds use Apple's production environment even
+# without the entitlement; the profile carries it once the App ID has the App
+# Attest capability, and then the app is signed with it.
+require_app_attest = os.environ.get("OX_IOS_REQUIRE_APP_ATTEST", "")
+if require_app_attest not in ("", "0", "1"):
+    sys.exit("Set OX_IOS_REQUIRE_APP_ATTEST to 0 or 1.")
+profile_app_attest_state = app_attest_entitlement_state(entitlements)
+print(f"App Store Connect profile App Attest entitlement is {profile_app_attest_state}.", file=sys.stderr)
+if profile_app_attest_state == "production":
+    signing_entitlements[APP_ATTEST_KEY] = "production"
+elif require_app_attest == "1":
+    sys.exit("App Attest requires an App Store Connect profile that allows the production environment.")
 
 def public_key(kind, pem):
     flags = ["-pubout"] if kind == "pkey" else ["-pubkey", "-noout"]
@@ -199,22 +219,29 @@ codesign --force --sign "$identity" --keychain "$keychain" --generate-entitlemen
 codesign --verify --strict --verbose=2 "$app"
 
 signed_apns_state=unavailable
+signed_app_attest_state=unavailable
 # The display command and plist reader can emit app details in diagnostics.
 if codesign -d --entitlements - --xml "$app" 2>/dev/null > "$work/signed-entitlements.plist"; then
-    signed_apns_state="$(python3 -B - "$work/signed-entitlements.plist" "$script_dir" 2>/dev/null <<'PY'
+    signed_states="$(python3 -B - "$work/signed-entitlements.plist" "$script_dir" 2>/dev/null <<'PY'
 import plistlib
 import sys
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[2])
-from ios_provisioning import apns_entitlement_state
+from ios_provisioning import apns_entitlement_state, app_attest_entitlement_state
 
 entitlements = plistlib.loads(Path(sys.argv[1]).read_bytes())
-print(apns_entitlement_state(entitlements))
+print(apns_entitlement_state(entitlements), app_attest_entitlement_state(entitlements))
 PY
-)" || signed_apns_state=unavailable
+)" || signed_states="unavailable unavailable"
+    read -r signed_apns_state signed_app_attest_state <<< "$signed_states"
 fi
 echo "Signed TestFlight app APNs entitlement is ${signed_apns_state}."
+echo "Signed TestFlight app App Attest entitlement is ${signed_app_attest_state:-unavailable}."
+if [[ "${OX_IOS_REQUIRE_APP_ATTEST:-}" == 1 && "${signed_app_attest_state:-}" != production ]]; then
+    echo "The signed TestFlight app is missing com.apple.developer.devicecheck.appattest-environment=production." >&2
+    exit 1
+fi
 if [[ "${OX_IOS_REQUIRE_PRODUCTION_APNS:-}" == 1 ]]; then
     if [[ "$signed_apns_state" != production ]]; then
         echo "The signed TestFlight app is missing aps-environment=production." >&2
