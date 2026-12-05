@@ -3,16 +3,18 @@
 //! This screen reads the same allowlisted `ReadRows` snapshot as OX Desktop and
 //! the web settings page. It shows only safe, projected values and adds one
 //! custom endpoint with one static model through the signed typed `Edit`
-//! request, and edits a provider's visible display name and endpoint. The host
-//! uses its saved configuration for explicit connection tests and validates
-//! changes. API key values stay on the host.
+//! request, and edits a provider's visible display name, endpoint, output limit
+//! and the adapter options for its stored protocol. The host uses its saved
+//! configuration for explicit connection tests and validates changes. API key
+//! values stay on the host.
 use crate::provider_setup::ProviderPreset;
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
     mobile::keyboard,
     provider_setup::{
-        self, InputTypes, ModelInputTypes, ModelView, NewProvider, ProviderView, WIRE_CHOICES,
+        self, InputTypes, ModelInputTypes, ModelView, NewProvider, ProviderView, StaticModelDraft,
+        WIRE_CHOICES,
     },
 };
 use gpui::{
@@ -81,6 +83,8 @@ struct ModelEditor {
     alias: Option<Entity<InputState>>,
     context: Entity<InputState>,
     input_types: Option<InputTypes>,
+    reasoning: Option<Entity<InputState>>,
+    clear_reasoning: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -359,10 +363,21 @@ impl Providers {
                 .lossless_input_modalities
                 .then_some(InputTypes::ProviderDefault),
         };
+        let reasoning = match &target {
+            ModelTarget::Existing(model) => model.reasoning_levels.editable().map(|(levels, _)| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("low, medium, high")
+                        .default_value(levels.join(", "))
+                })
+            }),
+            ModelTarget::New(_) => None,
+        };
         let subscriptions = [&name, &context]
             .into_iter()
             .chain(id_input)
             .chain(alias.as_ref())
+            .chain(reasoning.as_ref())
             .map(|input| {
                 cx.subscribe_in(input, window, |_, _, event, _, cx| {
                     keyboard(event);
@@ -378,6 +393,8 @@ impl Providers {
             alias,
             context,
             input_types,
+            reasoning,
+            clear_reasoning: false,
             _subscriptions: subscriptions,
         });
         self.message = None;
@@ -399,16 +416,24 @@ impl Providers {
         let name = editor.name.read(cx).value();
         let context = editor.context.read(cx).value();
         let alias = editor.alias.as_ref().map(|input| input.read(cx).value());
+        let reasoning = editor
+            .reasoning
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string());
         let (request, notice) = match &editor.target {
             ModelTarget::Existing(original) => (
                 provider_setup::edit_static_model(
                     &editor.revision,
                     &editor.provider,
                     original,
-                    name.as_ref(),
-                    context.as_ref(),
-                    editor.input_types,
-                    alias.as_deref(),
+                    StaticModelDraft {
+                        name: name.as_ref(),
+                        context: context.as_ref(),
+                        input_types: editor.input_types,
+                        alias: alias.as_deref(),
+                        reasoning: reasoning.as_deref(),
+                        clear_reasoning: editor.clear_reasoning,
+                    },
                 ),
                 format!(
                     "Updated {} on the host.",
@@ -702,6 +727,9 @@ impl Providers {
                 cx,
             ))
             .child(self.model_input_types(editor, fields_disabled, cx))
+            .when(id_input.is_none(), |form| {
+                form.child(self.model_reasoning_levels(editor, fields_disabled, cx))
+            })
             .when_some(error, |form, message| {
                 form.child(arcade::banner(
                     Palette::get(cx),
@@ -796,6 +824,76 @@ impl Providers {
                     }))
             }),
         )
+    }
+
+    fn model_reasoning_levels(
+        &self,
+        editor: &ModelEditor,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let section = column().child(arcade::section_rule(palette, "REASONING LEVELS", cx));
+        let (explicit, message) = match &editor.target {
+            ModelTarget::Existing(model) => match &model.reasoning_levels {
+                provider_setup::ModelReasoningLevels::Editable { explicit, .. } => {
+                    (*explicit, None)
+                }
+                provider_setup::ModelReasoningLevels::OlderHost => (
+                    false,
+                    Some("Update OX on the host to edit reasoning levels."),
+                ),
+                provider_setup::ModelReasoningLevels::Private => {
+                    (false, Some("Reasoning levels stay private on the host."))
+                }
+                provider_setup::ModelReasoningLevels::Custom => {
+                    (false, Some("Reasoning levels are configured on the host."))
+                }
+            },
+            ModelTarget::New(_) => (
+                false,
+                Some("Save the model before setting its reasoning levels."),
+            ),
+        };
+        let Some(input) = editor.reasoning.as_ref() else {
+            return section.child(hint(
+                message.unwrap_or("Reasoning levels are configured on the host."),
+                cx,
+            ));
+        };
+        let editor_id = editor.name.entity_id();
+        section
+            .child(field("Reasoning levels", input, disabled, cx))
+            .child(hint(
+                "Comma-separated in the order OX should offer them: none, minimal, low, medium, high, xhigh, max. Leave blank for the provider default.",
+                cx,
+            ))
+            .when(explicit, |form| {
+                form.child(
+                    button("use-provider-reasoning-default", "Use provider default")
+                        .w_full()
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.busy || !this.registry_readable {
+                                return;
+                            }
+                            if let Some(editor) = this.model_editor.as_mut()
+                                && editor.name.entity_id() == editor_id
+                                && editor.revision == this.revision
+                            {
+                                let input = editor.reasoning.clone();
+                                editor.clear_reasoning = true;
+                                if let Some(input) = input {
+                                    input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                }
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
     }
 
     fn form(&self, busy: bool, cx: &mut Context<Self>) -> gpui::Div {

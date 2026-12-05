@@ -13,10 +13,9 @@ use serde_json::{Value, json};
 
 use crate::provider::ModelEntry;
 
-/// Reasoning effort names in increasing strength. Providers publish them in
-/// their own order and vocabulary, so OX ranks by this list instead.
-pub const REASONING_LEVELS: [&str; 7] =
-    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+#[path = "settings_protocol/reasoning_levels.rs"]
+mod reasoning_levels;
+pub use reasoning_levels::REASONING_LEVELS;
 
 pub(crate) fn reasoning_rank(level: &str) -> Option<usize> {
     REASONING_LEVELS.iter().position(|known| *known == level)

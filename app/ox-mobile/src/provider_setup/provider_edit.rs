@@ -5,7 +5,7 @@
 //! host. The typed `Edit` request carries only the changed visible fields and
 //! leaves the provider ID, protocol, options, models and credentials alone.
 
-use super::ProviderView;
+use super::{ProviderView, adapter};
 use ox_desk_core::settings_protocol::{
     Request,
     model::{Cell, Changes, Edit, Key, ProviderEdit, RowEdit},
@@ -48,7 +48,12 @@ pub(crate) fn valid_base_url(base_url: &str) -> bool {
 }
 
 pub(crate) fn editable(provider: &ProviderView) -> bool {
-    visible_name(provider).is_some() || visible_base_url(provider).is_some()
+    visible_name(provider).is_some()
+        || visible_base_url(provider).is_some()
+        || provider
+            .adapter
+            .iter()
+            .any(|field| matches!(field.setting, adapter::Setting::Editable(_)))
 }
 
 /// The trimmed display name, when the host shows one and the phone changed it.
@@ -84,12 +89,24 @@ impl Target {
             .find(|provider| provider.id == self.id && editable(provider))
     }
 
-    pub(crate) fn request(
+    #[cfg(test)]
+    fn request(
         &self,
         providers: &[ProviderView],
         revision: &str,
         name: Option<&str>,
         base_url: Option<&str>,
+    ) -> Option<Request> {
+        self.request_with_adapter(providers, revision, name, base_url, &adapter::Draft::new())
+    }
+
+    pub(crate) fn request_with_adapter(
+        &self,
+        providers: &[ProviderView],
+        revision: &str,
+        name: Option<&str>,
+        base_url: Option<&str>,
+        draft: &adapter::Draft,
     ) -> Option<Request> {
         let provider = self.current(providers, revision)?;
         // A visible field must stay non-empty: this form replaces values and
@@ -109,6 +126,7 @@ impl Target {
         if let Some(base_url) = base_url_change(provider, base_url) {
             fields.insert(Key::BaseUrl, Some(Cell::Text(base_url)));
         }
+        fields.extend(adapter::changes(&provider.adapter, draft).ok()?);
         if fields.is_empty() {
             return None;
         }
@@ -208,6 +226,47 @@ mod tests {
             .iter()
             .find(|provider| provider.id == id)
             .expect("fixture provider")
+    }
+
+    #[test]
+    fn an_advanced_edit_keeps_hidden_connection_values_and_checks_revision() {
+        let snapshot = Snapshot {
+            lossless_provider_scalars: true,
+            registry: Some(Registry {
+                providers: vec![ProviderRow {
+                    id: "fixture".into(),
+                    fields: [
+                        (Key::Name, Cell::Private),
+                        (Key::BaseUrl, Cell::Private),
+                        (Key::MaxOutputTokens, Cell::Integer(4096)),
+                    ]
+                    .into(),
+                    models: Vec::new(),
+                }],
+                ..Registry::default()
+            }),
+            ..Snapshot::default()
+        };
+        let providers = super::super::providers(&snapshot);
+        let target = Target {
+            id: "fixture".into(),
+            revision: "r1".into(),
+        };
+        let draft = adapter::Draft::from([(Key::MaxOutputTokens, "8192".into())]);
+        assert!(
+            target
+                .request_with_adapter(&providers, "r2", None, None, &draft)
+                .is_none()
+        );
+        let request = target
+            .request_with_adapter(&providers, "r1", None, None, &draft)
+            .unwrap();
+        let patch = serde_json::to_value(request).unwrap();
+        assert_eq!(patch["revision"], "r1");
+        assert_eq!(
+            patch["edit"]["changes"][0]["row"]["fields"],
+            json!({"max_output_tokens": {"type": "integer", "value": 8192}})
+        );
     }
 
     #[test]

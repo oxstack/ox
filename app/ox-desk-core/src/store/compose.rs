@@ -15,7 +15,7 @@ const UNCONFIRMED_INPUT: &str = "The session changed before Codex confirmed deli
 #[derive(Default)]
 pub(super) struct Draft {
     pub text: String,
-    images: Vec<crate::mentions::ImageInput>,
+    pub(super) images: Vec<crate::mentions::ImageInput>,
     sent: Option<SentInput>,
     delivery: InputDelivery,
 }
