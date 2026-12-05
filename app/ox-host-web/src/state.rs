@@ -86,6 +86,10 @@ pub(crate) struct Registered {
     push_preferences: Preferences,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     approval_actions: bool,
+    /// The iroh endpoint key the device last connected with, so the host can
+    /// vouch for it at its relay's gate. Absent in older registries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
 }
 impl Registered {
     fn last_used(&self) -> i64 {
@@ -139,7 +143,9 @@ impl Disk {
         (self, workers)
     }
 }
-fn read_registry<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+pub(crate) fn read_registry<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> io::Result<T> {
     match fs::symlink_metadata(path) {
         Ok(meta)
             if meta.is_file()
@@ -155,7 +161,7 @@ fn read_registry<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::R
         )),
     }
 }
-fn write_registry(dir: &Path, name: &str, data: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_registry(dir: &Path, name: &str, data: &impl Serialize) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut file, data)?;
     file.flush()?;
@@ -502,6 +508,7 @@ impl State {
             worker_links: None,
             worker_hosts,
             update: None,
+            relay: None,
             profile: None,
             push_service: None,
             enabled: self.iroh.is_some(),
@@ -896,6 +903,7 @@ impl State {
             key: key.into(),
             push_preferences: Preferences::default(),
             approval_actions: false,
+            endpoint: None,
         };
         if self
             .disk
@@ -972,6 +980,38 @@ impl State {
         self.update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))?;
         self.signal();
         Ok(())
+    }
+    /// Record the endpoint key a current device connected with. A new or
+    /// changed key wakes the relay vouching.
+    pub fn note_endpoint(&mut self, id: &str, endpoint: &str) {
+        if !self.alive(id)
+            || self
+                .disk
+                .devices
+                .get(id)
+                .and_then(|r| r.endpoint.as_deref())
+                == Some(endpoint)
+        {
+            return;
+        }
+        if self
+            .update(|d| d.devices.get_mut(id).unwrap().endpoint = Some(endpoint.to_owned()))
+            .is_ok()
+        {
+            self.signal();
+        }
+    }
+    /// The endpoint keys of the current paired devices and worker links.
+    pub fn relay_endpoint_ids(&self) -> Vec<String> {
+        self.disk
+            .devices
+            .values()
+            .filter(|r| r.current())
+            .filter_map(|r| r.endpoint.clone())
+            .collect()
+    }
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
     pub fn active_device(&mut self, id: &str) -> bool {
         if !self.alive(id) {
@@ -1705,6 +1745,74 @@ mod tests {
     }
 
     #[test]
+    fn the_registry_records_each_devices_endpoint_key_and_reads_older_registries() {
+        let _unpin = Unpin;
+        let start = 1_960_000_000;
+        at(start);
+        let dir = private();
+        let mut state = open(dir.path());
+        let (_, public) = device_key();
+        state.open_window().unwrap();
+        let request = state
+            .request_window(&public, "Pixel", DeviceClass::Phone)
+            .unwrap();
+        state.approve_pending(&request.id).unwrap();
+        let PollState::Approved(cookie) = state.poll_window(&request.id) else {
+            panic!("approved pairing");
+        };
+        let id = state.identity(&cookie).unwrap();
+        assert!(state.relay_endpoint_ids().is_empty());
+
+        let mut changes = state.changed.subscribe();
+        changes.mark_unchanged();
+        let first = "a".repeat(64);
+        state.note_endpoint(&id, &first);
+        assert!(
+            changes.has_changed().unwrap(),
+            "a new key wakes the vouching"
+        );
+        assert_eq!(state.relay_endpoint_ids(), std::slice::from_ref(&first));
+        changes.mark_unchanged();
+        state.note_endpoint(&id, &first);
+        assert!(
+            !changes.has_changed().unwrap(),
+            "the same key changes nothing"
+        );
+        // A new key replaces the old one, and survives a restart.
+        let second = "b".repeat(64);
+        state.note_endpoint(&id, &second);
+        assert_eq!(
+            open(dir.path()).relay_endpoint_ids(),
+            std::slice::from_ref(&second)
+        );
+        // Nothing is recorded for a device that is not paired.
+        state.note_endpoint("unknown", &first);
+        assert_eq!(state.relay_endpoint_ids(), std::slice::from_ref(&second));
+
+        // A registry written by an older release has no key; one written
+        // now still reads where the field is unknown.
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("remote.json")).unwrap()).unwrap();
+        let mut row = saved["devices"][&id].clone();
+        assert_eq!(row["endpoint"], second.as_str());
+        row.as_object_mut().unwrap().remove("endpoint");
+        let older: Registered = serde_json::from_value(row).unwrap();
+        assert_eq!(older.endpoint, None);
+        #[derive(Deserialize)]
+        struct OlderRegistered {
+            device: Device,
+            token_hash: String,
+        }
+        let read: OlderRegistered = serde_json::from_value(saved["devices"][&id].clone()).unwrap();
+        assert_eq!(read.device.id, id);
+        assert!(!read.token_hash.is_empty());
+
+        // A device no longer in use is not vouched for.
+        at(start + INACTIVE + 1);
+        assert!(state.relay_endpoint_ids().is_empty());
+    }
+
+    #[test]
     fn devices_paired_through_tailscale_are_dropped_on_load_and_listed_for_repairing() {
         use crate::admin::WorkerGrant;
         let _unpin = Unpin;
@@ -1736,6 +1844,7 @@ mod tests {
             key: "fixture-key".into(),
             push_preferences: Preferences::default(),
             approval_actions: false,
+            endpoint: None,
         };
         let tailscale = "me@example.test";
         let disk = Disk {

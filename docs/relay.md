@@ -146,6 +146,7 @@ The table covers the standalone CLI. On a managed desktop installation, `ox upda
 | Resume a session, switch models, or keep my usual ChatGPT sign-in | [Sessions and sign-in](configuration.md#sessions-and-sign-in) |
 | Keep my subscription and delegate to an API model | [API workers](configuration.md#subscription-main-session-with-api-workers) |
 | Share one ox gateway with other machines, or connect desktop clients and T3 Code | [Home-server setup](shared-gateway.md) |
+| Use my own iroh relay for remote access instead of iroh's public relays | [Own iroh relay](configuration.md#use-your-own-iroh-relay) |
 | Install by hand, switch channels, or build from source | [Install options](configuration.md#install-options) |
 | See supported clients, API versions, and feature boundaries | [Compatibility](compatibility.md) |
 | Reproduce the checks or measure the relay | [Verification and performance](verification.md) |

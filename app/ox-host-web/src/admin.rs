@@ -41,6 +41,11 @@ pub enum Request {
     PushService {
         edit: Option<crate::push_service::Edit>,
     },
+    /// Show or change the host's own relay. A host of the previous release
+    /// refuses this request.
+    Relay {
+        edit: Option<crate::relay::Edit>,
+    },
     Update {
         command: crate::host_updates::Command,
     },
@@ -247,6 +252,10 @@ pub struct Reply {
     pub push_service: Option<crate::push_service::PushService>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<crate::host_updates::Status>,
+    /// The host's relay setting and its vouches. Absent from a host of the
+    /// previous release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<crate::relay::Status>,
     /// Whether the host answers on its key.
     pub enabled: bool,
     /// Always 0. Desktop of the previous release requires this field in every

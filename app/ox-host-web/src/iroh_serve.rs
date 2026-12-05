@@ -15,13 +15,24 @@ use tokio::{sync::Semaphore, task::JoinHandle};
 /// Peers connected at once. A paired device holds one connection.
 const CONNECTIONS: usize = 64;
 
+/// The endpoint key of the peer a request arrived from: the connection's
+/// authenticated remote id. Set by the listener, never read from the request.
+#[derive(Clone)]
+pub(crate) struct PeerEndpoint(pub String);
+
 pub(crate) struct Listener {
     endpoint: Endpoint,
     task: JoinHandle<()>,
+    /// Keeps the configured relay as home, with a fallback.
+    home: Option<JoinHandle<()>>,
 }
 impl Listener {
     pub(crate) async fn stop(self) {
         self.task.abort();
+        if let Some(home) = self.home {
+            home.abort();
+            crate::relay::listener_stopped();
+        }
         self.endpoint.close().await;
     }
     /// The local UDP sockets the endpoint is bound to, with an unspecified
@@ -61,14 +72,40 @@ impl Listener {
 
 /// Start answering on the host key. Returns the host's key address.
 pub(crate) async fn start(app: App) -> io::Result<(String, Listener)> {
-    let key = SecretKey::from_bytes(&app.state.lock().unwrap().iroh_key()?);
+    let (key, dir) = {
+        let state = app.state.lock().unwrap();
+        (
+            SecretKey::from_bytes(&state.iroh_key()?),
+            state.dir().to_owned(),
+        )
+    };
     let origin = iroh_link::origin_of(key.public());
-    let endpoint = iroh_link::builder()
+    // Tests stay on the machine whatever the setting.
+    // An unreadable setting must not take remote access down with it.
+    let relay = if iroh_link::stays_local() {
+        None
+    } else {
+        crate::relay::Config::load(&dir).unwrap_or_else(|e| {
+            eprintln!("ox-host: ignoring the relay setting: {e}");
+            None
+        })
+    };
+    let mut builder = iroh_link::builder()
         .secret_key(key)
-        .alpns(vec![iroh_link::ALPN.to_vec()])
-        .bind()
-        .await
-        .map_err(io::Error::other)?;
+        .alpns(vec![iroh_link::ALPN.to_vec()]);
+    if let Some(config) = &relay {
+        builder = builder.relay_mode(crate::relay::relay_mode(Some(config)));
+        if let Some(data) = config.user_data() {
+            builder = builder.user_data_for_address_lookup(data);
+        }
+    }
+    let endpoint = builder.bind().await.map_err(io::Error::other)?;
+    let home = relay.map(|config| {
+        tokio::spawn(crate::relay::keep_home(
+            endpoint.clone(),
+            config.relay_url(),
+        ))
+    });
     let router = super::iroh_router(app);
     let accepting = endpoint.clone();
     let task = tokio::spawn(async move {
@@ -84,6 +121,9 @@ pub(crate) async fn start(app: App) -> io::Result<(String, Listener)> {
                 let Ok(connection) = incoming.await else {
                     return;
                 };
+                let router = router.layer(axum::Extension(PeerEndpoint(
+                    connection.remote_id().to_string(),
+                )));
                 while let Ok((send, recv)) = connection.accept_bi().await {
                     let service = TowerToHyperService::new(router.clone());
                     tokio::spawn(async move {
@@ -98,5 +138,12 @@ pub(crate) async fn start(app: App) -> io::Result<(String, Listener)> {
             });
         }
     });
-    Ok((origin, Listener { endpoint, task }))
+    Ok((
+        origin,
+        Listener {
+            endpoint,
+            task,
+            home,
+        },
+    ))
 }

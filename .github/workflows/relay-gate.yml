@@ -36,8 +36,8 @@ jobs:
       - run: bash -n relay-gate/deploy.sh && shellcheck relay-gate/deploy.sh
 
   # Deployed only by hand from main: the relay trusts what this answers, so a
-  # change goes live when the maintainer runs it. The Cloudflare token and the
-  # relay's hook token are only here.
+  # change goes live when the maintainer runs it. The Cloudflare token, the
+  # relay's hook token and the operator token are only here.
   deploy:
     name: Deploy the relay gate
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
@@ -56,5 +56,6 @@ jobs:
           CLOUDFLARE_ZONE_ID: ${{ vars.OX_RELAY_GATE_ZONE_ID || vars.CLOUDFLARE_ZONE_ID }}
           OX_RELAY_GATE_HOSTNAME: ${{ vars.OX_RELAY_GATE_HOSTNAME }}
           RELAY_HOOK_TOKEN: ${{ secrets.RELAY_HOOK_TOKEN }}
+          OPERATOR_TOKEN: ${{ secrets.OX_RELAY_OPERATOR_TOKEN }}
           APPLE_APP_IDS: ${{ vars.APPLE_APP_IDS }}
         run: relay-gate/deploy.sh

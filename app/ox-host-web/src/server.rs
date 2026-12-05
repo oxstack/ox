@@ -108,6 +108,10 @@ async fn serve(
     moves: Option<crate::move_transport::Receiver>,
 ) -> io::Result<()> {
     let store = State::load(&dir)?;
+    // The key this host dials linked hosts with is kept, so its relay can
+    // admit it.
+    let client_key = crate::relay::client_key_path(&dir);
+    crate::iroh_link::set_key_source(move || crate::iroh_link::load_or_create_key(&client_key));
     crate::worker_checkout::receiver::recover(&store.worker_directory())?;
     if moves.is_some() {
         state::move_staging::recover(&dir)?;
@@ -147,6 +151,7 @@ async fn serve(
     tokio::spawn(push::watch(app.clone()));
     tokio::spawn(crate::live_activity::watch(app.clone()));
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
+    tokio::spawn(crate::relay::watch(app.clone()));
     loop {
         let mut stream = admin.accept().await?.0;
         if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
@@ -251,6 +256,18 @@ async fn administer(
             reply.push_service = Some(state.push_service(edit)?);
             return Ok(reply);
         }
+        Request::Relay { edit } => {
+            if let Some(edit) = edit {
+                let dir = app.state.lock().unwrap().dir().to_owned();
+                crate::relay::apply(&dir, edit)?;
+                crate::relay::wake();
+                // The listener's relays and address record follow the setting.
+                if let Some(active) = iroh.take() {
+                    active.stop().await;
+                    *iroh = Some(start_iroh(app).await?);
+                }
+            }
+        }
         Request::Status => {}
         Request::OpenWindow { login: _ } => {
             if iroh.is_none() {
@@ -312,6 +329,7 @@ async fn administer(
     reply.enabled = iroh.is_some();
     reply.iroh_sockets = iroh.as_ref().map(|l| l.sockets()).unwrap_or_default();
     reply.iroh_relay = iroh.as_ref().and_then(|l| l.relay());
+    reply.relay = Some(crate::relay::status(app.state.lock().unwrap().dir()));
     Ok(reply)
 }
 /// Every route of the remote API, before the guard of the door it is served on.
@@ -480,6 +498,7 @@ struct Pair {
 }
 async fn pair(
     Extract(app): Extract<App>,
+    peer: Option<axum::Extension<iroh_serve::PeerEndpoint>>,
     headers: HeaderMap,
     Json(p): Json<Pair>,
 ) -> Result<Response, ErrCode> {
@@ -496,6 +515,10 @@ async fn pair(
         let token = state
             .pair(&p.code, &p.key, &p.signature, &p.label, enrollment)
             .ok_or(DENY)?;
+        // Vouched for at the relay's gate from now on.
+        if let (Some(axum::Extension(peer)), Some(id)) = (peer, state.identity(&token)) {
+            state.note_endpoint(&id, &peer.0);
+        }
         (token, grants, state.display_name())
     };
     Ok((
@@ -592,11 +615,15 @@ struct Challenge {
 }
 async fn challenge(
     Extract(app): Extract<App>,
+    peer: Option<axum::Extension<iroh_serve::PeerEndpoint>>,
     h: HeaderMap,
     Json(c): Json<Challenge>,
 ) -> Result<Response, ErrCode> {
     let id = paired_identity(&app, &h)?;
     let mut s = app.state.lock().unwrap();
+    if let Some(axum::Extension(peer)) = peer {
+        s.note_endpoint(&id, &peer.0);
+    }
     if (s.device_class(&id) == Some(crate::admin::DeviceClass::Host))
         != (c.purpose == Purpose::Worker)
     {
@@ -1316,6 +1343,9 @@ mod tests {
             .find(|d| d.id != live.id && d.label == "Phone")
             .unwrap();
         assert_eq!(phone.client, device_identity);
+        // The host recorded the key the phone connected with, to vouch for it.
+        let local = crate::iroh_link::local_id().await.to_string();
+        assert_eq!(state.lock().unwrap().relay_endpoint_ids(), [local]);
         let paired_at = phone.paired_at.unwrap();
         assert_eq!(credential.origin(), origin);
         assert_eq!(

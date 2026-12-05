@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Deploy the relay gate with the Cloudflare API and check that it answers.
-# Uses curl and jq only: this runs with the relay's hook token in its
-# environment, so it installs nothing.
+# Uses curl and jq only: this runs with the relay's hook token and the
+# operator token in its environment, so it installs nothing.
 set -euo pipefail
 
 : "${CLOUDFLARE_API_TOKEN:?Set the Cloudflare API token}"
 : "${CLOUDFLARE_ACCOUNT_ID:?Set the Cloudflare account id}"
 : "${RELAY_HOOK_TOKEN:?Set the token the relay sends to /v1/admit}"
+: "${OPERATOR_TOKEN:?Set the token OX hosts send to /v1/operator/vouch}"
 : "${APPLE_APP_IDS:?Set the allowed app ids, TEAMID.bundle.id, comma separated}"
 export ALLOW_DEVELOPMENT_ATTEST="${ALLOW_DEVELOPMENT_ATTEST:-false}"
 name="${OX_RELAY_GATE_NAME:-ox-relay-gate}"
@@ -38,7 +39,8 @@ migration_tag="$(cf "${api}/workers/scripts" |
     {type: "ratelimit", name: "PAIRING_LIMIT", namespace_id: "1003", simple: {limit: 5, period: 60}},
     {type: "plain_text", name: "APPLE_APP_IDS", text: env.APPLE_APP_IDS},
     {type: "plain_text", name: "ALLOW_DEVELOPMENT_ATTEST", text: env.ALLOW_DEVELOPMENT_ATTEST},
-    {type: "secret_text", name: "RELAY_HOOK_TOKEN", text: env.RELAY_HOOK_TOKEN}
+    {type: "secret_text", name: "RELAY_HOOK_TOKEN", text: env.RELAY_HOOK_TOKEN},
+    {type: "secret_text", name: "OPERATOR_TOKEN", text: env.OPERATOR_TOKEN}
   ]
 } + (if $tag == "" then {migrations: {new_tag: "v1", new_sqlite_classes: ["RelayGate"]}} else {} end)' \
   >"$tmp/metadata.json")
@@ -107,3 +109,13 @@ if [[ "$status" != 401 ]]; then
   exit 1
 fi
 echo "The relay hook answers false for an unknown id and 401 without the token"
+
+# The operator route refuses a request without its token. Checked without the
+# token, so the deploy admits nothing.
+status="$(curl --silent --max-time 20 --output /dev/null --write-out '%{http_code}' -X POST "${origin}/v1/operator/vouch" \
+  -H 'Content-Type: application/json' --data "{\"endpointIds\":[\"${zeros}\"]}" || true)"
+if [[ "$status" != 401 ]]; then
+  echo "Expected 401 from the operator route without its token." >&2
+  exit 1
+fi
+echo "The operator route answers 401 without its token"

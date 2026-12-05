@@ -9,11 +9,12 @@
 use std::{
     collections::HashMap,
     io,
+    path::Path,
     pin::Pin,
     str::FromStr,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -32,6 +33,11 @@ pub(crate) const ALPN: &[u8] = b"ox/host/1";
 pub const LOGIN: &str = "ox-iroh";
 const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 const CONNECT: Duration = Duration::from_secs(12);
+/// How a host names the relay gate in its address record: `ox-gate=<origin>`.
+pub(crate) const GATE_PREFIX: &str = "ox-gate=";
+/// A device admits itself at a host's gate at most this often per host.
+const SELF_ADMIT_EVERY: Duration = Duration::from_secs(10 * 60);
+const GATE_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub use crate::pairing::{IROH_SCHEME as SCHEME, iroh_origin as origin};
 
@@ -77,12 +83,16 @@ fn address(id: EndpointId) -> EndpointAddr {
     EndpointAddr::from(id)
 }
 
+/// Whether endpoints stay on this machine: tests, unless they ask for the
+/// public network.
+pub(crate) fn stays_local() -> bool {
+    cfg!(any(test, feature = "fixture-transport")) && std::env::var_os("OX_IROH_PUBLIC").is_none()
+}
+
 /// The builder every OX endpoint starts from. Tests stay on the machine: no
 /// relay and no address lookup.
 pub(crate) fn builder() -> iroh::endpoint::Builder {
-    if cfg!(any(test, feature = "fixture-transport"))
-        && std::env::var_os("OX_IROH_PUBLIC").is_none()
-    {
+    if stays_local() {
         Endpoint::builder(presets::Minimal).relay_mode(iroh::RelayMode::Disabled)
     } else {
         Endpoint::builder(presets::N0)
@@ -101,13 +111,186 @@ async fn on_runtime<T: Send + 'static>(
         .map_err(io::Error::other)?
 }
 
-/// This process's own endpoint. Its key is new on every start: a device is
-/// known to a host by its pairing credential and signing key, not by this key.
+type KeySource = Box<dyn Fn() -> io::Result<[u8; 32]> + Send + Sync>;
+static KEY_SOURCE: OnceLock<KeySource> = OnceLock::new();
+
+/// Where this process keeps its endpoint key. Set once at startup, before
+/// the first connection: Desktop, Mobile and the host each keep it with their
+/// other private state. Without it the key is new on every start.
+pub fn set_key_source(source: impl Fn() -> io::Result<[u8; 32]> + Send + Sync + 'static) {
+    let _ = KEY_SOURCE.set(Box::new(source));
+}
+
+/// Read the endpoint key saved at `path`, or make and save one. The file is
+/// private to this user (mode 0600). Two processes that create it at once
+/// both end up with the one that was saved first.
+pub fn load_or_create_key(path: &Path) -> io::Result<[u8; 32]> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    use std::{
+        io::{Read as _, Write as _},
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    };
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Saved {
+        key: String,
+    }
+    let read = |path: &Path| -> io::Result<[u8; 32]> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o077 != 0
+            || meta.len() > 4096
+        {
+            return Err(io::Error::other(
+                "The endpoint key file must be private to this user",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(4097).read_to_end(&mut bytes)?;
+        let saved: Saved = serde_json::from_slice(&bytes)?;
+        B64.decode(saved.key)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| io::Error::other("The saved endpoint key is unreadable"))
+    };
+    match read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key)
+        .map_err(|_| io::Error::other("The endpoint key needs OS randomness"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("The endpoint key needs a directory"))?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(
+        &mut file,
+        &Saved {
+            key: B64.encode(key),
+        },
+    )?;
+    file.flush()?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(key),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => read(path),
+        Err(e) => Err(e.error),
+    }
+}
+
+fn saved_key() -> Option<iroh::SecretKey> {
+    let source = KEY_SOURCE.get()?;
+    match source() {
+        Ok(bytes) => Some(iroh::SecretKey::from_bytes(&bytes)),
+        Err(e) => {
+            eprintln!("OX: using a new endpoint key for this run: {e}");
+            None
+        }
+    }
+}
+
+/// This process's own endpoint. A device is known to a host by its pairing
+/// credential and signing key; the endpoint key is what a relay admits, so it
+/// is kept across starts when [`set_key_source`] says where.
 async fn endpoint() -> io::Result<&'static Endpoint> {
     static ENDPOINT: tokio::sync::OnceCell<Endpoint> = tokio::sync::OnceCell::const_new();
     ENDPOINT
-        .get_or_try_init(|| on_runtime(async { builder().bind().await.map_err(io::Error::other) }))
+        .get_or_try_init(|| {
+            on_runtime(async {
+                let mut builder = builder();
+                if let Some(key) = saved_key() {
+                    builder = builder.secret_key(key);
+                }
+                builder.bind().await.map_err(io::Error::other)
+            })
+        })
         .await
+}
+
+/// The gate origin in a host's address record, when its value is an HTTPS
+/// origin on a DNS name. Anything else is ignored.
+pub(crate) fn gate_from_user_data(data: &str) -> Option<String> {
+    let value = data
+        .split_ascii_whitespace()
+        .find_map(|word| word.strip_prefix(GATE_PREFIX))?;
+    crate::relay::origin(value)
+}
+
+/// The body of a self-admission at a relay gate: signed by this endpoint's
+/// key over `ox-relay-gate/pairing/1\n<id>\n<issuedAt>`.
+pub(crate) fn pairing_request(key: &iroh::SecretKey, issued_at: i64) -> serde_json::Value {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    let id = key.public().to_string();
+    let message = format!("ox-relay-gate/pairing/1\n{id}\n{issued_at}");
+    let signature = B64.encode(key.sign(message.as_bytes()).to_bytes());
+    serde_json::json!({"endpointId": id, "issuedAt": issued_at, "signature": signature})
+}
+
+/// When the host names a relay gate, ask it to admit this endpoint for a few
+/// minutes, so it can reach a host whose relay admits only known keys. Done
+/// before a first pairing, and once after a failed connection. Returns
+/// whether the gate admitted it.
+async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
+    use futures_util::StreamExt as _;
+    static RECENT: Mutex<Option<HashMap<EndpointId, Instant>>> = Mutex::new(None);
+    if RECENT
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .get(&host)
+        .is_some_and(|at| at.elapsed() < SELF_ADMIT_EVERY)
+    {
+        return false;
+    }
+    let Ok(lookup) = endpoint.address_lookup() else {
+        return false;
+    };
+    let mut found = Box::pin(lookup.resolve(host));
+    let gate = tokio::time::timeout(GATE_TIMEOUT, async {
+        while let Some(item) = found.next().await {
+            if let Ok(Ok(item)) = item
+                && let Some(gate) = item
+                    .user_data()
+                    .and_then(|data| gate_from_user_data(data.as_ref()))
+            {
+                return Some(gate);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(gate) = gate else {
+        return false;
+    };
+    RECENT
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(host, Instant::now());
+    let issued_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let Ok(http) = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(GATE_TIMEOUT)
+        .build()
+    else {
+        return false;
+    };
+    http.post(format!("{gate}/v1/pairing"))
+        .json(&pairing_request(endpoint.secret_key(), issued_at))
+        .send()
+        .await
+        .is_ok_and(|answer| answer.status().is_success())
 }
 
 static LIVE: Mutex<Option<HashMap<EndpointId, Connection>>> = Mutex::new(None);
@@ -119,20 +302,40 @@ fn unreachable(error: impl std::fmt::Display) -> io::Error {
     )
 }
 
-async fn connect(id: EndpointId) -> io::Result<Connection> {
+async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> {
     let endpoint = endpoint().await?;
-    let connection = on_runtime(async move {
-        tokio::time::timeout(CONNECT, endpoint.connect(address(id), ALPN))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "The OX host did not answer."))?
-            .map_err(unreachable)
+    // Driven on the client runtime: when the caller gives up first, a
+    // connection made after a self-admission is still kept for its next try.
+    on_runtime(async move {
+        let dial = || async {
+            tokio::time::timeout(CONNECT, endpoint.connect(address(id), ALPN))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "The OX host did not answer.")
+                })?
+                .map_err(unreachable)
+        };
+        if first_contact {
+            admit_self(endpoint, id).await;
+        }
+        let connection = match dial().await {
+            // A relay that admits only known keys may not know this one yet.
+            Err(e) if !first_contact => {
+                if admit_self(endpoint, id).await {
+                    dial().await?
+                } else {
+                    return Err(e);
+                }
+            }
+            result => result?,
+        };
+        LIVE.lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(id, connection.clone());
+        Ok(connection)
     })
-    .await?;
-    LIVE.lock()
-        .unwrap()
-        .get_or_insert_default()
-        .insert(id, connection.clone());
-    Ok(connection)
+    .await
 }
 
 /// Stop reusing the connection to this host. A request that failed or timed
@@ -146,6 +349,11 @@ pub(crate) fn forget(origin: &str) {
 
 /// Open one stream to the host, reusing the live connection when there is one.
 pub(crate) async fn open(origin: &str) -> io::Result<Stream> {
+    open_for(origin, false).await
+}
+
+/// `first_contact` is a pairing: this device is new to the host and its relay.
+async fn open_for(origin: &str, first_contact: bool) -> io::Result<Stream> {
     let id = id(origin)?;
     let live = LIVE
         .lock()
@@ -158,7 +366,7 @@ pub(crate) async fn open(origin: &str) -> io::Result<Stream> {
     {
         return Ok(Stream { send, recv });
     }
-    let connection = connect(id).await?;
+    let connection = connect(id, first_contact).await?;
     let (send, recv) = connection.open_bi().await.map_err(unreachable)?;
     Ok(Stream { send, recv })
 }
@@ -214,8 +422,10 @@ pub(crate) async fn post(
     timeout: Duration,
     identity: Option<&crate::devices::ClientIdentity>,
 ) -> io::Result<Answer> {
+    // Asking to pair: by invitation, or in a host's pairing window.
+    let first_contact = matches!(path, "pair" | "pair/window");
     let exchange = async {
-        let stream = open(origin).await?;
+        let stream = open_for(origin, first_contact).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
@@ -264,9 +474,82 @@ pub(crate) async fn post(
     answer
 }
 
+/// This process's endpoint id, for tests that check what a host recorded.
+#[cfg(test)]
+pub(crate) async fn local_id() -> EndpointId {
+    endpoint().await.unwrap().id()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_endpoint_key_is_saved_privately_and_reused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iroh-endpoint-key.json");
+        let first = load_or_create_key(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(load_or_create_key(&path).unwrap(), first);
+        let other = load_or_create_key(&dir.path().join("other.json")).unwrap();
+        assert_ne!(other, first);
+        // The same key gives the same endpoint id on every start.
+        assert_eq!(
+            iroh::SecretKey::from_bytes(&first).public(),
+            iroh::SecretKey::from_bytes(&load_or_create_key(&path).unwrap()).public()
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(load_or_create_key(&path).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, b"{\"key\":\"short\"}").unwrap();
+        assert!(load_or_create_key(&path).is_err());
+    }
+
+    #[test]
+    fn a_host_names_its_gate_in_its_address_record() {
+        for (data, gate) in [
+            (
+                "ox-gate=https://gate.oxstack.eu",
+                Some("https://gate.oxstack.eu"),
+            ),
+            (
+                "other=1 ox-gate=https://gate.example:8443/",
+                Some("https://gate.example:8443"),
+            ),
+            ("ox-gate=http://gate.example", None),
+            ("ox-gate=https://192.0.2.1", None),
+            ("ox-gate=https://gate.example/v1", None),
+            ("ox-gate=https://user@gate.example", None),
+            ("gate=https://gate.example", None),
+            ("", None),
+        ] {
+            assert_eq!(gate_from_user_data(data).as_deref(), gate, "{data}");
+        }
+    }
+
+    #[test]
+    fn a_self_admission_is_signed_by_the_endpoint_key_as_the_gate_reads_it() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        let key = iroh::SecretKey::from_bytes(&[9; 32]);
+        let body = pairing_request(&key, 1_800_000_000_000);
+        let id = key.public().to_string();
+        assert_eq!(body["endpointId"], id.as_str());
+        assert_eq!(body["issuedAt"], 1_800_000_000_000_i64);
+        assert_eq!(
+            body.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["endpointId", "issuedAt", "signature"]
+        );
+        let signature: [u8; 64] = B64
+            .decode(body["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let message = format!("ox-relay-gate/pairing/1\n{id}\n1800000000000");
+        key.public()
+            .verify(message.as_bytes(), &iroh::Signature::from_bytes(&signature))
+            .unwrap();
+    }
 
     #[test]
     fn only_a_canonical_host_key_is_an_origin() {

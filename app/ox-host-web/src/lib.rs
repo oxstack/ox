@@ -31,6 +31,7 @@ mod push;
 #[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod push_relay;
 pub mod push_service;
+pub mod relay;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod server;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]

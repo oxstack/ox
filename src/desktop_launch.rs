@@ -90,6 +90,7 @@ const HOST_COMMANDS: &[&str] = &[
     "doctor",
     "pair",
     "iroh",
+    "relay",
     "pending",
     "approve",
     "deny",
@@ -118,6 +119,8 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
                             --worker-host lets another OX host launch workers here too
   pair --window             wait five minutes for a device with this host’s address to ask to pair
   iroh [on|off]             show, start or stop remote access by this host’s own key
+  relay [set URL [--gate ORIGIN] [--token-stdin] | off]
+                            show or set this host’s own iroh relay and its operator token
   pending                   list devices waiting to pair through a window
   approve <request-id>      accept one of them, registering the device
   deny <request-id>         refuse it
@@ -160,6 +163,7 @@ mod tests {
         for command in [
             "pair",
             "iroh",
+            "relay",
             "pending",
             "approve",
             "deny",

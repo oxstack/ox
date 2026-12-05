@@ -466,6 +466,148 @@ pub fn push(paths: &Paths, args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) const RELAY_HELP: &str = "ox host relay
+ox host relay set URL [--gate ORIGIN] [--token-stdin]
+ox host relay off
+
+Show or change the iroh relay this host uses as its home. Without one it uses
+iroh's public relays. With one, the host vouches at the relay's gate with the
+operator token for its own keys and those of its paired devices and linked
+hosts, every day and whenever one is added; devices that pair admit
+themselves there. The gate of https://relay-hel1.oxstack.eu is
+https://gate.oxstack.eu; any other relay needs --gate. The token is read from
+standard input with --token-stdin, or asked for without echo. It is stored
+in the host state directory with mode 0600 and never shown.";
+
+/// What `ox host relay` was asked for, before the token is read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RelayArgs {
+    Show,
+    Off,
+    Set {
+        url: String,
+        gate: Option<String>,
+        token_stdin: bool,
+    },
+}
+
+pub(crate) fn parse_relay_args(args: &[String]) -> Result<RelayArgs, String> {
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => Ok(RelayArgs::Show),
+        ["off"] => Ok(RelayArgs::Off),
+        ["set", url, ref rest @ ..] if !url.starts_with('-') => {
+            let mut gate = None;
+            let mut token_stdin = false;
+            let mut rest = rest.iter();
+            while let Some(flag) = rest.next() {
+                match *flag {
+                    "--gate" if gate.is_none() => {
+                        gate = Some(rest.next().ok_or(RELAY_HELP)?.to_string())
+                    }
+                    "--token-stdin" if !token_stdin => token_stdin = true,
+                    _ => return Err(RELAY_HELP.into()),
+                }
+            }
+            Ok(RelayArgs::Set {
+                url: url.to_owned(),
+                gate,
+                token_stdin,
+            })
+        }
+        _ => Err(RELAY_HELP.into()),
+    }
+}
+
+/// One line from standard input, or from the terminal without echo.
+fn read_token(from_stdin: bool) -> io::Result<String> {
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    let stdin = io::stdin();
+    if !from_stdin && !stdin.is_terminal() {
+        return Err(io::Error::other(
+            "Pass the operator token on standard input with --token-stdin.",
+        ));
+    }
+    let mut line = String::new();
+    if from_stdin {
+        stdin.lock().read_line(&mut line)?;
+    } else {
+        eprint!("Operator token: ");
+        io::stderr().flush()?;
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        let hidden = unsafe { libc::tcgetattr(0, &mut saved) } == 0 && {
+            let mut quiet = saved;
+            quiet.c_lflag &= !libc::ECHO;
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) == 0 }
+        };
+        let read = stdin.lock().read_line(&mut line);
+        if hidden {
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
+        }
+        eprintln!();
+        read?;
+    }
+    let token = line.trim().to_owned();
+    if token.is_empty() {
+        return Err(io::Error::other("No operator token was given."));
+    }
+    Ok(token)
+}
+
+pub fn relay(paths: &Paths, args: &[String]) -> io::Result<()> {
+    use ox_host_web::relay::{Edit, default_gate};
+    if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
+        println!("{RELAY_HELP}");
+        return Ok(());
+    }
+    let edit = match parse_relay_args(args).map_err(io::Error::other)? {
+        RelayArgs::Show => None,
+        RelayArgs::Off => Some(Edit::Off),
+        RelayArgs::Set {
+            url,
+            gate,
+            token_stdin,
+        } => {
+            // Refuse a missing gate before asking for the token.
+            let gate = match gate {
+                Some(gate) => gate,
+                None => default_gate(&url)
+                    .ok_or_else(|| {
+                        io::Error::other("Name the relay's gate with --gate https://<name>.")
+                    })?
+                    .to_owned(),
+            };
+            Some(Edit::Set {
+                url,
+                gate,
+                token: read_token(token_stdin)?,
+            })
+        }
+    };
+    access::status(paths).map_err(io::Error::other)?;
+    let reply = admin::request(&paths.state_dir, &Request::Relay { edit })?;
+    let status = reply
+        .relay
+        .ok_or_else(|| io::Error::other("Update the running OX host to set its relay."))?;
+    for line in status.lines() {
+        println!("{line}");
+    }
+    if status.url.is_some() {
+        match &reply.iroh_relay {
+            Some(home) => println!(
+                "Home relay: {} {}",
+                home.url,
+                if home.connected {
+                    "connected"
+                } else {
+                    "not connected"
+                }
+            ),
+            None => println!("Home relay: none while remote access is off"),
+        }
+    }
+    Ok(())
+}
+
 pub fn profile(paths: &Paths, kind: &str, args: &[String]) -> io::Result<()> {
     use ox_host_web::host_profile::Edit;
     if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
@@ -540,6 +682,53 @@ Policies: follow-interface (default), always-read, always-write, always-classifi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_arguments_name_a_url_an_optional_gate_and_where_the_token_comes_from() {
+        let parse = |words: &[&str]| {
+            parse_relay_args(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(parse(&[]), Ok(RelayArgs::Show));
+        assert_eq!(parse(&["off"]), Ok(RelayArgs::Off));
+        assert_eq!(
+            parse(&["set", "https://relay-hel1.oxstack.eu"]),
+            Ok(RelayArgs::Set {
+                url: "https://relay-hel1.oxstack.eu".into(),
+                gate: None,
+                token_stdin: false
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "set",
+                "https://relay.example",
+                "--token-stdin",
+                "--gate",
+                "https://gate.example"
+            ]),
+            Ok(RelayArgs::Set {
+                url: "https://relay.example".into(),
+                gate: Some("https://gate.example".into()),
+                token_stdin: true
+            })
+        );
+        for refused in [
+            &["set"][..],
+            &["set", "--gate", "https://gate.example"],
+            &["set", "https://relay.example", "--gate"],
+            &["set", "https://relay.example", "--token", "secret"],
+            &[
+                "set",
+                "https://relay.example",
+                "--token-stdin",
+                "--token-stdin",
+            ],
+            &["on"],
+            &["off", "now"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+    }
 
     fn args(words: &[&str]) -> Result<Option<PairRequest>, String> {
         parse_pair_args(&words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())

@@ -5,8 +5,9 @@ direct path to each other, and carries their traffic when no direct path
 exists. The traffic is encrypted end to end between the two devices; the relay
 sees who is connected and how much they send, never the content.
 
-These files set up one relay on a small Debian 13 server. The OX apps do not
-use it yet: they still use iroh's public relays.
+These files set up one relay on a small Debian 13 server. An OX host uses it
+as its home after `ox host relay set https://<hostname>`; without that, OX uses
+iroh's public relays. [Own iroh relay](../docs/configuration.md#use-your-own-iroh-relay)
 
 ## What you need
 
@@ -68,8 +69,11 @@ installed relay differs from it.
 ## Limits
 
 - The relay starts closed: `access = { allowlist = [] }` in `config.toml` refuses
-  every endpoint. It stays that way until the apps are given a way to be
-  admitted. Until then a refused endpoint simply never comes online on it.
+  every endpoint. To admit OX hosts and devices, replace it with the
+  [relay gate](../relay-gate/README.md#v1admit-the-relays-question)'s hook,
+  `access = { http = { url = "https://<gate host>/v1/admit" } }`, and give the
+  relay the hook token in `IROH_RELAY_HTTP_BEARER_TOKEN`. A refused endpoint
+  simply never comes online on it.
 - There is no monitoring or alert when the relay is down.
 - The server keeps no state worth backing up: a new one is ready after one
   run of the script and a DNS change.
