@@ -78,11 +78,12 @@ static __weak OXComposer *composer;
     __weak UIViewController *_transcriptReader;
     UIView *_topHairline;
     UITextView *_editor;
-    UIToolbar *_keyboardBar;
     UILabel *_placeholder;
     UIButton *_attach;
+    UIButton *_dismissKeyboard;
     UIButton *_send;
     UIButton *_stop;
+    UIView *_actionsSpacer;
     UIStackView *_actions;
     UIStackView *_footer;
     UIScrollView *_suggestionsScroll;
@@ -101,6 +102,7 @@ static __weak OXComposer *composer;
     uint64_t _suggestionsRevision;
     uint64_t _pendingSubmit;
     BOOL _canSubmit;
+    BOOL _conversation;
     BOOL _enterSends;
     BOOL _hasAttachments;
     BOOL _canAttach;
@@ -128,7 +130,7 @@ static __weak OXComposer *composer;
     _suggestionsCaret = NSNotFound;
     self.hidden = YES;
     self.backgroundColor = OXArcadeNav();
-    self.layoutMargins = UIEdgeInsetsMake(8, 12, 10, 12);
+    self.layoutMargins = UIEdgeInsetsMake(8, 12, 8, 12);
 
     _topHairline = [[UIView alloc] init];
     _topHairline.backgroundColor = OXArcadeLine();
@@ -150,29 +152,6 @@ static __weak OXComposer *composer;
     _editor.textContainer.lineFragmentPadding = 0;
     _editorHeight = [_editor.heightAnchor constraintEqualToConstant:48];
     _editorHeight.priority = UILayoutPriorityRequired - 1;
-
-    // A Done bar above the keyboard hides it and keeps the draft; it never sends.
-    UIToolbar *keyboardBar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
-    UIToolbarAppearance *barAppearance = [[UIToolbarAppearance alloc] init];
-    [barAppearance configureWithOpaqueBackground];
-    barAppearance.backgroundColor = OXArcadeNav();
-    barAppearance.shadowColor = OXArcadeLine();
-    keyboardBar.standardAppearance = barAppearance;
-    keyboardBar.compactAppearance = barAppearance;
-    keyboardBar.tintColor = OXArcadeAccent();
-    UIBarButtonItem *keyboardSpace =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
-                                                      target:nil
-                                                      action:nil];
-    UIBarButtonItem *keyboardDone =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                      target:self
-                                                      action:@selector(dismissKeyboard)];
-    keyboardDone.accessibilityLabel = @"Hide keyboard";
-    keyboardBar.items = @[keyboardSpace, keyboardDone];
-    [keyboardBar sizeToFit];
-    _keyboardBar = keyboardBar;
-    _editor.inputAccessoryView = keyboardBar;
 
     _placeholder = [[UILabel alloc] init];
     _placeholder.text = @"Message";
@@ -201,6 +180,9 @@ static __weak OXComposer *composer;
     _send = [UIButton buttonWithConfiguration:sendConfig primaryAction:nil];
     _send.layer.masksToBounds = NO;
     _send.accessibilityLabel = @"Send";
+    [_send setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_send setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                           forAxis:UILayoutConstraintAxisHorizontal];
     __weak OXComposer *weakSelf = self;
     _send.configurationUpdateHandler = ^(UIButton *button) {
         UIButtonConfiguration *updated = [button.configuration copy];
@@ -231,6 +213,9 @@ static __weak OXComposer *composer;
         };
     _stop = [UIButton buttonWithConfiguration:stopConfig primaryAction:nil];
     _stop.accessibilityLabel = @"Stop turn";
+    [_stop setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_stop setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                           forAxis:UILayoutConstraintAxisHorizontal];
     [_stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside];
 
     UIButtonConfiguration *attachConfig = [UIButtonConfiguration plainButtonConfiguration];
@@ -251,11 +236,58 @@ static __weak OXComposer *composer;
                                              forAxis:UILayoutConstraintAxisHorizontal];
     _attach.showsMenuAsPrimaryAction = YES;
 
-    _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_stop, _send]];
+    // Integrated keyboard dismissal lives inside the composer pill while editing,
+    // avoiding a separate toolbar strip above the keyboard. It keeps the draft
+    // and never sends.
+    UIButtonConfiguration *dismissConfig = [UIButtonConfiguration plainButtonConfiguration];
+    dismissConfig.baseForegroundColor = OXCMuted();
+    dismissConfig.contentInsets = NSDirectionalEdgeInsetsMake(8, 6, 8, 6);
+    UIImage *dismissImage =
+        [UIImage systemImageNamed:@"keyboard.chevron.compact.down" withConfiguration:symbolConfig]
+        ?: [UIImage systemImageNamed:@"chevron.down" withConfiguration:symbolConfig];
+    dismissConfig.image = dismissImage;
+    _dismissKeyboard = [UIButton buttonWithConfiguration:dismissConfig primaryAction:nil];
+    _dismissKeyboard.accessibilityLabel = @"Hide keyboard";
+    _dismissKeyboard.accessibilityHint = @"Keeps your draft";
+    _dismissKeyboard.hidden = YES;
+    _dismissKeyboard.alpha = 0.0;
+    [_dismissKeyboard setContentHuggingPriority:UILayoutPriorityRequired
+                                        forAxis:UILayoutConstraintAxisHorizontal];
+    [_dismissKeyboard setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                      forAxis:UILayoutConstraintAxisHorizontal];
+    _dismissKeyboard.configurationUpdateHandler = ^(UIButton *button) {
+        UIButtonConfiguration *updated = [button.configuration copy];
+        if (!updated) {
+            return;
+        }
+        updated.baseForegroundColor = button.isHighlighted ? OXArcadeForeground() : OXCMuted();
+        BOOL pressed = button.isHighlighted && !UIAccessibilityIsReduceMotionEnabled();
+        button.transform = pressed ? CGAffineTransformMakeScale(0.92, 0.92) : CGAffineTransformIdentity;
+        button.configuration = updated;
+    };
+    [_dismissKeyboard addTarget:self
+                         action:@selector(dismissKeyboardFromButton)
+               forControlEvents:UIControlEventTouchUpInside];
+
+    _actionsSpacer = [[UIView alloc] init];
+    _actionsSpacer.userInteractionEnabled = NO;
+    _actionsSpacer.isAccessibilityElement = NO;
+    _actionsSpacer.hidden = YES;
+    [_actionsSpacer setContentHuggingPriority:UILayoutPriorityFittingSizeLevel
+                                      forAxis:UILayoutConstraintAxisHorizontal];
+    [_actionsSpacer setContentCompressionResistancePriority:UILayoutPriorityFittingSizeLevel
+                                                    forAxis:UILayoutConstraintAxisHorizontal];
+    NSLayoutConstraint *spacerHeight = [_actionsSpacer.heightAnchor constraintEqualToConstant:0];
+    spacerHeight.priority = UILayoutPriorityRequired - 1;
+    spacerHeight.active = YES;
+
+    _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_actionsSpacer, _stop, _send]];
     _actions.spacing = 4;
+    _actions.alignment = UIStackViewAlignmentBottom;
     [_actions setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _actions]];
+    _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _dismissKeyboard, _actions]];
     _footer.spacing = 4;
+    [_footer setCustomSpacing:2 afterView:_editor];
     _footer.backgroundColor = OXArcadePanel();
     _footer.layer.cornerRadius = 16;
     _footer.layer.cornerCurve = kCACornerCurveContinuous;
@@ -305,6 +337,8 @@ static __weak OXComposer *composer;
     NSLayoutConstraint *footerBottom = [_content.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor];
     NSLayoutConstraint *attachHeight = [_attach.heightAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *attachWidth = [_attach.widthAnchor constraintGreaterThanOrEqualToConstant:48];
+    NSLayoutConstraint *dismissHeight = [_dismissKeyboard.heightAnchor constraintGreaterThanOrEqualToConstant:48];
+    NSLayoutConstraint *dismissWidth = [_dismissKeyboard.widthAnchor constraintGreaterThanOrEqualToConstant:44];
     NSLayoutConstraint *sendHeight = [_send.heightAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *stopWidth = [_stop.widthAnchor constraintGreaterThanOrEqualToConstant:48];
@@ -314,6 +348,8 @@ static __weak OXComposer *composer;
     footerBottom.priority = UILayoutPriorityRequired - 1;
     attachHeight.priority = UILayoutPriorityRequired - 1;
     attachWidth.priority = UILayoutPriorityRequired - 1;
+    dismissHeight.priority = UILayoutPriorityRequired - 1;
+    dismissWidth.priority = UILayoutPriorityRequired - 1;
     sendHeight.priority = UILayoutPriorityRequired - 1;
     stopHeight.priority = UILayoutPriorityRequired - 1;
     readerHeight.priority = UILayoutPriorityRequired - 1;
@@ -331,6 +367,8 @@ static __weak OXComposer *composer;
         [_placeholder.trailingAnchor constraintLessThanOrEqualToAnchor:_editor.frameLayoutGuide.trailingAnchor constant:-12],
         attachHeight,
         attachWidth,
+        dismissHeight,
+        dismissWidth,
         sendHeight,
         stopHeight,
         stopWidth,
@@ -371,7 +409,8 @@ static __weak OXComposer *composer;
             fabs(CGRectGetMaxY(attach) - CGRectGetMaxY(stop)) <= 1 &&
             fabs(CGRectGetMaxY(stop) - CGRectGetMaxY(steer)) <= 1 &&
             fabs(attach.size.height - steer.size.height) <= 1 &&
-            CGRectGetWidth(editor) >= 120 && _attach.menu.children.count == 2) {
+            CGRectGetWidth(editor) >= 120 && _attach.menu.children.count == 2 &&
+            _editor.inputAccessoryView == nil && _dismissKeyboard.hidden) {
             _verifyActiveLayout = NO;
             fputs("OX Mobile multiline composer aligned with Photos and Files\n", stderr);
         }
@@ -383,24 +422,107 @@ static __weak OXComposer *composer;
     UIColor *border = _editor.isFirstResponder ? OXArcadeAccent() : OXCLineStrong();
     _footer.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
     [_send setNeedsUpdateConfiguration];
+    [_dismissKeyboard setNeedsUpdateConfiguration];
+}
+
+- (BOOL)shouldStackFooter {
+    BOOL largeText = UIContentSizeCategoryIsAccessibilityCategory(
+        self.traitCollection.preferredContentSizeCategory);
+    if (largeText) {
+        return YES;
+    }
+    // While steering a running turn on compact phones, Stop + Steer + Hide
+    // keyboard + Attach would squeeze the editor; tuck the actions row under
+    // the editor inside the same composer pill.
+    BOOL crowded = !_dismissKeyboard.hidden && !_stop.hidden && !_send.hidden;
+    if (!crowded) {
+        return NO;
+    }
+    CGFloat width = CGRectGetWidth(self.bounds);
+    return width > 0 && width < 404.0;
+}
+
+- (void)updateFooterLayout {
+    BOOL stacked = [self shouldStackFooter];
+    UILayoutConstraintAxis axis = stacked ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    if (_footer.axis != axis) {
+        _footer.axis = axis;
+        _footer.alignment = stacked ? UIStackViewAlignmentFill : UIStackViewAlignmentBottom;
+        _actionsSpacer.hidden = !stacked;
+        [_actions setContentHuggingPriority:stacked ? UILayoutPriorityDefaultLow : UILayoutPriorityRequired
+                                    forAxis:UILayoutConstraintAxisHorizontal];
+        if (stacked) {
+            if (_attach.superview != _actions) {
+                [_footer removeArrangedSubview:_attach];
+                [_attach removeFromSuperview];
+                [_actions insertArrangedSubview:_attach atIndex:0];
+            }
+            if (_dismissKeyboard.superview != _actions) {
+                [_footer removeArrangedSubview:_dismissKeyboard];
+                [_dismissKeyboard removeFromSuperview];
+                NSUInteger spacerIndex = [_actions.arrangedSubviews indexOfObject:_actionsSpacer];
+                NSUInteger insertIndex = (spacerIndex == NSNotFound) ? 0 : spacerIndex + 1;
+                [_actions insertArrangedSubview:_dismissKeyboard atIndex:insertIndex];
+            }
+            [_footer setCustomSpacing:UIStackViewSpacingUseDefault afterView:_editor];
+        } else {
+            if (_attach.superview != _footer) {
+                [_actions removeArrangedSubview:_attach];
+                [_attach removeFromSuperview];
+                [_footer insertArrangedSubview:_attach atIndex:0];
+            }
+            if (_dismissKeyboard.superview != _footer) {
+                [_actions removeArrangedSubview:_dismissKeyboard];
+                [_dismissKeyboard removeFromSuperview];
+                NSUInteger editorIndex = [_footer.arrangedSubviews indexOfObject:_editor];
+                NSUInteger insertIndex = (editorIndex == NSNotFound) ? _footer.arrangedSubviews.count : editorIndex + 1;
+                [_footer insertArrangedSubview:_dismissKeyboard atIndex:insertIndex];
+            }
+            [_footer setCustomSpacing:2 afterView:_editor];
+        }
+    }
+    BOOL hasTrailingAction = _conversation && (!_stop.hidden || !_send.hidden);
+    _actions.hidden = stacked
+        ? (_attach.hidden && _dismissKeyboard.hidden && !hasTrailingAction)
+        : !hasTrailingAction;
+}
+
+- (void)updateDismissKeyboardVisibilityAnimated:(BOOL)animated {
+    BOOL hidden = !_editor.isFirstResponder;
+    if (_dismissKeyboard.hidden == hidden && _dismissKeyboard.alpha == (hidden ? 0.0 : 1.0)) {
+        return;
+    }
+    if (!animated || UIAccessibilityIsReduceMotionEnabled() || !self.window) {
+        _dismissKeyboard.hidden = hidden;
+        _dismissKeyboard.alpha = hidden ? 0.0 : 1.0;
+        [self updateFooterLayout];
+        [self setNeedsLayout];
+        return;
+    }
+    if (!hidden) {
+        _dismissKeyboard.alpha = 0.0;
+    }
+    [UIView animateWithDuration:0.18
+                          delay:0
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+                         self->_dismissKeyboard.hidden = hidden;
+                         self->_dismissKeyboard.alpha = hidden ? 0.0 : 1.0;
+                         [self updateFooterLayout];
+                         [self layoutIfNeeded];
+                     }
+                     completion:^(BOOL finished) {
+                         (void)finished;
+                         BOOL stillHidden = !self->_editor.isFirstResponder;
+                         self->_dismissKeyboard.hidden = stillHidden;
+                         self->_dismissKeyboard.alpha = stillHidden ? 0.0 : 1.0;
+                         [self updateFooterLayout];
+                     }];
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    BOOL largeText = UIContentSizeCategoryIsAccessibilityCategory(
-        self.traitCollection.preferredContentSizeCategory);
-    UILayoutConstraintAxis axis = largeText ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
-    if (_footer.axis != axis) {
-        _footer.axis = axis;
-        _footer.alignment = largeText ? UIStackViewAlignmentFill : UIStackViewAlignmentBottom;
-        if (largeText && _attach.superview != _actions) {
-            [_footer removeArrangedSubview:_attach];
-            [_actions insertArrangedSubview:_attach atIndex:0];
-        } else if (!largeText && _attach.superview != _footer) {
-            [_actions removeArrangedSubview:_attach];
-            [_footer insertArrangedSubview:_attach atIndex:0];
-        }
-    }
+    [self updateFooterLayout];
     [self updateEditorHeight];
 #if TARGET_OS_SIMULATOR
     if (_verifyActiveLayout) {
@@ -463,7 +585,8 @@ static __weak OXComposer *composer;
     BOOL hasInput = _hasAttachments ||
         [_editor.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length != 0;
     _send.enabled = _canSubmit && _pendingSubmit == 0 && !_editor.markedTextRange && hasInput;
-    _send.hidden = !_stop.hidden && !hasInput;
+    _send.hidden = !_conversation || (!_stop.hidden && !hasInput);
+    [self updateFooterLayout];
     [self updateSuggestions];
 }
 
@@ -668,9 +791,9 @@ static __weak OXComposer *composer;
             identifier:nil handler:^(UIAction *action) { [weakSelf attach:OXComposerFiles epoch:epoch]; }];
         _attach.menu = [UIMenu menuWithChildren:@[photos, files]];
     }
+    _conversation = conversation;
     _attach.hidden = !conversation || !canAttach;
-    _stop.hidden = !running;
-    _actions.hidden = !conversation;
+    _stop.hidden = !conversation || !running;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
     NSString *expectedTitle = running ? @"Steer" : @"Send";
@@ -694,6 +817,7 @@ static __weak OXComposer *composer;
 
 - (void)textViewDidBeginEditing:(UITextView *)textView {
     (void)textView;
+    [self updateDismissKeyboardVisibilityAnimated:YES];
     [self updateArcadeLayerColors];
 }
 
@@ -701,7 +825,13 @@ static __weak OXComposer *composer;
     (void)textView;
     // Whatever was typed stays the draft when the keyboard goes away.
     [self deliverCommittedText];
+    [self updateDismissKeyboardVisibilityAnimated:YES];
     [self updateArcadeLayerColors];
+}
+
+- (void)dismissKeyboardFromButton {
+    ox_ios_haptic(0);
+    [self dismissKeyboard];
 }
 
 - (void)dismissKeyboard {
@@ -807,17 +937,14 @@ static __weak OXComposer *composer;
     switch (style) {
         case 1:
             self.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
-            _keyboardBar.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
             _editor.keyboardAppearance = UIKeyboardAppearanceLight;
             break;
         case 2:
             self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-            _keyboardBar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
             _editor.keyboardAppearance = UIKeyboardAppearanceDark;
             break;
         default:
             self.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
-            _keyboardBar.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
             _editor.keyboardAppearance = UIKeyboardAppearanceDefault;
             break;
     }
