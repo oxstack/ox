@@ -43,6 +43,9 @@ struct Inventory {
     warning: Option<String>,
     project_placement: Option<ProjectRule>,
     placement_error: Option<String>,
+    #[serde(default)]
+    named_placements: std::collections::BTreeMap<String, String>,
+    background_placement: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -51,42 +54,70 @@ struct ProjectRule {
     os: Option<String>,
 }
 
+impl Inventory {
+    fn selects(&self, target: &str, entry: &Entry) -> bool {
+        let default_rule = self.project_placement.as_ref();
+        let (selector, os) = match target {
+            "project" => (
+                default_rule
+                    .and_then(|rule| rule.host.as_deref())
+                    .unwrap_or("auto"),
+                default_rule.and_then(|rule| rule.os.as_deref()),
+            ),
+            _ if target.starts_with("rule:") => {
+                let Some(selector) = self.named_placements.get(&target["rule:".len()..]) else {
+                    return false;
+                };
+                (
+                    selector.as_str(),
+                    default_rule.and_then(|rule| rule.os.as_deref()),
+                )
+            }
+            _ => (target, None),
+        };
+        if os.is_some_and(|os| {
+            entry
+                .host
+                .resources
+                .as_ref()
+                .is_none_or(|r| !os.eq_ignore_ascii_case(&r.os))
+        }) {
+            return false;
+        }
+        if let Some(label) = selector.strip_prefix("label:") {
+            return entry
+                .host
+                .labels
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(label));
+        }
+        if let Ok(id) = uuid::Uuid::parse_str(selector) {
+            return uuid::Uuid::parse_str(&entry.host.id).ok() == Some(id);
+        }
+        match selector {
+            "auto" => true,
+            "parent" => entry.parent_host,
+            _ => {
+                selector == entry.host.id
+                    || selector.eq_ignore_ascii_case(&entry.host.name)
+                    || entry
+                        .paired_name
+                        .as_ref()
+                        .is_some_and(|name| selector.eq_ignore_ascii_case(name))
+            }
+        }
+    }
+}
+
 fn limit_lines(inventory: &Inventory, target: &str, route: &Route, now: i64) -> Vec<String> {
     if route.is_api() {
         return Vec::new();
     }
     let mut lines = Vec::new();
-    let rule = (target == "project")
-        .then_some(inventory.project_placement.as_ref())
-        .flatten();
-    let selector = rule
-        .and_then(|r| r.host.as_deref())
-        .unwrap_or(if target == "project" { "auto" } else { target });
     for entry in &inventory.hosts {
         let name = entry.paired_name.as_ref().unwrap_or(&entry.host.name);
-        let selected = selector == "auto"
-            || if let Some(label) = selector.strip_prefix("label:") {
-                entry
-                    .host
-                    .labels
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(label))
-            } else if selector == "parent" {
-                entry.parent_host
-            } else {
-                selector == entry.host.id
-                    || selector.eq_ignore_ascii_case(name)
-                    || selector.eq_ignore_ascii_case(&entry.host.name)
-            };
-        if !selected
+        if !inventory.selects(target, entry)
             || entry.status != "online"
-            || rule.and_then(|r| r.os.as_ref()).is_some_and(|os| {
-                entry
-                    .host
-                    .resources
-                    .as_ref()
-                    .is_none_or(|r| !os.eq_ignore_ascii_case(&r.os))
-            })
             || !entry
                 .routes
                 .iter()
@@ -219,10 +250,7 @@ impl Picker {
         };
         let route = runtime.route(None);
         inventory.hosts.iter().any(|entry| {
-            let selected = matches!(self.target.as_str(), "auto" | "project")
-                || (self.target == "parent" && entry.parent_host)
-                || self.target == entry.host.id;
-            selected
+            inventory.selects(&self.target, entry)
                 && entry.status == "online"
                 && (runtime != Runtime::Codex || entry.codex_subscription_workers)
                 && entry
@@ -241,9 +269,7 @@ impl Picker {
             inventory
                 .hosts
                 .iter()
-                .filter(|e| {
-                    matches!(self.target.as_str(), "auto" | "project") || self.target == e.host.id
-                })
+                .filter(|entry| inventory.selects(&self.target, entry))
                 .flat_map(|e| e.routes.iter())
                 .filter_map(|route| match route {
                     OfferedRoute::Known(route) => Some(route),
@@ -265,6 +291,10 @@ impl Picker {
             return Err("The selected host does not offer this subscription for workers. Check its sign-in and OX version, or choose an API model.".into());
         }
         if self.target == "project" {
+            return Ok(());
+        }
+        if let Some(rule) = self.target.strip_prefix("rule:") {
+            start.placement = Some(rule.to_owned());
             return Ok(());
         }
         start.host = Some(self.target.clone());
@@ -365,6 +395,14 @@ impl Workbench {
                 .join(" · ");
                 entries.push(("project".into(), label, true));
             }
+            entries.extend(inventory.named_placements.iter().map(|(name, host)| {
+                let label = if inventory.background_placement.as_ref() == Some(name) {
+                    format!("{name} · {host} · Background preference")
+                } else {
+                    format!("{name} · {host}")
+                };
+                (format!("rule:{name}"), label, true)
+            }));
             entries.push(("auto".into(), "Auto (match requirements)".into(), true));
         }
         for (i, (id, label, enabled)) in entries.into_iter().enumerate() {
@@ -388,6 +426,26 @@ impl Workbench {
             content = content.child(small(p, status.to_owned()));
         }
         if let Some(inventory) = inventory {
+            if let Some(rule) = picker.target.strip_prefix("rule:") {
+                let matching: Vec<_> = inventory
+                    .hosts
+                    .iter()
+                    .filter(|entry| inventory.selects(&picker.target, entry))
+                    .collect();
+                if matching.is_empty() {
+                    content = content.child(small(p, format!("No known host matches {rule}.")));
+                } else if matching.iter().all(|entry| entry.status != "online") {
+                    let statuses = matching
+                        .iter()
+                        .map(|entry| {
+                            let name = entry.paired_name.as_ref().unwrap_or(&entry.host.name);
+                            format!("{name} · {}", entry.status.replace('_', " "))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    content = content.child(small(p, statuses));
+                }
+            }
             let linked = inventory.hosts.iter().any(|entry| !entry.parent_host);
             if !linked {
                 content = content.child(small(
@@ -461,11 +519,17 @@ mod tests {
             })
         };
         let inventory: Inventory = serde_json::from_value(json!({
-            "hosts":[row("laptop",10),row("studio",90)], "project_placement":{"host":"label:studio"}
+            "hosts":[row("laptop",10),row("studio",90)], "project_placement":{"host":"label:studio"},
+            "named_placements":{"background":"label:studio"}
         }))
         .unwrap();
         let route = Runtime::Claude.route(None);
-        for (target, pct) in [("parent", 10), ("studio", 90), ("project", 90)] {
+        for (target, pct) in [
+            ("parent", 10),
+            ("studio", 90),
+            ("project", 90),
+            ("rule:background", 90),
+        ] {
             let lines = limit_lines(&inventory, target, &route, 200);
             assert_eq!(lines.len(), 1);
             assert!(lines[0].contains(&format!("{pct}% used")));

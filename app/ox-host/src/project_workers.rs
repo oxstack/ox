@@ -79,6 +79,13 @@ pub(crate) fn of(projects: &[Project], cwd: &Path) -> Option<Governing> {
                 }
             }
         }
+        take(
+            &mut merged.background_placement,
+            &w.background_placement,
+            "background_placement",
+            n,
+            &mut from,
+        );
         take(&mut merged.results, &w.results, "results", n, &mut from);
         take(
             &mut merged.result_max_age_days,
@@ -270,6 +277,9 @@ impl Governing {
         if let Some(a) = w.approvals {
             out["approvals"] = json!(a);
         }
+        if let Some(rule) = &w.background_placement {
+            out["background_placement"] = json!(rule);
+        }
         if let Some(r) = w.results {
             out["results"] = r.name().into();
         }
@@ -326,6 +336,7 @@ pub(crate) fn set(workers: &mut ProjectWorkers, key: &str, value: &str) -> Resul
         }
     };
     match key {
+        "background_placement" => workers.background_placement = Some(value.to_owned()),
         "placement.default" => placement(workers).default = Some(value.to_owned()),
         "placement.os" => placement(workers).os = Some(value.to_owned()),
         "results" => {
@@ -380,6 +391,7 @@ pub(crate) fn set(workers: &mut ProjectWorkers, key: &str, value: &str) -> Resul
 /// Removes one setting, so the host behaves as it does without it.
 pub(crate) fn unset(workers: &mut ProjectWorkers, key: &str) -> Result<(), String> {
     match key {
+        "background_placement" => workers.background_placement = None,
         "placement" => workers.placement = None,
         "placement.default" => placement(workers).default = None,
         "placement.os" => placement(workers).os = None,
@@ -437,6 +449,9 @@ pub(crate) fn show(workers: Option<&ProjectWorkers>) -> String {
         for (k, v) in &p.named {
             line(&format!("placement.{k}"), v.clone());
         }
+    }
+    if let Some(rule) = &w.background_placement {
+        line("background_placement", rule.clone());
     }
     if let Some(r) = w.results {
         line("results", r.name().into());

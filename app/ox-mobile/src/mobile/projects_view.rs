@@ -114,6 +114,7 @@ struct RulesForm {
     opened: RulesDraft,
     placement_default: Field,
     placement_os: Field,
+    background_placement: Field,
     result_days: Field,
     max_minutes: Field,
     max_per_parent: Field,
@@ -470,6 +471,12 @@ impl Mobile {
                 cx,
             ),
             placement_os: Field::new("Not set · linux or macos", &draft.placement_os, window, cx),
+            background_placement: Field::new(
+                "Named rule or off",
+                &draft.background_placement,
+                window,
+                cx,
+            ),
             result_days: Field::new("Not set · days", &draft.result_max_age_days, window, cx),
             max_minutes: Field::new(
                 "Not set · 1 to 10080",
@@ -2638,6 +2645,9 @@ impl Mobile {
                     .child(rules.placement_default.view(cx))
                     .child(label("Placement: operating system", palette))
                     .child(rules.placement_os.view(cx))
+                    .child(label("Background preference", palette))
+                    .child(rules.background_placement.view(cx))
+                    .child(note("Suggest a named rule for long tasks that can run away from this host. Enter off to disable inherited advice.", palette))
                     .child(label("Named placement rules", palette))
                     .children(named)
                     .child(
@@ -2735,6 +2745,7 @@ impl Mobile {
         let mut draft = rules.draft.clone();
         draft.placement_default = rules.placement_default.text(cx);
         draft.placement_os = rules.placement_os.text(cx);
+        draft.background_placement = rules.background_placement.text(cx);
         draft.result_max_age_days = rules.result_days.text(cx);
         draft.default_max_minutes = rules.max_minutes.text(cx);
         draft.max_per_parent = rules.max_per_parent.text(cx);

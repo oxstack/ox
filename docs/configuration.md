@@ -959,7 +959,22 @@ heavy = "label:big"
 os = "linux"
 ```
 
-A worker with `placement: "heavy"` uses the named rule. A launch without an explicit host or hardware request uses the default rule, then falls back to the parent when the project has no rule. An OS-only rule prefers the parent if eligible. The sheet shows **Project rule** alongside the explicit choices when the project sets a default host or OS. A rule naming a remote host authorizes sending the tracked snapshot and non-ignored, untracked inputs to that paired host. An unmet choice reports why it failed. A writable remote job needs a target that supports write results. Its existing link grant and host policy determine the effective permission.
+Select **heavy** under **Run on** in the Desktop worker sheet or on mobile under **Start worker → Choose host or rule**. In the terminal run `ox worker hosts` to see the choices, `ox worker start --placement heavy codex 'Run the tests'` to start, and `ox worker status JOB` or `ox worker cancel JOB` from the same checkout to manage the job. Desktop also accepts `/worker codex --placement heavy run the tests`. An agent can pass `placement: "heavy"` to `start_ox_worker`. A launch without an explicit host or hardware request uses the default rule, then falls back to the parent when the project has no rule. An OS-only rule prefers the parent if eligible. The sheet shows **Project rule** alongside the explicit choices when the project sets a default host or OS. A rule naming a remote host authorizes sending the tracked snapshot and non-ignored, untracked inputs to that paired host. An unmet choice reports why it failed. A writable remote job needs a target that supports write results. Its existing link grant and host policy determine the effective permission.
+
+To keep portable jobs off the session host, label the home server with
+`ox host labels set background` (include any other labels you want to keep).
+Add `background = "label:background"` under `[workers.placement]` on the
+parent project and leave `default = "parent"`. Select **background** to run
+the job on a matching host. If no matching host is online and eligible, OX
+reports the reason. The parent remains available as a separate choice.
+
+To have the agent choose this rule for long, portable worker tasks, enter its
+name under **Worker rules → Background preference** on Desktop or mobile.
+In the CLI, use `ox host project workers OX set background_placement background`
+or set `background_placement = "background"` under `[workers]` in `codeox.toml`.
+Set the preference to `off` to disable inherited advice. This is advice
+for agent-initiated workers and keeps the regular default available for
+interactive or host-dependent work. Explicit placement still takes precedence.
 
 Set the result destination in the project’s `codeox.toml`. Values you omit inherit your `$CODEX_HOME/codeox.toml` settings.
 
@@ -1003,6 +1018,7 @@ ox host project workers OX --json
 | Key | Value | Effect |
 | --- | --- | --- |
 | `placement.default`, `placement.os`, `placement.NAME` | host name, stable ID or `label:...`; OS | Same as `[workers.placement]`, key by key. |
+| `background_placement` | a named rule or `off` | Suggested placement for long, portable worker jobs. |
 | `results` | `branch`, `ref` or `direct` | Where a remote worker's result is kept. |
 | `result_max_age_days` | 1 or more | When OX retires a result ref. |
 | `default_route` | `codex`, `claude`, `codex:ALIAS`, `claude:ALIAS` | Advice for the agent, reported by `list_ox_hosts`. Never enforced. |

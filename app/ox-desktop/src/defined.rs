@@ -394,6 +394,7 @@ pub(crate) fn effective_workers(
     }
     Some(ProjectWorkers {
         placement: (placement != ProjectPlacement::default()).then_some(placement),
+        background_placement: first!(background_placement),
         results: first!(results),
         result_max_age_days: first!(result_max_age_days),
         default_route: first!(default_route),

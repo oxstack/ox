@@ -18,6 +18,7 @@ pub(crate) struct Form {
     pub placement_os: String,
     /// `name=selector` pairs separated by commas.
     pub placement_named: String,
+    pub background_placement: String,
     pub results: Option<ProjectResults>,
     pub result_max_age_days: String,
     pub default_route: Option<Route>,
@@ -62,6 +63,7 @@ impl Form {
                 .map(|(name, host)| format!("{name}={host}"))
                 .collect::<Vec<_>>()
                 .join(", "),
+            background_placement: w.background_placement.clone().unwrap_or_default(),
             results: w.results,
             result_max_age_days: number(w.result_max_age_days),
             default_route: w.default_route.clone(),
@@ -92,6 +94,7 @@ impl Form {
         };
         let workers = ProjectWorkers {
             placement,
+            background_placement: text(&self.background_placement),
             results: self.results,
             result_max_age_days: parse_number("Keep results for", &self.result_max_age_days)?,
             default_route: self.default_route.clone(),
@@ -154,6 +157,7 @@ impl Form {
         changed!(
             placement_default,
             placement_os,
+            background_placement,
             results,
             result_max_age_days,
             default_route,
