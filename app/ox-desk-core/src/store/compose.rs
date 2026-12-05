@@ -2332,6 +2332,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_memory_guides_the_first_turn_without_an_attachment_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ready();
+        store.enable_memory(dir.path().join("memory.json"), "host-a".into());
+        for runtime in [
+            crate::runtime::Runtime::Codex,
+            crate::runtime::Runtime::Claude,
+        ] {
+            store.profile.route = runtime.route(None);
+            let (context, attachment) = store.first_turn_context();
+            assert_eq!(context.as_deref(), Some(ox_memory::agent_guidance()));
+            assert!(attachment.is_none());
+            assert!(store.sender_context().is_none());
+        }
+        store.profile.route = crate::runtime::Runtime::Antigravity.route(None);
+        assert_eq!(store.first_turn_context(), (None, None));
+    }
+
+    #[test]
     fn first_turn_attaches_tier1_memory_brief_once_and_not_on_followup() {
         let dir = tempfile::tempdir().unwrap();
         let mem_path = dir.path().join("memory.json");

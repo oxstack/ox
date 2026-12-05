@@ -893,7 +893,9 @@ model. If a mode fails, check the job status. You can also run it directly in
 Open **Settings → Memory** or search for **Open OX Memory** in the desktop command palette.
 Save a project preference, find a saved note, or edit, pin, and forget existing entries.
 Pinning makes an entry eligible for the budgeted memory brief on a new session.
-Agents can recall other eligible memories with the OX tools.
+In Codex and Claude Code sessions, OX asks the agent to recall relevant context and save durable things it learns during work. A preference you use across projects belongs in global memory, a repository convention in project memory, and a machine-specific fact in host memory. Checkouts with the same Git origin share their project identity. Outside a Git repository, the session directory identifies the project. When a thread opens a checkout inside its scratch directory, its agent can pass that checkout as `project_dir` to save or recall repository memory.
+
+Learning starts with new work. OX does not import old chats or the clients' own memory files. To have agents save only on request, set `OX_MEMORY_AUTO_LEARN=0` in the environment of the OX launcher or host and start a new session. Existing entries remain available for recall.
 
 In a paired phone conversation, open the session menu and choose **OX Memory**.
 It shows shareable memories for that project and host, and can save a project preference.

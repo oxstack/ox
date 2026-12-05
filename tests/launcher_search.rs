@@ -344,6 +344,26 @@ fn native_sign_in_and_launch_use_stock_clients() {
             assert_eq!(overlay["apiKeyHelper"], "");
             received = lines.next().unwrap().to_owned();
         }
+        if args[0] != "login" {
+            let mut lines: Vec<_> = received.lines().collect();
+            if args[0] == "codex" {
+                assert_eq!(lines[2], "-c");
+                assert!(lines[3].starts_with("mcp_servers.ox_workers.url=\"http://127.0.0.1:"));
+                assert_eq!(
+                    &lines[4..8],
+                    &[
+                        "-c",
+                        "mcp_servers.ox_workers.bearer_token_env_var=\"OX_WORKER_SESSION\"",
+                        "-c",
+                        "mcp_servers.ox_workers.tool_timeout_sec=120"
+                    ]
+                );
+                lines.drain(2..8);
+            } else {
+                assert_claude_memory_server(lines.remove(0));
+            }
+            received = format!("{}\n", lines.join("\n"));
+        }
         match forwarded.split_once("{uuid}") {
             Some((before, after)) => {
                 let id = received
@@ -678,11 +698,28 @@ fn streamed_claude_subscription_checks_stock_and_owns_routing_settings() {
     assert_eq!(overlay["apiKeyHelper"], "");
     assert_eq!(overlay["env"]["ANTHROPIC_API_KEY"], "");
     assert_eq!(overlay["env"]["ANTHROPIC_BASE_URL"], "");
+    assert_claude_memory_server(parts.next().unwrap());
     assert_eq!(parts.next(), Some("--session-id"));
     assert!(is_uuid_v4(parts.next().unwrap()));
     assert_eq!(parts.collect::<Vec<_>>(), &stream[2..]);
     let env = read(&capture.0.join("run-env"));
     assert!(!env.contains("unrelated-key") && !env.contains("another-profile"));
+}
+
+fn assert_claude_memory_server(arg: &str) {
+    let config: serde_json::Value =
+        serde_json::from_str(arg.strip_prefix("--mcp-config=").unwrap()).unwrap();
+    let server = &config["mcpServers"]["ox_workers"];
+    assert!(
+        server["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+    assert_eq!(
+        server["headers"]["Authorization"],
+        "Bearer ${OX_WORKER_SESSION}"
+    );
 }
 
 fn is_uuid_v4(id: &str) -> bool {
@@ -731,7 +768,7 @@ fn an_old_codex_fails_the_launch_with_the_floor_and_its_own_error() {
 }
 
 #[test]
-fn a_subscription_session_can_consult_the_hosts_named_antigravity_model() {
+fn standalone_clients_share_memory_and_can_consult_an_installed_antigravity_model() {
     let bin = TempDir::new("agy-consult-bin");
     let home = TempDir::new("agy-consult-home");
     for client in ["claude", "codex"] {
@@ -745,6 +782,34 @@ fn a_subscription_session_can_consult_the_hosts_named_antigravity_model() {
         r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-token"}}"#,
     )
     .unwrap();
+    // A PATH containing only the clients and their interpreter has no worker provider.
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("python3"))
+        .find(|path| path.is_absolute() && path.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(python, bin.0.join("python3")).unwrap();
+    fs::create_dir(home.0.join("atlas")).unwrap();
+    for args in [["claude", "--native"], ["codex", "--chatgpt"]] {
+        let mut command = Command::new(binary());
+        command.env_clear();
+        if args[0] == "codex" {
+            command.env("OX_MEMORY_AUTO_LEARN", "0");
+        }
+        let output = command
+            .args(args)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CODEX_HOME", &home.0)
+            .env("PATH", &bin.0)
+            .env("FIXTURE_MEMORY_ONLY", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     executable::write(
         &bin.0.join("agy"),
         r#"#!/usr/bin/env python3

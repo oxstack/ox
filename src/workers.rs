@@ -2,7 +2,6 @@
 //! subscription session. The stock client retains its own inference and tools.
 
 mod antigravity;
-pub(crate) use antigravity::installed as antigravity_installed;
 mod jobs;
 mod picker;
 
@@ -51,15 +50,8 @@ impl Relay {
         }
     }
 
-    pub(crate) async fn load(home: &Path) -> Result<Option<Self>, RelayError> {
+    pub(crate) async fn load() -> Result<Option<Self>, RelayError> {
         if crate::native::title_generation() {
-            return Ok(None);
-        }
-        let path = CodeoxConfig::path(home);
-        if !crate::host_lifetime::hosted()
-            && !path.try_exists()?
-            && antigravity::executable().is_none()
-        {
             return Ok(None);
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -81,7 +73,7 @@ impl Relay {
             && !crate::host_lifetime::hosted()
             && !CodeoxConfig::path(home).try_exists()?
         {
-            Tools::Consultation
+            Tools::standalone()
         } else {
             Tools::All
         };
@@ -90,8 +82,10 @@ impl Relay {
         command.args(mcp);
         command.args(args);
         crate::exempt_loopback_proxy(&mut command);
-        if tools == Tools::Consultation {
-            eprintln!("ox: Ask Antigravity for a design review in this session.");
+        if tools == Tools::Memory {
+            eprintln!("ox: OX Memory enabled.");
+        } else if tools == Tools::Consultation {
+            eprintln!("ox: OX Memory and Antigravity consultations enabled.");
         } else if gateway.service.app.get().is_some() || CodeoxConfig::path(home).is_file() {
             eprintln!(
                 "ox: API workers enabled. Ask for the ox model list or name an API model to delegate to."
@@ -184,11 +178,24 @@ pub(crate) enum Tools {
     All,
     Hosted,
     Consultation,
+    Memory,
 }
 
 impl Tools {
+    pub(crate) fn standalone() -> Self {
+        if antigravity::installed() {
+            Self::Consultation
+        } else {
+            Self::Memory
+        }
+    }
+
     fn allows(self, name: &str) -> bool {
+        if matches!(name, "recall_ox_memory" | "save_ox_memory") {
+            return true;
+        }
         match self {
+            Self::Memory => false,
             Self::All => true,
             Self::Hosted => name != "delegate_to_ox_model",
             Self::Consultation => matches!(name, "ask_ox_antigravity" | "list_ox_models"),
@@ -319,6 +326,7 @@ struct RecallMemory {
     #[serde(default)]
     query: String,
     scope: Option<String>,
+    project_dir: Option<PathBuf>,
     kind: Option<String>,
     limit: Option<usize>,
 }
@@ -331,12 +339,26 @@ struct SaveMemory {
     #[serde(default)]
     forget: bool,
     scope: Option<String>,
+    project_dir: Option<PathBuf>,
     kind: Option<String>,
     sensitivity: Option<String>,
     #[serde(default)]
     pin: bool,
     #[serde(default)]
     tags: Vec<String>,
+}
+
+/// Scratch threads can target a repository checked out inside their workspace.
+fn memory_project(workspace: &Path, project_dir: Option<&Path>) -> Result<String, String> {
+    let Some(dir) = project_dir else {
+        return Ok(ox_memory::canonical_project_id(workspace));
+    };
+    let root = workspace.canonicalize().map_err(|e| e.to_string())?;
+    let dir = root.join(dir).canonicalize().map_err(|e| e.to_string())?;
+    if !dir.starts_with(root) || !dir.is_dir() {
+        return Err("project_dir must be a directory inside the session workspace.".into());
+    }
+    Ok(ox_memory::canonical_project_id(&dir))
 }
 
 fn memory_sensitivity_ceiling() -> ox_memory::Sensitivity {
@@ -368,7 +390,7 @@ impl Service {
         let ceiling = memory_sensitivity_ceiling();
         tokio::task::spawn_blocking(move || {
             let store = ox_memory::MemoryStore::open_default().map_err(|e| e.to_string())?;
-            let project = ox_memory::canonical_project_id(&cwd);
+            let project = memory_project(&cwd, req.project_dir.as_deref())?;
             let host = ox_memory::default_host_id();
             let include_all_scopes = req.scope.as_deref() == Some("all");
             let scope = match req.scope.as_deref() {
@@ -465,7 +487,7 @@ impl Service {
                 .iter()
                 .map(|t| crate::upstream::redact(t, &secrets).into_owned())
                 .collect();
-            let project = ox_memory::canonical_project_id(&cwd);
+            let project = memory_project(&cwd, req.project_dir.as_deref())?;
             let scope = match req.scope.as_deref().unwrap_or("project") {
                 "global" => ox_memory::Scope::Global,
                 "project" => ox_memory::Scope::Project(project),
@@ -674,20 +696,12 @@ impl Service {
             .filter(|s| valid_session(s))
             .map(str::to_owned)
             .or(header_session);
-        if method == "tools/call" && self.tools != Tools::Consultation {
+        if method == "tools/call" && matches!(self.tools, Tools::All | Tools::Hosted) {
             self.observe(thread.as_deref()).await;
         }
         let thread = thread.as_deref();
         let result = match method {
-            "initialize" => {
-                let mut info = initialize(params);
-                if self.tools == Tools::Consultation {
-                    info["instructions"] = json!(
-                        "For an Antigravity design consultation, find the requested model using list_ox_models, pass its exact ID and relevant excerpts to ask_ox_antigravity, and summarize its advice here. Report unavailable models before choosing another."
-                    );
-                }
-                info
-            }
+            "initialize" => initialize(params, self.tools),
             "ping" => json!({}),
             "tools/list" => {
                 let mut all = tools();
@@ -1316,16 +1330,26 @@ fn prepare_app(mut app: App, home: &Path, token: &str) -> App {
     app
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, tools: Tools) -> Value {
     let version = params["protocolVersion"]
         .as_str()
         .filter(|version| PROTOCOL_VERSIONS.contains(version))
         .unwrap_or(PROTOCOL_VERSIONS[0]);
+    let guidance = ox_memory::agent_guidance();
+    let instructions = match tools {
+        Tools::Memory => guidance.to_owned(),
+        Tools::Consultation => format!(
+            "For an Antigravity design consultation, find the requested model using list_ox_models, pass its exact ID and relevant excerpts to ask_ox_antigravity, and summarize its advice here. Report unavailable models before choosing another. {guidance}"
+        ),
+        Tools::All | Tools::Hosted => format!(
+            "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. {guidance}"
+        ),
+    };
     json!({
         "protocolVersion": version,
         "serverInfo": {"name": SERVER, "version": crate::VERSION},
         "capabilities": {"tools": {}},
-        "instructions": "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. Use recall_ox_memory for saved user/project preferences or provider routing rules, and save_ox_memory to store durable preferences or facts.",
+        "instructions": instructions,
     })
 }
 
@@ -1470,6 +1494,7 @@ fn tools() -> Value {
                 "description": "Search persistent OX memories (provider routing policies, user preferences, project facts). Omit query to list pinned/top memories for this workspace.",
                 "inputSchema": {"type":"object","properties":{
                     "query":{"type":"string"},
+                    "project_dir":{"type":"string","description":"When working in a checkout inside the session directory, use its path to recall that project’s memories."},
                     "scope":{"enum":["all","global","project","host"]},
                     "kind":{"enum":["routing_policy","preference","fact"]},
                     "limit":{"type":"integer","minimum":1,"maximum":20,"default":6}
@@ -1483,10 +1508,11 @@ fn tools() -> Value {
                     "text":{"type":"string"},
                     "id":{"type":"string"},
                     "forget":{"type":"boolean"},
-                    "scope":{"enum":["global","project","host"],"default":"project"},
+                    "project_dir":{"type":"string","description":"For a checkout inside the session directory, use its path to save under that repository."},
+                    "scope":{"enum":["global","project","host"],"default":"project","description":"Where this applies: global for user-wide preferences, project for workspace conventions, host for machine-specific facts."},
                     "kind":{"enum":["routing_policy","preference","fact"],"default":"fact"},
                     "sensitivity":{"enum":["public","private","local_only"],"default":"private"},
-                    "pin":{"type":"boolean","default":false},
+                    "pin":{"type":"boolean","default":false,"description":"Attach at session start when eligible. Reserve for standing instructions."},
                     "tags":{"type":"array","items":{"type":"string"},"maxItems":12}
                 },"additionalProperties":false},
                 "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false},
@@ -1879,6 +1905,7 @@ mod tests {
                     text: Some("Use Claude subscription for confidential banking work.".to_owned()),
                     id: None,
                     forget: false,
+                    project_dir: None,
                     scope: Some("global".to_owned()),
                     kind: Some("routing_policy".to_owned()),
                     sensitivity: Some("private".to_owned()),
@@ -1901,6 +1928,7 @@ mod tests {
             .recall_memory(
                 RecallMemory {
                     query: "which provider for confidential banking".to_owned(),
+                    project_dir: None,
                     scope: None,
                     kind: None,
                     limit: Some(5),
@@ -1920,6 +1948,7 @@ mod tests {
                     text: None,
                     id: Some(id),
                     forget: true,
+                    project_dir: None,
                     scope: None,
                     kind: None,
                     sensitivity: None,

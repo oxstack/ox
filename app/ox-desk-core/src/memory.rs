@@ -111,12 +111,9 @@ fn sensitivity_ceiling(
 }
 
 /// Maximum UTF-8 bytes for the rendered Tier-1 brief body so that
-/// `sender_context + brief + recall hint` always fits inside Claude's 2048-byte context limit,
+/// `sender_context + brief + learning guidance` always fits inside Claude's 2048-byte context limit,
 /// even for multibyte CJK/emoji text.
 pub const MAX_BRIEF_BYTES: usize = 1400;
-
-const RECALL_HINT: &str =
-    "(Use recall_ox_memory for additional saved preferences or project facts.)";
 
 fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -175,9 +172,7 @@ fn fit_utf8_bytes(text: &str, max_bytes: usize) -> String {
     truncate_utf8_with_ellipsis(text, max_bytes)
 }
 
-/// Build the Tier-1 pinned memory brief to attach once on the first turn of a session or worker.
-///
-/// Returns `None` if no eligible pinned memories exist or if the store cannot be read.
+/// Build first-turn memory context, including learning guidance for runtimes with memory tools.
 pub fn first_turn_brief(config: &MemoryConfig, project: &Path, route: &Route) -> Option<String> {
     let brief = if route.runtime.supports_workers()
         && let Some(override_brief) = config
@@ -186,7 +181,7 @@ pub fn first_turn_brief(config: &MemoryConfig, project: &Path, route: &Route) ->
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        override_brief.chars().take(DEFAULT_BRIEF_CHARS).collect()
+        Some(override_brief.chars().take(DEFAULT_BRIEF_CHARS).collect())
     } else {
         let store = MemoryStore::open(&config.store_path);
         let project_id = canonical_project_id(project);
@@ -198,13 +193,18 @@ pub fn first_turn_brief(config: &MemoryConfig, project: &Path, route: &Route) ->
                 ceiling,
                 DEFAULT_BRIEF_CHARS,
             )
-            .ok()??
+            .ok()
+            .flatten()
     };
-    let text = fit_utf8_bytes(&brief, MAX_BRIEF_BYTES);
-    if route.runtime == Runtime::Antigravity {
-        Some(text)
+    let text = brief.map(|body| fit_utf8_bytes(&body, MAX_BRIEF_BYTES));
+    if route.runtime.supports_workers() {
+        let guidance = ox_memory::agent_guidance();
+        Some(match text {
+            Some(text) => format!("{text}\n{guidance}"),
+            None => guidance.to_owned(),
+        })
     } else {
-        Some(format!("{text}\n{RECALL_HINT}"))
+        text
     }
 }
 
@@ -290,13 +290,13 @@ mod tests {
             first_turn_brief(&cfg, dir.path(), &Route::codex_api("ollama/qwen3".into())).unwrap();
         assert!(brief.contains("Use Claude subscription for private work."));
         assert!(!brief.contains("Local-only GPU calibration note."));
-        assert!(brief.ends_with(RECALL_HINT));
+        assert!(brief.ends_with(ox_memory::agent_guidance()));
 
         let antigravity =
             first_turn_brief(&cfg, dir.path(), &Runtime::Antigravity.route(None)).unwrap();
         assert!(antigravity.contains("Use Claude subscription for private work."));
         assert!(!antigravity.contains("Local-only GPU calibration note."));
-        assert!(!antigravity.contains(RECALL_HINT));
+        assert!(!antigravity.contains(ox_memory::agent_guidance()));
 
         // Brief override takes precedence (used by remote worker jobs)
         let override_cfg = MemoryConfig {
@@ -361,9 +361,9 @@ mod tests {
             brief_override: None,
         };
         let rendered = first_turn_brief(&cfg, dir.path(), &Runtime::Claude.route(None)).unwrap();
-        assert!(rendered.len() <= MAX_BRIEF_BYTES + RECALL_HINT.len() + 1);
+        assert!(rendered.len() <= MAX_BRIEF_BYTES + ox_memory::agent_guidance().len() + 1);
         assert!(rendered.contains("- [policy/global] あ"));
         assert!(rendered.contains("…"));
-        assert!(rendered.ends_with(RECALL_HINT));
+        assert!(rendered.ends_with(ox_memory::agent_guidance()));
     }
 }
