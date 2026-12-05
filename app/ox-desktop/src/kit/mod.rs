@@ -659,7 +659,7 @@ pub struct ListRow {
     pub depth: usize,
     /// True when this nested row is the final sibling under its parent, ending the rail at the elbow.
     pub is_last_child: bool,
-    /// Subordinate role (worker or subagent). Kept even at depth 0 (Timeline, pinned, or orphaned).
+    /// Subordinate role (worker or subagent). Kept even at depth 0 (pinned, finished shelf, or orphaned).
     pub subordinate: Option<SubordinateKind>,
     /// Inline collapsible worker/subagent summary pill for lead rows with children.
     pub branch: Option<BranchBadge>,

@@ -3501,15 +3501,16 @@ impl Host {
             };
             let fold_key = (project.clone(), t.id.clone());
             let folders = self.sidebar.grouping == GroupingMode::Folders && !in_finished_shelf;
+            // Recent and Folders both nest workers under their lead with a fold toggle.
+            let nested = !in_finished_shelf;
             let expanded = tree
                 .as_ref()
-                .filter(|tree| folders && tree.children > 0)
+                .filter(|tree| nested && tree.children > 0)
                 .is_some_and(|tree| {
                     self.discovery
                         .is_branch_expanded(&fold_key, tree, filtering)
                 });
-            let folded =
-                folders && tree.as_ref().is_some_and(|tree| tree.children > 0) && !expanded;
+            let folded = nested && tree.as_ref().is_some_and(|tree| tree.children > 0) && !expanded;
             // A folded parent speaks for the children that need attention.
             let status = match tree.as_ref() {
                 Some(tree) if folded && tree.waiting > 0 => Some("Needs you"),
@@ -3551,7 +3552,7 @@ impl Host {
             let show_project_tag = pinned || thread_section.is_some() || !folders;
             let branch = tree
                 .as_ref()
-                .filter(|tree| folders && tree.children > 0)
+                .filter(|tree| nested && tree.children > 0)
                 .map(|tree| {
                     let toggle_key = fold_key.clone();
                     crate::kit::BranchBadge {
@@ -3633,7 +3634,7 @@ impl Host {
             // selecting and the row keeps the sidebar keyline.
             let disclosure = tree
                 .as_ref()
-                .filter(|tree| folders && tree.children > 0)
+                .filter(|tree| nested && tree.children > 0)
                 .map(|tree| {
                     let count = tree.descendants.max(tree.children);
                     let glyph = if folded { "▸" } else { "▾" };
