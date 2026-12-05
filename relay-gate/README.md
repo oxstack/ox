@@ -3,7 +3,7 @@
 A Cloudflare Worker that tells the OX iroh relay which endpoint ids to admit.
 `iroh-relay` asks it about every endpoint that connects, after checking that
 the client owns the key. The source is public, so the gate relies on no secret
-shipped in a client. An id is admitted in one of three ways:
+shipped in a client. An id is admitted in one of four ways:
 
 - A phone proves with [Apple App Attest](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server)
   that it runs the signed OX app, then vouches for endpoint ids: its own and
@@ -16,6 +16,12 @@ shipped in a client. An id is admitted in one of three ways:
   OX host given the token (`ox host relay set`) vouches for its own key and
   for the keys of its paired devices and linked hosts. Those are admitted for
   30 days. This covers Desktop, Android and hosts, which App Attest does not.
+- An endpoint admitted by a phone, the operator or such an endpoint vouches
+  with its own key for the endpoints it works with: an OX host for its
+  devices, the key it dials with and the worker hosts it links to. Those are
+  admitted until the signer's own admission ends, so a chain such as
+  iPhone → host → worker host lasts as long as the phone's vouch at its root
+  and no longer. An endpoint admitted by a pairing alone cannot vouch.
 
 ```sh
 node --test relay-gate/test/*.test.js
@@ -68,6 +74,36 @@ days from now; a longer admission is kept. The answer is
 `{ "status": "admitted", "admittedUntil": <ms> }`. Without the secret the
 route answers `503 not_configured`.
 
+### `/v1/endpoint/vouch`: an admitted endpoint vouches for others
+
+```json
+{ "endpointId": "<hex>", "issuedAt": 1800000000000, "endpointIds": ["<hex>", "..."], "signature": "<base64url>" }
+```
+
+`signature` is the Ed25519 signature by `endpointId`'s key over the UTF-8
+bytes of `ox-relay-gate/endpoint-vouch/1\n<endpointId>\n<issuedAt>\n<endpointIds joined with ",">`.
+`issuedAt` may be five minutes either side of the gate's clock, and
+`endpointIds` holds one to 64 distinct ids. The signer must hold a live
+admission from a phone's vouch, an operator vouch or an endpoint vouch; one
+from a pairing alone does not count (`403 not_admitted`). Each id is then
+admitted until the end of that admission: never later, and a longer
+admission it already has is kept. The answer is
+`{ "status": "admitted", "admittedUntil": <ms> }` with that end.
+
+### `/v1/endpoint/status`: how long an endpoint is admitted
+
+```json
+{ "endpointId": "<hex>", "issuedAt": 1800000000000, "signature": "<base64url>" }
+```
+
+Signed like a pairing, over `ox-relay-gate/status/1\n<endpointId>\n<issuedAt>`,
+so only the key's owner learns its admission. The answer is
+`{ "status": "admitted", "admittedUntil": <ms>, "source": "<source>" }` or
+`{ "status": "not_admitted", "admittedUntil": null }`. `source` is where the
+admission that lasts longest came from: `phone`, `operator`, `endpoint` or
+`pairing`. An OX host asks this to decide whether to use the relay and
+whether it may vouch.
+
 ### `/v1/attest/challenge`
 
 Takes no body and answers `{ "challenge": "<32 random bytes, base64url>" }`.
@@ -113,12 +149,13 @@ is then admitted until 30 days from now. The answer is
 | --- | --- |
 | `200 admitted`, `registered` | Done. |
 | `400 invalid_request` | The request is not the shape above. |
-| `401 unauthorized` | The hook or operator token is missing or wrong, or a pairing signature does not verify. |
+| `401 unauthorized` | The hook or operator token is missing or wrong, or a pairing, endpoint vouch or status signature does not verify. |
 | `403 attestation_rejected`, `assertion_rejected` | Apple's checks failed. `reason` names the check. |
+| `403 not_admitted` | The signer of an endpoint vouch holds no admission from a phone, the operator or an endpoint vouch. |
 | `404 not_found`, `405 method_not_allowed` | Another path or method. |
 | `409 unknown_key` | The key id is not registered; register again. |
-| `422 expired` | The pairing time is too far from now, or the challenge is unknown, used or older than five minutes. |
-| `429 rate_limited` | Too many requests from this address, pairings for this id or vouches from this key. |
+| `422 expired` | The pairing, endpoint vouch or status time is too far from now, or the challenge is unknown, used or older than five minutes. |
+| `429 rate_limited` | Too many requests from this address, pairings for this id, or vouches from this key or endpoint. |
 | `501 not_supported` | `"platform": "android"`. Play Integrity comes later. |
 | `503 busy` | 200 hosts are already admitted by a pairing alone; a place frees within 15 minutes. |
 | `503 not_configured`, `unavailable` | Nothing was changed; a later request may succeed. |
@@ -132,7 +169,12 @@ repeats text from the request.
 One SQLite-backed Durable Object holds all of it, so an admission is visible
 to the relay's next question from any location:
 
-- Admitted endpoint ids, each with the time its admission ends.
+- Admitted endpoint ids, each with the time its admission ends and, per
+  source (`phone`, `operator`, `endpoint`, `pairing`), the time that source's
+  admission ends. A gate from before endpoint vouches stored only the end; it
+  is read as a pairing when the id holds a pairing place that lasts as long,
+  and as a phone's vouch otherwise, so nothing needs migrating.
+- The times of each endpoint's endpoint vouches in the last day.
 - Attested key ids, each with its public key, its counter, the times of its
   vouches in the last day and the time it was last used. A key unused for 180
   days is forgotten.
@@ -143,7 +185,7 @@ to the relay's next question from any location:
 An expired entry never counts, and an alarm deletes expired entries every 15
 minutes while anything is stored. The hook token and the operator token are Worker secrets. The gate
 stores no address and writes no log; Cloudflare's rate limiter counts requests
-per address. It does not store which key, or whether the operator, vouched for which id, and it does not
+per address. It stores whether a phone, the operator, an endpoint or a pairing admitted an id, but not which key or which endpoint vouched for it, and it does not
 keep Apple's attestation receipt.
 
 ## Limits
@@ -157,6 +199,8 @@ keep Apple's attestation receipt.
 - 30 vouches per attested key in any 24 hours, of up to eight ids each.
 - Up to 64 ids per operator vouch. Operator vouches have no daily count: the
   token is the operator's.
+- 50 endpoint vouches per signing endpoint in any 24 hours, of up to 64 ids
+  each. A refused one does not count.
 - 60 requests a minute per address on every route but the hook, through a
   Workers rate limit binding. Cloudflare counts that per location and loosely.
   The firm limit is a rate limiting rule on the hostname, as for the

@@ -9,6 +9,7 @@ use gpui_component::input::{Input, InputState};
 use ox_host_web::{
     Grants, Role,
     admin::{Device, DeviceClass, PendingPair},
+    relay::{Choice as RelayChoice, Status as RelayStatus},
 };
 use std::{
     path::PathBuf,
@@ -245,6 +246,46 @@ impl Remote {
                     s.submit(Operation::Pair(grants), cx)
                 }),
             ))
+    }
+    /// Which relay the host uses, and whether the OX gate admits it. An own
+    /// relay needs its operator token, so it is set in a terminal.
+    fn relay(&self, p: Palette, status: &RelayStatus, cx: &Context<Self>) -> Div {
+        let chosen = status.chosen();
+        let mut choices = div().flex().flex_wrap().gap_2();
+        for (index, choice) in RelayChoice::ALL.into_iter().enumerate() {
+            let selected = choice == chosen;
+            let enabled = !self.busy
+                && !selected
+                && (choice != RelayChoice::Own || status.chosen() == RelayChoice::Own);
+            choices = choices.child(button(
+                p,
+                ("remote-relay", index),
+                format!("{} {}", if selected { "◉" } else { "○" }, choice.label()),
+                false,
+                enabled,
+                cx.listener(move |s, _, _, cx| s.submit(Operation::Relay(choice), cx)),
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::section(p, "Relay"))
+            .child(choices)
+            .child(Self::note(p, status.summary(now)));
+        if chosen != RelayChoice::Own {
+            section = section.child(Self::note(
+                p,
+                "To use your own relay, run ox host relay set URL in a terminal: it asks for the relay's operator token.",
+            ));
+        }
+        if let Some(error) = &status.error {
+            section = section.child(Self::note(p, format!("The gate did not answer: {error}")));
+        }
+        section
     }
     fn pending(&self, p: Palette, index: usize, pending: &PendingPair, cx: &Context<Self>) -> Div {
         let state = if pending.approved {
@@ -563,6 +604,10 @@ impl Render for Remote {
                     move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
                 ));
             }
+        }
+        // A host of an older release reports no relay.
+        if let Some(relay) = &host.relay {
+            view = view.child(self.relay(p, relay, cx));
         }
         // An invitation turns remote access on, so it is offered either way.
         view = view.child(self.invitation(p, cx));

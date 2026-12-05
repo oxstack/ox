@@ -35,6 +35,14 @@ enum DeviceAction {
     PushService {
         edit: Option<crate::push_service::Edit>,
     },
+    /// Read the host's relay and its admission, or choose the OX relay or
+    /// the public ones. An own relay needs its operator token, so it is set
+    /// on the host (`ox host relay set`); choosing `own` keeps one already
+    /// set. A host of the previous release refuses this action.
+    HostRelay {
+        #[serde(default)]
+        choice: Option<crate::relay::Choice>,
+    },
     PushPreferences {
         change: Option<crate::push::PreferenceEdit>,
     },
@@ -368,6 +376,26 @@ pub(super) async fn settings(
                             StatusCode::BAD_REQUEST
                         }
                     })?))
+                }
+                DeviceAction::HostRelay { choice } => {
+                    let dir = state.dir().to_owned();
+                    match choice {
+                        Some(choice) => {
+                            crate::relay::apply(&dir, crate::relay::Edit::Use { choice: *choice })
+                                .map_err(|e| {
+                                    if e.kind() == std::io::ErrorKind::InvalidInput {
+                                        StatusCode::BAD_REQUEST
+                                    } else {
+                                        StatusCode::INTERNAL_SERVER_ERROR
+                                    }
+                                })?;
+                            crate::relay::wake();
+                        }
+                        // A phone that just vouched for this host reads
+                        // this: ask the gate again soon.
+                        None => crate::relay::peer_connected(),
+                    }
+                    Some(json!(crate::relay::status(&dir)))
                 }
                 DeviceAction::HostProfile { edit } => {
                     Some(json!(state.host_profile(edit.clone()).map_err(|e| {
@@ -1350,6 +1378,62 @@ mod lookup_tests {
 
     async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
         settings(Extract(app), headers(cookie), Ok(Json(envelope))).await
+    }
+
+    /// A paired phone reads the host's relay and chooses the OX relay or the
+    /// public ones with a signed request; an own relay is set on the host.
+    #[tokio::test]
+    async fn a_phone_reads_and_chooses_the_hosts_relay() {
+        use crate::relay::{Choice, OX_RELAY, Status};
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("host.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &key,
+            "Phone",
+            crate::admin::DeviceClass::Phone,
+        );
+        let ask = |request: Value| {
+            let app = app.clone();
+            let envelope = signed(&app, &id, &key, &request.to_string());
+            let cookie = cookie.clone();
+            async move { call(app, &cookie, envelope).await }
+        };
+        let read: Status =
+            serde_json::from_value(ask(json!({"action": "host_relay"})).await.unwrap().0).unwrap();
+        assert_eq!(read.choice, Some(Choice::Ox));
+        assert_eq!(read.url.as_deref(), Some(OX_RELAY));
+        let chosen = ask(json!({"action": "host_relay", "choice": "public"}))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(chosen, json!({"choice": "public"}));
+        // An own relay needs its token, set on the host first.
+        assert_eq!(
+            ask(json!({"action": "host_relay", "choice": "own"}))
+                .await
+                .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        let unchanged: Status =
+            serde_json::from_value(ask(json!({"action": "host_relay"})).await.unwrap().0).unwrap();
+        assert_eq!(unchanged.choice, Some(Choice::Public));
+        // A choice this host does not know changes nothing.
+        let _ = ask(json!({"action": "host_relay", "choice": "satellite"})).await;
+        assert_eq!(
+            crate::relay::Setting::load(dir.path()).unwrap(),
+            crate::relay::Setting::Public
+        );
+        let chosen = ask(json!({"action": "host_relay", "choice": "ox"}))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(chosen["choice"], "ox");
+        assert_eq!(
+            crate::relay::Setting::load(dir.path()).unwrap(),
+            crate::relay::Setting::Ox
+        );
     }
 
     /// Every paired device sees every device, whatever login an older

@@ -557,7 +557,7 @@ mod tests {
         reply.relay.as_mut().unwrap().error = Some("the gate answered 401".into());
         assert!(
             text(remote_lines(dir, &reply, 0))
-                .contains(&"Warn vouch failed: the gate answered 401".to_owned())
+                .contains(&"Warn gate failed: the gate answered 401".to_owned())
         );
     }
 
