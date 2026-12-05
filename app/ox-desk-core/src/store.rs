@@ -722,13 +722,27 @@ impl Store {
     }
 
     pub fn apply(&mut self, event: LinkEvent) {
-        if let Err(err) = self.handle(event) {
+        self.apply_checking_follow_up(event, |_| true);
+    }
+
+    /// A hosted subscription steer can become a new turn after its account check.
+    /// Check the host's current move reservation before sending that follow-up.
+    pub fn apply_checking_follow_up(
+        &mut self,
+        event: LinkEvent,
+        can_start_turn: impl FnOnce(&str) -> bool,
+    ) {
+        if let Err(err) = self.handle(event, can_start_turn) {
             self.changed.mark(Changed::NOTICE);
             self.notice = Some(err.to_string());
         }
     }
 
-    fn handle(&mut self, event: LinkEvent) -> io::Result<()> {
+    fn handle(
+        &mut self,
+        event: LinkEvent,
+        can_start_turn: impl FnOnce(&str) -> bool,
+    ) -> io::Result<()> {
         let frame = match event {
             LinkEvent::Host(frame) => return self.apply_host(*frame),
             LinkEvent::Frame(frame) => frame,
@@ -830,7 +844,9 @@ impl Store {
                     (Pending::Options(id, options), Reply::Acknowledged) => {
                         self.apply_options(&id, options)
                     }
-                    (Pending::Compose(op), reply) => self.compose_reply(op, reply)?,
+                    (Pending::Compose(op), reply) => {
+                        self.compose_reply(op, reply, can_start_turn)?
+                    }
                     (Pending::Initialize, Reply::Acknowledged) => {
                         self.link.codex()?.initialized()?;
                         if self.profile.route == Route::CODEX_SUBSCRIPTION {

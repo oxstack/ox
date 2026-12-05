@@ -22,6 +22,7 @@ class DistributionInputs(unittest.TestCase):
             "app/ox-mobile/src/android_fcm.rs": {"android"},
             "app/ox-host-protocol/src/lib.rs": {"android", "dev", "testflight"},
             "src/settings_protocol.rs": {"android", "dev", "testflight"},
+            "src/settings_protocol/reasoning_levels.rs": {"android", "dev", "testflight"},
             "app/Cargo.lock": {"android", "dev", "testflight"},
             "app/ox-mobile/README.md": set(),
             "app/ox-mobile/DESIGN.md": set(),

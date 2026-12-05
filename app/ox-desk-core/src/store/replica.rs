@@ -44,8 +44,7 @@ pub struct Remote {
     pub(super) draft_access: Option<Access>,
     /// The newest host draft restore applied per session.
     restored_seen: HashMap<String, String>,
-    /// Input sent but not yet acknowledged by the host: the owner, the draft it came from
-    /// and how many identical user messages the transcript held when it was sent.
+    /// Submitted input awaiting its host acknowledgement or Antigravity image result.
     pending: HashMap<String, PendingInput>,
     /// Input a replacement replica got back from its predecessor because the host never
     /// acknowledged it. The host may still have received it, so it waits in the composer
@@ -73,15 +72,28 @@ struct PendingInput {
     acknowledged: bool,
 }
 
+const UNCONFIRMED_SEND: &str = "The connection dropped while sending. Your message is back in the composer; check the conversation before sending it again.";
+
 struct Unconfirmed {
+    request: String,
     owner: Option<String>,
     text: String,
-    attachments: Vec<Option<String>>,
+    images: Vec<crate::mentions::ImageInput>,
     seen: usize,
+}
+
+impl Unconfirmed {
+    fn composer_copy<'a>(&self, store: &'a Store) -> Option<&'a compose::Draft> {
+        store
+            .drafts
+            .get(&self.owner)
+            .filter(|d| d.text == self.text && d.images == self.images)
+    }
 }
 
 /// Local composer state that a client can keep while a scope is disconnected.
 pub struct ReplicaDrafts {
+    awaiting_image_results: HashMap<String, PendingInput>,
     drafts: HashMap<Option<String>, compose::Draft>,
     unconfirmed: Vec<Unconfirmed>,
     restored_seen: HashMap<String, String>,
@@ -300,6 +312,7 @@ impl Store {
     ) -> io::Result<String> {
         let id = (self.remote().unwrap().writer)(action, None)?;
         let draft = if from_draft {
+            self.remote_mut().unconfirmed.retain(|u| u.owner != owner);
             self.drafts.remove(&owner)
         } else {
             None
@@ -720,30 +733,40 @@ impl Store {
             return None;
         };
         let mut drafts = std::mem::take(&mut self.drafts);
-        let mut unsent: Vec<_> = std::mem::take(&mut old.pending).into_values().collect();
+        // An acknowledged Antigravity upload is already queued. Keep its request
+        // ID and payload off-screen so a later rejection can still restore it.
+        let mut awaiting_image_results = std::mem::take(&mut old.pending);
+        let mut unsent: Vec<_> = awaiting_image_results
+            .extract_if(|_, input| !input.acknowledged)
+            .collect();
         let mut unconfirmed = std::mem::take(&mut old.unconfirmed);
         let restored_seen = std::mem::take(&mut old.restored_seen);
-        unsent.sort_by_key(|p| p.seen);
+        unsent.sort_by_key(|(_, p)| p.seen);
         let mut restored_pending = false;
-        for PendingInput {
-            owner, draft, seen, ..
-        } in unsent
-        {
-            let Some(draft) = draft else { continue };
-            let (text, attachments) = draft.signature();
+        for (request, input) in unsent {
+            let Some(draft) = input.draft else { continue };
+            let owner = input.owner;
+            let text = draft.text.clone();
+            let images = draft.images.clone();
             draft.restore_before(drafts.entry(owner.clone()).or_default());
             unconfirmed.push(Unconfirmed {
+                request,
                 owner,
                 text,
-                attachments,
-                seen,
+                images,
+                seen: input.seen,
             });
             restored_pending = true;
         }
-        if drafts.is_empty() && unconfirmed.is_empty() && restored_seen.is_empty() {
+        if drafts.is_empty()
+            && unconfirmed.is_empty()
+            && restored_seen.is_empty()
+            && awaiting_image_results.is_empty()
+        {
             return None;
         }
         Some(ReplicaDrafts {
+            awaiting_image_results,
             drafts,
             unconfirmed,
             restored_seen,
@@ -756,12 +779,11 @@ impl Store {
     pub fn restore_replica_drafts(&mut self, saved: ReplicaDrafts) {
         self.drafts = saved.drafts;
         let remote = self.remote_mut();
+        remote.pending = saved.awaiting_image_results;
         remote.unconfirmed = saved.unconfirmed;
         remote.restored_seen = saved.restored_seen;
         if saved.restored_pending {
-            self.notice = Some(
-                "The connection dropped while sending. Your message is back in the composer; check the conversation before sending it again.".into(),
-            );
+            self.notice = Some(UNCONFIRMED_SEND.into());
             self.changed.mark(Changed::NOTICE);
         }
     }
@@ -771,22 +793,17 @@ impl Store {
     fn reconcile_unconfirmed(&mut self) {
         let waiting = std::mem::take(&mut self.remote_mut().unconfirmed);
         for u in waiting {
-            let still_unsent = self
-                .drafts
-                .get(&u.owner)
-                .is_some_and(|d| d.signature() == (u.text.clone(), u.attachments.clone()));
-            if !still_unsent {
+            let Some(draft) = u.composer_copy(self) else {
                 continue;
-            }
+            };
             // A pasted image cannot be told from another one of the same kind in the
             // transcript: that is not proof this message arrived, so it stays.
-            let delivered = u.attachments.iter().all(Option::is_some)
+            let (text, attachments) = draft.signature();
+            let delivered = attachments.iter().all(Option::is_some)
                 && u.owner
                     .as_deref()
                     .and_then(|o| self.transcripts.get(o))
-                    .is_some_and(|t| {
-                        t.is_ready() && t.user_messages(&u.text, &u.attachments) > u.seen
-                    });
+                    .is_some_and(|t| t.is_ready() && t.user_messages(&text, &attachments) > u.seen);
             if delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
@@ -1071,6 +1088,39 @@ impl Store {
         }
     }
 
+    fn apply_image_result(&mut self, thread: &str, request: &str, accepted: bool) {
+        let remote = self.remote_mut();
+        if remote.pending.get(request).is_some_and(|p| {
+            p.owner.as_deref().is_none_or(|owner| owner == thread)
+                && p.draft
+                    .as_ref()
+                    .is_some_and(compose::Draft::has_inline_image)
+        }) {
+            let pending = remote.pending.remove(request).unwrap();
+            if !accepted && let Some(draft) = pending.draft {
+                draft.restore_before(self.drafts.entry(Some(thread.to_owned())).or_default());
+            }
+            self.changed.mark(Changed::DRAFT | Changed::THREADS);
+        } else if let Some(index) = remote.unconfirmed.iter().position(|u| {
+            u.request == request && u.owner.as_deref().is_none_or(|owner| owner == thread)
+        }) {
+            // The connection dropped before the Ack. The result identifies the
+            // upload even though the transcript only echoes image placeholders.
+            let restored = remote.unconfirmed.remove(index);
+            if remote.unconfirmed.is_empty() && self.notice.as_deref() == Some(UNCONFIRMED_SEND) {
+                self.notice = None;
+                self.changed.mark(Changed::NOTICE);
+            }
+            if restored.composer_copy(self).is_some() {
+                let draft = self.drafts.remove(&restored.owner).unwrap();
+                if !accepted {
+                    draft.restore_before(self.drafts.entry(Some(thread.to_owned())).or_default());
+                }
+                self.changed.mark(Changed::DRAFT);
+            }
+        }
+    }
+
     fn apply_session(&mut self, s: SessionView) {
         let result = s.last_result();
         let id = s.id;
@@ -1083,21 +1133,8 @@ impl Store {
             for result in results {
                 if let (Some(request), Some(accepted)) =
                     (result["request"].as_str(), result["accepted"].as_bool())
-                    && self
-                        .remote()
-                        .and_then(|r| r.pending.get(request))
-                        .is_some_and(|p| {
-                            p.owner.as_ref().is_none_or(|thread| thread == &id)
-                                && p.draft
-                                    .as_ref()
-                                    .is_some_and(compose::Draft::has_inline_image)
-                        })
-                    && let Some(pending) = self.remote_mut().pending.remove(request)
                 {
-                    if !accepted && let Some(draft) = pending.draft {
-                        draft.restore_before(self.drafts.entry(Some(id.clone())).or_default());
-                    }
-                    self.changed.mark(Changed::DRAFT | Changed::THREADS);
+                    self.apply_image_result(&id, request, accepted);
                 }
             }
         }
@@ -1987,6 +2024,10 @@ mod local_command_tests {
             store.apply_session(result.clone());
             assert!(store.can_send(owner) && !store.sending(owner));
             store.edit(owner, "Next edit".into());
+            let mut reconnected =
+                Store::remote_client(profile.clone(), |_, _| panic!("unexpected resend"));
+            reconnected.recover_from(&mut store);
+            let mut store = reconnected;
             result.detail["image_result"] =
                 serde_json::json!({"request":"another-phone", "accepted":false});
             store.apply_session(result.clone());
@@ -2005,6 +2046,126 @@ mod local_command_tests {
                     "Review screenshot\nNext edit"
                 }
             );
+        }
+    }
+
+    fn phone_image(bytes: &str) -> crate::mentions::ImageInput {
+        crate::mentions::ImageInput::Clipboard(
+            "image/png".into(),
+            format!("data:image/png;base64,{bytes}").into(),
+        )
+    }
+
+    #[test]
+    fn antigravity_image_result_identifies_a_send_whose_ack_was_lost() {
+        let mut profile = profile();
+        profile.route.runtime = crate::runtime::Runtime::Antigravity;
+        for accepted in [false, true] {
+            for replace_image in [false, true] {
+                let mut old = Store::remote_client(profile.clone(), |_, _| Ok("my-upload".into()));
+                old.remote_mut().scope_caps.push("start".into());
+                old.edit(None, "Screenshot".into());
+                old.attach_image(None, phone_image("YQ=="));
+                old.submit(None).unwrap();
+
+                let mut fresh =
+                    Store::remote_client(profile.clone(), |_, _| panic!("unexpected resend"));
+                fresh.recover_from(&mut old);
+                assert_eq!(fresh.draft_images(None), [phone_image("YQ==")]);
+                if replace_image {
+                    fresh.remove_image(None, 0);
+                    fresh.attach_image(None, phone_image("Yg=="));
+                }
+                let mut row = page(0, 1).pop().unwrap();
+                row.detail["image_result"] =
+                    serde_json::json!({"request":"other-upload","accepted":true});
+                fresh.apply_session(row.clone());
+                assert_eq!(fresh.draft(None), "Screenshot");
+                row.detail["image_result"] =
+                    serde_json::json!({"request":"my-upload","accepted":accepted});
+                fresh.apply_session(row.clone());
+                fresh.apply_session(row.clone());
+                assert!(fresh.notice().is_none());
+                if replace_image {
+                    assert_eq!(fresh.draft(None), "Screenshot");
+                    assert_eq!(fresh.draft_images(None), [phone_image("Yg==")]);
+                } else {
+                    assert!(fresh.draft(None).is_empty());
+                    assert!(fresh.draft_images(None).is_empty());
+                }
+                if !accepted && !replace_image {
+                    assert_eq!(fresh.draft(Some(&row.id)), "Screenshot");
+                    assert_eq!(fresh.draft_images(Some(&row.id)), [phone_image("YQ==")]);
+                } else {
+                    assert!(fresh.draft(Some(&row.id)).is_empty());
+                    assert!(fresh.draft_images(Some(&row.id)).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn acknowledged_prompts_stay_out_of_the_composer_across_reconnects() {
+        use crate::runtime::Runtime;
+        for runtime in [
+            Runtime::Codex,
+            Runtime::Claude,
+            Runtime::OpenCode,
+            Runtime::Antigravity,
+        ] {
+            let mut profile = profile();
+            profile.route = runtime.route((runtime == Runtime::OpenCode).then(|| "test".into()));
+            for with_images in [false, true] {
+                for owner in [None, Some("t00000")] {
+                    let mut store =
+                        Store::remote_client(profile.clone(), |_, _| Ok("from-phone".into()));
+                    let mut row = page(0, 1).pop().unwrap();
+                    row.capabilities.push("send".into());
+                    store.apply_session(row.clone());
+                    store.remote_mut().scope_caps.push("start".into());
+                    store.edit(owner, "Review this".into());
+                    if with_images {
+                        store.attach_image(owner, phone_image("YQ=="));
+                        store.attach_image(owner, phone_image("Yg=="));
+                    }
+                    store.submit(owner).unwrap();
+                    store
+                        .apply_host(Server::Ack {
+                            id: "from-phone".into(),
+                        })
+                        .unwrap();
+                    if owner.is_none() {
+                        store
+                            .apply_host(Server::Opened {
+                                id: "from-phone".into(),
+                                scope: crate::host_protocol::Scope {
+                                    project: profile.project.clone(),
+                                    route: profile.route.clone(),
+                                },
+                                thread: row.id.clone(),
+                            })
+                            .unwrap();
+                    }
+                    for _ in 0..2 {
+                        let mut fresh = Store::remote_client(profile.clone(), |_, _| {
+                            panic!("unexpected resend")
+                        });
+                        fresh.recover_from(&mut store);
+                        store = fresh;
+                        for composer in [None, Some(row.id.as_str())] {
+                            assert_eq!(store.draft(composer), "", "{runtime:?}");
+                            assert!(store.draft_images(composer).is_empty());
+                        }
+                        assert!(store.notice().is_none());
+                    }
+                    store.edit(Some(&row.id), "My next prompt".into());
+                    row.detail["image_result"] =
+                        serde_json::json!({"request":"from-phone", "accepted":true});
+                    store.apply_session(row.clone());
+                    assert_eq!(store.draft(Some(&row.id)), "My next prompt");
+                    assert!(store.remote().unwrap().pending.is_empty());
+                }
+            }
         }
     }
 

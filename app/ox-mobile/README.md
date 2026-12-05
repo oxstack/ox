@@ -285,14 +285,17 @@ loopback host. The key environment variable is a name such as
 show a key value. A duplicate provider ID, a validation error from the host and
 a registry that changed on the host are reported before the list is reloaded.
 Adding a provider keeps model discovery off, so OX uses only the static model
-listed. A provider with a visible name or endpoint offers **Edit provider**:
-that compact form changes only the visible display name and/or API endpoint,
-shows the current destination, and sends just the changed fields to the paired
-host. A private, malformed or missing value is not shown or edited, and the
-provider ID, protocol, options, static models and credentials stay as saved.
-The host validates the endpoint and refuses a stale revision. A saved key stays
-scoped to its previous endpoint. A key from the host's environment may be used
-for the new endpoint. Saving the change makes no connection test.
+listed. **Edit provider** shows the current API destination before saving
+a change. A saved key stays scoped to its previous endpoint. A key from
+the host environment may be sent to the new endpoint. Use **Test connection**
+to contact the saved endpoint explicitly.
+
+Under **Advanced settings**, set a maximum output token limit or adjust the
+adapter options for a saved Chat Completions or Anthropic Messages provider.
+Choose **Provider default** to clear a choice, or leave a text field blank to
+clear its override. Open a saved static model to set its reasoning levels
+in order or restore the provider default. These edits use the same signed
+revision check. The host can retain fields that the phone cannot safely edit.
 
 ## Session permissions
 

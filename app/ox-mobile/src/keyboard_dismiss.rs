@@ -9,9 +9,11 @@
 //!   stays, as in UIKit.
 //! - A finger pan that scrolls content hides it, like a UIKit scroll view
 //!   with on-drag dismissal. On iOS the same pan also ends editing in the
-//!   native message composer, whose own Done bar and the tap recogniser in
-//!   `App.m` cover the rest.
-//! - While a GPUI field holds the keyboard, a Done bar sits right above it.
+//!   native message composer, whose integrated hide-keyboard control and the
+//!   tap recogniser in `App.m` cover the rest.
+//! - While a GPUI form field holds the keyboard, a Done bar sits right above
+//!   it. Conversation composers keep their hide-keyboard button inside the
+//!   composer itself instead of adding a second bar above the keyboard.
 //!
 //! Dismissing only blurs or resigns: the text stays where it was typed and
 //! nothing is sent. Nothing here animates, so Reduce Motion has nothing to
@@ -38,11 +40,17 @@ pub(crate) fn scroll_dismisses(
     keyboard_visible && touch && moving && delta_y.abs() >= SCROLL_SLOP && !terminal
 }
 
-/// Whether the Done bar shows: a GPUI text field has focus and the keyboard
-/// is on screen. A field can keep focus after the system hid the keyboard
-/// (Android's Back, or an iOS scene change); then there is nothing to hide.
-pub(crate) fn done_bar(field_focused: bool, keyboard_visible: bool) -> bool {
-    field_focused && keyboard_visible
+/// Whether the separate Done bar shows: a GPUI text field has focus and the
+/// keyboard is on screen, unless the conversation composer already shows an
+/// inline hide-keyboard button. A field can keep focus after the system hid the
+/// keyboard (Android's Back, or an iOS scene change); then there is nothing to
+/// hide.
+pub(crate) fn done_bar(
+    field_focused: bool,
+    keyboard_visible: bool,
+    composer_inline_dismiss: bool,
+) -> bool {
+    field_focused && keyboard_visible && !composer_inline_dismiss
 }
 
 #[cfg(test)]
@@ -74,9 +82,19 @@ mod tests {
 
     #[test]
     fn the_done_bar_needs_a_focused_field_and_a_keyboard() {
-        assert!(done_bar(true, true));
-        assert!(!done_bar(true, false), "focus left after the system hid it");
-        assert!(!done_bar(false, true), "the native composer has its own");
-        assert!(!done_bar(false, false));
+        assert!(done_bar(true, true, false));
+        assert!(
+            !done_bar(true, true, true),
+            "the conversation composer integrates keyboard dismissal inline"
+        );
+        assert!(
+            !done_bar(true, false, false),
+            "focus left after the system hid it"
+        );
+        assert!(
+            !done_bar(false, true, false),
+            "the native composer integrates keyboard dismissal inline"
+        );
+        assert!(!done_bar(false, false, false));
     }
 }

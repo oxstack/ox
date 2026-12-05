@@ -7,6 +7,7 @@ use ox_desk_core::origin::{Origin, Relation};
 use ox_desk_core::runtime::Runtime;
 use std::{
     collections::{HashMap, HashSet},
+    hash::Hash,
     path::Path,
 };
 
@@ -302,6 +303,93 @@ pub(super) fn ancestor_chain(
         at = parent;
     }
     ancestors
+}
+
+/// Emit `root` and, while its branch is expanded, every worker and subagent under it,
+/// depth first, one level deeper per generation. Each child list is taken out of
+/// `children`, so a malformed parent cycle cannot repeat a row.
+fn walk_branch<K: Copy + Eq + Hash, N: Copy>(
+    root: N,
+    node: impl Fn(&N) -> (K, i64),
+    children: &mut HashMap<K, Vec<N>>,
+    expanded: impl Fn(K) -> bool,
+    mut emit: impl FnMut(K, i64, usize, bool),
+) {
+    let (key, timestamp) = node(&root);
+    let mut stack = vec![(key, timestamp, 0, true)];
+    while let Some((key, timestamp, depth, is_last_child)) = stack.pop() {
+        emit(key, timestamp, depth, is_last_child);
+        if !expanded(key) {
+            continue;
+        }
+        if let Some(next) = children.remove(&key) {
+            let count = next.len();
+            stack.extend(next.iter().enumerate().rev().map(|(idx, child)| {
+                let (key, timestamp) = node(child);
+                (key, timestamp, depth + 1, idx + 1 == count)
+            }));
+        }
+    }
+}
+
+/// One row of the Recent (timeline) sidebar.
+#[derive(Debug, PartialEq)]
+pub(super) enum TimelineRow<K, D> {
+    Day {
+        day: D,
+        count: usize,
+        folded: bool,
+    },
+    Thread {
+        key: K,
+        timestamp: i64,
+        depth: usize,
+        is_last_child: bool,
+    },
+}
+
+/// Lay out Recent: leads (`roots`, newest first) grouped by day, each followed by its
+/// nested workers and subagents. Recent once listed every worker flat beside its
+/// lead while Folders nested them, so nesting looked like it kept regressing
+/// whenever the sidebar was on Recent. Both views now nest the same way.
+pub(super) fn timeline_rows<K: Copy + Eq + Hash, N: Copy, D: Copy + PartialEq>(
+    roots: &[N],
+    node: impl Fn(&N) -> (K, i64) + Copy,
+    children: &mut HashMap<K, Vec<N>>,
+    day_of: impl Fn(i64) -> D,
+    folded_day: impl Fn(&D) -> bool,
+    expanded: impl Fn(K) -> bool + Copy,
+) -> Vec<TimelineRow<K, D>> {
+    let mut rows = Vec::new();
+    for group in roots.chunk_by(|a, b| day_of(node(a).1) == day_of(node(b).1)) {
+        let day = day_of(node(&group[0]).1);
+        let folded = folded_day(&day);
+        rows.push(TimelineRow::Day {
+            day,
+            count: group.len(),
+            folded,
+        });
+        if folded {
+            continue;
+        }
+        for &root in group {
+            walk_branch(
+                root,
+                node,
+                children,
+                expanded,
+                |key, timestamp, depth, last| {
+                    rows.push(TimelineRow::Thread {
+                        key,
+                        timestamp,
+                        depth,
+                        is_last_child: last,
+                    })
+                },
+            );
+        }
+    }
+    rows
 }
 
 /// Whether a parent row's worker/subagent branch should be expanded.
@@ -1331,11 +1419,6 @@ impl Host {
                 }
             }
         }
-        let ordered: Vec<&Key> = all_ordered
-            .iter()
-            .copied()
-            .filter(|key| matched_main.contains(key))
-            .collect();
         let mut roots = Vec::new();
         let mut children = HashMap::new();
         let mut parents: HashMap<(PathBuf, String), (PathBuf, String)> = HashMap::new();
@@ -1439,38 +1522,36 @@ impl Host {
             });
             *ordinal += 1;
         };
+        fn node_key<'a>(node: &(&'a Key, i64, Location)) -> (&'a Key, i64) {
+            (node.0, node.1)
+        }
+        let expanded = |key: &Key| {
+            let fold_key = (key.0.clone(), key.2.clone());
+            tree_snapshot
+                .get(&fold_key)
+                .is_some_and(|sub| self.discovery.is_branch_expanded(&fold_key, sub, filtering))
+        };
         let push_tree = |catalog: &mut Vec<CatalogEntry>,
-                         children: &mut HashMap<&Key, Vec<(&Key, i64, Location)>>,
+                         children: &mut HashMap<_, Vec<_>>,
                          ordinal: &mut usize,
-                         root: (&Key, i64, Location)| {
-            let mut stack = vec![(root.0, root.1, 0, true)];
-            while let Some((key, timestamp, depth, is_last_child)) = stack.pop() {
-                push_thread(
-                    catalog,
-                    ordinal,
-                    key,
-                    timestamp,
-                    depth,
-                    is_last_child,
-                    false,
-                );
-                let fold_key = (key.0.clone(), key.2.clone());
-                let expanded = tree_snapshot.get(&fold_key).is_some_and(|sub| {
-                    self.discovery.is_branch_expanded(&fold_key, sub, filtering)
-                });
-                if !expanded {
-                    continue;
-                }
-                if let Some(next) = children.remove(key) {
-                    let count = next.len();
-                    stack.extend(
-                        next.into_iter()
-                            .enumerate()
-                            .rev()
-                            .map(|(idx, (k, time, _))| (k, time, depth + 1, idx + 1 == count)),
-                    );
-                }
-            }
+                         root| {
+            walk_branch(
+                root,
+                node_key,
+                children,
+                expanded,
+                |key, timestamp, depth, is_last_child| {
+                    push_thread(
+                        catalog,
+                        ordinal,
+                        key,
+                        timestamp,
+                        depth,
+                        is_last_child,
+                        false,
+                    )
+                },
+            );
         };
         let node_rollup = |nodes: &[(&Key, i64, Location)],
                            tree: &HashMap<(PathBuf, String), Tree>| {
@@ -1492,13 +1573,7 @@ impl Host {
         };
         if !pinned_roots.is_empty() {
             let nodes: Vec<_> = pinned_roots.iter().map(|(_, _, r)| *r).collect();
-            let empty_tree = HashMap::new();
-            let rollup = if self.sidebar.grouping == GroupingMode::Folders {
-                &tree_snapshot
-            } else {
-                &empty_tree
-            };
-            let (running, waiting) = node_rollup(&nodes, rollup);
+            let (running, waiting) = node_rollup(&nodes, &tree_snapshot);
             let folded = !filtering && self.sidebar.pinned_collapsed;
             catalog.push(CatalogEntry::Pinned {
                 count: nodes.len(),
@@ -1508,40 +1583,49 @@ impl Host {
             });
             if !folded {
                 for node in nodes {
-                    if self.sidebar.grouping == GroupingMode::Folders {
-                        push_tree(&mut catalog, &mut children, &mut ordinal, node);
-                    } else {
-                        push_thread(&mut catalog, &mut ordinal, node.0, node.1, 0, true, false);
-                    }
+                    push_tree(&mut catalog, &mut children, &mut ordinal, node);
                 }
             }
         }
         match self.sidebar.grouping {
             GroupingMode::Timeline => {
-                // A worker belongs on the day it did the work, even when its
-                // parent is older, folded or pinned.
-                let pinned: HashSet<_> = pinned_roots.iter().map(|(_, _, node)| node.0).collect();
-                let recent: Vec<_> = ordered
-                    .into_iter()
-                    .filter(|key| !pinned.contains(key))
-                    .map(|key| {
-                        let entry = &entries[key];
-                        let timestamp = entry.order.0;
-                        (session_day(timestamp), timestamp, key)
-                    })
-                    .collect();
-                for rows in recent.chunk_by(|a, b| a.0 == b.0) {
-                    let day = rows[0].0;
-                    let folded = !filtering && self.discovery.folded_days.contains(&day);
-                    catalog.push(CatalogEntry::Day {
-                        day,
-                        count: rows.len(),
-                        folded,
-                    });
-                    if !folded {
-                        for &(_, timestamp, key) in rows {
-                            push_thread(&mut catalog, &mut ordinal, key, timestamp, 0, true, false);
+                // Workers and subagents sit under their lead, as in Folders. A lead
+                // carries its newest descendant's activity, so it lands on the day
+                // its branch last did work.
+                let mut recent = unpinned_roots;
+                recent.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| entries[b.0].order.1.cmp(&entries[a.0].order.1))
+                        .then_with(|| (a.0).2.cmp(&(b.0).2))
+                        .then_with(|| (a.0).0.cmp(&(b.0).0))
+                });
+                let rows = timeline_rows(
+                    &recent,
+                    node_key,
+                    &mut children,
+                    session_day,
+                    |day| !filtering && self.discovery.folded_days.contains(day),
+                    expanded,
+                );
+                for row in rows {
+                    match row {
+                        TimelineRow::Day { day, count, folded } => {
+                            catalog.push(CatalogEntry::Day { day, count, folded })
                         }
+                        TimelineRow::Thread {
+                            key,
+                            timestamp,
+                            depth,
+                            is_last_child,
+                        } => push_thread(
+                            &mut catalog,
+                            &mut ordinal,
+                            key,
+                            timestamp,
+                            depth,
+                            is_last_child,
+                            false,
+                        ),
                     }
                 }
             }
@@ -1658,66 +1742,64 @@ impl Host {
                             if defined.and_then(|d| d.find(id)).is_some_and(|p| p.pinned_at.is_some()))
                     })
                     .count();
-                let push_group =
-                    |catalog: &mut Vec<CatalogEntry>,
-                     ordinal: &mut usize,
-                     children: &mut HashMap<&Key, Vec<(&Key, i64, Location)>>,
-                     group: Group,
-                     mut list: Vec<(&Key, i64, Location)>| {
-                        sort_threads(&mut list);
-                        let (running, waiting) = node_rollup(&list, &tree_snapshot);
-                        let count = list.len();
-                        let folded = match group {
-                            Group::Folder(project) => {
-                                let folded =
-                                    !filtering && self.sidebar.is_project_collapsed(&project);
-                                let color = self.sidebar.project_color(&project);
-                                let starred = self.sidebar.is_project_starred(&project);
-                                catalog.push(CatalogEntry::Project {
-                                    project,
-                                    starred,
-                                    color,
-                                    count,
-                                    folded,
-                                    running,
-                                    waiting,
-                                });
-                                folded
-                            }
-                            Group::Project(id) => {
-                                let project = defined.and_then(|d| d.find(&id)).expect("kept");
-                                let meta = self.sidebar.defined_project(&id, &project.folders);
-                                let folded = !filtering && meta.collapsed;
-                                catalog.push(CatalogEntry::Defined {
-                                    id,
-                                    name: project.name.clone(),
-                                    folders: project.folders.clone(),
-                                    pinned: project.pinned_at.is_some(),
-                                    color: meta.color,
-                                    count,
-                                    folded,
-                                    running,
-                                    waiting,
-                                });
-                                folded
-                            }
-                            Group::Recent => {
-                                let folded = !filtering && self.sidebar.recent_collapsed;
-                                catalog.push(CatalogEntry::Unassigned {
-                                    count,
-                                    folded,
-                                    running,
-                                    waiting,
-                                });
-                                folded
-                            }
-                        };
-                        if !folded {
-                            for node in list {
-                                push_tree(catalog, children, ordinal, node);
-                            }
+                let push_group = |catalog: &mut Vec<CatalogEntry>,
+                                  ordinal: &mut usize,
+                                  children: &mut HashMap<_, Vec<_>>,
+                                  group: Group,
+                                  mut list: Vec<_>| {
+                    sort_threads(&mut list);
+                    let (running, waiting) = node_rollup(&list, &tree_snapshot);
+                    let count = list.len();
+                    let folded = match group {
+                        Group::Folder(project) => {
+                            let folded = !filtering && self.sidebar.is_project_collapsed(&project);
+                            let color = self.sidebar.project_color(&project);
+                            let starred = self.sidebar.is_project_starred(&project);
+                            catalog.push(CatalogEntry::Project {
+                                project,
+                                starred,
+                                color,
+                                count,
+                                folded,
+                                running,
+                                waiting,
+                            });
+                            folded
+                        }
+                        Group::Project(id) => {
+                            let project = defined.and_then(|d| d.find(&id)).expect("kept");
+                            let meta = self.sidebar.defined_project(&id, &project.folders);
+                            let folded = !filtering && meta.collapsed;
+                            catalog.push(CatalogEntry::Defined {
+                                id,
+                                name: project.name.clone(),
+                                folders: project.folders.clone(),
+                                pinned: project.pinned_at.is_some(),
+                                color: meta.color,
+                                count,
+                                folded,
+                                running,
+                                waiting,
+                            });
+                            folded
+                        }
+                        Group::Recent => {
+                            let folded = !filtering && self.sidebar.recent_collapsed;
+                            catalog.push(CatalogEntry::Unassigned {
+                                count,
+                                folded,
+                                running,
+                                waiting,
+                            });
+                            folded
                         }
                     };
+                    if !folded {
+                        for node in list {
+                            push_tree(catalog, children, ordinal, node);
+                        }
+                    }
+                };
                 let mut project_groups = project_groups.into_iter();
                 // Pinned projects come right below the pinned threads, above user sections.
                 for (group, list) in project_groups.by_ref().take(pinned_projects) {
@@ -1782,6 +1864,133 @@ impl Host {
             catalog.push(CatalogEntry::NoRunning);
         }
         self.catalog = catalog;
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::{TimelineRow, timeline_rows};
+    use std::collections::{HashMap, HashSet};
+
+    const DAY: i64 = 86_400;
+
+    /// Lay out Recent with `(id, timestamp)` nodes, day = timestamp / DAY.
+    fn lay_out(
+        roots: &[(&'static str, i64)],
+        children: &[(&'static str, &[(&'static str, i64)])],
+        expanded: &[&str],
+        folded_days: &[i64],
+    ) -> Vec<TimelineRow<&'static str, i64>> {
+        let mut children: HashMap<_, _> = children
+            .iter()
+            .map(|(parent, list)| (*parent, list.to_vec()))
+            .collect();
+        let expanded: HashSet<_> = expanded.iter().copied().collect();
+        timeline_rows(
+            roots,
+            |node| *node,
+            &mut children,
+            |t| t / DAY,
+            |day| folded_days.contains(day),
+            |key| expanded.contains(key),
+        )
+    }
+
+    fn threads(rows: &[TimelineRow<&'static str, i64>]) -> Vec<(&'static str, usize)> {
+        rows.iter()
+            .filter_map(|row| match row {
+                TimelineRow::Thread { key, depth, .. } => Some((*key, *depth)),
+                TimelineRow::Day { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recent_nests_workers_and_subagents_under_their_lead() {
+        let rows = lay_out(
+            &[("lead", 10 * DAY + 50), ("other", 10 * DAY + 10)],
+            &[
+                ("lead", &[("audit", 10 * DAY + 40), ("docs", 10 * DAY + 30)]),
+                ("docs", &[("docs-sub", 10 * DAY + 20)]),
+            ],
+            &["lead", "docs"],
+            &[],
+        );
+        assert_eq!(
+            threads(&rows),
+            [
+                ("lead", 0),
+                ("audit", 1),
+                ("docs", 1),
+                ("docs-sub", 2),
+                ("other", 0),
+            ]
+        );
+        assert_eq!(
+            rows[0],
+            TimelineRow::Day {
+                day: 10,
+                count: 2,
+                folded: false
+            },
+            "a day counts its leads, not their workers"
+        );
+        assert!(matches!(
+            rows[3],
+            TimelineRow::Thread {
+                key: "docs",
+                is_last_child: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_folded_lead_hides_its_workers_in_recent() {
+        let rows = lay_out(
+            &[("lead", 10 * DAY)],
+            &[("lead", &[("audit", 10 * DAY), ("docs", 10 * DAY)])],
+            &[],
+            &[],
+        );
+        assert_eq!(threads(&rows), [("lead", 0)]);
+    }
+
+    #[test]
+    fn recent_groups_leads_by_day_and_folds_whole_days() {
+        let rows = lay_out(
+            &[("today", 11 * DAY), ("yesterday", 10 * DAY)],
+            &[("yesterday", &[("worker", 10 * DAY)])],
+            &["yesterday"],
+            &[11],
+        );
+        assert_eq!(
+            rows,
+            [
+                TimelineRow::Day {
+                    day: 11,
+                    count: 1,
+                    folded: true
+                },
+                TimelineRow::Day {
+                    day: 10,
+                    count: 1,
+                    folded: false
+                },
+                TimelineRow::Thread {
+                    key: "yesterday",
+                    timestamp: 10 * DAY,
+                    depth: 0,
+                    is_last_child: true
+                },
+                TimelineRow::Thread {
+                    key: "worker",
+                    timestamp: 10 * DAY,
+                    depth: 1,
+                    is_last_child: true
+                },
+            ]
+        );
     }
 }
 

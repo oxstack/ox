@@ -2246,7 +2246,9 @@ impl Engine {
         // Retire the old incarnation before considering the batch's resulting asks.
         for event in events {
             let previous = live.store.asks().len();
-            live.store.apply(event);
+            live.store.apply_checking_follow_up(event, |thread| {
+                self.source_moves.ledger.can_start_turn(scope, thread)
+            });
             self.source_moves
                 .observe_native_results(scope, &live.store)?;
             if let Some(report) = live.store.usage.worker_report.take() {
