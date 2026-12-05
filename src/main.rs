@@ -214,6 +214,9 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         return result;
     }
     match args.first().and_then(|arg| arg.to_str()) {
+        Some("--ox-antigravity-mcp-v1") if args.len() == 2 => {
+            return workers::antigravity_stdio(&codex_home, &args[1]).await;
+        }
         Some("--ox-desktop-settings-v1") if args.len() == 1 => {
             return desktop_settings::run(&codex_home).await;
         }

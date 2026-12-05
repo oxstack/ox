@@ -197,7 +197,7 @@ def run(root, host, helper, log):
 
     first = prompt_path.read_text()
     assert first.startswith("<ox-handoff>\n") and first.endswith("</ox-handoff>\n\n" + REQUEST), first
-    assert SOURCE_PLAN in first and "read_ox_thread" not in first, first
+    assert SOURCE_PLAN in first and "read_ox_thread" in first, first
     frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
     assert frames[-1]["params"]["prompt"][-1] == ACP_IMAGE
     methods = [frame["method"] for frame in frames if "method" in frame]
@@ -338,6 +338,7 @@ def yolo_with_memory(root, host, helper, log):
     assert before[0]["annotations"]["audience"] == ["assistant"], before
     resource = before[0]["resource"]["text"]
     assert "OX Desktop" in resource and PINNED_MEMORY in resource and LOCAL_MEMORY not in resource, resource
+    assert "list_ox_hosts" in resource and "recall_ox_memory" in resource, resource
     assert before[1:] == [{"type": "text", "text": first}, ACP_IMAGE], before
     assert [part for part in after if part["type"] != "resource"] == [ACP_IMAGE], after
     assert PINNED_MEMORY not in json.dumps(after) and LOCAL_MEMORY not in json.dumps(after), after
@@ -385,6 +386,28 @@ def text_only(root, host, helper, log):
     print("PASS: a text-only ACP server reports the attachment error before creating a session")
 
 
+def worker_launch(root, host, helper, log):
+    env = setup(root, host, helper)
+    env["CLAUDE_CONFIG_DIR"] = str(root / "project/native")
+    install_claude(root)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    route = scope(root, "antigravity")
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as target:
+        ready(target, route)
+        target.act(route, "start-worker", {"send_text": [None, "Start one OX worker"]})
+        session = response(target, "start-worker", {"opened"})["thread"]
+        target.until(lambda f: any(
+            c.get("session", {}).get("id") == session and
+            (c["session"]["detail"].get("last_result") or {}).get("turn") == "2"
+            for c in f.get("changes", [])))
+        state = snapshot(target, route)
+        row = next(row for row in state["sessions"] if row["id"] == session)
+        assert row["detail"]["worker_notice"]["status"] == "completed", row
+        assert texts(state["transcripts"][session], "assistant") == [
+            "Started the fixture worker.", "Received the fixture worker result."]
+    print("PASS: Antigravity launches a worker and receives its result in the parent thread")
+
+
 def check(test, *paths):
     with tempfile.TemporaryDirectory(prefix="ox-host-agy-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
@@ -394,9 +417,10 @@ def check(test, *paths):
             except Exception:
                 log.seek(0)
                 print(log.read(), file=sys.stderr, end="")
-                frames = root / "agy.jsonl"
-                if frames.is_file():
-                    print(frames.read_text(), file=sys.stderr, end="")
+                for name in ("agy-errors", "agy.jsonl"):
+                    output = root / name
+                    if output.is_file():
+                        print(output.read_text(), file=sys.stderr, end="")
                 raise
 
 
@@ -405,6 +429,7 @@ if __name__ == "__main__":
         raise SystemExit("Usage: host_antigravity_session.py OX_HOST OX [LINUX_AGY]")
     paths = [Path(value).resolve(strict=True) for value in sys.argv[1:]]
     check(run, *paths[:2])
+    check(worker_launch, *paths[:2])
     check(steer, *paths[:2])
     check(yolo_with_memory, *paths[:2])
     check(text_only, *paths[:2])
