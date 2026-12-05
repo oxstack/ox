@@ -804,6 +804,8 @@ mod host {
                 }
             }
             let peer = PEER.swap(false, Ordering::Relaxed);
+            // Whether `due`, the next vouch, is a deadline worth waking for.
+            let mut vouching = false;
             match &setting {
                 Setting::Public => {
                     vouched = None;
@@ -811,6 +813,7 @@ mod host {
                     check_due = due;
                 }
                 Setting::Own(config) => {
+                    vouching = true;
                     check_due = Instant::now() + VOUCH_EVERY;
                     let ids = known_ids(&app);
                     let fresh = match &vouched {
@@ -894,6 +897,7 @@ mod host {
                             Some((_, done)) => ids.iter().any(|id| !done.contains(id)),
                             None => true,
                         };
+                        vouching = !ids.is_empty();
                         if !ids.is_empty() && (fresh || Instant::now() >= due) {
                             let result = endpoint_vouch(OX_GATE, key, &ids).await;
                             let mut status = STATUS.lock().unwrap();
@@ -922,12 +926,23 @@ mod host {
                     }
                 }
             }
-            let next = due.min(check_due);
+            let next = next_wake(vouching, due, check_due);
             tokio::select! {
                 result = changed.changed() => if result.is_err() { return },
                 _ = WAKE.notified() => {}
                 _ = tokio::time::sleep_until(next.into()) => {}
             }
+        }
+    }
+
+    /// When the watcher wakes on its own: at the next admission check, or at
+    /// the next vouch when there is something it may vouch for. A host that
+    /// cannot vouch yet keeps an old vouch deadline, which must not wake it.
+    pub(crate) fn next_wake(vouching: bool, due: Instant, check_due: Instant) -> Instant {
+        if vouching {
+            due.min(check_due)
+        } else {
+            check_due
         }
     }
 

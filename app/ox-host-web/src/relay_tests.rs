@@ -668,3 +668,18 @@ fn the_gates_status_answer_is_read_in_seconds_with_its_source() {
     assert_eq!(parse_status(&json!({"status": "admitted"})), None);
     assert_eq!(parse_status(&json!({"admittedUntil": "soon"})), None);
 }
+
+#[test]
+fn a_host_that_cannot_vouch_sleeps_until_its_next_admission_check() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let stale_vouch = now - Duration::from_secs(60);
+    let check = now + Duration::from_secs(15 * 60);
+    // Not admitted, pairing-only or no peers yet: the old vouch deadline must
+    // not wake the watcher in a loop.
+    assert_eq!(super::next_wake(false, stale_vouch, check), check);
+    // Able to vouch: the sooner of the two.
+    assert_eq!(super::next_wake(true, stale_vouch, check), stale_vouch);
+    let later_vouch = now + Duration::from_secs(12 * 60 * 60);
+    assert_eq!(super::next_wake(true, later_vouch, check), check);
+}
