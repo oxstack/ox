@@ -3208,10 +3208,7 @@ impl Engine {
                         None => return self.worker_ask(origin, start, scope),
                     }
                 }
-                Caller::Linked { .. } => {
-                    origin.yolo = Some(YoloAllowance::WorkerLink);
-                }
-                Caller::External(_) => {
+                Caller::Linked { .. } | Caller::External(_) => {
                     origin.yolo = Some(YoloAllowance::HostPolicy);
                 }
             }
@@ -7617,7 +7614,12 @@ mod tests {
             start.model = Some("fixture".into());
             let origin = launched(engine.accept_launch(&caller(Level::Yolo), start.clone()));
             assert_eq!(origin.ceiling, Level::Yolo);
-            assert_eq!(origin.yolo, Some(YoloAllowance::WorkerLink));
+            assert_eq!(origin.yolo, Some(YoloAllowance::HostPolicy));
+            assert_eq!(
+                origin.decided,
+                Some(ox_desk_core::modes::Decision::Inherited)
+            );
+            assert_eq!(origin.linked.as_ref().unwrap().link_ceiling, Level::Yolo);
 
             let capped = launched(engine.accept_launch(&caller(Level::Write), start.clone()));
             assert_eq!(capped.ceiling, Level::Write);

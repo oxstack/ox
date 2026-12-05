@@ -43,6 +43,8 @@ pub enum Operation {
     },
     Control {
         call: ParentCall,
+        /// The sending host's live verification for Answer. The receiver also
+        /// checks the launch stamp and its current link grant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_level: Option<Level>,
     },

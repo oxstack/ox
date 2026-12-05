@@ -942,10 +942,10 @@ impl Engine {
     }
 
     fn apply_remote_parent_policy(&self, origin: &Origin, view: &mut Value) {
-        let level = self.remote_parent_level(origin);
         let Some(requests) = view.get_mut("requests").and_then(Value::as_array_mut) else {
             return;
         };
+        let level = self.remote_parent_level(origin);
         let mut parent_may_answer = false;
         for request in requests
             .iter_mut()

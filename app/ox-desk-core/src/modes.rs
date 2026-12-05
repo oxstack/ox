@@ -177,10 +177,8 @@ pub enum Decision {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum YoloAllowance {
-    /// The host owner selected Always YOLO.
+    /// The receiving host permits unattended YOLO through its starting policy or incoming link.
     HostPolicy,
-    /// The receiving host’s incoming worker link permits YOLO.
-    WorkerLink,
     /// The worker inherited the verified active parent’s existing bypass mode.
     Inherited { session: String },
     /// The operator accepted this child's YOLO request on a device.
