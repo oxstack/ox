@@ -41,7 +41,7 @@ pub enum Sensitivity {
     /// Safe for trusted/private routes and paired hosts, excluded from public-only routes.
     #[default]
     Private,
-    /// Strictly stays on this host; never synced over Tailscale or sent to remote workers.
+    /// Strictly stays on this host; never synced to other hosts or sent to remote workers.
     LocalOnly,
 }
 

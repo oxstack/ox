@@ -34,16 +34,9 @@ fn description(h: &SavedHost) -> Value {
     json!({"id":h.id, "name":h.name, "origin":h.origin})
 }
 
-pub(super) fn tailnet(origin: &str) -> Option<String> {
-    let url = url::Url::parse(origin).ok()?;
-    let (_, tailnet) = url.host_str()?.split_once('.')?;
-    tailnet.ends_with(".ts.net").then(|| tailnet.to_owned())
-}
-
 pub(super) async fn apply(
     app: App,
     device: String,
-    login: String,
     action: KeyAction,
 ) -> Result<Json<Value>, ErrCode> {
     let slot = super::remote_settings::HELPERS
@@ -53,7 +46,7 @@ pub(super) async fn apply(
     let requester = device.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        execute(&source, &requester, &login, action)
+        execute(&source, &requester, action)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -63,24 +56,20 @@ pub(super) async fn apply(
     Ok(Json(result.unwrap_or_else(|error| json!({"error":error}))))
 }
 
-fn execute(app: &App, device: &str, login: &str, action: KeyAction) -> Result<Value, &'static str> {
+fn execute(app: &App, device: &str, action: KeyAction) -> Result<Value, &'static str> {
     super::background_keychain()?;
-    let (serve, iroh, registry) = {
+    let (iroh, registry) = {
         let state = app.state.lock().unwrap();
         if !state.alive(device) {
             return Err("This device needs to pair again.");
         }
-        (
-            state.configuration().map(|(origin, _)| origin),
-            state.reply(None).iroh,
-            state.key_destinations_path(),
-        )
+        (state.reply(None).iroh, state.key_destinations_path())
     };
-    if serve.is_none() && iroh.is_none() {
+    if iroh.is_none() {
         return Err("Remote access is disabled.");
     }
-    // This host under either of its addresses is never its own destination.
-    let own = |origin: &str| Some(origin) == serve.as_deref() || Some(origin) == iroh.as_deref();
+    // This host is never its own destination.
+    let own = |origin: &str| Some(origin) == iroh.as_deref();
     let hosts = paired_hosts::destinations(&registry)
         .map_err(|_| "Could not read this host’s paired destinations.")?;
     let host_by_id = |id: &str| {
@@ -91,12 +80,8 @@ fn execute(app: &App, device: &str, login: &str, action: KeyAction) -> Result<Va
             .ok_or("That destination is no longer paired with this host.")
     };
     let prepare = |id: &str| {
+        // A destination is named by the invitation the operator carried.
         let h = host_by_id(id)?;
-        // A destination paired by its key was named by the invitation the
-        // operator carried; there is no tailnet owner to check it against.
-        if h.web_destination && !crate::iroh_link::is_origin(&h.origin) {
-            crate::access::verify_key_destination(&h.origin, login)?;
-        }
         let bin = super::remote_settings::binary()
             .map_err(|_| "The source host needs its matching OX CLI.")?;
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -113,19 +98,10 @@ fn execute(app: &App, device: &str, login: &str, action: KeyAction) -> Result<Va
         ),
         KeyAction::PairKeyDestination { address, code } => {
             let invite = Invitation::parse(&address, &code).map_err(
-                |_| "Paste a destination invitation or its HTTPS Serve address and pairing code.",
+                |_| "Paste a destination invitation, or its iroh:// address and pairing code.",
             )?;
             if own(&invite.origin) {
                 return Err("Choose a different host.");
-            }
-            if !crate::iroh_link::is_origin(&invite.origin) {
-                let origin = serve
-                    .as_deref()
-                    .ok_or("Choose a destination on this host’s tailnet.")?;
-                if tailnet(origin).is_none() || tailnet(origin) != tailnet(&invite.origin) {
-                    return Err("Choose a destination on this host’s tailnet.");
-                }
-                crate::access::verify_key_destination(&invite.origin, login)?;
             }
             let local = paired_hosts::read_hosts(&registry)
                 .map_err(|_| "Could not read this host’s paired destinations.")?;

@@ -108,7 +108,7 @@ pub(crate) fn connection_error(kind: io::ErrorKind) -> &'static str {
         | io::ErrorKind::BrokenPipe
         | io::ErrorKind::TimedOut
         | io::ErrorKind::UnexpectedEof => {
-            "Couldn’t reach the host. Check that OX is running there and your phone is online, and connected to Tailscale if you paired through it, then try again."
+            "Couldn’t reach the host. Check that OX is running there and your phone is online, then try again."
         }
         io::ErrorKind::PermissionDenied => {
             "The host refused this connection. Check whether this phone is still paired."
@@ -188,7 +188,7 @@ mod tests {
             io::ErrorKind::UnexpectedEof,
         ] {
             let message = connection_error(kind);
-            assert!(message.contains("Tailscale"));
+            assert!(message.contains("OX is running there"));
             assert!(message.contains("try again"));
         }
     }

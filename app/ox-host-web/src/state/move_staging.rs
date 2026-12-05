@@ -688,7 +688,9 @@ mod tests {
         fs::create_dir(&abandoned).unwrap();
         recover(f.dir.path()).unwrap();
         assert!(!abandoned.exists());
-        f.state = Arc::new(Mutex::new(State::load(f.dir.path()).unwrap()));
+        f.state = Arc::new(Mutex::new(crate::state::move_admission::tests::reload(
+            f.dir.path(),
+        )));
         let retry = f.open(&f.offer).unwrap();
         assert_eq!(retry.existing().await.unwrap().unwrap().receipt, a.receipt);
         fs::write(&a.checkout, vec![0; C.len()]).unwrap();

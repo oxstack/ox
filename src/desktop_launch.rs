@@ -110,14 +110,11 @@ const HOST_COMMANDS: &[&str] = &[
 const HOST_USAGE: &str = "Usage: ox host COMMAND
   install                   start the session host at login
   status                    show whether the host and its login service run
-  pair [--terminal] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-                            enable private Serve access and print a QR code, address and code
-  pair --worker-host [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-                            invite another OX host to launch workers here
-  pair --window [--for LOGIN] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-                            wait five minutes for any device on the tailnet to pair
-  pair --iroh [--terminal | --worker-host | --window]
-                            pair by this host’s own key, without Tailscale
+  pair [--terminal] [--worker-host]
+                            turn on remote access by this host’s key and print a QR code,
+                            address and code; --terminal adds terminal access,
+                            --worker-host lets another OX host launch workers here too
+  pair --window             wait five minutes for a device with this host’s address to ask to pair
   iroh [on|off]             show, start or stop remote access by this host’s own key
   pending                   list devices waiting to pair through a window
   approve <request-id>      accept one of them, registering the device
@@ -131,7 +128,7 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
   devices                   list paired devices and their IDs
   terminal <device> on|off  change a paired device’s terminal grant
   revoke <device-id>        disconnect a paired device
-  doctor [--errors N]       check the host, Tailscale Serve, paired devices and stock clients
+  doctor [--errors N]       check the host, remote access by its key, paired devices and stock clients
   restart [--timeout SECS]  let running turns finish, then start the installed host (after an update)
   stop                      stop the host now; running turns are interrupted
   uninstall [--purge]       remove the login service; --purge also deletes OX host state.

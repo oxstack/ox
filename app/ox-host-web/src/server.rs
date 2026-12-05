@@ -28,9 +28,8 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, UnixListener, UnixStream},
-    sync::{Semaphore, oneshot},
-    task::JoinHandle,
+    net::{UnixListener, UnixStream},
+    sync::Semaphore,
 };
 
 #[derive(Clone)]
@@ -137,33 +136,6 @@ async fn serve(
     }
     let admin = UnixListener::bind(&local)?;
     fs::set_permissions(&local, fs::Permissions::from_mode(0o600))?;
-    let mut listener = None;
-    let prior = app.state.lock().unwrap().configuration();
-    if let Some((origin, port)) = prior {
-        match listen(app.clone(), origin, port, true).await {
-            Ok((_, active)) => {
-                listener = Some(active);
-                let paths = ox_host_service::Paths {
-                    socket: (*app.host).clone(),
-                    state_dir: dir.clone(),
-                };
-                tokio::task::spawn_blocking(move || {
-                    match crate::access::run(&paths, crate::access::Operation::MigrateLegacy) {
-                        Ok(report) if report.denied.is_some() => eprintln!(
-                            "ox-host: enable Tailscale Serve in Remote access to authorize the private socket migration"
-                        ),
-                        Err(e) => eprintln!(
-                            "ox-host: could not check the Tailscale backend migration: {e}"
-                        ),
-                        _ => (),
-                    }
-                });
-            }
-            Err(e) => {
-                eprintln!("ox-host: could not restore remote access on local port {port}: {e}")
-            }
-        }
-    }
     let mut iroh = None;
     if app.state.lock().unwrap().iroh_enabled() {
         match start_iroh(&app).await {
@@ -174,17 +146,8 @@ async fn serve(
     tokio::spawn(push::watch(app.clone()));
     tokio::spawn(crate::live_activity::watch(app.clone()));
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
-    let mut staged: Option<Staged> = None;
-    let (released, mut ended) = tokio::sync::mpsc::unbounded_channel::<String>();
     loop {
-        let mut stream = tokio::select! {
-            biased;
-            Some(ticket) = ended.recv() => {
-                if staged.as_ref().is_some_and(|s| s.ticket == ticket) { staged = None; }
-                continue;
-            }
-            result = admin.accept() => result?.0,
-        };
+        let mut stream = admin.accept().await?.0;
         if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
             continue;
         }
@@ -221,20 +184,12 @@ async fn serve(
             });
             continue;
         }
-        let result = administer(&app, &mut listener, &mut iroh, &mut staged, req)
+        let result = administer(&app, &mut iroh, req)
             .await
             .map_err(|e| e.to_string());
-        let lease = result.as_ref().ok().and_then(|r| r.reservation.clone());
         if let Ok(mut bytes) = serde_json::to_vec(&result) {
             bytes.push(b'\n');
             let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(&bytes)).await;
-        }
-        if let Some(ticket) = lease {
-            let released = released.clone();
-            tokio::spawn(async move {
-                let _ = stream.read(&mut [0u8]).await;
-                let _ = released.send(ticket);
-            });
         }
     }
 }
@@ -248,27 +203,6 @@ async fn read_request(stream: &mut UnixStream) -> io::Result<Request> {
     }
     Ok(serde_json::from_slice(&bytes)?)
 }
-struct Listener {
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<()>,
-}
-async fn shutdown(listener: &mut Option<Listener>) {
-    if let Some(l) = listener.take() {
-        let _ = l.stop.send(());
-        let _ = tokio::time::timeout(Duration::from_secs(1), l.task).await;
-    }
-}
-enum ServeChange {
-    Enable {
-        origin: String,
-        socket: Option<Backend>,
-    },
-    Remove,
-}
-struct Staged {
-    ticket: String,
-    change: ServeChange,
-}
 /// Start answering on the host key and record its address.
 async fn start_iroh(app: &App) -> io::Result<iroh_serve::Listener> {
     let (origin, listener) = iroh_serve::start(app.clone()).await?;
@@ -281,35 +215,10 @@ async fn start_iroh(app: &App) -> io::Result<iroh_serve::Listener> {
 }
 async fn administer(
     app: &App,
-    listener: &mut Option<Listener>,
     iroh: &mut Option<iroh_serve::Listener>,
-    staged: &mut Option<Staged>,
     req: Request,
 ) -> io::Result<Reply> {
     let mut pairing = None;
-    let mut reservation = None;
-    // An invitation or window for the host key needs only the iroh listener;
-    // any other needs the Serve listener and no setup in progress.
-    let closed = |login: &Option<String>| {
-        if login.as_deref() == Some(crate::iroh_link::LOGIN) {
-            iroh.is_none()
-        } else {
-            listener.is_none() || staged.is_some()
-        }
-    };
-    if staged.is_some()
-        && matches!(
-            req,
-            Request::Enable { .. }
-                | Request::Disable
-                | Request::Reserve { .. }
-                | Request::ReserveRemoval { .. }
-        )
-    {
-        return Err(io::Error::other(
-            "Another Serve setup is already in progress.",
-        ));
-    }
     match req {
         Request::WorkerAccess {
             id,
@@ -327,7 +236,7 @@ async fn administer(
             may_accept_moves,
         )?,
         Request::Update { .. } | Request::WorkerLinks { .. } => {
-            unreachable!("handled before Serve administration")
+            unreachable!("handled before remote access administration")
         }
         Request::HostProfile { edit } => {
             let state = app.state.lock().unwrap();
@@ -342,21 +251,13 @@ async fn administer(
             return Ok(reply);
         }
         Request::Status => {}
-        Request::WorkerInvitation { login } => {
-            if closed(&login) {
+        Request::OpenWindow { login: _ } => {
+            if iroh.is_none() {
                 return Err(io::Error::other(
-                    "Enable remote access before inviting a worker host",
+                    "Turn on remote access before opening a pairing window",
                 ));
             }
-            pairing = Some(app.state.lock().unwrap().local_worker_invite(login)?);
-        }
-        Request::OpenWindow { login } => {
-            if closed(&login) {
-                return Err(io::Error::other(
-                    "Enable remote access before opening a pairing window",
-                ));
-            }
-            app.state.lock().unwrap().open_window(login)?;
+            app.state.lock().unwrap().open_window()?;
         }
         Request::CloseWindow => app.state.lock().unwrap().close_window(),
         Request::ApprovePending { id } => app
@@ -377,207 +278,44 @@ async fn administer(
             }
             app.state.lock().unwrap().set_iroh(None)?;
         }
-        Request::Pair { login, terminal } => {
-            if closed(&login) {
+        Request::Pair { .. } | Request::WorkerInvitation { .. } => {
+            if iroh.is_none() {
                 return Err(io::Error::other(
-                    "Enable the local remote access listener first",
+                    "Turn on remote access before making an invitation",
                 ));
             }
-            pairing = Some(app.state.lock().unwrap().invite(login, terminal)?);
+            // `login` only addresses hosts of the previous release.
+            let grants = match req {
+                Request::Pair {
+                    grants, terminal, ..
+                } => crate::admin::Grants {
+                    terminal: grants.terminal || terminal,
+                    ..grants
+                },
+                _ => crate::admin::WORKER_HOST,
+            };
+            pairing = Some(app.state.lock().unwrap().invite(grants)?);
         }
         Request::TerminalGrant { id, enabled } => {
             app.state.lock().unwrap().terminal_grant(&id, enabled)?
         }
         Request::Revoke { id } => app.state.lock().unwrap().revoke(&id)?,
-        Request::Disable => {
-            app.state.lock().unwrap().set_origin(None, 0)?;
-            shutdown(listener).await;
-        }
-        Request::Reserve { origin, port } => {
-            let origin =
-                state::origin(&origin).ok_or_else(|| io::Error::other("Invalid Serve origin"))?;
-            let socket = if listener.is_some() {
-                if app.state.lock().unwrap().configuration() != Some((origin.clone(), port)) {
-                    return Err(io::Error::other(
-                        "Disable the existing Serve address first.",
-                    ));
-                }
-                None
-            } else {
-                Some(Backend::bind(app, port, false).await?)
-            };
-            let ticket = state::random();
-            reservation = Some(ticket.clone());
-            *staged = Some(Staged {
-                ticket,
-                change: ServeChange::Enable { origin, socket },
-            });
-        }
-        Request::ReserveRemoval {
-            origin,
-            expected_enabled,
-        } => {
-            // Retain the existing authenticated listener until Serve confirms its mapping is gone.
-            let origin =
-                state::origin(&origin).ok_or_else(|| io::Error::other("Invalid Serve origin"))?;
-            let prior = app.state.lock().unwrap().configuration();
-            if listener.is_some() != expected_enabled
-                || prior.is_some_and(|(active, _)| active != origin)
-            {
-                return Err(io::Error::other(
-                    "Remote access changed. Refresh before disabling it.",
-                ));
-            }
-            let ticket = state::random();
-            reservation = Some(ticket.clone());
-            *staged = Some(Staged {
-                ticket,
-                change: ServeChange::Remove,
-            });
-        }
-        Request::Commit { ticket } => {
-            if staged.as_ref().is_none_or(|s| s.ticket != ticket) {
-                return Err(io::Error::other(
-                    "The Serve setup expired or was cancelled.",
-                ));
-            }
-            match staged.take().unwrap().change {
-                ServeChange::Enable {
-                    origin,
-                    socket: Some(socket),
-                } => {
-                    let port = socket.port;
-                    app.state
-                        .lock()
-                        .unwrap()
-                        .set_origin(Some(origin.clone()), port)?;
-                    *listener = Some(start_listener(app.clone(), origin, socket));
-                }
-                ServeChange::Enable { socket: None, .. } => {}
-                ServeChange::Remove => {
-                    app.state.lock().unwrap().set_origin(None, 0)?;
-                    shutdown(listener).await;
-                }
-            }
-        }
-        Request::Enable { origin, port } => {
-            let origin = state::origin(&origin)
-                .ok_or_else(|| io::Error::other("Enter an HTTPS Tailscale Serve hostname"))?;
-            let existing = app.state.lock().unwrap().configuration();
-            if existing != Some((origin.clone(), port)) || listener.is_none() {
-                if listener.is_some() {
-                    return Err(io::Error::other(
-                        "Disable the current Serve address before changing it",
-                    ));
-                }
-                let (port, l) = listen(app.clone(), origin.clone(), port, false).await?;
-                if let Err(e) = app.state.lock().unwrap().set_origin(Some(origin), port) {
-                    let _ = l.stop.send(());
-                    return Err(e);
-                }
-                *listener = Some(l);
-            }
-        }
     }
     let mut reply = app.state.lock().unwrap().reply(pairing);
-    reply.enabled = listener.is_some();
-    reply.reservation = reservation;
+    reply.enabled = iroh.is_some();
+    reply.iroh_sockets = iroh.as_ref().map(|l| l.sockets()).unwrap_or_default();
+    reply.iroh_relay = iroh.as_ref().and_then(|l| l.relay());
     Ok(reply)
-}
-/// The only way the remote listener opens a TCP socket. Tailscale Serve is the sole
-/// path in, so the address is loopback whatever origin or port is configured.
-async fn bind(port: u16) -> io::Result<TcpListener> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .await
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::AddrInUse {
-                io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!(
-                        "Local listener port {port} is already in use on 127.0.0.1. Run `ox host pair --listen-port <port>` to pick another local port."
-                    ),
-                )
-            } else {
-                e
-            }
-        })?;
-    if !listener.local_addr()?.ip().is_loopback() {
-        return Err(io::Error::other("Remote listener must bind to loopback"));
-    }
-    Ok(listener)
-}
-struct Backend {
-    tcp: Option<TcpListener>,
-    port: u16,
-    unix: UnixListener,
-}
-impl Backend {
-    async fn bind(app: &App, port: u16, restoring: bool) -> io::Result<Self> {
-        // Retain the existing loopback address for on-host clients and upgrades.
-        // Serve itself connects only through the owner-private Unix endpoint.
-        let (tcp, port) = match bind(port).await {
-            Ok(tcp) => {
-                let port = tcp.local_addr()?.port();
-                (Some(tcp), port)
-            }
-            // A previous Serve mapping can still target this port. Migrate
-            // the persisted mapping even when its former TCP port is occupied.
-            Err(e) if restoring && e.kind() == io::ErrorKind::AddrInUse => (None, port),
-            Err(e) => return Err(e),
-        };
-        let path = app.state.lock().unwrap().serve_socket(port);
-        state::private_dir(path.parent().expect("Serve socket directory"))?;
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if !meta.file_type().is_socket()
-                || meta.uid() != unsafe { libc::geteuid() }
-                || std::os::unix::net::UnixStream::connect(&path).is_ok()
-            {
-                return Err(io::Error::other("Tailscale backend socket is occupied"));
-            }
-            fs::remove_file(&path)?;
-        }
-        let unix = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        Ok(Self { tcp, unix, port })
-    }
-}
-async fn listen(
-    app: App,
-    origin: String,
-    port: u16,
-    restoring: bool,
-) -> io::Result<(u16, Listener)> {
-    let backend = Backend::bind(&app, port, restoring).await?;
-    let actual = backend.port;
-    Ok((actual, start_listener(app, origin, backend)))
 }
 /// Every route of the remote API, before the guard of the door it is served on.
 fn routes() -> Router<App> {
     Router::new()
-        .route(
-            "/",
-            get(|| async {
-                asset(
-                    "text/html; charset=utf-8",
-                    include_bytes!("../cutover/migration.html"),
-                )
-            }),
-        )
-        .route(
-            "/mobile-migration.css",
-            get(|| async { asset("text/css", include_bytes!("../cutover/migration.css")) }),
-        )
-        .route(
-            "/sw.js",
-            get(|| async { asset("text/javascript", include_bytes!("../cutover/sw.js")) }),
-        )
         .route(
             "/api/settings",
             post(remote_settings::settings).layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .route("/api/pair", post(pair))
         .route("/api/pair/window", post(pair_window))
-        .route("/api/pair/window/status", post(pair_window_status))
         .route("/api/pair/window/poll", post(pair_window_poll))
         .route("/api/pair/window/cancel", post(pair_window_cancel))
         .route("/api/challenge", post(challenge))
@@ -618,8 +356,8 @@ fn routes() -> Router<App> {
         .route("/api/socket", get(upgrade))
         .layer(DefaultBodyLimit::max(8192))
 }
-/// The remote API as served on the host's own key. The guard there replaces
-/// the Serve checks: the transport is already encrypted to this host's key.
+/// The remote API as served on the host's own key. The transport is already
+/// encrypted to this host's key; the guard serves only the API.
 pub(crate) fn iroh_router(app: App) -> Router {
     routes()
         .layer(middleware::from_fn(iroh_guard))
@@ -629,123 +367,18 @@ pub(crate) fn iroh_router(app: App) -> Router {
             0,
         )))))
 }
-fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
-    let router = routes()
-        .layer(middleware::from_fn_with_state(origin, guard))
-        .with_state(app);
-    let (stop, rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let (shutdown, mut tcp_stop) = tokio::sync::watch::channel(());
-        let mut unix_stop = tcp_stop.clone();
-        let unix_router = router
-            .clone()
-            .layer(axum::Extension(ConnectInfo(SocketAddr::from((
-                Ipv4Addr::LOCALHOST,
-                0,
-            )))));
-        let _ = tokio::join!(
-            async {
-                let _ = rx.await;
-                drop(shutdown);
-            },
-            async {
-                if let Some(tcp) = backend.tcp {
-                    let _ = axum::serve(
-                        tcp,
-                        router.into_make_service_with_connect_info::<SocketAddr>(),
-                    )
-                    .with_graceful_shutdown(async move {
-                        let _ = tcp_stop.changed().await;
-                    })
-                    .await;
-                }
-            },
-            axum::serve(backend.unix, unix_router).with_graceful_shutdown(async move {
-                let _ = unix_stop.changed().await;
-            }),
-        );
-    });
-    Listener { stop, task }
-}
-fn asset(kind: &'static str, bytes: &'static [u8]) -> Response {
-    ([(header::CONTENT_TYPE, kind)], bytes).into_response()
-}
 fn one<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
     let mut values = headers.get_all(key).iter();
     let first = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(first)
 }
-const LOGIN_HEADER: &str = "tailscale-user-login";
-fn login(headers: &HeaderMap) -> Option<&str> {
-    one(headers, LOGIN_HEADER).filter(|s| {
-        !s.is_empty() && s.len() <= 254 && !s.bytes().any(|b| b.is_ascii_control() || b == b' ')
-    })
-}
-/// Tailscale marks requests that arrive from the public internet through Funnel.
-const FUNNEL: &str = "tailscale-funnel-request";
-const FUNNEL_REFUSED: &str =
-    "OX remote access is private to your tailnet. Turn off Tailscale Funnel for this port.";
-/// Identity headers count only on requests Tailscale Serve forwarded over loopback to
-/// the configured origin. Funnel traffic comes from the public internet and is refused.
-fn permitted(origin: &str, peer: SocketAddr, path: &str, headers: &HeaderMap) -> bool {
-    peer.ip().is_loopback()
-        && !headers.contains_key(FUNNEL)
-        // The iroh identity is never taken from a header.
-        && login(headers).is_some_and(|login| login != crate::iroh_link::LOGIN)
-        && one(headers, "host") == origin.strip_prefix("https://")
-        && (!path.starts_with("/api/") || one(headers, "origin") == Some(origin))
-}
-async fn guard(
-    Extract(origin): Extract<String>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    req: HttpRequest<Body>,
-    next: Next,
-) -> Response {
-    if !permitted(&origin, peer, req.uri().path(), req.headers()) {
-        if req.headers().contains_key(FUNNEL) {
-            return (DENY, FUNNEL_REFUSED).into_response();
-        }
-        return DENY.into_response();
-    }
-    let mut response = next.run(req).await;
-    let h = response.headers_mut();
-    for (k, v) in [
-        ("cache-control", "no-store"),
-        ("referrer-policy", "no-referrer"),
-        ("x-content-type-options", "nosniff"),
-        ("x-frame-options", "DENY"),
-        (
-            "permissions-policy",
-            "camera=(self), microphone=(), geolocation=(self)",
-        ),
-    ] {
-        h.insert(k, HeaderValue::from_static(v));
-    }
-    let ws = origin.replacen("https://", "wss://", 1);
-    let csp = format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self' blob:; connect-src 'self' {ws}; worker-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
-    );
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&csp).expect("validated Serve origin"),
-    );
-    response
-}
 /// A request that arrived on the host's own key. No header a client sends
-/// names its identity: every such request is the one iroh identity, and what
-/// it may do rests on its device credential and signatures alone. Only the
-/// API is served there; the browser client needs a Serve origin.
-async fn iroh_guard(mut req: HttpRequest<Body>, next: Next) -> Response {
+/// names its identity: what it may do rests on its device credential and
+/// signatures alone. Only the API is served.
+async fn iroh_guard(req: HttpRequest<Body>, next: Next) -> Response {
     if !req.uri().path().starts_with("/api/") {
         return DENY.into_response();
     }
-    let headers = req.headers_mut();
-    headers.remove(FUNNEL);
-    headers.remove(LOGIN_HEADER);
-    headers.insert(
-        LOGIN_HEADER,
-        HeaderValue::from_static(crate::iroh_link::LOGIN),
-    );
     let mut response = next.run(req).await;
     let h = response.headers_mut();
     h.insert("cache-control", HeaderValue::from_static("no-store"));
@@ -777,44 +410,57 @@ fn device(app: &App, h: &HeaderMap) -> Result<String, ErrCode> {
 }
 pub(crate) fn paired_identity(app: &App, h: &HeaderMap) -> Result<String, ErrCode> {
     let token = token(h)?;
-    app.state
-        .lock()
-        .unwrap()
-        .identity(login(h).ok_or(DENY)?, token)
-        .ok_or(DENY)
+    app.state.lock().unwrap().identity(token).ok_or(DENY)
+}
+/// What one pairing request asks to become. `role` names it: a `device` of
+/// `kind` phone or desktop, or a `worker` link from host `source`. Requests
+/// from older clients name only `class` (`host` for a worker link); it is
+/// accepted for one release.
+fn enrollment<'a>(
+    role: Option<crate::admin::Role>,
+    kind: Option<crate::admin::DeviceClass>,
+    class: Option<crate::admin::DeviceClass>,
+    source: Option<&'a str>,
+) -> Result<state::Enrollment<'a>, ErrCode> {
+    use crate::admin::{DeviceClass, Role};
+    let class = match role {
+        Some(Role::Device) => match kind.or(class).unwrap_or_default() {
+            DeviceClass::Host => return Err(StatusCode::BAD_REQUEST),
+            kind => kind,
+        },
+        Some(Role::Worker) if kind.is_none() => DeviceClass::Host,
+        Some(Role::Worker) => return Err(StatusCode::BAD_REQUEST),
+        None if kind.is_some() => return Err(StatusCode::BAD_REQUEST),
+        None => class.unwrap_or_default(),
+    };
+    Ok(state::Enrollment { class, source })
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pair {
     #[serde(default)]
-    class: crate::admin::DeviceClass,
+    role: Option<crate::admin::Role>,
+    #[serde(default)]
+    kind: Option<crate::admin::DeviceClass>,
+    #[serde(default)]
+    class: Option<crate::admin::DeviceClass>,
+    #[serde(default)]
     source: Option<String>,
     code: String,
     key: String,
     signature: String,
     label: String,
 }
-async fn pair(
-    Extract(app): Extract<App>,
-    h: HeaderMap,
-    Json(p): Json<Pair>,
-) -> Result<Response, ErrCode> {
-    let token = app
-        .state
-        .lock()
-        .unwrap()
-        .pair(
-            login(&h).ok_or(DENY)?,
-            &p.code,
-            &p.key,
-            &p.signature,
-            &p.label,
-            state::Enrollment {
-                class: p.class,
-                source: p.source.as_deref(),
-            },
-        )
-        .ok_or(DENY)?;
+async fn pair(Extract(app): Extract<App>, Json(p): Json<Pair>) -> Result<Response, ErrCode> {
+    let enrollment = enrollment(p.role, p.kind, p.class, p.source.as_deref())?;
+    let (token, grants, host_name) = {
+        let mut state = app.state.lock().unwrap();
+        let grants = state.invitation_grants(&p.code);
+        let token = state
+            .pair(&p.code, &p.key, &p.signature, &p.label, enrollment)
+            .ok_or(DENY)?;
+        (token, grants, state.display_name())
+    };
     Ok((
         [(
             header::SET_COOKIE,
@@ -823,7 +469,7 @@ async fn pair(
                 state::INACTIVE
             ),
         )],
-        StatusCode::NO_CONTENT,
+        Json(json!({"grants": grants, "host_name": host_name})),
     )
         .into_response())
 }
@@ -831,31 +477,28 @@ async fn pair(
 #[serde(deny_unknown_fields)]
 struct WindowPair {
     #[serde(default)]
-    class: crate::admin::DeviceClass,
+    role: Option<crate::admin::Role>,
+    #[serde(default)]
+    kind: Option<crate::admin::DeviceClass>,
+    #[serde(default)]
+    class: Option<crate::admin::DeviceClass>,
+    #[serde(default)]
     source: Option<String>,
     key: String,
     label: String,
 }
-/// Enrol through an open pairing window. The operator opened the window on
-/// this host; the caller proves nothing but that Serve authenticated it.
+/// Ask to enrol through an open pairing window. The operator opened the
+/// window on this host and decides the request, with the role it names.
 async fn pair_window(
     Extract(app): Extract<App>,
-    h: HeaderMap,
     Json(p): Json<WindowPair>,
 ) -> Result<Response, ErrCode> {
+    let enrollment = enrollment(p.role, p.kind, p.class, p.source.as_deref())?;
     let request = app
         .state
         .lock()
         .unwrap()
-        .request_window(
-            login(&h).ok_or(DENY)?,
-            &p.key,
-            &p.label,
-            state::Enrollment {
-                class: p.class,
-                source: p.source.as_deref(),
-            },
-        )
+        .request_window(&p.key, &p.label, enrollment)
         .ok_or(DENY)?;
     // Accepted by the host, not by the operator: the device waits for the
     // decision on this host and collects its credential from the poll.
@@ -892,22 +535,6 @@ async fn pair_window_poll(
             .into_response()),
         state::PollState::Unknown => Err(DENY),
     }
-}
-/// What another host may learn about this one before it pairs: whether a
-/// window is open. The operator's chosen login stays private.
-async fn pair_window_status(Extract(app): Extract<App>) -> Json<serde_json::Value> {
-    let state = app.state.lock().unwrap();
-    let name = state.host_profile(None).map(|p| p.name).unwrap_or_default();
-    let status = match state.window() {
-        Some(window) => serde_json::json!({
-            "open": true,
-            "expires_at": window.expires_at,
-            "paired": window.paired,
-            "name": name,
-        }),
-        None => serde_json::json!({"open": false}),
-    };
-    Json(status)
 }
 /// The asking device stopped waiting; its request id is its own secret.
 async fn pair_window_cancel(Extract(app): Extract<App>, Json(p): Json<WindowPoll>) -> StatusCode {
@@ -1064,51 +691,6 @@ async fn upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn serve_identity_from_a_non_loopback_peer_or_foreign_origin_is_rejected() {
-        let origin = "https://machine.test.ts.net:8443";
-        let mut h = HeaderMap::new();
-        h.insert("host", "machine.test.ts.net:8443".parse().unwrap());
-        h.insert("origin", origin.parse().unwrap());
-        h.insert("tailscale-user-login", "test@example.test".parse().unwrap());
-        for remote in ["192.168.1.44:3434", "100.64.0.2:1024", "[2001:db8::1]:443"] {
-            assert!(!permitted(
-                origin,
-                remote.parse().unwrap(),
-                "/api/socket",
-                &h
-            ));
-        }
-        let local = "127.0.0.1:41234".parse().unwrap();
-        assert!(permitted(origin, local, "/api/socket", &h));
-        h.append("origin", "https://elsewhere.invalid".parse().unwrap());
-        assert!(!permitted(origin, local, "/api/socket", &h));
-        h.remove("origin");
-        assert!(!permitted(origin, local, "/api/pair", &h));
-        h.insert("origin", origin.parse().unwrap());
-        assert!(permitted(origin, local, "/api/pair", &h));
-        // Reaching the loopback port directly, not through the Serve hostname.
-        let mut direct = h.clone();
-        direct.insert("host", "127.0.0.1:48162".parse().unwrap());
-        assert!(!permitted(origin, local, "/", &direct));
-        // Public Funnel traffic is refused even with an identity header attached.
-        let mut funnel = h.clone();
-        funnel.insert("tailscale-funnel-request", "?1".parse().unwrap());
-        assert!(!permitted(origin, local, "/", &funnel));
-        h.remove("tailscale-user-login");
-        assert!(!permitted(origin, local, "/", &h));
-    }
-
-    #[tokio::test]
-    async fn listener_binds_loopback_whatever_the_configured_port() {
-        // bind() is the only way the service opens its listener; it binds
-        // 127.0.0.1 and refuses anything else, so the address it returns is
-        // the address every request arrives on.
-        let listener = bind(0).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        assert_eq!(addr.ip(), std::net::IpAddr::from(Ipv4Addr::LOCALHOST));
-    }
-
     mod live {
         use super::super::*;
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -1118,9 +700,40 @@ mod tests {
         };
         use tokio::net::TcpStream;
 
-        pub(super) const ORIGIN: &str = "https://machine.test.ts.net:8443";
-        pub(super) const HOST: &str = "machine.test.ts.net:8443";
-        pub(super) const LOGIN: &str = "me@example.test";
+        /// The address the harness records as the host key. Requests reach the
+        /// same router over loopback TCP instead of a QUIC stream.
+        pub(super) fn origin() -> String {
+            format!("{}{}", crate::pairing::IROH_SCHEME, "b".repeat(64))
+        }
+        pub(super) const HOST: &str = "host.invalid";
+
+        /// The remote API router served on loopback TCP, as the key listener
+        /// serves it on each QUIC stream.
+        pub(super) struct Served {
+            stop: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl Drop for Served {
+            fn drop(&mut self) {
+                if let Some(stop) = self.stop.take() {
+                    let _ = stop.send(());
+                }
+            }
+        }
+        pub(super) async fn serve_api(app: App) -> (SocketAddr, Served) {
+            let tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = axum::serve(tcp, iroh_router(app))
+                    .with_graceful_shutdown(async move {
+                        let _ = stopped.await;
+                    })
+                    .await;
+            });
+            (addr, Served { stop: Some(stop) })
+        }
 
         pub(super) struct Live {
             _dir: tempfile::TempDir,
@@ -1130,7 +743,7 @@ mod tests {
             pub cookie: String,
             pub id: String,
             pub host_connected: tokio::sync::mpsc::UnboundedReceiver<UnixStream>,
-            _listener: Listener,
+            _listener: Served,
         }
         impl Live {
             pub(super) fn state_dir(&self) -> &std::path::Path {
@@ -1152,14 +765,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let mut state = State::load(dir.path()).unwrap();
-            state.set_origin(Some(ORIGIN.into()), 0).unwrap();
+            state.set_iroh(Some(origin())).unwrap();
             let key = SigningKey::random(&mut OsRng);
             let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
-            let invite = state.invite(Some(LOGIN.into()), false).unwrap();
+            let invite = state.invite(crate::admin::Grants::DEVICE).unwrap();
             let code = invite.url.split_once("#pair=").unwrap().1;
             let cookie = state
                 .pair(
-                    LOGIN,
                     code,
                     &public,
                     &sign(&key, code),
@@ -1167,7 +779,7 @@ mod tests {
                     crate::admin::DeviceClass::Phone,
                 )
                 .unwrap();
-            let id = state.identity(LOGIN, &cookie).unwrap();
+            let id = state.identity(&cookie).unwrap();
             let socket = dir.path().join("host.sock");
             let host = UnixListener::bind(&socket).unwrap();
             let (tx, host_connected) = tokio::sync::mpsc::unbounded_channel();
@@ -1188,9 +800,7 @@ mod tests {
                     dir.path().to_path_buf(),
                 ))),
             };
-            let backend = Backend::bind(&app, 0, false).await.unwrap();
-            let addr = backend.tcp.as_ref().unwrap().local_addr().unwrap();
-            let listener = start_listener(app.clone(), ORIGIN.into(), backend);
+            let (addr, listener) = serve_api(app.clone()).await;
             Live {
                 _dir: dir,
                 app,
@@ -1207,14 +817,13 @@ mod tests {
             fs::write(live._dir.path().join("host-id"), target).unwrap();
             let mut state = live.app.state.lock().unwrap();
             let code = state
-                .local_worker_invite(Some(LOGIN.into()))
+                .invite(crate::access::WORKER_HOST)
                 .unwrap()
                 .short_code
                 .unwrap();
             let public = B64.encode(live.key.verifying_key().to_encoded_point(false).as_bytes());
             state
                 .pair(
-                    LOGIN,
                     &code,
                     &public,
                     &sign(&live.key, &format!("{code}.host.{source}")),
@@ -1227,7 +836,7 @@ mod tests {
                 .unwrap()
         }
 
-        /// Pair one more device of `class` under the same login and key, and
+        /// Pair one more device of `class` with the same key, and
         /// return its cookie and device id.
         pub(super) fn pair_device(
             live: &Live,
@@ -1235,7 +844,7 @@ mod tests {
         ) -> (String, String) {
             let mut state = live.app.state.lock().unwrap();
             let code = state
-                .invite(Some(LOGIN.into()), false)
+                .invite(crate::admin::Grants::DEVICE)
                 .unwrap()
                 .url
                 .split_once("#pair=")
@@ -1245,7 +854,6 @@ mod tests {
             let public = B64.encode(live.key.verifying_key().to_encoded_point(false).as_bytes());
             let cookie = state
                 .pair(
-                    LOGIN,
                     &code,
                     &public,
                     &sign(&live.key, &code),
@@ -1253,7 +861,7 @@ mod tests {
                     class,
                 )
                 .unwrap();
-            let id = state.identity(LOGIN, &cookie).unwrap();
+            let id = state.identity(&cookie).unwrap();
             (cookie, id)
         }
 
@@ -1317,7 +925,6 @@ mod tests {
             pub method: &'a str,
             pub path: &'a str,
             pub host: &'a str,
-            pub login: Option<&'a str>,
             pub cookie: Option<&'a str>,
             pub extra: &'a [(&'a str, &'a str)],
             pub body: &'a str,
@@ -1328,22 +935,22 @@ mod tests {
                     method: "GET",
                     path: "/",
                     host: HOST,
-                    login: Some(LOGIN),
                     cookie: None,
                     extra: &[],
                     body: "",
                 }
             }
         }
-        /// Send a raw HTTP/1.1 request the way the Serve proxy would and return the status.
+        /// Send a raw HTTP/1.1 request the way one stream on the host key
+        /// carries it, and return the status.
         pub(super) async fn send(addr: SocketAddr, r: Req<'_>, close: bool) -> (u16, TcpStream) {
             let mut text = format!(
-                "{} {} HTTP/1.1\r\nhost: {}\r\norigin: {ORIGIN}\r\n",
-                r.method, r.path, r.host
+                "{} {} HTTP/1.1\r\nhost: {}\r\norigin: {}\r\n",
+                r.method,
+                r.path,
+                r.host,
+                origin()
             );
-            if let Some(login) = r.login {
-                text += &format!("tailscale-user-login: {login}\r\n");
-            }
             if let Some(cookie) = r.cookie {
                 text += &format!("cookie: __Host-ox-device={cookie}\r\n");
             }
@@ -1407,51 +1014,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_occupied_legacy_tcp_port_does_not_prevent_private_socket_migration() {
-        let live = live::start().await;
-        let reserved = bind(0).await.unwrap();
-        let port = reserved.local_addr().unwrap().port();
-        let backend = Backend::bind(&live.app, port, true).await.unwrap();
-        assert!(backend.tcp.is_none());
-        assert!(crate::serve::socket_path(live.state_dir(), port).exists());
-    }
-    #[tokio::test]
-    async fn serve_binds_the_configured_private_target_for_a_long_state_path() {
-        let live = live::start().await;
-        let dir = live.state_dir().join("long-state-directory".repeat(7));
-        let app = App {
-            state: Arc::new(Mutex::new(State::load(&dir).unwrap())),
-            ..live.app.clone()
-        };
-        let backend = Backend::bind(&app, 0, false).await.unwrap();
-        let target = crate::serve::proxy_target(&dir, backend.port);
-        let path = std::path::Path::new(target.strip_prefix("unix:").unwrap());
-        let parent = path.parent().unwrap();
-        assert_ne!(parent, dir);
-        assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o700);
-        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
-        UnixStream::connect(path).await.unwrap();
-        drop(backend);
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(parent).unwrap();
-    }
-
-    #[tokio::test]
-    async fn serve_reaches_the_http_router_through_an_owner_private_socket() {
-        let live = live::start().await;
-        let path = crate::serve::socket_path(live.state_dir(), live.addr.port());
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-        let mut client = UnixStream::connect(path).await.unwrap();
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: unpaired.example\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = String::new();
-        client.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-    }
-
-    #[tokio::test]
     async fn signed_move_routes_require_destination_permission_and_an_exact_reservation() {
         use crate::{
             move_manifest::{CHECKOUT, FileSpec, Manifest, PLAN, TRANSCRIPT},
@@ -1459,7 +1021,7 @@ mod tests {
             state::move_staging::send_files_for_prepare,
             worker_checkout::connection::Connection,
         };
-        use live::{HOST, LOGIN, ORIGIN, Req, send, signed_move};
+        use live::{HOST, Req, origin, send, signed_move};
         use sha2::{Digest, Sha256};
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::net::TcpStream;
@@ -1502,13 +1064,7 @@ mod tests {
         });
         let live = live::start_with_moves(Some(receiver)).await;
         let cookie = live::pair_worker(&live, SOURCE, TARGET);
-        let device = live
-            .app
-            .state
-            .lock()
-            .unwrap()
-            .identity(LOGIN, &cookie)
-            .unwrap();
+        let device = live.app.state.lock().unwrap().identity(&cookie).unwrap();
         let reserve = serde_json::to_string(&Reservation {
             source: SOURCE.into(),
             target: TARGET.into(),
@@ -1598,10 +1154,7 @@ mod tests {
             .unwrap();
         request
             .headers_mut()
-            .insert("origin", ORIGIN.parse().unwrap());
-        request
-            .headers_mut()
-            .insert("tailscale-user-login", LOGIN.parse().unwrap());
+            .insert("origin", origin().parse().unwrap());
         request.headers_mut().insert(
             "cookie",
             format!("__Host-ox-device={cookie}").parse().unwrap(),
@@ -1656,83 +1209,46 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn identity_headers_count_only_on_the_serve_path_and_never_alone() {
-        use live::{LOGIN, Req, send, start};
-        let live = start().await;
-        assert_eq!(send(live.addr, Req::default(), true).await.0, 200);
-        // Direct loopback access with a forged identity header: wrong Host.
-        let direct = format!("127.0.0.1:{}", live.addr.port());
-        let forged = Req {
-            host: &direct,
-            ..Req::default()
-        };
-        assert_eq!(send(live.addr, forged, true).await.0, 403);
-        let funnel = Req {
-            extra: &[("tailscale-funnel-request", "?1")],
-            ..Req::default()
-        };
-        let (status, mut refused) = send(live.addr, funnel, true).await;
-        assert_eq!(status, 403);
-        let mut body = String::new();
-        refused.read_to_string(&mut body).await.unwrap();
-        assert!(body.contains("Funnel"), "{body}");
-        let duplicated = Req {
-            extra: &[("tailscale-user-login", "other@example.test")],
-            ..Req::default()
-        };
-        assert_eq!(send(live.addr, duplicated, true).await.0, 403);
-        let challenge = |login, cookie| Req {
-            method: "POST",
-            path: "/api/challenge",
-            login,
-            cookie,
-            body: r#"{"purpose":"connect"}"#,
-            ..Req::default()
-        };
-        // The login header alone grants nothing.
-        assert_eq!(
-            send(live.addr, challenge(Some(LOGIN), None), true).await.0,
-            403
-        );
-        // A paired device's cookie under another Tailscale identity grants nothing.
-        let other = challenge(Some("other@example.test"), Some(&live.cookie));
-        assert_eq!(send(live.addr, other, true).await.0, 403);
-        // The cookie without a Serve identity grants nothing.
-        let anonymous = challenge(None, Some(&live.cookie));
-        assert_eq!(send(live.addr, anonymous, true).await.0, 403);
-        // Positive control: the paired device on the Serve path.
-        let paired = challenge(Some(LOGIN), Some(&live.cookie));
-        assert_eq!(send(live.addr, paired, true).await.0, 200);
-    }
-
-    /// The whole path a phone takes without Tailscale: the real client pairs
-    /// with the host by its key, signs a settings request, opens the session
-    /// socket, and loses it the moment the host revokes the device.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_device_pairs_and_works_over_the_host_key_until_revoked() {
-        use crate::{client, iroh_link};
-        let mut live = live::start().await;
+    /// Start the real key listener for `live` and make it reachable here.
+    async fn key_listener(live: &live::Live) -> (String, iroh_serve::Listener) {
         let (origin, listener) = iroh_serve::start(live.app.clone()).await.unwrap();
-        iroh_link::know(listener.addr());
-        let state = live.app.state.clone();
-        state
+        crate::iroh_link::know(listener.addr());
+        live.app
+            .state
             .lock()
             .unwrap()
             .set_iroh(Some(origin.clone()))
             .unwrap();
+        (origin, listener)
+    }
 
-        // An invitation made for Tailscale logins is not redeemable on the key.
-        let serve = state.lock().unwrap().invite(None, false).unwrap();
-        let code = serve.url.split_once("#pair=").unwrap().1;
-        let on_key = client::Invitation::parse(&origin, code).unwrap();
-        let refused = client::register_phone(on_key, "Phone").await.err().unwrap();
+    /// The whole path a phone takes: the real client pairs with the host by
+    /// its key, signs a settings request, opens the session socket, and loses
+    /// it the moment the host revokes the device.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_pairs_and_works_over_the_host_key_until_revoked() {
+        use crate::client;
+        let mut live = live::start().await;
+        let (origin, listener) = key_listener(&live).await;
+        let state = live.app.state.clone();
+
+        // A worker-only invitation does not pair a phone.
+        let worker_only = state
+            .lock()
+            .unwrap()
+            .invite(crate::admin::Grants {
+                worker: true,
+                ..crate::admin::Grants::NONE
+            })
+            .unwrap();
+        let wrong = client::Invitation::parse(&worker_only.url, "").unwrap();
+        let refused = client::register_phone(wrong, "Phone").await.err().unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
 
         let invite = state
             .lock()
             .unwrap()
-            .invite(Some(iroh_link::LOGIN.into()), false)
+            .invite(crate::admin::Grants::DEVICE)
             .unwrap();
         assert!(
             invite.url.starts_with(&format!("{origin}/#pair=")),
@@ -1743,6 +1259,10 @@ mod tests {
         let invitation = client::Invitation::parse(&invite.url, "").unwrap();
         let credential = client::register_phone(invitation, "Phone").await.unwrap();
         assert_eq!(credential.origin(), origin);
+        assert_eq!(
+            credential.invitation_grants(),
+            Some(crate::admin::Grants::DEVICE)
+        );
         let paired = client::PairedClient::new(&origin, &credential).unwrap();
 
         let devices = paired
@@ -1750,7 +1270,14 @@ mod tests {
             .await
             .unwrap();
         let id = devices["self"].as_str().unwrap().to_owned();
-        assert_ne!(id, live.id, "a new device, not the Tailscale one");
+        assert_ne!(id, live.id, "a new device, not the harness's");
+        assert_eq!(devices["origin"], origin.as_str());
+        assert_eq!(
+            credential.host_name(),
+            devices["host_name"].as_str(),
+            "pairing and status name the host the same way"
+        );
+        assert!(credential.host_name().is_some_and(|n| !n.is_empty()));
 
         let session = paired.session().await.unwrap();
         let mut host = tokio::time::timeout(Duration::from_secs(5), live.host_connected.recv())
@@ -1899,40 +1426,26 @@ mod tests {
     /// session move reach it: enrolled as a host, with signed worker requests.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_worker_host_links_over_the_host_key() {
-        use crate::{client, iroh_link};
+        use crate::client;
         const SOURCE: &str = "11111111-1111-4111-8111-111111111111";
         const TARGET: &str = "22222222-2222-4222-8222-222222222222";
         let live = live::start().await;
         fs::write(live.state_dir().join("host-id"), TARGET).unwrap();
-        let (origin, listener) = iroh_serve::start(live.app.clone()).await.unwrap();
-        iroh_link::know(listener.addr());
+        let (origin, listener) = key_listener(&live).await;
         let state = live.app.state.clone();
-        state
-            .lock()
-            .unwrap()
-            .set_iroh(Some(origin.clone()))
-            .unwrap();
         let invite = state
             .lock()
             .unwrap()
-            .local_worker_invite(Some(iroh_link::LOGIN.into()))
+            .invite(crate::access::WORKER_HOST)
             .unwrap();
-        // An operator invitation does not enrol a host, on any door.
-        let operator = state
-            .lock()
-            .unwrap()
-            .invite(Some(iroh_link::LOGIN.into()), false)
-            .unwrap();
-        let wrong = client::Invitation::parse(&operator.url, "").unwrap();
-        assert!(
-            client::register_as(wrong, "Source host", Some(SOURCE))
-                .await
-                .is_err()
-        );
         let invitation = client::Invitation::parse(&invite.url, "").unwrap();
         let credential = client::register_as(invitation, "Source host", Some(SOURCE))
             .await
             .unwrap();
+        assert_eq!(
+            credential.invitation_grants(),
+            Some(crate::access::WORKER_HOST)
+        );
         let link = client::PairedClient::new(&origin, &credential).unwrap();
         let info = link
             .worker_request(serde_json::json!({"action": "info"}))
@@ -1946,6 +1459,15 @@ mod tests {
                 .await
                 .is_err()
         );
+        // The worker role is spent; the same invitation still pairs a device.
+        let again = client::Invitation::parse(&invite.url, "").unwrap();
+        assert!(
+            client::register_as(again, "Source host", Some(SOURCE))
+                .await
+                .is_err()
+        );
+        let device = client::Invitation::parse(&invite.url, "").unwrap();
+        client::register(device, "Desktop").await.unwrap();
         link.worker_request(serde_json::json!({"action": "revoke_self"}))
             .await
             .unwrap();
@@ -1957,20 +1479,64 @@ mod tests {
         listener.stop().await;
     }
 
-    /// Nothing a peer sends on the host key names its identity, and a device
-    /// paired through Tailscale is not that device on the key.
+    /// An invitation without the worker grant never becomes a worker link,
+    /// and asking for that role does not spend its device role.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_host_key_grants_nothing_to_headers_or_to_another_doors_device() {
-        use crate::iroh_link;
+    async fn a_device_invitation_redeemed_as_a_worker_link_is_refused() {
+        use crate::client;
+        const SOURCE: &str = "33333333-3333-4333-8333-333333333333";
         let live = live::start().await;
-        let (origin, listener) = iroh_serve::start(live.app.clone()).await.unwrap();
-        iroh_link::know(listener.addr());
+        fs::write(
+            live.state_dir().join("host-id"),
+            "44444444-4444-4444-8444-444444444444",
+        )
+        .unwrap();
+        let (origin, listener) = key_listener(&live).await;
         let state = live.app.state.clone();
-        state
+        let invite = state
             .lock()
             .unwrap()
-            .set_iroh(Some(origin.clone()))
+            .invite(crate::admin::Grants {
+                terminal: true,
+                ..crate::admin::Grants::DEVICE
+            })
             .unwrap();
+        let as_worker = client::Invitation::parse(&invite.url, "").unwrap();
+        let refused = client::register_as(as_worker, "Source host", Some(SOURCE))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(state.lock().unwrap().reply(None).worker_hosts.is_empty());
+        let as_device = client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = client::register(as_device, "Desktop").await.unwrap();
+        let grants = credential.invitation_grants().unwrap();
+        assert!(grants.device && grants.terminal && !grants.worker);
+        let paired = client::PairedClient::new(&origin, &credential).unwrap();
+        let devices = paired
+            .settings(serde_json::json!({"action": "devices"}))
+            .await
+            .unwrap();
+        let me = devices["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == devices["self"])
+            .unwrap()
+            .clone();
+        assert_eq!(me["class"], "desktop");
+        assert_eq!(me["terminal"], true);
+        listener.stop().await;
+    }
+
+    /// Nothing a peer sends on the host key names its identity, only the API
+    /// is served there, and turning the key off denies every device.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_host_key_grants_nothing_to_headers_and_closes_with_the_key() {
+        use crate::iroh_link;
+        let live = live::start().await;
+        let (origin, listener) = key_listener(&live).await;
+        let state = live.app.state.clone();
 
         let raw = |head: String, body: &'static str| {
             let origin = origin.clone();
@@ -1986,29 +1552,39 @@ mod tests {
                 reply.split(' ').nth(1).unwrap_or_default().to_owned()
             }
         };
-        // The Tailscale device's cookie with its login forged in a header.
-        let forged = format!(
-            "POST /api/challenge HTTP/1.1\r\nhost: {}\r\norigin: {}\r\ntailscale-user-login: {}\r\ncookie: __Host-ox-device={}\r\n",
-            live::HOST,
-            live::ORIGIN,
-            live::LOGIN,
+        // An identity header without a credential grants nothing.
+        let forged =
+            "POST /api/challenge HTTP/1.1\r\nhost: x\r\ntailscale-user-login: me@example.test\r\n"
+                .to_owned();
+        assert_eq!(raw(forged, r#"{"purpose":"connect"}"#).await, "403");
+        // The harness device's credential works on the key, with or without
+        // any header naming a login.
+        let paired = format!(
+            "POST /api/challenge HTTP/1.1\r\nhost: x\r\ntailscale-user-login: other@example.test\r\ncookie: __Host-ox-device={}\r\n",
             live.cookie
         );
-        assert_eq!(raw(forged, r#"{"purpose":"connect"}"#).await, "403");
-        // The browser client and its assets are not served on the key.
+        assert_eq!(raw(paired, r#"{"purpose":"connect"}"#).await, "200");
+        // No browser client or assets are served.
         assert_eq!(raw("GET / HTTP/1.1\r\nhost: x\r\n".into(), "").await, "403");
-        // A window opened for Tailscale logins is closed on the key.
-        state.lock().unwrap().open_window(None).unwrap();
-        let ask = r#"{"key":"k","class":"phone","label":"Phone"}"#;
+        assert_eq!(
+            raw("GET /sw.js HTTP/1.1\r\nhost: x\r\n".into(), "").await,
+            "403"
+        );
+        // Without an open window, a request to pair through one is refused.
+        let ask = r#"{"key":"k","role":"device","kind":"phone","label":"Phone"}"#;
         let window = "POST /api/pair/window HTTP/1.1\r\nhost: x\r\n".to_owned();
         assert_eq!(raw(window.clone(), ask).await, "403");
-        assert!(state.lock().unwrap().reply(None).pending.is_empty());
+        state.lock().unwrap().open_window().unwrap();
+        assert_eq!(raw(window, ask).await, "202");
+        let pending = state.lock().unwrap().reply(None).pending;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].role, crate::admin::Role::Device);
 
-        // Turning the key off withdraws what was made for it and its devices.
+        // Turning the key off withdraws invitations, windows and access.
         let invite = state
             .lock()
             .unwrap()
-            .invite(Some(iroh_link::LOGIN.into()), false)
+            .invite(crate::admin::Grants::DEVICE)
             .unwrap();
         let invitation = crate::client::Invitation::parse(&invite.url, "").unwrap();
         let credential = crate::client::register_phone(invitation, "Phone")
@@ -2024,23 +1600,120 @@ mod tests {
             state
                 .lock()
                 .unwrap()
-                .invite(Some(iroh_link::LOGIN.into()), false)
+                .invite(crate::admin::Grants::DEVICE)
                 .is_err()
         );
+        assert!(state.lock().unwrap().reply(None).pending.is_empty());
         let off = paired
             .settings(serde_json::json!({"action": "devices"}))
             .await;
         assert_eq!(off.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
-        // The Tailscale device is untouched by any of it.
-        assert_eq!(
-            state
+        assert!(state.lock().unwrap().identity(&live.cookie).is_none());
+        listener.stop().await;
+    }
+
+    /// The pairing request names a role; the older `class` field is accepted
+    /// for one release, and a role with a contradicting kind is refused.
+    #[tokio::test]
+    async fn pair_requests_name_a_role_and_accept_the_older_class_field() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        use live::{Req, send};
+        use p256::{
+            ecdsa::{Signature, SigningKey, signature::Signer},
+            elliptic_curve::rand_core::OsRng,
+        };
+        const SOURCE: &str = "55555555-5555-4555-8555-555555555555";
+        let live = live::start().await;
+        fs::write(
+            live.state_dir().join("host-id"),
+            "66666666-6666-4666-8666-666666666666",
+        )
+        .unwrap();
+        let key = SigningKey::random(&mut OsRng);
+        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let sign = |message: &str| -> String {
+            let sig: Signature = key.sign(message.as_bytes());
+            B64.encode(sig.to_bytes())
+        };
+        let code = || {
+            live.app
+                .state
                 .lock()
                 .unwrap()
-                .identity(live::LOGIN, &live.cookie)
-                .as_deref(),
-            Some(live.id.as_str())
+                .invite(crate::access::WORKER_HOST)
+                .unwrap()
+                .url
+                .split_once("#pair=")
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        let pair = |body: String| {
+            let addr = live.addr;
+            async move {
+                let (status, mut stream) = send(
+                    addr,
+                    Req {
+                        method: "POST",
+                        path: "/api/pair",
+                        body: &body,
+                        ..Req::default()
+                    },
+                    true,
+                )
+                .await;
+                let mut text = String::new();
+                let _ = stream.read_to_string(&mut text).await;
+                (status, text)
+            }
+        };
+
+        // A role with a kind that contradicts it is malformed.
+        let c = code();
+        for asked in [
+            json!({"role": "device", "kind": "host"}),
+            json!({"role": "worker", "kind": "desktop", "source": SOURCE}),
+            json!({"kind": "phone"}),
+        ] {
+            let mut body = asked.clone();
+            body["code"] = json!(c);
+            body["key"] = json!(public);
+            body["signature"] = json!(sign(&c));
+            body["label"] = json!("Device");
+            assert_eq!(pair(body.to_string()).await.0, 400, "{asked}");
+        }
+
+        // The older `class` field: a desktop, then a host with its source,
+        // each redeeming its own role of one {device, worker} invitation.
+        let c = code();
+        let desktop = json!({"class": "desktop", "code": c, "key": public,
+            "signature": sign(&c), "label": "Desktop"});
+        let (status, body) = pair(desktop.to_string()).await;
+        assert_eq!(status, 200, "{body}");
+        let grants: serde_json::Value =
+            serde_json::from_str(body.rsplit("\r\n\r\n").next().unwrap()).unwrap();
+        assert_eq!(
+            grants["grants"],
+            json!({"device": true, "terminal": false, "worker": true})
         );
-        listener.stop().await;
+        // An iroh:// address carries no hostname, so the reply names the host.
+        assert_eq!(
+            grants["host_name"],
+            live.app.state.lock().unwrap().display_name()
+        );
+        assert!(!grants["host_name"].as_str().unwrap().is_empty());
+        let host = json!({"class": "host", "source": SOURCE, "code": c, "key": public,
+            "signature": sign(&format!("{c}.host.{SOURCE}")), "label": "Source host"});
+        assert_eq!(pair(host.to_string()).await.0, 200);
+        // Both roles are spent, so the invitation is gone.
+        let again = json!({"role": "device", "kind": "phone", "code": c, "key": public,
+            "signature": sign(&c), "label": "Phone"});
+        assert_eq!(pair(again.to_string()).await.0, 403);
+        let reply = live.app.state.lock().unwrap().reply(None);
+        assert_eq!(reply.worker_hosts.len(), 1);
+        assert!(reply.devices.iter().any(|d| d.label == "Desktop"
+            && d.class == crate::admin::DeviceClass::Desktop
+            && d.worker.is_none()));
     }
 
     #[tokio::test]

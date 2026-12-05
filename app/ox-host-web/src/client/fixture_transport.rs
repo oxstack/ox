@@ -1,50 +1,50 @@
 //! A test binary must explicitly enable this transport before a disposable
-//! loopback endpoint can be used. Release binaries always use the standard client.
-use super::*;
-use rustls::pki_types::{CertificateDer, pem::PemObject};
+//! host on this machine can be dialed by its local address. Release binaries
+//! always find a host through iroh's relay and address lookup.
+//!
+//! `OX_TEST_IROH_ADDR=<host key>@<ip:port>[,<ip:port>…]` names where the
+//! fixture host's key listener is bound; the host reports it in the
+//! administration reply's `iroh_sockets`. Several hosts are separated by `;`.
 use std::{
-    env, fs,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    env,
+    str::FromStr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 static ENABLED: AtomicBool = AtomicBool::new(cfg!(test));
 #[cfg(feature = "fixture-transport")]
 pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
 }
-pub(super) fn transport(
-    origin: &str,
-) -> Option<(Client, SocketAddr, tokio_tungstenite::Connector)> {
-    if !ENABLED.load(Ordering::Relaxed) || env::var("OX_TEST_ORIGIN").as_deref() != Ok(origin) {
-        return None;
+pub(super) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed) && env::var_os("OX_TEST_IROH_ADDR").is_some()
+}
+/// Make the fixture host named by `OX_TEST_IROH_ADDR` reachable when
+/// `origin` is its key.
+pub(super) fn register(origin: &str) {
+    if !enabled() {
+        return;
     }
-    let addr: SocketAddr = env::var("OX_TEST_LOOPBACK").unwrap().parse().unwrap();
-    assert!(addr.ip().is_loopback());
-    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
-    let pem = fs::read(root.join("ca.pem")).unwrap();
-    let cert = CertificateDer::from_pem_slice(&pem).unwrap();
-    let mut anchors = rustls::RootCertStore::empty();
-    anchors.add(cert).unwrap();
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(anchors)
-        .with_no_client_auth();
-    let url = url::Url::parse(origin).unwrap();
-    let http = Client::builder()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap())
-        .resolve(url.host_str().unwrap(), addr)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    Some((
-        http,
-        addr,
-        tokio_tungstenite::Connector::Rustls(Arc::new(config)),
-    ))
+    let value = env::var("OX_TEST_IROH_ADDR").unwrap();
+    for entry in value.split(';').filter(|e| !e.trim().is_empty()) {
+        let (key, sockets) = entry
+            .trim()
+            .split_once('@')
+            .expect("OX_TEST_IROH_ADDR is <host key>@<ip:port>[,<ip:port>…][;…]");
+        if crate::pairing::iroh_origin(&format!("{}{key}", crate::pairing::IROH_SCHEME)).as_deref()
+            != Some(origin)
+        {
+            continue;
+        }
+        let id = iroh::EndpointId::from_str(key).expect("fixture host key");
+        let mut addr = iroh::EndpointAddr::new(id);
+        for socket in sockets.split(',') {
+            let socket: std::net::SocketAddr = socket.parse().expect("fixture host socket");
+            assert!(
+                socket.ip().is_loopback(),
+                "fixture hosts listen on loopback"
+            );
+            addr = addr.with_ip_addr(socket);
+        }
+        crate::iroh_link::know(addr);
+    }
 }

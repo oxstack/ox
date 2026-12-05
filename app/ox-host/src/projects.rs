@@ -687,7 +687,7 @@ const USAGE: &str = "Usage: ox host project [list [--long|--json]]
   new-thread-route unset            no default: a new thread uses the route last
                                     used on that device, or asks
 Worker rule keys: placement.default HOST, placement.os OS, placement.NAME HOST,
-results branch|ref|tailnet, result_max_age_days DAYS, default_route ROUTE,
+results branch|ref|direct, result_max_age_days DAYS, default_route ROUTE,
 default_max_minutes 1-10080, and the guardrails, which bind workers an agent
 starts and never a worker you start from OX: allowed_routes ROUTE[,ROUTE...],
 max_permission read|write|classifier|yolo, max_per_parent N, plus

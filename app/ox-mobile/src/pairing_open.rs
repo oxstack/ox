@@ -68,11 +68,14 @@ impl Pending {
 mod tests {
     use super::*;
 
+    const HOST: &str = "iroh://dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const OTHER: &str = "iroh://eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
     fn armed() -> Pending {
         let mut pending = Pending::default();
         pending.arm(
             "thread-1~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            "https://host.tail.ts.net".into(),
+            HOST.into(),
             "phone".into(),
             7,
         );
@@ -83,18 +86,18 @@ mod tests {
     fn a_target_waits_for_the_directory_read_and_is_claimed_once() {
         let mut pending = armed();
         assert_eq!(
-            pending.after_directory(true, 7, true, Some("phone"), "https://host.tail.ts.net"),
+            pending.after_directory(true, 7, true, Some("phone"), HOST),
             None
         );
         assert_eq!(
-            pending.after_directory(false, 7, true, Some("phone"), "https://host.tail.ts.net"),
+            pending.after_directory(false, 7, true, Some("phone"), HOST),
             Some((
                 "thread-1~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-                "https://host.tail.ts.net".into()
+                HOST.into()
             ))
         );
         assert_eq!(
-            pending.after_directory(false, 7, true, Some("phone"), "https://host.tail.ts.net"),
+            pending.after_directory(false, 7, true, Some("phone"), HOST),
             None
         );
     }
@@ -102,11 +105,11 @@ mod tests {
     #[test]
     fn navigation_or_a_changed_host_drops_the_target() {
         for (epoch, visible, pairing, origin) in [
-            (8, true, Some("phone"), "https://host.tail.ts.net"),
-            (7, false, Some("phone"), "https://host.tail.ts.net"),
-            (7, true, Some("other"), "https://host.tail.ts.net"),
-            (7, true, None, "https://host.tail.ts.net"),
-            (7, true, Some("phone"), "https://other.tail.ts.net"),
+            (8, true, Some("phone"), HOST),
+            (7, false, Some("phone"), HOST),
+            (7, true, Some("other"), HOST),
+            (7, true, None, HOST),
+            (7, true, Some("phone"), OTHER),
         ] {
             let mut pending = armed();
             assert_eq!(
@@ -114,7 +117,7 @@ mod tests {
                 None
             );
             assert_eq!(
-                pending.after_directory(false, 7, true, Some("phone"), "https://host.tail.ts.net"),
+                pending.after_directory(false, 7, true, Some("phone"), HOST),
                 None
             );
         }

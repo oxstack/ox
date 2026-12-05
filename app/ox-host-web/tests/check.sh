@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # Linux mobile acceptance uses Chromium and its matching chromedriver; the Rust tests run on macOS too.
-# Usage: check.sh [all|native|browser]
-#   all (default) runs both groups in the order below for local callers.
-#   native runs the Rust host tests and the signed native client integration.
-#   browser runs the Chromium migration fixtures.
+# Usage: check.sh [all|native]
+#   native (and all, the default) runs the Rust host tests and the signed
+#   native client integration over the host key.
 set -euo pipefail
 mode=${1:-all}
 case "$mode" in
-    all|native|browser) ;;
+    all|native) ;;
     *)
-        echo "usage: $0 [all|native|browser]" >&2
+        echo "usage: $0 [all|native]" >&2
         exit 2
         ;;
 esac
@@ -18,12 +17,10 @@ cd "$root"
 profile=${OX_TEST_CARGO_PROFILE:-dev}
 if [[ "$profile" == dev ]]; then profile=debug; fi
 
-if [[ "$mode" != browser ]]; then
-    harness=$(app/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
-    # The unit tests, in the package directory, where cargo test runs them.
-    (cd app/ox-host-web && "$harness")
-fi
-# Both lanes use the CLI and the host.
+harness=$(app/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
+# The unit tests, in the package directory, where cargo test runs them.
+(cd app/ox-host-web && "$harness")
+# The native client integration uses the CLI and the host.
 export OX_TEST_SETTINGS_OX="${OX_TEST_OX_BIN:-$root/app/target/$profile/ox}"
 if [[ ! -x "$OX_TEST_SETTINGS_OX" ]]; then
     cargo build --locked --manifest-path Cargo.toml --bin ox --profile "${OX_TEST_CARGO_PROFILE:-dev}"
@@ -36,24 +33,18 @@ fi
 # The native Linux key-copy fixture uses the real host test binary with
 # disposable peer transport enabled.
 linux_native=false
-if [[ "$mode" != browser && "$(uname -s)" == Linux ]]; then
+if [[ "$(uname -s)" == Linux ]]; then
     linux_native=true
 fi
 if $linux_native; then
     OX_TEST_PARENT_HARNESS=$(app/ci/test-bin.sh ox-host --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host --bin ox-host)
     export OX_TEST_PARENT_HARNESS
 fi
-if [[ "$mode" != native ]]; then
-    python3 app/ox-host-web/tests/pwa_migration.py "$host" "$OX_TEST_SETTINGS_OX"
-    python3 app/ox-host-web/tests/pwa_cutover.py
+set -- "$host" "$OX_TEST_SETTINGS_OX" "$harness"
+if $linux_native; then
+    set -- "$@" --key-copy-host "$OX_TEST_PARENT_HARNESS"
 fi
-if [[ "$mode" != browser ]]; then
-    set -- "$host" "$OX_TEST_SETTINGS_OX" "$harness"
-    if $linux_native; then
-        set -- "$@" --key-copy-host "$OX_TEST_PARENT_HARNESS"
-    fi
-    if [[ -n "${CODEOX_TEST_CODEX_BIN:-}" && -n "${OX_TEST_CLAUDE_BIN:-}" ]]; then
-        set -- "$@" --stock "$CODEOX_TEST_CODEX_BIN" "$OX_TEST_CLAUDE_BIN"
-    fi
-    python3 app/ox-host-web/tests/native_client.py "$@"
+if [[ -n "${CODEOX_TEST_CODEX_BIN:-}" && -n "${OX_TEST_CLAUDE_BIN:-}" ]]; then
+    set -- "$@" --stock "$CODEOX_TEST_CODEX_BIN" "$OX_TEST_CLAUDE_BIN"
 fi
+python3 app/ox-host-web/tests/native_client.py "$@"

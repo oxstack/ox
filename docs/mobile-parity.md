@@ -42,7 +42,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link, or a code. iPhone and Android scan invitation QR codes (#101, #124). An unreachable host shows Tailscale and host-start guidance (#160). Android has opt-in native accessible pairing controls (#142). |
+| P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link, or a code. iPhone and Android scan invitation QR codes (#101, #124). An unreachable host shows connection and host-start guidance (#160). A host paired through Tailscale shows the re-pair helper and a Remove button. Android has opt-in native accessible pairing controls (#142). |
 | P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `app/ox-host/src/pairing.rs`. | native · 1 | `partial` - paste the invitation or scan the printed QR code on iPhone or Android (#101, #124). `ox host pair --window` needs no code. The operator can review and approve headless pairing requests at the host CLI. |
 | P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `present` - **Host settings** offers reviewed ChatGPT device-code sign-in (#110), Claude Code sign-in (#120), and Antigravity sign-in (#188). Antigravity opens the complete OAuth URL reported by the host. The host reports ChatGPT and Claude account status. |
 | P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `partial`. **Host settings → Providers** adds a custom endpoint with a static model and leaves discovery off. Compatible signed host presets prefill the draft (#246). **Add static model** adds another model to a saved provider (#229). The display name and context window can be edited (#211). A saved provider’s visible endpoint can be changed through the same signed registry edit, with a warning before saving the new destination. **Test connection** contacts the saved endpoint at the displayed registry revision (#225, #292). Hosts distinguish unset input types from private and custom values (#241). Static models can choose provider default, text only, or text and images on compatible hosts (#250). **Model catalog** displays the saved endpoint for review before an explicit discovery request (#278, #285). The phone can remove one saved static model (#276) or a saved provider and its static models (#281). The combined flow passed in an Android emulator. Physical-device verification remains open. |
@@ -120,7 +120,7 @@ Issue #95 tracks these native capabilities and their production verification.
 
 | Capability | Where it stays | Reason |
 | --- | --- | --- |
-| Start, stop, install, uninstall, restart and diagnose the host; authorize Tailscale Serve. | Host CLI and OS service (`ox host install`, `status`, `doctor`, `restart`, `stop`, `uninstall`). | These configure a login service or need an interactive administrator authorization. The phone can trigger and explain them, but cannot be the only way to bootstrap or repair a host that is down. |
+| Start, stop, install, uninstall, restart and diagnose the host. | Host CLI and OS service (`ox host install`, `status`, `doctor`, `restart`, `stop`, `uninstall`). | These configure a login service or need an interactive administrator authorization. The phone can trigger and explain them, but cannot be the only way to bootstrap or repair a host that is down. |
 | The shell process and the stock client's own `/terminal` menu. | Host PTY and stock CLI. | The phone shows the host's terminal; it must not run a local shell or ship `ox-pty`. |
 | Desktop window workspace: resizable panes, command palette, menu bar, window restoration, multi-window. | OX Desktop. | The phone has its own touch layout and a single conversation view. |
 | Desktop appearance, weather and window preferences. | OX Desktop. | A headless host has no desktop window. |
@@ -135,7 +135,7 @@ and release evidence and the checks still open.
 | --- | --- |
 | G1 TestFlight processing and tester access | App Store Connect reported `VALID` and `IN_BETA_TESTING` for signed build 2585.1 from main at `63fcc74`. The delivery record covers that source commit. On 2026-12-03, an iPhone tester reported regular use and confirmed that tapping notifications consistently opened OX Mobile. The installed build number is unverified. [TestFlight 2585.1](https://github.com/oxstack/ox/actions/runs/47412289229) · [Delivery record](https://github.com/oxstack/ox/actions/runs/47412606059) |
 | G2 A signed app that can receive push | The 2585.1 signing job verified `aps-environment=production` in the provisioning profile and signed app before upload. G6 tracks opening the exact request from a locked device and a cold launch. [2585.1 signing log](https://github.com/oxstack/ox/actions/runs/47398628514/job/145314385530) |
-| G3 Camera QR scanning | The iPhone scanner linked with xtool on Linux and passed the iOS simulator launch check (#101). Camera2 scanned a headless invitation in an Android 15 emulator with a fixture TLS certificate and a synthetic tailnet identity. `ox host pair --iroh` also paired the Android app to a headless host without Tailscale in an Android 16 emulator. See the Android headless rehearsal below. Physical camera permission, rotation and live Tailscale pairing remain open. |
+| G3 Camera QR scanning | The iPhone scanner linked with xtool on Linux and passed the iOS simulator launch check (#101). Camera2 scanned a headless invitation in an Android 15 emulator. Pairing by host key paired the Android app to a headless host in an Android 16 emulator. See the Android headless rehearsal below. Physical camera permission, rotation and live pairing on a physical phone remain open. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | The iOS 27 simulator verifies launch and Keychain access. A crash report for TestFlight 1689.1 identified a stack overflow in Settings. GPUI's `stacker` feature now moves deep layout, prepaint and paint onto heap stack segments, so nesting depth no longer depends on the 1,008 KiB main-thread stack. OX Mobile guarantees each protected call 2 MiB, about 1,100 levels of Taffy layout, because Taffy lays out a whole subtree inside one call. The simulator runs every screen at 512 KiB, half the device stack, and a 1,000-level `--stack-stress` tree must draw. Without `stacker` that tree crashed at 256 KiB and at 512 KiB while every real screen passed. Retest the current pilot build on the affected iPhone. End-to-end setup from a physical iPhone against a headless host remains open. [Crash and first fix](https://github.com/oxstack/ox/pull/299) · [stacker and the 2x margin test](https://github.com/oxstack/ox/pull/339) · [Main simulator run](https://github.com/oxstack/ox/actions/runs/46467580066/job/142049971553) |
 | G5 A real Android device: keyboard, camera, notifications, distribution | Android 16 emulator runs cover typing, keyboard dismissal, camera pairing, app restart and 16 KiB ARM64 packages. The standard upload-signed bundle for 2584.1 passed bundle validation and upgraded in place from 2553.1 on an Android 16 emulator. Google Play internal-track installation and push delivery on a physical Android device remain open. See the Android internal-testing evidence below. |
 | G6 Approval push and tap-through | The self-operated relay passed tests and the non-root OCI runtime check. The hosted APNs pilot worker deployed from main at `224002d` and received Apple's `BadDeviceToken` response for a synthetic routing token. After #442, the branded and legacy worker origins each returned Apple's `BadDeviceToken` for a synthetic approval-actions request. A notification tap can open the exact paired approval after a fresh signed lookup (#206). On 2026-12-03, a tester reported that tapping alerts consistently opened OX Mobile during regular iPhone use. The tester's installed build number and lock state are unverified. Build 2476.1 includes opt-in iPhone notification actions (#391). Verify production enrollment, locked cold-start tap-through, and actions on a physical iPhone. Verify production enrollment, delivery, and cold-start tap-through on a physical Android device. Include expired and resolved approvals and an offline host. The hosted worker covers APNs. FCM still needs a pilot deployment and signed Android app. [OCI runtime check](https://github.com/oxstack/ox/actions/runs/46228148582) · [APNs deployment from main](https://github.com/oxstack/ox/actions/runs/47160817622/job/144447724168) |
@@ -193,8 +193,8 @@ will sign the APK it serves to testers.
 [Matching Android CI build](https://github.com/oxstack/ox/actions/runs/47376376236/artifacts/15862926395)
 
 The native app paired to the matching packaged Linux host in an Android 16
-emulator. One run entered the address and short code from
-`ox host pair --iroh`, restarted the app, and checked the connection from
+emulator. One run entered the address and short code from an invitation by
+host key (then `ox host pair --iroh`, now `ox host pair`), restarted the app, and checked the connection from
 Host settings. The phone reached the same host with the same single
 registration. After revocation, the host refused the connection.
 
@@ -204,7 +204,7 @@ terminal access off. Revocation returned the roster to empty. This run used
 the emulator camera image input and the public host-key transport.
 
 The ARM64 Android 16 emulator also paired an outgoing worker link from a
-second headless host's `ox host pair --iroh --worker-host` invitation. The
+second headless host's `ox host pair --worker-host` invitation. The
 receiving host listed the worker grant after pairing. **Remove link** removed
 the outgoing row and returned the receiving host's roster to its initial state.
 
@@ -256,8 +256,8 @@ approved removing the browser client in one release. That release replaces the
 browser shell and removes its assets, manifest, revision build hook, and legacy
 Web Push. Physical-device verification and Google Play internal testing stay
 open in #95. The signed HTTP
-and WebSocket endpoints and their Tailscale checks remain available to native
-apps and linked hosts. The host still reads registries from earlier versions
+and WebSocket endpoints remain available to native apps and linked hosts,
+reached by the host's key. The host still reads registries from earlier versions
 and drops the retired Web Push fields the next time it saves one.
 
 The cutover merged in [#400](https://github.com/oxstack/ox/pull/400) at
@@ -293,12 +293,12 @@ reduction in the desktop archive. In seven alternating runs per package,
 median idle Linux host RSS was 16,016 KiB for dev.2536 and 15,316 KiB for
 dev.2539. This measures the difference between the two complete package builds.
 
-The [cutover assets](../app/ox-host-web/cutover/) serve install and pairing
-instructions at `/`, a same-origin stylesheet at `/mobile-migration.css`, and
-the retiring worker at the existing `/sw.js` URL. Keep this URL available for
-old installations that reconnect after the cutover. Keep the
+The cutover assets served install and pairing instructions at `/`, a
+same-origin stylesheet, and the retiring worker at the old `/sw.js` URL. They
+were removed when OX stopped using Tailscale: the old private browser
+addresses no longer reach the host. Keep the
 [signed native integration suite](../app/ox-host-web/tests/native_client.py) in
-CI to verify pairings and preferences across the upgrade.
+CI to verify pairings and preferences across upgrades.
 
 The released Linux x86-64 desktop package `0.0.1-dev.2503` from
 `8c34384` matched its public release checksum and was rehearsed against the
@@ -311,18 +311,13 @@ The migration page fit a 320 px viewport at 200% text in light and dark
 appearance. Its install link kept a 48 px touch target and a visible keyboard
 focus indicator. [Desktop release run](https://github.com/oxstack/ox/actions/runs/47319797856).
 
-`python3 app/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
-loopback-only Chromium profile and runs in
-[`app/ox-host-web/tests/check.sh`](../app/ox-host-web/tests/check.sh).
-It installs the preserved previous worker,
-[`tests/fixtures/legacy-shell-sw.js`](../app/ox-host-web/tests/fixtures/legacy-shell-sw.js),
-as an installed PWA and serves compact inert bodies for the shell paths it
-precached, leaves a tab open, stops the listener to prove the offline shell
-still loads, then serves the candidate files at the same URLs. It checks that
-only `ox-remote-shell-*` CacheStorage entries disappear, unrelated caches and
-pairing storage survive, `/api/settings` and `/api/worker-link` still reach the
-server, the retirement worker unregisters, and a reopened tab reaches the
-migration page.
+A loopback-only Chromium rehearsal, `pwa_cutover.py`, checked that switch
+until it was removed with the cutover assets. It installed the previous
+worker as a PWA, stopped the listener to prove the offline shell still
+loaded, then served the candidate files at the same URLs. It checked that
+only `ox-remote-shell-*` CacheStorage entries disappeared, unrelated caches and
+pairing storage survived, the retirement worker unregistered, and a reopened
+tab reached the migration page.
 
 The release rehearsal also installed the real PWA from the published Linux
 desktop build 0.0.1-dev.2456 (`7402096`). It stopped that host, then started the
@@ -340,10 +335,9 @@ attachment menu offers Photos and Files, and the transcript scrolls.
 The page links only to the TestFlight invitation confirmed in
 [README](../README.md#install-and-first-run). Android copy directs the user to
 the host operator's Google Play internal-testing invitation; the Android link
-is validated when the cutover merge runs, not by this rehearsal.
+was validated when the cutover merged, not by this rehearsal.
 
-The original browser assets directory is gone; the offline upgrade fixture keeps
-only the previous worker and its typed placeholders. Removing the static routes
+The original browser assets directory is gone. Removing the static routes
 also removed their asset copies and the lazily generated stylesheet from
 `ox-host`. The macOS and Linux desktop packages include that executable. The
 iPhone and Android apps already exclude these server assets.

@@ -27,8 +27,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// One protocol version per incompatible change to what a stream carries.
 pub(crate) const ALPN: &[u8] = b"ox/host/1";
 /// The identity every request over iroh carries towards the host's device
-/// registry. A device paired over iroh is bound to it; a Tailscale login can
-/// never equal it, because Serve only forwards logins that contain `@`.
+/// registry. Every device paired today is recorded under it; a device
+/// recorded under any other login paired through Tailscale and is dropped.
 pub const LOGIN: &str = "ox-iroh";
 const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 const CONNECT: Duration = Duration::from_secs(12);
@@ -39,7 +39,7 @@ pub fn is_origin(input: &str) -> bool {
     input.starts_with(SCHEME)
 }
 
-#[cfg(feature = "server")]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) fn origin_of(id: EndpointId) -> String {
     format!("{SCHEME}{id}")
 }
@@ -169,7 +169,7 @@ pub(crate) struct Stream {
     recv: RecvStream,
 }
 impl Stream {
-    #[cfg(feature = "server")]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn new(send: SendStream, recv: RecvStream) -> Self {
         Self { send, recv }
     }

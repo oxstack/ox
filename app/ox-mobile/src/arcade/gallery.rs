@@ -124,7 +124,7 @@ mod gpui_gallery {
             ("docs-site", "…/Work/docs-site", None),
             ("eval-harness", "…/Work/eval-harness", None),
             ("audio-engine", "…/Work/audio-engine", None),
-            ("tailscale-mesh", "…/Work/tailscale-mesh", None),
+            ("mesh-router", "…/Work/mesh-router", None),
             ("pixel-sprites", "…/Work/pixel-sprites", None),
         ];
         scroll("gallery-projects")
@@ -145,7 +145,7 @@ mod gpui_gallery {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.fg))
-                                    .child("studio-mac.tailnet"),
+                                    .child("studio-mac"),
                             ),
                     )
                     .child(

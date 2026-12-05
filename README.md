@@ -43,14 +43,14 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 1. **Connect.** Choose Codex, Claude Code, Antigravity or an API key on the first-run card. It checks again while you install or sign in. Later, choose the runtime and billing route in the header. To add an API model, open **Settings → Accounts → Configure provider**, or run `ox setup`. A saved provider becomes the active route. Run `ox help settings` for the desktop and phone screens, file paths and checks.
 2. **Send a prompt.** Choose **New session**, type, press Enter. Existing Codex and Claude Code sessions from your terminal appear in the sidebar.
 3. **Keep it running.** Run `ox host install` so the session host starts at login. Close the window during a turn; reopen it and the turn is still there.
-4. **Check the setup.** `ox host doctor` checks the host, Tailscale Serve, paired devices and the stock client versions, and names the fix for anything that blocks.
+4. **Check the setup.** `ox host doctor` checks the host, remote access by its key, paired devices and the stock client versions, and names the fix for anything that blocks.
 
 ## What OX is
 
 - **The relay (`ox`).** One small binary between the stock clients and your model provider. Add a provider key once and both clients get the same models, picker and web search. Any model in either client: a Claude model in Codex, a GPT model in Claude Code, OpenRouter or a self-hosted model in both. [Relay and CLI](docs/relay.md)
 - **OX Desktop (`ox-desktop`).** A native Linux and macOS workbench for Codex, Claude Code and Antigravity sessions across projects and billing routes. [Desktop guide](app/README.md)
 - **The session host (`ox-host`).** A per-user background process that owns every session, its approvals and its workers. Closing the desktop does not stop a turn. It starts on demand, or at login with `ox host install`. [Host design](docs/design/desktop/host-notes.md)
-- **OX Mobile.** The [native iPhone and Android app](app/ox-mobile/README.md) connects to your host over private Tailscale. Scan a pairing QR code to follow turns, answer approvals and questions, and start sessions. OX refuses Tailscale Funnel.
+- **OX Mobile.** The [native iPhone and Android app](app/ox-mobile/README.md) connects to your host by the host's key. The connection is encrypted end to end, goes directly when the networks allow, and otherwise passes through a relay that cannot read it. Scan a pairing QR code to follow turns, answer approvals and questions, and start sessions.
 - **Workers.** A session can start a background Codex goal, Claude Code workflow or plain session as a separate job, on an API model or a subscription. Workers appear under their parent on both screens. Without the session host, workers start read-only unless the main agent asks for write, and classifier or YOLO workers are refused.
 - **Design reviews.** Ask Codex or Claude for a second opinion from Antigravity. The answer comes back to the same thread. [Design review setup](docs/configuration.md#ask-antigravity-for-a-design-review)
 - **Handoffs.** Continue a conversation in another runtime, billing route, model or paired host. Use **Continue in…** to choose where it goes. The new session receives selected messages and the latest visible plan. [Handoff setup](docs/configuration.md#continue-a-session-in-another-runtime-route-or-model)
@@ -59,15 +59,15 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 ### Pair a phone
 
 1. Install OX Mobile on your phone. Use the [iPhone TestFlight beta or the Android Google Play beta](#install-and-first-run), or the [Android build guide](app/ox-mobile/README.md#run-on-android).
-2. Connect the host and phone to the same Tailscale network with MagicDNS and HTTPS enabled. On the host, open **Settings → Remote access → Enable Tailscale Serve**, then **Pair a device**.
-3. Open OX Mobile and choose **Scan pairing QR code**. Scan the QR shown on the host. You can also paste the invitation or enter the host address and code under **Add host**.
+2. On the host, open **Settings → Remote access**, turn on **Remote access by host key**, then choose **Pair a device**. Or run `ox host pair`.
+3. Open OX Mobile and choose **Scan pairing QR code**. Scan the QR shown on the host. You can also paste the invitation under **Add host**.
 4. On iPhone, open **Host settings → Notifications** to turn alerts on and choose which events send them.
 
 [Native phone setup](app/ox-mobile/README.md#try-a-live-conversation) · [Migrating from the browser app](app/README.md#migrating-from-the-browser-app)
 
 ### Pair a headless host
 
-On the server, run the installer with `--host`, then run `ox host pair` (if HTTPS port 8443 is already used in Tailscale Serve, pass `--port <port>`, or `--listen-port <port>` if loopback port 48162 is taken). It prints a QR code, the invitation link, and the host address and 12-character code. Scan the QR in OX on the phone, paste the link, or enter the address and code under **Add host**. All three redeem the same five-minute invitation. To pair without carrying a code, run `ox host pair --window`, scan or enter the printed address on the device, then accept the waiting request with `ox host pending` and `ox host approve <id>`. To pair without Tailscale, add `--iroh` to any of these: the invitation then names the host by its own key, and the connection is encrypted end to end and goes directly between the two devices when their networks allow. [Pairing by host key](docs/design/desktop/host-notes.md#remote-access-by-host-key) To reuse configured API keys, select the server and choose **Send API keys…**. Choose the destination, select the provider or Brave Search keys you want, and send. The receiver can use those keys and incur charges until you remove or rotate them.
+On the server, run the installer with `--host`, then run `ox host pair`. It prints a QR code, the invitation, the host's `iroh://` address and a 12-character code. Scan the QR in OX on the phone, or paste the invitation under **Add host**. The invitation lasts five minutes. Add `--terminal` to give the device terminal access, and `--worker-host` to let another OX host run workers here with the same invitation. The flags combine. To pair without carrying a code, run `ox host pair --window`, scan or enter the printed address on the device, then accept the waiting request with `ox host pending` and `ox host approve <id>`. The device reaches the host by its key. The connection is encrypted end to end, goes directly when the networks allow, and otherwise passes through a relay that cannot read it. Host lists on the phone and desktop show the host's name, which you set with `ox host name`, and the start of its address below it. [Pairing and devices](docs/threat-model.md#pairing-and-devices) To reuse configured API keys, select the server and choose **Send API keys…**. Choose the destination, select the provider or Brave Search keys you want, and send. The receiver can use those keys and incur charges until you remove or rotate them.
 
 Managed headless hosts install updates automatically when idle. Use **Host settings → Host updates** in OX Mobile, or select the server in desktop **Settings → Hosts**, to choose Automatic, Download only or Manual and the Dev or Stable channel.
 
@@ -107,7 +107,8 @@ To remove the login service, run `ox host uninstall`. It keeps your sessions and
 | "The running OX session host speaks protocol …" | `ox host restart`. The desktop and host versions differ. |
 | The phone says the host is restarting for an update | Wait a few seconds and send again. |
 | Host doctor warns that Codex or Claude predates the tested baseline | Use the upgrade command in the warning if the client lacks a feature you need. |
-| Remote access fails or port 8443 is taken in Tailscale | Run `ox host pair --port <port>` (or enter another HTTPS port in **Settings → Remote access**). If doctor reports Funnel, run `tailscale funnel --https=8443 off`. |
+| Remote access fails | Run `ox host doctor`. It checks that the host answers on its key and reaches its home relay. |
+| A host says "This pairing used Tailscale, which OX no longer uses" | Pair again: run `ox host pair` on the host and scan or paste the invitation. Then remove the old host row. |
 
 ## Documentation
 

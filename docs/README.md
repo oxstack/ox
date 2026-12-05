@@ -1,6 +1,6 @@
 # OX documentation
 
-For a first install, start with the [quickstart](../README.md#install-and-first-run). For help matching the installed CLI, run `ox help`. Use `ox doctor` for providers and relay profiles, and `ox host doctor` for the session host, paired devices and Tailscale Serve.
+For a first install, start with the [quickstart](../README.md#install-and-first-run). For help matching the installed CLI, run `ox help`. Use `ox doctor` for providers and relay profiles, and `ox host doctor` for the session host, paired devices and remote access by host key.
 
 ## Find a guide and its implementation
 
@@ -18,7 +18,7 @@ For a first install, start with the [quickstart](../README.md#install-and-first-
 | Get an Antigravity review in the current thread | [One-turn design review](configuration.md#ask-antigravity-for-a-design-review) · [Fixture command](verification.md#antigravity-review-tool) | [Headless review implementation](../src/workers/antigravity.rs) |
 | Continue a conversation in a new runtime, route or model | [Handoff guide](configuration.md#continue-a-session-in-another-runtime-route-or-model) · [Antigravity account and ACP](configuration.md#antigravity) | [Host handoff fixture](../app/tests/host_handoff_session.py) · [ACP fixture](../app/tests/host_antigravity_session.py) |
 | Save or recall project preferences | [Memory guide](configuration.md#remember-project-preferences) | [Memory CLI](../src/memory_cli.rs) · [Storage and search](../app/ox-memory/src) |
-| Inspect host lifecycle, session recovery or remote access | [Host protocol and recovery](design/desktop/host-notes.md) · [Real-tailnet check](design/desktop/tailnet-check.md) | [Wire types and version negotiation](../app/ox-desk-core/src/host_protocol.rs) · [Host daemon](../app/ox-host/src) |
+| Inspect host lifecycle, session recovery or remote access | [Host protocol and recovery](design/desktop/host-notes.md) | [Wire types and version negotiation](../app/ox-desk-core/src/host_protocol.rs) · [Host daemon](../app/ox-host/src) |
 | Set up native phone notifications | [Host push setting](mobile-push-relay-host.md) · [Hosted APNs worker](../mobile-push-worker/README.md) · [Self-operated APNs/FCM relay](../mobile-push-relay/README.md) | [Worker](../mobile-push-worker/src/worker.js) · [Self-operated relay setup](../mobile-push-relay/RUNNING.md) · [Container deployment](../mobile-push-relay/CONTAINER.md) |
 
 ## Work on OX

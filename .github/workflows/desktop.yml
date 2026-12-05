@@ -357,13 +357,12 @@ jobs:
         with:
           path: ${{ steps.stock-clients.outputs.path }}
           key: ${{ steps.stock-clients.outputs.key }}
-      - name: Exercise the packaged local terminal and Tailscale permission recovery
+      - name: Exercise the packaged local terminal
         if: matrix.runner == 'ubuntu-24.04' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
           xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/local_terminal_window.py "$FIXTURE/ox-desktop/ox-desktop"
-          xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/remote_permission_window.py "$FIXTURE/ox-desktop/ox-desktop"
       - name: Exercise the Rust host and signed native desktop client
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
@@ -373,19 +372,6 @@ jobs:
           export OX_TEST_OX_BIN="$FIXTURE/ox-desktop/ox" OX_TEST_HOST_BIN="$FIXTURE/ox-desktop/ox-host"
           export CODEOX_TEST_CODEX_BIN="$FIXTURE/node_modules/.bin/codex" OX_TEST_CLAUDE_BIN="$FIXTURE/node_modules/.bin/claude"
           app/ox-host-web/tests/check.sh native
-      - name: Prepare matched headless Chromium and ChromeDriver
-        if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
-        id: browser
-        run: app/ci/browser-runtime.sh
-      - name: Check browser migration from the retired PWA
-        if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
-        env:
-          FIXTURE: ${{ steps.window-tests.outputs.dir }}
-          OX_TEST_CARGO_PROFILE: release
-        run: |
-          export OX_TEST_OX_BIN="$FIXTURE/ox-desktop/ox" OX_TEST_HOST_BIN="$FIXTURE/ox-desktop/ox-host"
-          export CODEOX_TEST_CODEX_BIN="$FIXTURE/node_modules/.bin/codex" OX_TEST_CLAUDE_BIN="$FIXTURE/node_modules/.bin/claude"
-          app/ox-host-web/tests/check.sh browser
       - name: Exercise desktop continuity through the packaged host
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:

@@ -45,33 +45,35 @@ pub enum Request {
         command: crate::host_updates::Command,
     },
     Status,
-    Enable {
-        origin: String,
-        port: u16,
-    },
-    Reserve {
-        origin: String,
-        port: u16,
-    },
-    ReserveRemoval {
-        origin: String,
-        expected_enabled: bool,
-    },
-    Commit {
-        ticket: String,
-    },
-    Disable,
-    /// Answer on the host's own key, without Tailscale, or stop doing so.
+    /// Answer on the host's own key, or stop doing so. This is remote access.
     Iroh {
         enabled: bool,
     },
+    /// Make an invitation. `grants` is what its holder may become here.
+    /// Build it with [`Request::pair`], which also fills the fields a host of
+    /// the previous release reads.
     Pair {
-        /// Only this Tailscale login may redeem the invitation. Omit it to
-        /// accept any login Tailscale Serve authenticated on this origin.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        login: Option<String>,
+        /// Not sent for a device invitation, which `terminal` and `login`
+        /// express to a host of the previous release; that host refuses
+        /// this field.
+        #[serde(default, skip_serializing_if = "Grants::legacy_device")]
+        grants: Grants,
+        /// Terminal access. Adds terminal access to `grants`; the only way a
+        /// host of the previous release reads it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         terminal: bool,
+        /// Ignored. A host of the previous release makes an invitation
+        /// redeemable on its key only when it names [`KEY_LOGIN`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+    },
+    /// The previous release's worker host invitation. Read as an invitation
+    /// with [`Request::pair`]'s worker host grants (a device and a worker
+    /// link); sent for those grants because that host knows no `grants`.
+    WorkerInvitation {
+        /// Ignored, as for `Pair`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
     },
     WorkerLinks {
         command: WorkerLinkAction,
@@ -89,12 +91,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         may_accept_moves: Option<bool>,
     },
-    WorkerInvitation {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        login: Option<String>,
-    },
-    /// Open a window in which a device may pair without an invitation code.
+    /// Open a window in which a device may ask to pair without an
+    /// invitation code. Each request waits for the operator's decision.
+    /// Build it with [`Request::open_window`].
     OpenWindow {
+        /// Ignored. A host of the previous release opens the window on its
+        /// key only when it names [`KEY_LOGIN`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<String>,
     },
@@ -112,6 +114,41 @@ pub enum Request {
         id: String,
         enabled: bool,
     },
+}
+
+/// The login a host of the previous release records for everything that
+/// arrives on its key (`iroh_link::LOGIN`). Its administration socket makes
+/// an invitation or a window for the key only when the request names it.
+pub const KEY_LOGIN: &str = "ox-iroh";
+
+/// What an invitation for another OX host's worker link grants: a device
+/// too, so the same invitation also pairs that machine's desktop.
+pub const WORKER_HOST: Grants = Grants {
+    device: true,
+    terminal: false,
+    worker: true,
+};
+
+impl Request {
+    /// An invitation that grants `grants`, in the shape both this release and
+    /// the previous one read when they can express it.
+    pub fn pair(grants: Grants) -> Self {
+        let login = Some(KEY_LOGIN.to_owned());
+        if grants == WORKER_HOST {
+            return Self::WorkerInvitation { login };
+        }
+        Self::Pair {
+            grants,
+            terminal: grants.legacy_device() && grants.terminal,
+            login,
+        }
+    }
+    /// A pairing window on the host key, for this release or the previous one.
+    pub fn open_window() -> Self {
+        Self::OpenWindow {
+            login: Some(KEY_LOGIN.to_owned()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,8 +188,24 @@ pub struct Device {
     pub terminal: bool,
     pub id: String,
     pub label: String,
+    /// Which door the device paired through. Every device paired today has
+    /// `iroh_link::LOGIN`; any other value is a pairing made through
+    /// Tailscale, which the host drops when it loads its registry.
     pub login: String,
     pub last_used: i64,
+}
+
+/// A device the host dropped because it had paired through Tailscale. Listed
+/// so the operator learns why it stopped working and pairs it again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LegacyPairing {
+    pub label: String,
+    #[serde(default)]
+    pub class: DeviceClass,
+    /// When the host dropped it. The note is kept as long as an unused
+    /// pairing would have been.
+    #[serde(default)]
+    pub dropped_at: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,20 +215,16 @@ pub struct Pairing {
     pub url: String,
     pub qr_svg: String,
     pub expires_at: i64,
-    /// The one Tailscale login that may redeem it, when the invitation names
-    /// one. `None` means any login Tailscale Serve authenticated on the origin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invited_login: Option<String>,
+    /// What the invitation lets its holder become on this host.
+    #[serde(default)]
+    pub grants: Grants,
 }
 
 /// A deliberate pairing window. While it is open, a device that reaches this
-/// host's Serve origin may enrol without an invitation code.
+/// host's key may ask to pair without an invitation code.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PairingWindow {
     pub expires_at: i64,
-    /// The one login it admits, when the operator named one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login: Option<String>,
     /// How many devices it has admitted so far.
     #[serde(default)]
     pub paired: u8,
@@ -185,16 +234,55 @@ pub struct PairingWindow {
 /// operator on this host to accept or decline it. The window is only the
 /// advertisement; this is the decision.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(from = "PendingPairWire")]
 pub struct PendingPair {
     pub id: String,
     pub label: String,
+    /// Required by Desktop of the previous release; always the key login now.
+    #[serde(default)]
     pub login: String,
     pub class: DeviceClass,
+    /// The role the device asked for, which the operator approves.
+    pub role: Role,
     pub expires_at: i64,
     /// Set once the operator accepted. The device is registered, and its next
     /// poll collects the credential.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approved: bool,
+}
+
+/// [`PendingPair`] as read. A host of the previous release sends no `role`;
+/// its `class` names it, `host` being a worker link.
+#[derive(Deserialize)]
+struct PendingPairWire {
+    id: String,
+    label: String,
+    #[serde(default)]
+    login: String,
+    class: DeviceClass,
+    #[serde(default)]
+    role: Option<Role>,
+    expires_at: i64,
+    #[serde(default)]
+    approved: bool,
+}
+impl From<PendingPairWire> for PendingPair {
+    fn from(w: PendingPairWire) -> Self {
+        let role = w.role.unwrap_or(if w.class == DeviceClass::Host {
+            Role::Worker
+        } else {
+            Role::Device
+        });
+        Self {
+            id: w.id,
+            label: w.label,
+            login: w.login,
+            class: w.class,
+            role,
+            expires_at: w.expires_at,
+            approved: w.approved,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -205,14 +293,23 @@ pub struct Reply {
     pub push_service: Option<crate::push_service::PushService>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<crate::host_updates::Status>,
+    /// Whether the host answers on its key.
     pub enabled: bool,
-    pub origin: Option<String>,
+    /// Always 0. Desktop of the previous release requires this field in every
+    /// reply, so it is still sent; remove it with that release's support.
+    #[serde(default)]
+    pub port: u16,
     /// The host's key address (`iroh://…`) while it answers on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh: Option<String>,
-    pub port: u16,
+    /// The local socket addresses the key listener is bound to, so a test or
+    /// a diagnostic on this machine can reach it without a relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iroh_sockets: Vec<std::net::SocketAddr>,
+    /// The key listener's home relay, which other devices use to find it
+    /// and to reach it when no direct path works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub https_port: Option<u16>,
+    pub iroh_relay: Option<RelayHealth>,
     pub devices: Vec<Device>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_hosts: Vec<Device>,
@@ -223,8 +320,19 @@ pub struct Reply {
     pub window: Option<PairingWindow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingPair>,
+    /// Pairings the host dropped because they were made through Tailscale.
+    /// Show [`crate::LEGACY_TAILSCALE_HELP`] while this is not empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_tailscale: Vec<LegacyPairing>,
+}
+
+/// What the host key listener knows about its home relay.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelayHealth {
+    pub url: String,
+    pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reservation: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -239,8 +347,6 @@ pub enum WorkerLinkAction {
     AddWorkerLinkWindow {
         origin: String,
     },
-    /// Hosts on this tailnet whose operator is waiting for a device.
-    NearbyWindowHosts,
     LinkPairedHost {
         host: String,
     },
@@ -248,49 +354,9 @@ pub enum WorkerLinkAction {
         host: String,
     },
 }
-// Listener configuration and terminal grants have a private, same-user administration socket.
+// Remote access, invitations and terminal grants have a private, same-user administration socket.
 pub fn request(state_dir: &Path, req: &Request) -> io::Result<Reply> {
     exchange(state_dir, req).map(|(_, reply)| reply)
-}
-
-pub struct Reservation {
-    state: PathBuf,
-    ticket: String,
-    _lease: UnixStream,
-}
-
-impl Reservation {
-    pub fn bind(state_dir: &Path, origin: String, port: u16) -> io::Result<Self> {
-        Self::open(state_dir, Request::Reserve { origin, port })
-    }
-    pub fn removal(state_dir: &Path, origin: String, expected_enabled: bool) -> io::Result<Self> {
-        Self::open(
-            state_dir,
-            Request::ReserveRemoval {
-                origin,
-                expected_enabled,
-            },
-        )
-    }
-    fn open(state_dir: &Path, request: Request) -> io::Result<Self> {
-        let (lease, reply) = exchange(state_dir, &request)?;
-        let ticket = reply
-            .reservation
-            .ok_or_else(|| io::Error::other("Host did not reserve the Serve port"))?;
-        Ok(Self {
-            state: state_dir.into(),
-            ticket,
-            _lease: lease,
-        })
-    }
-    pub fn commit(self) -> io::Result<Reply> {
-        request(
-            &self.state,
-            &Request::Commit {
-                ticket: self.ticket,
-            },
-        )
-    }
 }
 
 fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> {
@@ -329,8 +395,177 @@ fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> 
         return Err(io::Error::other("Invalid remote administration reply"));
     }
     let reply: Result<Reply, String> = serde_json::from_slice(&line)?;
-    Ok((stream, reply.map_err(io::Error::other)?))
+    Ok((stream, reply.map_err(io::Error::other)?.normalized()))
+}
+
+impl Reply {
+    /// Remote access is on exactly while the host reports its key address. A
+    /// host service of the previous release sets `enabled` from its Tailscale
+    /// listener instead, so every reader takes it from `iroh`.
+    pub fn normalized(mut self) -> Self {
+        self.enabled = self.iroh.is_some();
+        self
+    }
 }
 
 /// Accept the usual Crockford base32 substitutions when typing an invitation.
 pub use crate::pairing::manual_code;
+pub use crate::pairing::{Grants, Role};
+
+#[cfg(test)]
+mod previous_release_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn remote_access_follows_the_key_address_not_the_old_enabled_flag() {
+        let reply = |enabled: bool, iroh: Option<&str>| -> Reply {
+            serde_json::from_value(json!({
+                "enabled": enabled, "origin": null, "iroh": iroh, "port": 8443,
+                "devices": [], "pairing": null
+            }))
+            .unwrap()
+        };
+        let key = format!("iroh://{}", "a".repeat(64));
+        // Previous release: key on, Tailscale off.
+        assert!(reply(false, Some(&key)).normalized().enabled);
+        // Previous release: Tailscale on, key off.
+        assert!(!reply(true, None).normalized().enabled);
+    }
+
+    /// The previous release's administration requests, as far as invitations
+    /// and windows go.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    enum OldRequest {
+        Pair {
+            #[serde(default)]
+            login: Option<String>,
+            #[serde(default)]
+            terminal: bool,
+        },
+        WorkerInvitation {
+            #[serde(default)]
+            login: Option<String>,
+        },
+        OpenWindow {
+            #[serde(default)]
+            login: Option<String>,
+        },
+    }
+
+    fn old(request: Request) -> OldRequest {
+        serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap()
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn the_key_login_is_the_one_the_previous_release_records() {
+        assert_eq!(KEY_LOGIN, crate::iroh_link::LOGIN);
+    }
+
+    #[test]
+    fn a_host_of_the_previous_release_reads_invitations_and_windows_for_its_key() {
+        let login = Some(KEY_LOGIN.to_owned());
+        assert_eq!(
+            old(Request::pair(Grants::DEVICE)),
+            OldRequest::Pair {
+                login: login.clone(),
+                terminal: false
+            }
+        );
+        let terminal = Grants {
+            terminal: true,
+            ..Grants::DEVICE
+        };
+        assert_eq!(
+            old(Request::pair(terminal)),
+            OldRequest::Pair {
+                login: login.clone(),
+                terminal: true
+            }
+        );
+        assert_eq!(
+            old(Request::pair(WORKER_HOST)),
+            OldRequest::WorkerInvitation {
+                login: login.clone()
+            }
+        );
+        assert_eq!(
+            old(Request::open_window()),
+            OldRequest::OpenWindow { login }
+        );
+        // Grants it cannot express are refused there, not narrowed.
+        let worker_only = Grants {
+            worker: true,
+            ..Grants::NONE
+        };
+        let sent = serde_json::to_value(Request::pair(worker_only)).unwrap();
+        assert!(serde_json::from_value::<OldRequest>(sent).is_err());
+    }
+
+    #[test]
+    fn this_release_reads_its_own_and_the_previous_releases_invitation_requests() {
+        let grants = |request: Request| match request {
+            Request::Pair {
+                grants, terminal, ..
+            } => Grants {
+                terminal: grants.terminal || terminal,
+                ..grants
+            },
+            Request::WorkerInvitation { .. } => WORKER_HOST,
+            _ => panic!("not an invitation"),
+        };
+        let read = |v: serde_json::Value| serde_json::from_value::<Request>(v).unwrap();
+        for sent in [
+            Grants::DEVICE,
+            Grants {
+                terminal: true,
+                ..Grants::DEVICE
+            },
+            WORKER_HOST,
+            Grants {
+                worker: true,
+                ..Grants::NONE
+            },
+        ] {
+            let wire = serde_json::to_value(Request::pair(sent)).unwrap();
+            assert_eq!(grants(read(wire)), sent);
+        }
+        // A desktop of the previous release names a login.
+        let old = read(json!({"type":"pair","login":"me@example.test","terminal":true}));
+        assert!(grants(old).terminal);
+        assert!(matches!(
+            read(json!({"type":"open_window","login":"me@example.test"})),
+            Request::OpenWindow { .. }
+        ));
+        assert!(matches!(
+            read(json!({"type":"open_window"})),
+            Request::OpenWindow { .. }
+        ));
+        assert_eq!(
+            grants(read(json!({"type":"worker_invitation"}))),
+            WORKER_HOST
+        );
+    }
+
+    #[test]
+    fn a_waiting_request_from_a_host_of_the_previous_release_still_reads() {
+        // The previous release sends no `role`; `class` "host" is a worker link.
+        let reply: Reply = serde_json::from_value(json!({
+            "enabled": true, "origin": null, "port": 0, "devices": [], "pairing": null,
+            "pending": [
+                {"id": "a", "label": "Phone", "login": "ox-iroh", "class": "phone", "expires_at": 1},
+                {"id": "b", "label": "Studio", "login": "ox-iroh", "class": "host", "expires_at": 1},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(reply.pending[0].role, Role::Device);
+        assert_eq!(reply.pending[1].role, Role::Worker);
+        // And this release's own reply round-trips with its role.
+        let sent = serde_json::to_value(&reply.pending[1]).unwrap();
+        assert_eq!(sent["role"], "worker");
+        let back: PendingPair = serde_json::from_value(sent).unwrap();
+        assert_eq!(back.role, Role::Worker);
+    }
+}

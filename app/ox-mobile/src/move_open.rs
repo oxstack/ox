@@ -151,7 +151,7 @@ mod tests {
 
     const OPERATION: &str = "e72d61d6-da96-497c-8a72-fd0ed06f6bc4";
     const HOST: &str = "01cd3555-db83-454e-89a8-8eb412bc24fa";
-    const ORIGIN: &str = "https://studio.example.ts.net:8443";
+    const ORIGIN: &str = "iroh://9999999999999999999999999999999999999999999999999999999999999999";
 
     fn mark() -> Value {
         json!({

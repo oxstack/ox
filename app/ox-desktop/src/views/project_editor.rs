@@ -383,7 +383,7 @@ impl Editor {
                         (None, "Not set".into()),
                         (Some(ProjectResults::Branch), "A branch".into()),
                         (Some(ProjectResults::Ref), "A ref".into()),
-                        (Some(ProjectResults::Tailnet), "The tailnet".into()),
+                        (Some(ProjectResults::Direct), "Directly between hosts".into()),
                     ],
                     |f, v| f.results = v,
                     cx,

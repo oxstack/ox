@@ -3137,7 +3137,7 @@
       ]
     },
     "ProjectResults": {
-      "description": "Where a remote worker's results are kept: a branch, a ref, or on the tailnet.",
+      "description": "Where a remote worker's results are kept: a branch, a ref, or sent directly\nbetween the hosts. `tailnet`, the earlier name of `direct`, is still read.",
       "enum": [
         "branch",
         "ref",

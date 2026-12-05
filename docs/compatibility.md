@@ -127,7 +127,7 @@ shared endpoint is tested against stock Codex App Server and Claude Code CLI.
 The Claude Desktop 3P API fixture checks model capability metadata, 1-hour
 caching fields, streaming tool IDs and verdicts, and native context-limit and
 billing errors. Desktop app UI flows, hosted sessions, Desktop compaction and
-cross-device tailnet access still require device testing.
+access from another device through a private HTTPS proxy still require device testing.
 [Claude Desktop setup and verification](shared-gateway.md#claude-desktop-on-3p)
 
 The [Desktop web-tools overlay](../examples/claude-desktop-web-tools.json) is a

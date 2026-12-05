@@ -65,13 +65,14 @@ Connect a desktop app to ox
 
 1. On the machine that will host ox, run ox setup and ox doctor.
    Save the upstream API keys in setup or load them on the host. Run ox help share to create a separate
-   OX_GATEWAY_KEY and start ox serve. Use a Tailscale HTTPS URL for another device.
+   OX_GATEWAY_KEY and start ox serve. For another device, use a private HTTPS
+   proxy URL, for example from Tailscale Serve.
 2. On the client, use the same gateway key and a model alias from /v1/models.
 
 Codex Desktop
   If your app allows adding gateways, open Settings > Model Providers & Gateways
   and choose Add > Gateway or custom provider. Name it ox. Set the base URL to
-  http://127.0.0.1:8787/v1 on the ox host, or your Tailscale HTTPS URL plus /v1.
+  http://127.0.0.1:8787/v1 on the ox host, or your private HTTPS proxy URL plus /v1.
   Choose Environment variable auth and enter OX_GATEWAY_KEY for the gateway key.
   Load that variable into the app process. A terminal export reaches programs
   launched from that terminal.
@@ -114,13 +115,13 @@ const SHARE: &str = r#"Share one ox gateway across devices
 
    It listens on http://127.0.0.1:8787. Keep this terminal open, or use a service
    manager for an always-on host.
-3. To connect another device on your tailnet, enable Tailscale HTTPS and run
-   this on the host in a second terminal:
+3. To connect another device, put the gateway behind a private HTTPS proxy
+   that only your devices can reach, for example Tailscale Serve:
 
      tailscale serve --bg http://127.0.0.1:8787
      tailscale serve status
 
-   Copy the HTTPS URL from Serve. Restrict access with your tailnet policy.
+   Copy the HTTPS URL the proxy gives you and restrict who can reach it.
    The gateway key grants access to all configured models on this host.
 4. From a client device, load the same OX_GATEWAY_KEY and replace the example URL:
 
@@ -147,7 +148,7 @@ In T3 Code, open Settings > Providers and add an instance named ox.
 
 Codex
   Use the stock Codex provider with a custom gateway. Use
-  http://127.0.0.1:8787/v1 on the ox host, or your Tailscale HTTPS URL plus /v1.
+  http://127.0.0.1:8787/v1 on the ox host, or your private HTTPS proxy URL plus /v1.
   Use the gateway key (OX_GATEWAY_KEY) and add the full ox alias as a custom model.
 
 Claude
@@ -212,7 +213,7 @@ OX Desktop
   Web search              Brave Search for both clients.
   Starred models          Order the model lists; any model still runs.
   Appearance & input      Theme, text size and the Enter key.
-  Remote access           Enable Tailscale Serve, Pair a device, and allow
+  Remote access           Pair a device by this host's key, and allow
                           terminal access for a paired phone.
   Advanced configuration  Edit the provider registry and favorites as text.
 
@@ -241,12 +242,15 @@ Checks and next steps
   ox doctor               Check files, providers and saved accounts. It prints
                           home: and a next: line with the command to run.
   ox doctor --fix         Repair what ox can repair; files are backed up first.
-  ox host pair [--port N] Pair a desktop or phone over your tailnet (default HTTPS port 8443);
-                          prints a QR code, address and 12-character code.
-  ox host pair --worker-host  Create an invitation for a worker host.
+  ox host pair            Pair a desktop or phone by this host's key; prints a QR code,
+                          iroh:// address and 12-character code. The connection is
+                          encrypted end to end, direct when possible, otherwise through
+                          a relay that cannot read it.
   ox host pair --terminal Include terminal access for the device that pairs.
-  ox host pair --for LOGIN Only that Tailscale login may redeem the invitation.
-  ox host pair --window    Wait five minutes for any device on the tailnet to pair, with no code.
+  ox host pair --worker-host  Also let another OX host launch workers here with the
+                          same invitation. Flags combine: --terminal --worker-host.
+  ox host pair --window    Wait five minutes for a device with this host's address to ask
+                          to pair, with no code. You approve each request.
   ox host pending          List devices waiting to pair through a window; approve <id> or deny <id>.
   ox host name [NAME]     Show or change the name shown on paired devices.
   ox host push [on|off]   Show or change push alerts to paired phones. Use service ORIGIN for another service.
@@ -257,7 +261,7 @@ Checks and next steps
   ox host devices         List device IDs for ox host revoke <device-id>.
   ox host moves DEV off   Stop a worker link moving sessions here. New links allow it.
   ox host memory-sync DEV off  Stop memory sync on a worker link. New links allow it.
-  ox host doctor          Check the host, Tailscale Serve and paired devices.
+  ox host doctor          Check the host, remote access by its key and paired devices.
   ox help share           Serve one gateway to another device.
   ox help subscriptions   Sign in with a ChatGPT or Claude plan.
 

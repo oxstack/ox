@@ -28,10 +28,8 @@ without the user having chosen it:
   one it belongs to.
 - **Sends data somewhere the user did not configure.** Prompts, replies, files
   or terminal output go to a provider or host the user did not pick.
-- **Lets someone else in.** A request without the user's Tailscale login, a
-  paired device and a valid signature reaches a session, a terminal or the
-  settings. On the host's own key, where there is no Tailscale login, a
-  request without a device paired on that key and a valid signature does. A revoked device keeps working. A signed request can be replayed.
+- **Lets someone else in.** A request without a device paired on the host's
+  key and a valid signature reaches a session, a terminal or the settings. A revoked device keeps working. A signed request can be replayed.
 - **Gives more access than was granted.** A device opens a terminal without
   the terminal grant. A worker gets more than the session that started it. An
   agent answers its own approval through a worker tool. The local operator

@@ -213,14 +213,13 @@ mod tests {
 
     #[test]
     fn outgoing_removal_requires_a_unique_link_and_reports_remote_revocation() {
-        let origin = "https://builder.example.ts.net";
+        let origin = "iroh://ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
         let link = Link {
             id: SOURCE.into(),
             origin: origin.into(),
         };
         let row = json!({"id":SOURCE, "origin":origin, "name":"Builder"});
-        let replacement =
-            json!({"id":SOURCE, "origin":"https://other.example.ts.net", "name":"Other"});
+        let replacement = json!({"id":SOURCE, "origin":"iroh://1111111111111111111111111111111111111111111111111111111111111111", "name":"Other"});
         let rows: Inventory = serde_json::from_value(json!({
             "hosts":[row, replacement], "incoming":[]
         }))
@@ -248,9 +247,9 @@ mod tests {
             "hosts": [{
                 "id": "fixture-stable-id",
                 "name": "Build machine",
-                "origin": "https://build.fixture.ts.net"
+                "origin": "iroh://2222222222222222222222222222222222222222222222222222222222222222"
             }],
-            "available": [{"name": "Unlinked host", "origin": "https://unused.fixture.ts.net"}],
+            "available": [{"name": "Unlinked host", "origin": "iroh://3333333333333333333333333333333333333333333333333333333333333333"}],
             "incoming": [{
                 "id": "fixture-registration",
                 "label": "Laptop",
@@ -269,7 +268,10 @@ mod tests {
 
         assert_eq!(inventory.outgoing.len(), 1);
         assert_eq!(inventory.outgoing[0].name, "Build machine");
-        assert_eq!(inventory.outgoing[0].origin, "https://build.fixture.ts.net");
+        assert_eq!(
+            inventory.outgoing[0].origin,
+            "iroh://2222222222222222222222222222222222222222222222222222222222222222"
+        );
         assert_eq!(inventory.incoming.len(), 1);
         assert_eq!(inventory.incoming[0].label, "Laptop");
         let grant = &inventory.incoming[0].worker;
