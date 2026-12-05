@@ -322,6 +322,19 @@ impl Store {
         );
         Ok(id)
     }
+    /// Open a fresh session and follow its receipt while leaving any saved
+    /// composer draft and the host's starting permissions alone.
+    pub fn start_error_report(&mut self, prompt: String) -> io::Result<()> {
+        if self.remote().is_none() || !self.can_send(None) || self.sending(None) {
+            return Err(io::Error::other("Wait for the new session to be ready"));
+        }
+        let id = self.send_input(Action::SendText(None, prompt), None, false)?;
+        self.selected = None;
+        self.remote_mut().await_new = Some(id);
+        self.changed.mark(Changed::DRAFT);
+        Ok(())
+    }
+
     /// Ask the source host to cancel an existing session move.
     pub fn cancel_replica_move(&self, operation: String) -> io::Result<String> {
         self.forward_id(Action::CancelMove(operation))
@@ -1610,6 +1623,48 @@ mod local_command_tests {
             })
             .unwrap();
         assert!(!store.opening_thread(), "its own error stops the wait");
+    }
+
+    #[test]
+    fn reporting_an_error_opens_its_own_session_and_keeps_the_existing_draft() {
+        let (sent, received) = std::sync::mpsc::channel();
+        let mut store = Store::remote_client(profile(), move |action, approval| {
+            sent.send((action, approval)).unwrap();
+            Ok("report".into())
+        });
+        let mut state = scope_state(page(0, 1));
+        state.capabilities = vec!["start".into()];
+        let scope = state.scope.clone();
+        store
+            .apply_host(Server::Snapshot {
+                cursor: crate::host_protocol::Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![state],
+            })
+            .unwrap();
+        store.select_replica("t00000");
+        store.edit(None, "My unsent draft".into());
+        store
+            .start_error_report("Diagnostic prompt".into())
+            .unwrap();
+        assert!(store.start_error_report("Duplicate".into()).is_err());
+        let (action, approval) = received.try_recv().unwrap();
+        assert!(matches!(action, Action::SendText(None, text) if text == "Diagnostic prompt"));
+        assert!(approval.is_none());
+        assert!(received.try_recv().is_err());
+        assert_eq!(store.draft(None), "My unsent draft");
+        assert!(store.opening_thread());
+        store
+            .apply_host(Server::Opened {
+                id: "report".into(),
+                scope,
+                thread: "troubleshooting".into(),
+            })
+            .unwrap();
+        assert_eq!(store.selected(), Some("troubleshooting"));
+        assert_eq!(store.draft(None), "My unsent draft");
     }
 
     fn page(from: usize, to: usize) -> Vec<SessionView> {

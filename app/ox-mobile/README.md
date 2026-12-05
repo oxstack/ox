@@ -515,6 +515,26 @@ it twice. An hourly recheck confirms a pending upload; a code that is still
 absent after 30 minutes is marked rejected so the next `main` run can submit a
 replacement. A code from a newer build on the track is never replaced.
 
+### Promote the newest build to testers each night
+
+At 02:23 UTC, `android-testers.yml` puts the newest completed release on the
+`internal` track onto the tester track, the closed test that the
+[ox-mobile testers group](https://groups.google.com/g/ox-mobile/) joins. Nothing
+is uploaded or rebuilt: the tester track's release becomes that version code.
+It never replaces a build with an older one, and does nothing when the testers
+already have the newest. Play reviews each closed-test release before testers
+receive it.
+
+It runs on `main` in `android-release` when `OX_ANDROID_PLAY_RELEASE` is `1`
+and the repository variable `OX_ANDROID_PLAY_TESTER_TRACK` names the tester
+track (`alpha` for Play's default closed test, or the name of a custom closed
+track). Run it by hand with **dry run** to list the app's tracks. Once the
+closed track is configured, a dry run also shows what it would promote:
+
+```sh
+gh workflow run android-testers.yml -f dry_run=true
+```
+
 To check one recorded build by hand, with the service account on this machine
 and outside the checkout:
 

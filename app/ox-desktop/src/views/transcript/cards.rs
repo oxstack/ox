@@ -436,6 +436,7 @@ pub(super) fn detail(
     show_all: bool,
     toggle_all: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    report: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let full = full_text(entry);
     let shortened = preview_text(&full);
@@ -507,6 +508,15 @@ pub(super) fn detail(
                             copy(event, window, cx);
                             crate::kit::mark_copied(copy_key.clone(), cx);
                         }),
+                )
+                .when(
+                    status(&entry.item) == "Failed"
+                        || matches!(entry.item, Item::CommandExecution { exit_code: Some(code), .. } if code != 0),
+                    |row| row.child(
+                        crate::kit::send_to_agent(p, ("send-failed-tool", index), report)
+                            .compact()
+                            .h(px(24.)),
+                    ),
                 ),
         )
         .child(

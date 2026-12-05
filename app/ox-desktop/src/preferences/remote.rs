@@ -33,6 +33,7 @@ pub(super) struct Remote {
     terminal: bool,
     worker_host: bool,
 }
+impl EventEmitter<ox_desk_core::error_report::ErrorReport> for Remote {}
 impl Remote {
     pub fn new(_project: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
@@ -388,21 +389,14 @@ impl Render for Remote {
             .child(div().text_size(p.text(Step::Title)).child("Remote access"))
             .child(Self::note(p, TRANSPORT));
         if let Some(msg) = self.message.as_ref() {
-            let text = msg.clone();
-            view = view
-                .child(
-                    div()
-                        .text_color(rgb(p.warning))
-                        .child(msg.chars().take(600).collect::<String>()),
-                )
-                .child(button(
-                    p,
-                    "remote-copy-error",
-                    "Copy error",
-                    false,
-                    true,
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
-                ));
+            view = view.child(crate::kit::error_banner(
+                p,
+                ("remote-access-error", "Copy error"),
+                msg,
+                ("Desktop → Settings → Remote access", None),
+                |_, report, _, cx| cx.emit(report),
+                cx,
+            ));
         }
         if self.busy {
             view = view.child("Checking remote access…");

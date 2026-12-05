@@ -120,6 +120,35 @@ impl Host {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_thread(project, chosen, None, w, cx);
+    }
+
+    pub(crate) fn send_error_report(
+        &mut self,
+        report: ox_desk_core::error_report::ErrorReport,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_thread(
+            report.project().map(PathBuf::from),
+            None,
+            Some(report),
+            w,
+            cx,
+        );
+    }
+
+    fn start_thread(
+        &mut self,
+        project: Option<PathBuf>,
+        chosen: Option<Route>,
+        report: Option<ox_desk_core::error_report::ErrorReport>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if report.is_some() && self.error_report_opening {
+            return;
+        }
         let route = match chosen {
             Some(route) => route,
             None => {
@@ -130,6 +159,7 @@ impl Host {
                         self.discovery.thread_ask = Some(discovery::ThreadRouteAsk {
                             project,
                             unavailable,
+                            report,
                         });
                         self.reveal_sidebar(w, cx);
                         cx.notify();
@@ -139,6 +169,40 @@ impl Host {
             }
         };
         self.discovery.thread_ask = None;
+        if let Some(report) = report {
+            self.error_report_opening = true;
+            let link = self.link.clone();
+            let task = cx.background_spawn(async move {
+                let path = match project {
+                    Some(path) => path,
+                    None => link.new_scratch()?,
+                };
+                let host = link.host_info().ok().flatten();
+                Ok::<_, std::io::Error>((path, host))
+            });
+            cx.spawn_in(w, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |s, w, cx| {
+                    s.error_report_opening = false;
+                    match result {
+                        Ok((path, host)) => {
+                            let prompt = report.prompt(
+                                Some((crate::version::VERSION, std::env::consts::OS)),
+                                host.as_ref(),
+                            );
+                            s.open(path, route, w, cx);
+                            s.panes[s.active].update(cx, |pane, cx| {
+                                pane.start_error_report(prompt, w, cx);
+                            });
+                        }
+                        Err(error) => s.message = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         if let Some(project) = project {
             self.close_drawer(w, cx);
             self.request_project_draft(project, route, w, cx);
@@ -205,7 +269,7 @@ impl Host {
             menu = menu.item(crate::kit::menu_item(label).on_click(move |_, w, cx| {
                 let _ = h.update(cx, |s, cx| {
                     if let Some(ask) = s.discovery.thread_ask.take() {
-                        s.new_thread_in(ask.project, Some(r.clone()), w, cx);
+                        s.start_thread(ask.project, Some(r.clone()), ask.report, w, cx);
                     }
                 });
             }));

@@ -170,6 +170,7 @@ relay-gate/deploy.sh
 | `APPLE_APP_IDS` | variable | The allowed app ids, `TEAMID.bundle.id`, comma separated, at most eight |
 | `ALLOW_DEVELOPMENT_ATTEST` | variable, optional | `true` also accepts keys from App Attest's development environment. Leave it unset in production. |
 | `OX_RELAY_GATE_HOSTNAME`, `CLOUDFLARE_ZONE_ID` | variables, optional | Serve on this hostname in this zone and turn the `workers.dev` address off. Without both, the gate is served on its `workers.dev` address. |
+| `OX_RELAY_GATE_ZONE_ID` | variable, optional | The zone of `OX_RELAY_GATE_HOSTNAME` when it differs from `CLOUDFLARE_ZONE_ID`, which the push worker in the same environment uses. |
 | `OX_RELAY_GATE_NAME` | variable, optional | The Worker's name. The default is `ox-relay-gate`. |
 
 The workflow `relay-gate.yml` runs the tests and checks the script's syntax on every change, and deploys only when run by hand on `main`.

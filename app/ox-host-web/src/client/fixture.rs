@@ -2,17 +2,11 @@
 use super::*;
 use ox_desk_core::host_protocol::{Client as Frame, Server, VERSION};
 use std::{
-    collections::BTreeMap,
-    env, fs,
-    io::{BufRead, Write},
-    os::unix::fs::OpenOptionsExt as _,
-    path::PathBuf,
+    collections::BTreeMap, env, fs, io::Write, os::unix::fs::OpenOptionsExt as _, path::PathBuf,
 };
 
 fn read(stream: &mut std::io::BufReader<UnixStream>) -> Server {
-    let mut text = String::new();
-    stream.read_line(&mut text).unwrap();
-    serde_json::from_str(&text).unwrap()
+    ox_desk_core::host_protocol::read_frame(stream).unwrap()
 }
 
 fn handshake(client: &PairedClient) -> (String, std::io::BufReader<UnixStream>) {

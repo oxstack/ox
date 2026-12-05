@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -151,6 +152,88 @@ class DeliveryTests(unittest.TestCase):
             play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
         self.assertEqual(play.verify(FakePublisher([draft]), "internal", 40001, "1.2.3-dev.40")[0],
                          "PENDING")
+
+
+class Tracks(FakePublisher):
+    """Two tracks read through one edit; a commit replaces the target's release."""
+
+    def __init__(self, source, target):
+        super().__init__()
+        self.state = {"internal": list(source), "alpha": list(target)}
+
+    def track(self, edit, track):
+        self.calls.append(("read", edit, track))
+        return [dict(release) for release in self.state.get(track, [])]
+
+    def read_track(self, track):
+        self.calls.append(("read", track))
+        return [dict(release) for release in self.state.get(track, [])]
+
+    def commit(self, edit):
+        self.calls.append(("commit", edit))
+        for call in reversed(self.calls[:-1]):
+            if call[0] == "track":
+                self.state[call[2]] = [{"name": call[3], "status": "completed", "version_codes": [str(call[4])]}]
+                return
+
+
+class PromotionTests(unittest.TestCase):
+    def promote(self, publisher, **options):
+        with patch("builtins.print"):
+            return play.promote(publisher, "internal", "alpha", **options)
+
+    def test_the_newest_internal_build_replaces_an_older_tester_build(self):
+        publisher = Tracks([release("1.2.4-dev.41", 41001), release("1.2.3-dev.40", 40001)],
+                           [release("1.2.3-dev.39", 39001)])
+        self.assertEqual(self.promote(publisher), "PROMOTED")
+        self.assertIn(("track", "edit-1", "alpha", "1.2.4-dev.41", 41001), publisher.calls)
+        self.assertEqual(publisher.state["alpha"][0]["version_codes"], ["41001"])
+        self.assertNotIn("upload", [call[0] for call in publisher.calls])
+
+    def test_nothing_changes_when_the_testers_have_that_build_or_a_newer_one(self):
+        for target in ([release("1.2.4-dev.41", 41001)], [release("1.2.5-dev.42", 42001)]):
+            publisher = Tracks([release("1.2.4-dev.41", 41001)], target)
+            self.assertEqual(self.promote(publisher), "CURRENT")
+            self.assertNotIn("commit", [call[0] for call in publisher.calls])
+            self.assertIn(("delete", "edit-1"), publisher.calls)
+
+    def test_only_a_completed_internal_release_is_promoted(self):
+        draft = {"name": "1.2.5-dev.42", "status": "draft", "version_codes": ["42001"]}
+        publisher = Tracks([draft, release("1.2.4-dev.41", 41001)], [])
+        self.assertEqual(self.promote(publisher), "PROMOTED")
+        self.assertEqual(publisher.state["alpha"][0]["version_codes"], ["41001"])
+        self.assertEqual(self.promote(Tracks([draft], [])), "NOTHING")
+
+    def test_a_dry_run_reads_and_discards_the_edit(self):
+        publisher = Tracks([release("1.2.4-dev.41", 41001)], [])
+        self.assertEqual(self.promote(publisher, dry_run=True), "WOULD_PROMOTE")
+        self.assertEqual([call[0] for call in publisher.calls], ["create", "read", "read", "delete"])
+
+    def test_a_promotion_that_is_not_visible_afterwards_is_retryable(self):
+        class Hidden(Tracks):
+            def read_track(self, track):
+                return []
+
+        with self.assertRaises(play.PlayError) as raised:
+            self.promote(Hidden([release("1.2.4-dev.41", 41001)], []))
+        self.assertTrue(raised.exception.retryable)
+
+    def test_a_track_cannot_be_promoted_onto_itself(self):
+        with self.assertRaises(play.PlayError):
+            play.promote(Tracks([], []), "internal", "internal")
+
+    def test_promote_needs_no_version_but_deliver_still_does(self):
+        script = Path(play.__file__)
+        missing = subprocess.run(
+            [sys.executable, str(script), "--service-account", "/nonexistent", "--track", "internal",
+             "verify"], capture_output=True, text=True)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("--version-code and --version-name are required", missing.stderr)
+        bad = subprocess.run(
+            [sys.executable, str(script), "--service-account", "/nonexistent", "promote", "--to", "a b"],
+            capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("track name is invalid", bad.stderr)
 
 
 class VerificationTests(unittest.TestCase):

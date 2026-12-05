@@ -1,8 +1,8 @@
 //! Native paired client of a host's remote API, reached by the host's key.
 use crate::terminal_protocol::{Event, Input, OpenTerminal};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use futures_util::{SinkExt, StreamExt};
-use ox_desk_core::host_protocol::Scope;
+use futures_util::{SinkExt, Stream, StreamExt};
+use ox_desk_core::host_protocol::{Scope, history_stream};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
@@ -12,12 +12,21 @@ use std::{io, os::unix::net::UnixStream, sync::OnceLock, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
-    tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest},
+    tungstenite::{
+        Error as WebSocketError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
+    },
 };
 
 const COOKIE: &str = "__Host-ox-device";
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<Wire>>;
 const LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const HISTORY_BLOCKS_HEADER: &str = "x-ox-history-blocks";
+/// The local host encoder writes the tagged variant first. These two updates
+/// contain history and have no effect on the bridge's discovery permissions.
+pub(crate) fn history_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(br#"{"type":"snapshot","#) || bytes.starts_with(br#"{"type":"delta","#)
+}
+
 mod operator;
 pub use operator::Operator;
 
@@ -818,11 +827,22 @@ impl PairedClient {
         );
         req.headers_mut()
             .insert(header::COOKIE, self.cookie.clone());
+        if path == "socket" {
+            req.headers_mut()
+                .insert(HISTORY_BLOCKS_HEADER, header::HeaderValue::from_static("1"));
+        }
+        // The bridge sends each host frame as one text message. A project snapshot
+        // can exceed tungstenite's default 16 MiB single-frame limit.
+        let config = (path == "socket").then(|| {
+            WebSocketConfig::default()
+                .max_frame_size(Some(LIMIT))
+                .max_message_size(Some(LIMIT))
+        });
         #[cfg(any(test, feature = "fixture-transport"))]
         fixture_transport::register(&self.origin);
         let connect = async {
             let stream = crate::iroh_link::open(&self.origin).await?;
-            tokio_tungstenite::client_async_tls_with_config(req, stream, None, None).await
+            tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await
         };
         let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
         if !matches!(connected, Ok(Ok(_))) {
@@ -887,15 +907,15 @@ impl PairedClient {
         Ok(Operator::new(input, events))
     }
 
-    /// Translate WebSocket message boundaries to the desktop reader's NDJSON stream.
+    /// Adapt the paired session socket for the shared host protocol reader.
     /// Dropping the desktop stream ends the task without affecting any runtime on the host.
     pub async fn session(&self) -> io::Result<UnixStream> {
         let proof = self.proof("connect", None).await?;
         let socket = self.websocket("socket", proof).await?;
         let (desktop, bridge) = UnixStream::pair()?;
         bridge.set_nonblocking(true)?;
-        let (input, mut output) = tokio::net::UnixStream::from_std(bridge)?.into_split();
-        let (mut writer, mut reader) = socket.split();
+        let (input, output) = tokio::net::UnixStream::from_std(bridge)?.into_split();
+        let (mut writer, reader) = socket.split();
         tokio::spawn(async move {
             let outgoing = async {
                 let mut input = BufReader::new(input);
@@ -921,30 +941,77 @@ impl PairedClient {
                 }
                 Ok::<(), io::Error>(())
             };
-            let incoming = async {
-                while let Some(msg) = reader.next().await {
-                    match msg.map_err(io::Error::other)? {
-                        Message::Text(data) if data.len() <= LIMIT => {
-                            output.write_all(data.as_bytes()).await?;
-                            if !data.ends_with('\n') {
-                                output.write_all(b"\n").await?;
-                            }
-                        }
-                        Message::Ping(_) | Message::Pong(_) => (),
-                        _ => break,
-                    }
-                }
-                Ok::<(), io::Error>(())
-            };
+            let incoming = receive_session(reader, output);
             tokio::select! { _ = outgoing => (), _ = incoming => () }
         });
         Ok(desktop)
     }
 }
 
+async fn receive_session(
+    mut reader: impl Stream<Item = Result<Message, WebSocketError>> + Unpin,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+) -> io::Result<()> {
+    let mut in_history = false;
+    while let Some(msg) = reader.next().await {
+        match msg.map_err(io::Error::other)? {
+            Message::Binary(block)
+                if block.len() <= history_stream::BLOCK_BYTES
+                    && (in_history
+                        || (block.len() == history_stream::BLOCK_BYTES
+                            && history_prefix(&block))) =>
+            {
+                if !in_history {
+                    output.write_u8(history_stream::MARKER).await?;
+                }
+                output.write_u32(block.len() as u32).await?;
+                output.write_all(&block).await?;
+                in_history = block.len() == history_stream::BLOCK_BYTES;
+            }
+            Message::Text(data) if !in_history && data.len() <= LIMIT => {
+                output.write_all(data.as_bytes()).await?;
+                if !data.ends_with('\n') {
+                    output.write_all(b"\n").await?;
+                }
+            }
+            Message::Ping(_) | Message::Pong(_) => (),
+            _ => break,
+        }
+    }
+    Ok::<(), io::Error>(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_new_client_reads_an_old_bridges_single_text_snapshot() {
+        let mut text =
+            r#"{"type":"snapshot","cursor":{"epoch":"old","seq":3},"scopes":[]}"#.to_owned();
+        text.push_str(&" ".repeat(16 * 1024 * 1024));
+        let messages = futures_util::stream::iter([Ok(Message::text(text))]);
+        let mut wire = Vec::new();
+        receive_session(messages, &mut wire).await.unwrap();
+        assert!(
+            matches!(ox_desk_core::host_protocol::read_frame(&mut wire.as_slice()).unwrap(),
+            ox_desk_core::host_protocol::Server::Snapshot {cursor, ..} if cursor.seq == 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_text_reply_cannot_complete_an_interrupted_binary_snapshot() {
+        let mut bytes =
+            br#"{"type":"snapshot","cursor":{"epoch":"boot","seq":3},"scopes":[]}"#.to_vec();
+        bytes.resize(history_stream::BLOCK_BYTES, b' ');
+        let messages = futures_util::stream::iter([
+            Ok(Message::Binary(bytes.into())),
+            Ok(Message::text(r#"{"type":"ack","id":"next"}"#)),
+        ]);
+        let mut wire = Vec::new();
+        receive_session(messages, &mut wire).await.unwrap();
+        assert!(ox_desk_core::host_protocol::read_frame(&mut wire.as_slice()).is_err());
+    }
 
     #[test]
     fn websocket_preserves_transport_errors_for_reconnecting_readers() {

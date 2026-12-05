@@ -232,6 +232,7 @@ pub struct Host {
     measure_from: Option<gpui::FrameDurationSnapshot>,
     _probe: Option<platform::probe::Socket>,
     message: Option<String>,
+    error_report_opening: bool,
     /// Set when first-run onboarding opened Providers: models known then; a newly saved one becomes the route.
     provider_onboarding: Option<(EntityId, Vec<String>)>,
 }
@@ -384,6 +385,7 @@ impl Host {
             choose_route: None,
             stats,
             message,
+            error_report_opening: false,
             provider_onboarding: None,
         };
         host.restore_layout(layout, window, cx);
@@ -1126,6 +1128,16 @@ impl Host {
         cx.subscribe_in(
             pane,
             window,
+            |host, owner, report: &ox_desk_core::error_report::ErrorReport, window, cx| {
+                if *owner == host.panes[host.active] {
+                    host.send_error_report(report.clone(), window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            pane,
+            window,
             |s, pane, ready: &super::handoff_sheet::HandoffReady, window, cx| {
                 if *pane != s.panes[s.active]
                     || pane
@@ -1406,6 +1418,36 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.subscribe_in(
+            view,
+            window,
+            |host, owner, error: &crate::preferences::SendSettingsError, window, cx| {
+                if host.preferences.as_ref() != Some(owner) {
+                    return;
+                }
+                if error.local && host.link.remote().is_some() {
+                    let opened = host
+                        .workspace
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                        .is_some_and(|workspace| {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.send_local_error_report(error.report.clone(), window, cx)
+                            })
+                        });
+                    if !opened {
+                        host.message = Some(
+                            "A local OX session host is needed to troubleshoot this computer."
+                                .into(),
+                        );
+                        cx.notify();
+                    }
+                } else {
+                    host.send_error_report(error.report.clone(), window, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(
             view,
             window,
@@ -4391,16 +4433,28 @@ impl Host {
                     self.panes[self.active].read(cx).visible_error() != Some(m.as_str())
                 }),
                 |d, m| {
-                    d.child(div().px(gutter).pb(px(SPACE_S)).child(crate::kit::banner(
-                        p,
-                        "host-error",
-                        "host-error-dismiss",
-                        m,
-                        cx.listener(|s, _, _, cx| {
-                            s.message = None;
-                            cx.notify();
-                        }),
-                    )))
+                    d.child(
+                        div().px(gutter).pb(px(SPACE_S)).child(
+                            crate::kit::error_banner(
+                                p,
+                                ("host-error", "Copy"),
+                                &m,
+                                ("Desktop → Host sidebar", None),
+                                Self::send_error_report,
+                                cx,
+                            )
+                            .child(crate::kit::toolbar_button(
+                                p,
+                                "host-error-dismiss",
+                                "Dismiss",
+                                true,
+                                cx.listener(|s, _, _, cx| {
+                                    s.message = None;
+                                    cx.notify();
+                                }),
+                            )),
+                        ),
+                    )
                 },
             );
         let (side, drawer) = if inline {
