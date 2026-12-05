@@ -769,9 +769,6 @@ impl Workbench {
     ) {
         self.waiting_frame = None;
         let batch = inbox.take();
-        let transport_closed = batch
-            .iter()
-            .any(|event| matches!(event, LinkEvent::Closed { .. }));
         let local_result = self.local_command_outcome(&batch);
         if let Some(store) = self.store.as_mut() {
             if !batch.is_empty()
@@ -779,6 +776,7 @@ impl Workbench {
             {
                 stats.drains += 1;
             }
+            let was_closed = matches!(store.state(), Connection::Closed(_));
             let now = Instant::now();
             let changed = store.drain(batch, now);
             if store.state() == &Connection::Ready && !self.connecting {
@@ -851,7 +849,7 @@ impl Workbench {
             self.finish_pending_row_action(window, cx);
             self.launch_handoff(cx);
             self.open_continued(cx);
-            if closed && transport_closed {
+            if closed && !was_closed {
                 self.schedule_retry(window, cx);
             }
             if (closed || sign_in) && !self.connecting {
