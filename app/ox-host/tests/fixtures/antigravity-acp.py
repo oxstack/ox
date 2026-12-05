@@ -3,7 +3,9 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+from contextlib import contextmanager
 
 
 SESSION = "fixture-antigravity-session"
@@ -16,6 +18,32 @@ prompt_id = None
 permission_id = None
 first_rejection = None
 cancelled = False
+job_id = None
+
+MCP_MEMORY = "Antigravity fixture memory survives a reopened session."
+
+
+@contextmanager
+def worker_mcp(config):
+    env = dict(os.environ, **{row["name"]: row["value"] for row in config["env"]})
+    with subprocess.Popen([config["command"], *config["args"]], env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as helper:
+        def call(method, **params):
+            helper.stdin.write(json.dumps(dict(jsonrpc="2.0", id=1, method=method,
+                                              params=params)) + "\n")
+            helper.stdin.flush()
+            reply = json.loads(helper.stdout.readline())
+            assert reply.get("id") == 1 and "error" not in reply, reply
+            return reply["result"]
+
+        init = call("initialize", protocolVersion="2025-11-25")
+        assert init["serverInfo"]["name"] == "ox_workers"
+        assert "list_ox_hosts" in init["instructions"] and "placement" in init["instructions"]
+        names = {tool["name"] for tool in call("tools/list")["tools"]}
+        assert {"list_ox_hosts", "start_ox_worker", "recall_ox_memory", "save_ox_memory"} <= names
+        yield call
+        helper.stdin.close()
+        assert helper.wait(timeout=5) == 0
 
 
 def send(**frame):
@@ -58,8 +86,11 @@ def ask(key):
 
 # This program is installed in the fixture's private bin directory.
 root = Path(__file__).resolve().parent.parent
+with (root / "agy-errors").open("a") as errors:
+    os.dup2(errors.fileno(), sys.stderr.fileno())
 assert "GEMINI_API_KEY" not in os.environ
 assert "OX_HOST_LIFETIME_SOCKET" not in os.environ
+assert "OX_HOST_HELPER_TOKEN" not in os.environ
 assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
 expect_yolo = (root / "expect-yolo").exists()
 expected_args = ["acp"]
@@ -71,10 +102,18 @@ saved_prompt = root / "agy-prompt"
 for line in sys.stdin:
     frame = json.loads(line)
     with log_path.open("a") as log:
-        log.write(json.dumps(frame) + "\n")
+        logged = json.loads(line)
+        for server in logged.get("params", {}).get("mcpServers", []):
+            server.pop("env", None)
+        log.write(json.dumps(logged) + "\n")
     key = frame.get("id")
     method = frame.get("method")
     params = frame.get("params", {})
+    if method in ("session/new", "session/load"):
+        [worker_gateway] = params["mcpServers"]
+        assert worker_gateway["name"] == "ox_workers"
+        assert Path(worker_gateway["command"]).resolve() == (root / "bin/ox").resolve()
+        assert params["cwd"] == os.getcwd()
     if method == "initialize":
         assert params["protocolVersion"] == 1, params
         assert params["clientInfo"]["name"] == "ox", params
@@ -83,13 +122,12 @@ for line in sys.stdin:
                                  "promptCapabilities": {"embeddedContext": True, "image": not (root / "text-only").exists()}},
               authMethods=[{"id": "oauth-personal", "name": "Log in with Google"}])
     elif method == "session/new":
-        assert params == {"cwd": os.getcwd(), "mcpServers": []}, params
         if (root / "signed-out").exists():
             send(id=key, error={"code": -32000, "message": "Authentication required"})
         else:
             reply(key, sessionId=SESSION, configOptions=config_options())
     elif method == "session/load":
-        assert params == {"cwd": os.getcwd(), "mcpServers": [], "sessionId": SESSION}, params
+        assert params["sessionId"] == SESSION, params["sessionId"]
         mode = "accept-edits"
         model = "fixture-gemini-b"
         chunk("user", saved_prompt.read_text(), "user-original")
@@ -114,6 +152,14 @@ for line in sys.stdin:
 
         if text.startswith("<ox-handoff>"):
             assert mode == "plan", "the plan must be applied before the first prompt"
+            with worker_mcp(worker_gateway) as call:
+                hosts = call("tools/call", name="list_ox_hosts", arguments={},
+                             _meta={"threadId": "untrusted-other-session"})
+                assert not hosts.get("isError"), hosts
+                assert any(host.get("parent_host") for host in hosts["structuredContent"]["hosts"]), hosts
+                saved = call("tools/call", name="save_ox_memory", arguments={
+                    "text": MCP_MEMORY, "scope": "host", "kind": "fact", "pin": False})
+                assert not saved.get("isError"), saved
             saved_prompt.write_text(text)
             update("plan", entries=[{"content": PLAN, "priority": "high", "status": "in_progress"}])
             chunk("agent", "The plan is ", "agent-original")
@@ -126,6 +172,18 @@ for line in sys.stdin:
             assert uploaded.read_bytes() == b"%PDF-1.7\nfixture"
             assert not uploaded.is_relative_to(Path.cwd())
             chunk("agent", "Read Review notes.pdf", "document-read")
+            reply(key, stopReason="end_turn")
+        elif text == "Start one OX worker":
+            with worker_mcp(worker_gateway) as call:
+                started = call("tools/call", name="start_ox_worker", arguments={
+                    "runtime": "claude", "mode": "session", "permission_mode": "read",
+                    "host": "parent", "task": "Report the fixture result."})
+                assert not started.get("isError"), started
+                job_id = started["structuredContent"]["job_id"]
+            chunk("agent", "Started the fixture worker.", "worker-started")
+            reply(key, stopReason="end_turn")
+        elif text.startswith(f"OX worker #{job_id}: completed"):
+            chunk("agent", "Received the fixture worker result.", "worker-completed")
             reply(key, stopReason="end_turn")
         elif text == "Start the steering test":
             prompt_id = key
@@ -156,6 +214,11 @@ for line in sys.stdin:
             ask(permission_id)
         elif text == "Continue after reopening":
             assert mode == "plan", "the fixed host policy must be applied before the resumed prompt"
+            with worker_mcp(worker_gateway) as call:
+                recalled = call("tools/call", name="recall_ox_memory", arguments={
+                    "query": MCP_MEMORY, "scope": "host"})
+                assert not recalled.get("isError"), recalled
+                assert MCP_MEMORY in [m["text"] for m in recalled["structuredContent"]["memories"]]
             chunk("agent", REOPEN_REPLY, "agent-continuation")
             reply(key, stopReason="end_turn")
         elif text in ("Start in explicit YOLO", ""):

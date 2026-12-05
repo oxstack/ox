@@ -217,27 +217,41 @@ impl Store {
     /// Sender context plus the budgeted Tier-1 pinned memory brief, attached once on
     /// the first turn of a new session or worker so subsequent turns stay cache-stable.
     pub(super) fn first_turn_context(&self) -> (Option<String>, Option<crate::memory::Attachment>) {
-        let sender = self.sender_context();
-        if let Some(config) = &self.memory
-            && let Some(brief) =
-                crate::memory::first_turn_brief(config, &self.profile.project, &self.profile.route)
-        {
+        self.first_turn_context_with_tools(self.profile.route.runtime.supports_workers())
+    }
+
+    pub(super) fn first_turn_context_with_tools(
+        &self,
+        has_tools: bool,
+    ) -> (Option<String>, Option<crate::memory::Attachment>) {
+        let mut context = self.sender_context().into_iter().collect::<Vec<_>>();
+        let hosted = std::env::var_os("OX_HOST_LIFETIME_SOCKET").is_some();
+        if has_tools && hosted {
+            context.push("Use list_ox_hosts to discover paired worker hosts and their capabilities when choosing where to run a worker.".into());
+        }
+        let attachment = self.memory.as_ref().and_then(|config| {
+            let brief = crate::memory::first_turn_brief(
+                config,
+                &self.profile.project,
+                &self.profile.route,
+            )?;
             let entries = brief.lines().filter(|line| line.starts_with("- [")).count();
-            let attachment = (entries > 0).then(|| crate::memory::Attachment {
+            context.push(brief);
+            (entries > 0).then(|| crate::memory::Attachment {
                 entries,
                 from_parent_host: config
                     .brief_override
                     .as_deref()
                     .is_some_and(|brief| !brief.trim().is_empty()),
-            });
-            let context = match sender {
-                Some(sender) => format!("{sender}\n\n{brief}"),
-                None => brief,
-            };
-            (Some(context), attachment)
-        } else {
-            (sender, None)
+            })
+        });
+        if has_tools && self.memory.is_some() {
+            context.push(ox_memory::agent_guidance().into());
         }
+        (
+            (!context.is_empty()).then(|| context.join("\n\n")),
+            attachment,
+        )
     }
 
     /// Record an acknowledged startup brief or restore its saved metadata without opening a thread.
@@ -2342,12 +2356,15 @@ mod tests {
         ] {
             store.profile.route = runtime.route(None);
             let (context, attachment) = store.first_turn_context();
-            assert_eq!(context.as_deref(), Some(ox_memory::agent_guidance()));
+            assert!(context.unwrap().contains(ox_memory::agent_guidance()));
             assert!(attachment.is_none());
             assert!(store.sender_context().is_none());
         }
         store.profile.route = crate::runtime::Runtime::Antigravity.route(None);
-        assert_eq!(store.first_turn_context(), (None, None));
+        assert_eq!(store.first_turn_context_with_tools(false), (None, None));
+        let (context, receipt) = store.first_turn_context_with_tools(true);
+        assert!(context.unwrap().contains(ox_memory::agent_guidance()));
+        assert!(receipt.is_none());
     }
 
     #[test]

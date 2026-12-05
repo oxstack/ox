@@ -43,6 +43,8 @@ if os.environ.get("FIXTURE_MEMORY_ONLY"):
         def recall(args):
             rows = rpc("tools/call", name="recall_ox_memory", arguments=args)["structuredContent"]["memories"]
             return {row["text"] for row in rows}
+        across = rpc("tools/call", name="recall_ox_memory", arguments={"scope":"all"})["structuredContent"]["memories"]
+        assert {m["text"]: m["applies_here"] for m in across} == {"Use nautical miles.": True, "Table name: Tide Ledger.": False}
         assert recall({}) == {"Use nautical miles."}
         assert recall({"project_dir": "../atlas"}) == {"Use nautical miles.", "Table name: Tide Ledger."}
     sys.exit()

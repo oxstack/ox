@@ -140,6 +140,15 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// Whether a memory applies to the active session without searching other scopes.
+    pub fn applies_to(&self, project: Option<&str>, host: Option<&str>) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Project(id) => project == Some(id),
+            Self::Host(id) => host == Some(id),
+        }
+    }
+
     pub fn short_label(&self) -> &'static str {
         match self {
             Self::Global => "global",

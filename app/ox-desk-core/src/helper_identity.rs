@@ -9,7 +9,13 @@ use std::{
 };
 
 const KEY: &str = "OX_HOST_HELPER_TOKEN";
-type Binding = (Scope, Option<String>);
+enum Parent {
+    Shared,
+    Fixed(String),
+    AwaitingSession,
+    Session(String),
+}
+type Binding = (Scope, Parent);
 static ACTIVE: LazyLock<Mutex<HashMap<String, Binding>>> = LazyLock::new(Default::default);
 
 pub(crate) struct Credential(String);
@@ -33,7 +39,31 @@ impl Credential {
                 .canonicalize()?,
             route: serde_json::from_str(route)?,
         };
-        let parent = explicit("OX_HOST_WORKER_PARENT").map(str::to_owned);
+        let parent = explicit("OX_HOST_WORKER_PARENT")
+            .map(|id| Parent::Fixed(id.to_owned()))
+            .unwrap_or(Parent::Shared);
+        let credential = Self::register(scope, parent)?;
+        command.env(KEY, &credential.0);
+        Ok(Some(credential))
+    }
+
+    /// ACP assigns the native session ID when it opens the session.
+    pub(crate) fn awaiting_session(scope: Scope) -> io::Result<Self> {
+        Self::register(scope, Parent::AwaitingSession)
+    }
+
+    pub(crate) fn environment(&self) -> (&'static str, &str) {
+        (KEY, &self.0)
+    }
+
+    pub(crate) fn bind_session(&self, id: &str) {
+        let mut registry = ACTIVE.lock().unwrap();
+        let (_, parent) = registry.get_mut(&self.0).expect("live helper credential");
+        assert!(matches!(parent, Parent::AwaitingSession));
+        *parent = Parent::Session(id.into());
+    }
+
+    fn register(scope: Scope, parent: Parent) -> io::Result<Self> {
         let mut bytes = [0; 32];
         File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -41,8 +71,7 @@ impl Credential {
             .lock()
             .unwrap()
             .insert(token.clone(), (scope, parent));
-        command.env(KEY, &token);
-        Ok(Some(Self(token)))
+        Ok(Self(token))
     }
 }
 
@@ -58,9 +87,13 @@ pub fn verify(token: &str, scope: &Scope, hint: Option<&str>) -> io::Result<Opti
     let registry = ACTIVE.lock().unwrap();
     if let Some((bound, session)) = registry.get(token)
         && bound == scope
-        && session.as_deref().is_none_or(|id| Some(id) == hint)
     {
-        return Ok(session.clone());
+        match session {
+            Parent::Shared => return Ok(None),
+            Parent::Fixed(id) if Some(id.as_str()) == hint => return Ok(Some(id.clone())),
+            Parent::Session(id) if hint.is_none() => return Ok(Some(id.clone())),
+            _ => {}
+        }
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -102,5 +135,23 @@ mod tests {
         let token = single.0.clone();
         drop(single);
         assert!(verify(&token, &scope, Some("one")).is_err());
+    }
+    #[test]
+    fn acp_credential_only_resolves_the_session_bound_by_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: dir.path().canonicalize().unwrap(),
+            route: crate::runtime::Runtime::Antigravity.route(None),
+        };
+        let credential = Credential::awaiting_session(scope.clone()).unwrap();
+        let (_, token) = credential.environment();
+        assert!(verify(token, &scope, None).is_err());
+        assert!(verify(token, &scope, Some("antigravity:other")).is_err());
+        credential.bind_session("antigravity:own");
+        assert_eq!(
+            verify(token, &scope, None).unwrap().as_deref(),
+            Some("antigravity:own")
+        );
+        assert!(verify(token, &scope, Some("antigravity:other")).is_err());
     }
 }

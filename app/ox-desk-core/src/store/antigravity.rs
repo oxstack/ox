@@ -37,6 +37,7 @@ const IMAGE_UNSUPPORTED: &str =
 
 pub struct Project {
     path: OsString,
+    ox: PathBuf,
     index: PathBuf,
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     sessions: HashMap<i64, Session>,
@@ -59,6 +60,7 @@ impl Event {
 
 struct Session {
     link: pipe::Link,
+    worker_gateway: Option<WorkerGateway>,
     owner: Option<String>,
     first_prompt: Option<PromptInput>,
     start_mode: Option<Access>,
@@ -75,6 +77,56 @@ struct Session {
     stream: Stream,
 }
 
+struct WorkerGateway {
+    config: Value,
+    credential: crate::helper_identity::Credential,
+}
+
+impl WorkerGateway {
+    fn hosted(ox: &Path, path: &std::ffi::OsStr, profile: &Profile) -> io::Result<Option<Self>> {
+        let Some(socket) = std::env::var("OX_HOST_LIFETIME_SOCKET").ok() else {
+            return Ok(None);
+        };
+        let project = profile.project.canonicalize()?;
+        let route = &profile.route;
+        let credential =
+            crate::helper_identity::Credential::awaiting_session(crate::host_protocol::Scope {
+                project: project.clone(),
+                route: route.clone(),
+            })?;
+        let (key, token) = credential.environment();
+        let mut env = vec![
+            json!({"name":"OX_HOST_LIFETIME_SOCKET","value":socket}),
+            json!({"name":"OX_HOST_WORKER_ROUTE","value":serde_json::to_string(route)?}),
+            json!({"name":"OX_MEMORY_MAX_SENSITIVITY",
+                "value":crate::memory::route_sensitivity_ceiling(route).as_str()}),
+            json!({"name":key,"value":token}),
+            json!({"name":"PATH","value":path.to_string_lossy()}),
+        ];
+        for name in [
+            "HOME",
+            "CODEX_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "OX_HOST_STATE_DIR",
+            "OX_MEMORY_PATH",
+            "OX_MEMORY_AUTO_LEARN",
+            "OX_HOST_ID",
+        ] {
+            if let Ok(value) = std::env::var(name) {
+                env.push(json!({"name":name,"value":value}));
+            }
+        }
+        let config = json!({
+            "name":"ox_workers",
+            "command": ox,
+            "args":["--ox-antigravity-mcp-v1",project],
+            "env":env,
+        });
+        Ok(Some(Self { config, credential }))
+    }
+}
+
 enum Pending {
     Initialize,
     Open,
@@ -87,6 +139,7 @@ struct SentPrompt {
     input: PromptInput,
     attachment: Option<crate::memory::Attachment>,
     image_request: Option<String>,
+    worker_notice: Option<u64>,
 }
 
 enum PromptOutcome {
@@ -243,6 +296,7 @@ impl Store {
     pub fn open_antigravity(
         profile: Profile,
         path: OsString,
+        ox: PathBuf,
         index: PathBuf,
         deliver: impl Fn(LinkEvent) + Send + Sync + 'static,
     ) -> io::Result<Self> {
@@ -250,6 +304,7 @@ impl Store {
             profile,
             Link::Antigravity(Box::new(Project {
                 path,
+                ox,
                 index,
                 deliver: Arc::new(deliver),
                 sessions: HashMap::new(),
@@ -393,6 +448,8 @@ impl Store {
         self.seq += 1;
         let generation = self.seq;
         let deliver = Arc::clone(&self.agy().deliver);
+        let worker_gateway =
+            WorkerGateway::hosted(&self.agy().ox, &self.agy().path, &self.profile)?;
         let link = pipe::Link::spawn(
             &self.agy().path,
             &self.profile.project,
@@ -400,7 +457,7 @@ impl Store {
             move |event| deliver(LinkEvent::Antigravity(Event { generation, event })),
         )?;
         let (first_context, first_attachment) = if first_prompt.is_some() {
-            self.first_turn_context()
+            self.first_turn_context_with_tools(worker_gateway.is_some())
         } else {
             (None, None)
         };
@@ -408,6 +465,7 @@ impl Store {
             saved.map_or((None, 0), |saved| (Some(saved.row.id), saved.turn_floor));
         let mut session = Session {
             link,
+            worker_gateway,
             owner,
             first_prompt,
             start_mode,
@@ -506,6 +564,7 @@ impl Store {
     ) -> io::Result<()> {
         self.seq += 1;
         let seq = self.seq;
+        let worker_notice = self.worker_notice_id();
         let session = self
             .agy_mut()
             .sessions
@@ -556,6 +615,7 @@ impl Store {
                 input,
                 attachment: sent_attachment,
                 image_request: session.opening_image_request.take(),
+                worker_notice,
             },
         );
         session.stream.chunk = None;
@@ -951,7 +1011,12 @@ impl Store {
                     return Err(io::Error::other(IMAGE_UNSUPPORTED));
                 }
                 let id = get_owner(self);
-                let mut params = json!({"cwd": self.profile.project, "mcpServers":[]});
+                let servers: Vec<_> = self.agy().sessions[&generation]
+                    .worker_gateway
+                    .iter()
+                    .map(|gateway| &gateway.config)
+                    .collect();
+                let mut params = json!({"cwd": self.profile.project, "mcpServers":servers});
                 let method = if let Some(id) = id.as_deref() {
                     if value["agentCapabilities"]["loadSession"] != true {
                         return Err(io::Error::other(
@@ -988,6 +1053,11 @@ impl Store {
                             io::Error::other("Antigravity returned no usable session ID.")
                         })?;
                     session.owner = Some(format!("{PREFIX}{native}"));
+                }
+                if let Some(gateway) = &session.worker_gateway {
+                    gateway
+                        .credential
+                        .bind_session(session.owner.as_deref().expect("open session"));
                 }
                 if let Some(mode) = session.start_mode
                     && mode != Access::Yolo
@@ -1127,17 +1197,27 @@ impl Store {
         if let Some(request) = prompt.image_request {
             self.antigravity_record_image(id, number, request, result.is_ok());
         }
+        if let Some(notice) = prompt.worker_notice {
+            use super::WorkerNoticeReceipt;
+            self.worker_notice_receipts.push(if result.is_ok() {
+                WorkerNoticeReceipt::Accepted(notice)
+            } else {
+                WorkerNoticeReceipt::Rejected(notice)
+            });
+        }
         if let Err(error) = &result {
-            if !tracked {
-                self.restored_drafts
-                    .entry(id.into())
-                    .or_default()
-                    .push(super::RestoredDraft {
-                        message: format!("antigravity-{generation}-{seq}"),
-                        text: prompt.input.text.clone(),
-                    });
+            if prompt.worker_notice.is_none() {
+                if !tracked {
+                    self.restored_drafts
+                        .entry(id.into())
+                        .or_default()
+                        .push(super::RestoredDraft {
+                            message: format!("antigravity-{generation}-{seq}"),
+                            text: prompt.input.text.clone(),
+                        });
+                }
+                prompt.input.restore(self, Some(id));
             }
-            prompt.input.restore(self, Some(id));
             self.post_notice(error);
         }
         self.changed.mark(Changed::THREADS);

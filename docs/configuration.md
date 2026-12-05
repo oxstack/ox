@@ -893,7 +893,7 @@ model. If a mode fails, check the job status. You can also run it directly in
 Open **Settings → Memory** or search for **Open OX Memory** in the desktop command palette.
 Save a project preference, find a saved note, or edit, pin, and forget existing entries.
 Pinning makes an entry eligible for the budgeted memory brief on a new session.
-In Codex and Claude Code sessions, OX asks the agent to recall relevant context and save durable things it learns during work. A preference you use across projects belongs in global memory, a repository convention in project memory, and a machine-specific fact in host memory. Checkouts with the same Git origin share their project identity. Outside a Git repository, the session directory identifies the project. When a thread uses a different checkout, its agent can pass the checkout path as `project_dir` to save or recall repository memory.
+In Codex, Claude Code and hosted Antigravity sessions, OX asks the agent to recall relevant context and save durable things it learns during work. A preference you use across projects belongs in global memory, a repository convention in project memory, and a machine-specific fact in host memory. Checkouts with the same Git origin share their project identity. Outside a Git repository, the session directory identifies the project. When a thread uses a different checkout, its agent can pass the checkout path as `project_dir` to save or recall repository memory.
 
 Learning starts with new work. OX does not import old chats or the clients' own memory files. To have agents save only on request, set `OX_MEMORY_AUTO_LEARN=0` in the environment of the OX launcher or host and start a new session. Existing entries remain available for recall.
 
@@ -901,6 +901,8 @@ In a paired phone conversation, open the session menu and choose **OX Memory**.
 It shows shareable memories for that project and host, and can save a project preference.
 Local-only entries can be managed on the host desktop.
 A worker's launch brief and the separate host memory sync grant are independent.
+
+A new phone conversation started without choosing a project uses a scratch directory under `~/ox-threads`. Its first-turn brief uses that directory's project scope. To use an existing repository's project memories, start the conversation in that project. For a fact that should follow new conversations on the same host, save it as a pinned host memory. For example, run `ox memory add "Use build-mac for iOS builds" --scope host --kind fact --pin` on the conversation's host. Use `--scope global` for preferences that apply across projects and hosts.
 
 ### Message another hosted session
 
@@ -1137,6 +1139,8 @@ On the phone, use **Continue in…** in the session menu. The new session receiv
 Install the official Antigravity CLI on the OX host and check that `agy acp --help` lists the ACP server options. Run `agy acp --login` on that host to sign in with Google. Choose **Antigravity** when starting a session or continuing a plan. For example, `/handoff antigravity --mode plan Review this approach` opens the new session in Plan mode. Use **Accept edits** when you want Antigravity to apply edits without asking about each one.
 
 OX launches `agy acp` over standard input and output for interactive sessions on your Google account. Antigravity handles sign-in, model availability and conversation history. OX indexes sessions it starts so you can reopen them from the sidebar, then reads their conversation through ACP. [Antigravity CLI and ACP setup](https://antigravity.google/docs/cli/acp/)
+
+New and reopened Antigravity sessions on an OX host receive `ox_workers` over ACP. Use `list_ox_hosts` to find paired hosts, `start_ox_worker` to launch a Codex or Claude Code worker, and `recall_ox_memory` or `save_ox_memory` to use OX Memory. Workers launched from Antigravity use the host's existing project rules and permission policy.
 
 Choose **YOLO** before starting a session or handoff to launch with Antigravity's `--dangerously-skip-permissions` option. It auto-approves tool permission requests for that process. Antigravity's implementation-plan review still applies when running in Plan mode. [Antigravity ACP flags](https://antigravity.google/docs/ide/extensions/acp/#flags)
 

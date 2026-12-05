@@ -141,26 +141,16 @@ impl Relay {
             }
         };
         let token = self.token.clone();
-        let service = Arc::new(Service {
-            app: OnceCell::new_with(self.app.map(|app| Ok(prepare_app(app, home, &self.token)))),
-            local_auth: crate::provider::bearer(&self.token)?,
-            token: self.token,
+        let service = Arc::new(Service::new(
+            self.app,
+            self.token,
             origin,
-            home: home.to_owned(),
-            cwd: project_directory(args, client)?,
-            session: session_hint(args, client),
-            observed: Mutex::new(None),
-            unbound: std::sync::atomic::AtomicBool::new(false),
-            host_policy: CodeoxConfig::load(&CodeoxConfig::path(home))
-                .map(|config| config.workers_host)
-                .unwrap_or_default(),
-            // Private to this launch. The host stores only a digest of it.
-            launch: crate::random_token()?,
-            client,
-            slots: Semaphore::new(4),
-            jobs: Mutex::new(jobs::Jobs::default()),
+            home,
+            project_directory(args, client)?,
+            session_hint(args, client),
+            Some(client),
             tools,
-        });
+        )?);
         Ok((
             mcp,
             Gateway {
@@ -305,7 +295,7 @@ struct Service {
     unbound: std::sync::atomic::AtomicBool,
     host_policy: crate::provider::WorkersHost,
     launch: String,
-    client: ClientKind,
+    client: Option<ClientKind>,
     slots: Semaphore,
     jobs: Mutex<jobs::Jobs>,
     tools: Tools,
@@ -381,7 +371,91 @@ fn recall_ceiling(local_only: Option<&str>, cap: Option<&str>) -> ox_memory::Sen
         .map_or(assumed, |cap| assumed.min(cap))
 }
 
+/// ACP launches this stdio MCP server with a credential issued by the OX host.
+pub(crate) async fn antigravity_stdio(
+    home: &Path,
+    project: &std::ffi::OsStr,
+) -> Result<u8, RelayError> {
+    if !crate::host_lifetime::hosted() || std::env::var_os("OX_HOST_HELPER_TOKEN").is_none() {
+        return Err("Antigravity MCP requires an OX session host.".into());
+    }
+    // ACP may share its group with this child. Give the host lease a private group
+    // to retire, without signalling the ACP agent or its other MCP servers.
+    if unsafe { libc::getpgrp() != libc::getpid() && libc::setpgid(0, 0) == -1 } {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    crate::host_lifetime::supervise()?;
+    let service = Service::new(
+        None,
+        crate::random_token()?,
+        String::new(),
+        home,
+        Path::new(project).canonicalize()?,
+        None,
+        None,
+        Tools::All,
+    )?;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let count = (&mut input)
+            .take(MAX_CALL_BYTES as u64 + 1)
+            .read_until(b'\n', &mut bytes)
+            .await?;
+        if count == 0 {
+            return Ok(0);
+        }
+        if count > MAX_CALL_BYTES {
+            return Err("Antigravity MCP input exceeded the frame limit.".into());
+        }
+        let reply = service.rpc(&bytes, None).await;
+        if reply.status() != StatusCode::ACCEPTED {
+            let body = reply.into_body().collect().await?.to_bytes();
+            output.write_all(&body).await?;
+            output.write_all(b"\n").await?;
+            output.flush().await?;
+        }
+    }
+}
+
 impl Service {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        app: Option<App>,
+        token: String,
+        origin: String,
+        home: &Path,
+        cwd: PathBuf,
+        session: Option<String>,
+        client: Option<ClientKind>,
+        tools: Tools,
+    ) -> Result<Self, RelayError> {
+        Ok(Self {
+            app: OnceCell::new_with(app.map(|app| Ok(prepare_app(app, home, &token)))),
+            local_auth: crate::provider::bearer(&token)?,
+            token,
+            origin,
+            home: home.to_owned(),
+            cwd,
+            session,
+            observed: Mutex::new(None),
+            unbound: std::sync::atomic::AtomicBool::new(false),
+            host_policy: CodeoxConfig::load(&CodeoxConfig::path(home))
+                .map(|config| config.workers_host)
+                .unwrap_or_default(),
+            // Private to this launch. The host stores only a digest of it.
+            launch: crate::random_token()?,
+            client,
+            slots: Semaphore::new(4),
+            jobs: Mutex::new(jobs::Jobs::default()),
+            tools,
+        })
+    }
+
     async fn recall_memory(
         &self,
         req: RecallMemory,
@@ -417,7 +491,7 @@ impl Service {
                 .recall(&ox_memory::RecallQuery {
                     text: req.query,
                     project: Some(project.clone()),
-                    host: Some(host),
+                    host: Some(host.clone()),
                     scope,
                     include_all_scopes,
                     kind,
@@ -432,6 +506,7 @@ impl Service {
                     json!({
                         "id": e.id,
                         "scope": e.scope.short_label(),
+                        "applies_here": e.scope.applies_to(Some(&project), Some(&host)),
                         "kind": e.kind.as_str(),
                         "sensitivity": e.sensitivity.as_str(),
                         "pin": e.pin,
@@ -680,7 +755,11 @@ impl Service {
             Ok(bytes) => bytes,
             Err(response) => return response,
         };
-        let Ok(call) = serde_json::from_slice::<Value>(&bytes) else {
+        self.rpc(&bytes, header_session).await
+    }
+
+    async fn rpc(&self, bytes: &[u8], header_session: Option<String>) -> Response<RelayBody> {
+        let Ok(call) = serde_json::from_slice::<Value>(bytes) else {
             return rpc_error(Value::Null, -32700, "Invalid JSON");
         };
         let id = &call["id"];
@@ -693,11 +772,14 @@ impl Service {
         let params = &call["params"];
         // Stock Codex 0.171.0 and later put the calling thread in every tools/call
         // `_meta.threadId`. It identifies the parent exactly on a shared app-server.
-        let thread = params["_meta"]["threadId"]
-            .as_str()
-            .filter(|s| valid_session(s))
-            .map(str::to_owned)
-            .or(header_session);
+        // ACP uses the session ID bound directly by the host after opening.
+        let thread = self.client.and_then(|_| {
+            params["_meta"]["threadId"]
+                .as_str()
+                .filter(|s| valid_session(s))
+                .map(str::to_owned)
+                .or(header_session)
+        });
         if method == "tools/call" && matches!(self.tools, Tools::All | Tools::Hosted) {
             self.observe(thread.as_deref()).await;
         }
@@ -980,7 +1062,7 @@ impl Service {
         if let Some(host) = host {
             let start = request.host_start(&secrets);
             let caller = self.caller(thread);
-            let unbound = caller["session"].is_null();
+            let unbound = self.client.is_some() && caller["session"].is_null();
             let reply = host
                 .send(
                     self.launch.clone(),
@@ -1040,15 +1122,17 @@ impl Service {
     fn caller(&self, thread: Option<&str>) -> Value {
         let thread = thread.map(str::to_owned);
         let session = match self.client {
-            ClientKind::Codex => thread.or_else(|| self.session.clone()),
-            ClientKind::Claude => self.session.clone().or(thread),
+            Some(ClientKind::Codex) => thread.or_else(|| self.session.clone()),
+            Some(ClientKind::Claude) => self.session.clone().or(thread),
+            None => None,
         }
         .or_else(|| self.observed.lock().unwrap().clone());
         json!({
             "project": self.cwd,
             "runtime": match self.client {
-                ClientKind::Codex => "codex",
-                ClientKind::Claude => "claude",
+                Some(ClientKind::Codex) => "codex",
+                Some(ClientKind::Claude) => "claude",
+                None => "antigravity",
             },
             "session": session,
             "launch": self.launch,
@@ -1216,7 +1300,7 @@ impl Service {
                 "auth": "subscription",
                 "account": account,
                 "runtime": runtime,
-                "main_client": client == self.client,
+                "main_client": Some(client) == self.client,
                 "worker_available": true,
                 "model_picker": "Use /model in the stock subscription client to see account model choices",
             }))
@@ -1344,7 +1428,7 @@ fn initialize(params: &Value, tools: Tools) -> Value {
             "For an Antigravity design consultation, find the requested model using list_ox_models, pass its exact ID and relevant excerpts to ask_ox_antigravity, and summarize its advice here. Report unavailable models before choosing another. {guidance}"
         ),
         Tools::All | Tools::Hosted => format!(
-            "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. {guidance}"
+            "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Use list_ox_hosts to discover the parent host and paired worker hosts before choosing a target. Pass host for a named host, needs for capability requirements, or placement for a named project rule. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. {guidance}"
         ),
     };
     json!({
@@ -1497,7 +1581,7 @@ fn tools() -> Value {
                 "inputSchema": {"type":"object","properties":{
                     "query":{"type":"string"},
                     "project_dir":{"type":"string","description":"Checkout path, absolute or relative to the session directory. Omit to recall for the session workspace."},
-                    "scope":{"enum":["all","global","project","host"]},
+                    "scope":{"enum":["all","global","project","host"],"description":"Omit for global, current project and current host together. Use all only to search other projects or hosts deliberately. Hits with applies_here=false belong elsewhere."},
                     "kind":{"enum":["routing_policy","preference","fact"]},
                     "limit":{"type":"integer","minimum":1,"maximum":20,"default":6}
                 },"additionalProperties":false},
@@ -1630,7 +1714,7 @@ mod tests {
             unbound: std::sync::atomic::AtomicBool::new(false),
             host_policy: Default::default(),
             launch: "launch".to_owned(),
-            client: ClientKind::Codex,
+            client: Some(ClientKind::Codex),
             slots: Semaphore::new(1),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::All,
@@ -1882,7 +1966,7 @@ mod tests {
             unbound: std::sync::atomic::AtomicBool::new(false),
             host_policy: Default::default(),
             launch: "launch".to_owned(),
-            client: ClientKind::Codex,
+            client: Some(ClientKind::Codex),
             slots: Semaphore::new(1),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::All,
