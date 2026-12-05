@@ -81,7 +81,7 @@ pub struct LinkedWorkerSummary {
 }
 
 impl LinkedWorkerSummary {
-    pub fn status_label(&self) -> &str {
+    pub fn status_label(&self) -> &'static str {
         match self.status.as_str() {
             "preparing" => "Preparing checkout",
             "starting" => "Starting",

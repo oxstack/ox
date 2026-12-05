@@ -244,6 +244,11 @@ impl Workbench {
             .get(&(self.project.clone(), id.to_owned()))
             .map_or(0, |tree| tree.running)
     }
+    /// Open the Workers panel of `id`, the thread being selected.
+    pub(in crate::views) fn show_worker_results(&mut self, id: String, cx: &mut Context<Self>) {
+        self.worker_results_open = Some(id);
+        cx.notify();
+    }
     pub(super) fn workers_line(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.as_ref()?;
         let id = store.selected()?;
