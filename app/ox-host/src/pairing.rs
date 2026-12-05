@@ -467,23 +467,39 @@ pub fn push(paths: &Paths, args: &[String]) -> io::Result<()> {
 }
 
 pub(crate) const RELAY_HELP: &str = "ox host relay
+ox host relay use ox|public
 ox host relay set URL [--gate ORIGIN] [--token-stdin]
 ox host relay off
 
-Show or change the iroh relay this host uses as its home. Without one it uses
-iroh's public relays. With one, the host vouches at the relay's gate with the
-operator token for its own keys and those of its paired devices and linked
-hosts, every day and whenever one is added; devices that pair admit
-themselves there. The gate of https://relay-hel1.oxstack.eu is
-https://gate.oxstack.eu; any other relay needs --gate. The token is read from
-standard input with --token-stdin, or asked for without echo. It is stored
-in the host state directory with mode 0600 and never shown.";
+Show or choose the iroh relay this host uses as its home.
+
+ox (the default): the OX relay in Helsinki, https://relay-hel1.oxstack.eu.
+The host uses it while the OX gate admits its key: a phone running OX
+vouches for the hosts it uses, and an admitted host vouches for its paired
+devices, the key it dials with and the worker hosts it links to, for as long
+as its own admission lasts. Until then the host uses iroh's public relays.
+
+public: iroh's public relays only, and no request to any gate. off is the
+same.
+
+set: your own relay. The host vouches at the relay's gate with the operator
+token for its own keys and those of its paired devices and linked hosts,
+every day and whenever one is added. The gate of
+https://relay-hel1.oxstack.eu is https://gate.oxstack.eu; any other relay
+needs --gate. The token is read from standard input with --token-stdin, or
+asked for without echo. It is stored in the host state directory with mode
+0600 and never shown. use own returns to the relay already set.
+
+With the OX relay or your own, devices that pair admit themselves at the gate
+for a few minutes, and the host falls back to iroh's public relays while its
+relay cannot be reached.";
 
 /// What `ox host relay` was asked for, before the token is read.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RelayArgs {
     Show,
     Off,
+    Use(ox_host_web::relay::Choice),
     Set {
         url: String,
         gate: Option<String>,
@@ -495,6 +511,12 @@ pub(crate) fn parse_relay_args(args: &[String]) -> Result<RelayArgs, String> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => Ok(RelayArgs::Show),
         ["off"] => Ok(RelayArgs::Off),
+        ["use", choice] => match choice {
+            "ox" | "helsinki" => Ok(RelayArgs::Use(ox_host_web::relay::Choice::Ox)),
+            "public" | "n0" => Ok(RelayArgs::Use(ox_host_web::relay::Choice::Public)),
+            "own" => Ok(RelayArgs::Use(ox_host_web::relay::Choice::Own)),
+            _ => Err(RELAY_HELP.into()),
+        },
         ["set", url, ref rest @ ..] if !url.starts_with('-') => {
             let mut gate = None;
             let mut token_stdin = false;
@@ -562,6 +584,7 @@ pub fn relay(paths: &Paths, args: &[String]) -> io::Result<()> {
     let edit = match parse_relay_args(args).map_err(io::Error::other)? {
         RelayArgs::Show => None,
         RelayArgs::Off => Some(Edit::Off),
+        RelayArgs::Use(choice) => Some(Edit::Use { choice }),
         RelayArgs::Set {
             url,
             gate,
@@ -588,10 +611,11 @@ pub fn relay(paths: &Paths, args: &[String]) -> io::Result<()> {
     let status = reply
         .relay
         .ok_or_else(|| io::Error::other("Update the running OX host to set its relay."))?;
+    println!("Choice: {}", status.chosen().label());
     for line in status.lines() {
         println!("{line}");
     }
-    if status.url.is_some() {
+    if status.chosen() != ox_host_web::relay::Choice::Public {
         match &reply.iroh_relay {
             Some(home) => println!(
                 "Home relay: {} {}",
@@ -690,6 +714,13 @@ mod tests {
         };
         assert_eq!(parse(&[]), Ok(RelayArgs::Show));
         assert_eq!(parse(&["off"]), Ok(RelayArgs::Off));
+        use ox_host_web::relay::Choice;
+        assert_eq!(parse(&["use", "ox"]), Ok(RelayArgs::Use(Choice::Ox)));
+        assert_eq!(
+            parse(&["use", "public"]),
+            Ok(RelayArgs::Use(Choice::Public))
+        );
+        assert_eq!(parse(&["use", "own"]), Ok(RelayArgs::Use(Choice::Own)));
         assert_eq!(
             parse(&["set", "https://relay-hel1.oxstack.eu"]),
             Ok(RelayArgs::Set {
@@ -725,6 +756,9 @@ mod tests {
             ],
             &["on"],
             &["off", "now"],
+            &["use"],
+            &["use", "elsewhere"],
+            &["use", "ox", "now"],
         ] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }
