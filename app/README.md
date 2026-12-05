@@ -58,6 +58,12 @@ When OX Desktop is in the background, a session alert names the host. Click it t
 
 In OX Mobile, **Home** lists the host's projects and recent threads. **Host settings** manages accounts, credentials, providers, and advanced configuration. Run `ox help settings` for the same map from the CLI. [OX Mobile guide](ox-mobile/README.md#home-and-projects)
 
+Under **Settings → Remote access → Paired devices**, the most recently used
+devices appear first. Use **Rename** to give a pairing a name you recognize.
+On a headless host, run `ox host devices` to see the same details and
+`ox host rename <device> "<name>"` to rename a pairing by its ID, unique ID
+prefix or unique name.
+
 **Terminal access is per device.** On the laptop, open **Settings → Remote access**, find the paired phone and select **Allow terminal access**. In OX Mobile, choose **Host terminal** in Host settings or **Project terminal** on the project's Sessions screen. Review the program and folder, then tap **Run**. Commands are visible as you type. When the terminal switches off echo for a password prompt, OX masks the field. **Show** and **Hide** change the display on your phone for that prompt. Input goes directly to the terminal and stays out of agent transcripts. Closing the terminal, revoking the phone, or choosing **Disable terminal access** on the laptop closes that terminal session. Existing and newly paired devices start with terminal access off.
 
 Terminal processes keep the stock client configuration directories (`CODEX_HOME` and `CLAUDE_CONFIG_DIR`). Store API keys for resumed sessions in OX Settings. The host keeps its shell credentials and control socket out of the terminal environment.
@@ -70,7 +76,7 @@ OX no longer serves the browser app. If you used OX in your browser or from a Ho
 
 ### Hosts paired through Tailscale
 
-OX no longer uses Tailscale. A phone or desktop paired through Tailscale shows the old host with this note: "This pairing used Tailscale, which OX no longer uses. Pair again: run `ox host pair` on the host and scan or paste the invitation." Pair again, then choose **Remove** on the old row. The host drops these pairings when it starts, and `ox host devices` and `ox host doctor` list them.
+OX no longer uses Tailscale. A phone or desktop paired through Tailscale shows the old host with this note: "This pairing used Tailscale, which OX no longer uses. Pair again: run `ox host pair` on the host and scan or paste the invitation." Pair again, then choose **Remove** on the old row. The host drops these pairings when it starts. Desktop and Mobile show the dropped date and a **Remove** action in **Legacy Tailscale pairings**. On a headless host, run `ox host devices` to find the dropped entry’s ID, then `ox host dismiss-pairing <id>` to remove it.
 
 ## Appearance and controls
 

@@ -258,7 +258,9 @@ Checks and next steps
   ox host project add DIR  Define a project for a checkout on this host. See ox host project --help.
   ox host labels set big  Set placement labels used to identify this host.
   ox host update dev      Follow development builds. Use stable for releases.
-  ox host devices         List device IDs for ox host revoke <device-id>.
+  ox host devices         List paired devices, their details and IDs.
+  ox host rename DEV NAME Rename a paired device by ID, ID prefix or unique name.
+  ox host dismiss-pairing ID  Remove a dropped Tailscale pairing from the list.
   ox host moves DEV off   Stop a worker link moving sessions here. New links allow it.
   ox host memory-sync DEV off  Stop memory sync on a worker link. New links allow it.
   ox host doctor          Check the host, remote access by its key and paired devices.

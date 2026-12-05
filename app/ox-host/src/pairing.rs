@@ -234,29 +234,38 @@ pub fn devices(paths: &Paths) -> Result<(), String> {
     if reply.devices.is_empty() {
         println!("No paired devices. Run ox host pair to add one.");
     }
-    for line in legacy_lines(&reply.legacy_tailscale) {
-        println!("{line}");
-    }
+    let now = ox_host_web::devices::now();
     for device in reply.devices {
-        let class = class_name(device.class);
+        println!("{}  {}", device.id, device.title());
+        println!("  {}", device.details(now));
         if let Some(worker) = &device.worker {
             println!(
-                "{}  {}  {class}  launches {}  ceiling {}  memory sync {}  session moves {}",
-                device.id,
-                device.label,
+                "  Launches {} · Ceiling {} · Memory sync {} · Session moves {}",
                 if worker.may_launch { "on" } else { "off" },
                 worker.ceiling.name(),
                 if worker.may_sync_memory { "on" } else { "off" },
                 if worker.may_accept_moves { "on" } else { "off" }
             );
-            continue;
-        }
-        let grant = if device.terminal {
-            "terminal enabled"
         } else {
-            "terminal off"
-        };
-        println!("{}  {}  {class}  {grant}", device.id, device.label);
+            println!(
+                "  Terminal {}",
+                if device.terminal { "enabled" } else { "off" }
+            );
+        }
+    }
+    if !reply.legacy_tailscale.is_empty() {
+        println!("Legacy Tailscale pairings");
+        for entry in reply.legacy_tailscale {
+            println!(
+                "  {}  {} · {} · {}",
+                entry.id,
+                entry.label,
+                entry.class.label(),
+                entry.dropped(now)
+            );
+        }
+        println!("{}", ox_host_web::LEGACY_TAILSCALE_HELP);
+        println!("Run ox host dismiss-pairing <id> to remove an entry.");
     }
     Ok(())
 }
@@ -273,6 +282,44 @@ fn match_device<'a>(rows: &'a [admin::Device], id: &str) -> Result<&'a admin::De
     }
     Ok(device)
 }
+pub fn rename(paths: &Paths, id: &str, label: &str) -> Result<(), String> {
+    let devices = access::status(paths)?.devices;
+    let device = match_device(&devices, id)?;
+    admin::request(
+        &paths.state_dir,
+        &Request::RenameDevice {
+            id: device.id.clone(),
+            label: label.to_owned(),
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    println!("Renamed device to {}.", label.trim());
+    Ok(())
+}
+
+pub fn dismiss_pairing(paths: &Paths, id: &str) -> Result<(), String> {
+    let reply = access::status(paths)?;
+    let mut matches = reply
+        .legacy_tailscale
+        .iter()
+        .filter(|entry| !id.is_empty() && entry.id.starts_with(id));
+    let entry = matches
+        .next()
+        .ok_or("Unknown legacy pairing. Run ox host devices to list IDs.")?;
+    if matches.next().is_some() {
+        return Err("Several legacy pairings match. Use a longer ID prefix.".into());
+    }
+    admin::request(
+        &paths.state_dir,
+        &Request::DismissLegacyPairing {
+            id: entry.id.clone(),
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    println!("Removed legacy pairing for {}.", entry.label);
+    Ok(())
+}
+
 pub fn terminal(paths: &Paths, id: &str, enabled: bool) -> Result<(), String> {
     let devices = access::status(paths)?.devices;
     let device = match_device(&devices, id)?;
@@ -569,6 +616,7 @@ mod tests {
     #[test]
     fn dropped_tailscale_pairings_print_the_helper() {
         let lines = legacy_lines(&[admin::LegacyPairing {
+            id: String::new(),
             label: "Pocket".into(),
             class: DeviceClass::Phone,
             dropped_at: 0,

@@ -1,61 +1,26 @@
 //! Paired-device management for the phone.
-//!
-//! The host answers `{"action":"devices"}` with the same shape its desktop
-//! admin screen reads: `Reply`, `Device` and `PendingPair` in
-//! `ox-host-web/src/admin.rs`. Those types are not compiled for iOS or
-//! Android, so this module keeps a read-only copy of the fields the phone
-//! shows and never asks the host for anything else. Revoking, approving and
-//! declining are the existing signed `DeviceAction` requests; the host decides
-//! whether this device may make them.
 use crate::{
     arcade::{self, Palette, Tone},
     mobile::{Mobile, button, column, scroll},
 };
 use gpui::{
-    AppContext as _, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Task,
-    Window, div, prelude::FluentBuilder as _, px, rgb,
+    AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement, ParentElement as _,
+    Styled as _, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
-use gpui_component::{Disableable as _, button::ButtonVariants as _};
-use ox_host_web::client::{self, PairedClient};
+use gpui_component::{
+    Disableable as _,
+    button::ButtonVariants as _,
+    input::{Input, InputState},
+};
+use ox_host_web::{
+    client::{self, PairedClient},
+    devices::{Device, DeviceClass, LegacyPairing, now, sort_by_last_used},
+};
 use serde::Deserialize;
 use serde_json::json;
-use std::{
-    io,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{io, time::Duration};
 
 mod invitation;
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Class {
-    #[default]
-    Phone,
-    Desktop,
-    Host,
-}
-
-impl Class {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Phone => "Phone",
-            Self::Desktop => "Desktop",
-            Self::Host => "Host",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Device {
-    pub id: String,
-    #[serde(default)]
-    pub class: Class,
-    pub label: String,
-    #[serde(default)]
-    pub terminal: bool,
-    #[serde(default)]
-    pub last_used: i64,
-}
 
 /// A device that asked to pair while a window was open. `approved` is set once
 /// the operator accepted; the device disappears from this list when it
@@ -65,7 +30,7 @@ pub(crate) struct Pending {
     pub id: String,
     pub label: String,
     #[serde(default)]
-    pub class: Class,
+    pub class: DeviceClass,
     #[serde(default)]
     pub expires_at: Option<i64>,
     #[serde(default)]
@@ -85,23 +50,17 @@ pub(crate) struct Reply {
     #[serde(default)]
     pub devices: Vec<Device>,
     #[serde(default)]
-    pub worker_hosts: Vec<Device>,
+    worker_hosts: Vec<Device>,
     #[serde(default)]
     pub pending: Vec<Pending>,
-    /// The id of the device that asked, so its row can say "This phone".
+    /// The id of the device that asked, so its row can say "This device".
     #[serde(default, rename = "self")]
     pub this: Option<String>,
     #[serde(default)]
     pub window: Option<PairingWindow>,
     /// Devices the host dropped because they had paired through Tailscale.
     #[serde(default)]
-    pub legacy_tailscale: Vec<Dropped>,
-}
-
-/// A pairing the host dropped because it was made through Tailscale.
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Dropped {
-    pub label: String,
+    pub legacy_tailscale: Vec<LegacyPairing>,
 }
 
 impl Reply {
@@ -119,6 +78,7 @@ pub(crate) struct Devices {
     polling: Option<Task<()>>,
     visible: bool,
     invitation: invitation::State,
+    rename: Option<(String, Entity<InputState>)>,
 }
 
 impl Devices {
@@ -126,6 +86,7 @@ impl Devices {
         self.visible = false;
         self.polling = None;
         self.invitation.leave();
+        self.rename = None;
     }
 }
 
@@ -134,6 +95,8 @@ enum Action {
     Load,
     OpenWindow,
     CloseWindow,
+    Rename { id: String, label: String },
+    DismissLegacy { id: String },
     Revoke { id: String, label: String },
     Approve { id: String, label: String },
     Deny { id: String, label: String },
@@ -141,7 +104,10 @@ enum Action {
 
 async fn load(client: PairedClient) -> io::Result<Reply> {
     let reply = client.settings(json!({"action": "devices"})).await?;
-    serde_json::from_value(reply).map_err(io::Error::other)
+    let mut reply: Reply = serde_json::from_value(reply).map_err(io::Error::other)?;
+    reply.devices.append(&mut reply.worker_hosts);
+    sort_by_last_used(&mut reply.devices);
+    Ok(reply)
 }
 
 /// Send one signed device action and require the host's own confirmation, so a
@@ -186,6 +152,14 @@ async fn apply(client: PairedClient, action: Action) -> io::Result<(Reply, Optio
                 .await
                 .map(|reply| (reply, Some("Pairing window closed.".into())));
         }
+        Action::Rename { id, label } => (
+            format!("Renamed device to {}.", label.trim()),
+            json!({"action": "rename_device", "id": id, "label": label}),
+        ),
+        Action::DismissLegacy { id } => (
+            "Removed legacy pairing.".into(),
+            json!({"action": "dismiss_legacy_pairing", "id": id}),
+        ),
         Action::Revoke { id, label } => (
             format!("Revoked {label}."),
             json!({"action": "revoke_device", "id": id}),
@@ -220,6 +194,7 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, acti
     app.devices.polling = None;
     app.devices.busy = true;
     app.devices.notice = None;
+    let renamed = matches!(action, Action::Rename { .. });
     let task =
         cx.background_spawn(async move { client::runtime()?.block_on(apply(client, action)) });
     app.devices.request = Some(cx.spawn_in(window, async move |view, cx| {
@@ -228,6 +203,9 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, acti
             app.devices.busy = false;
             match result {
                 Ok((reply, notice)) => {
+                    if renamed {
+                        app.devices.rename = None;
+                    }
                     app.devices.snapshot = Some(reply);
                     app.devices.notice = notice;
                     poll_window(app, window, cx);
@@ -407,19 +385,40 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         })
         .when_some(snapshot, |view, reply| {
             view.when(!reply.legacy_tailscale.is_empty(), |view| {
-                let names = reply
-                    .legacy_tailscale
-                    .iter()
-                    .map(|old| old.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                view.child(arcade::banner(
-                    p,
-                    Tone::Warning,
-                    "PAIR AGAIN",
-                    format!("{names}: {}", ox_host_web::LEGACY_TAILSCALE_HELP),
-                    cx,
-                ))
+                view.child(section("Legacy Tailscale pairings", cx))
+                    .child(arcade::banner(
+                        p,
+                        Tone::Warning,
+                        "PAIR AGAIN",
+                        ox_host_web::LEGACY_TAILSCALE_HELP,
+                        cx,
+                    ))
+                    .children(reply.legacy_tailscale.iter().map(|entry| {
+                        let id = entry.id.clone();
+                        arcade::card(p)
+                            .child(format!("{} · {}", entry.label, entry.class.label()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(entry.dropped(now())),
+                            )
+                            .when(!id.is_empty(), |card| {
+                                card.child(
+                                    button(format!("dismiss-legacy-{id}"), "Remove")
+                                        .danger()
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            perform(
+                                                app,
+                                                window,
+                                                cx,
+                                                Action::DismissLegacy { id: id.clone() },
+                                            );
+                                        })),
+                                )
+                            })
+                    }))
             })
             .child(pairing_window(app, reply, busy, cx))
             .child(invitation::controls(app, cx))
@@ -433,26 +432,18 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 )
             })
             .child(section("Paired devices", cx))
-            .when(
-                reply.devices.is_empty() && reply.worker_hosts.is_empty(),
-                |view| {
-                    view.child(arcade::banner(
-                        p,
-                        Tone::Muted,
-                        "NONE PAIRED",
-                        "No devices are paired with this host.",
-                        cx,
-                    ))
-                },
-            )
-            .children(
-                reply
-                    .devices
-                    .iter()
-                    .chain(&reply.worker_hosts)
-                    .enumerate()
-                    .map(|(index, device)| device_row(index, device, reply.this(device), busy, cx)),
-            )
+            .when(reply.devices.is_empty(), |view| {
+                view.child(arcade::banner(
+                    p,
+                    Tone::Muted,
+                    "NONE PAIRED",
+                    "No devices are paired with this host.",
+                    cx,
+                ))
+            })
+            .children(reply.devices.iter().enumerate().map(|(index, device)| {
+                device_row(app, index, device, reply.this(device), busy, cx)
+            }))
         });
     scroll("paired-devices").child(content)
 }
@@ -560,6 +551,7 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
 }
 
 fn device_row(
+    app: &Mobile,
     index: usize,
     device: &Device,
     this: bool,
@@ -569,100 +561,121 @@ fn device_row(
     let p = Palette::get(cx);
     let id = device.id.clone();
     let label = device.label.clone();
-    let detail = if this {
-        if device.terminal {
-            "This phone · Terminal enabled".to_owned()
-        } else {
-            "This phone".to_owned()
-        }
-    } else if device.terminal {
-        format!("{} · Terminal enabled", device.class.label())
-    } else {
-        format!("{} · {}", device.class.label(), used(device.last_used))
-    };
-    arcade::card(p)
+    let card = arcade::card(p)
         .when(this, |card| card.border_color(rgb(p.accent)))
         .child(
             div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.fg))
-                        .child(label.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(arcade::status_pill(
-                            p,
-                            if this { Tone::Accent } else { Tone::Muted },
-                            if this {
-                                "THIS PHONE".to_owned()
-                            } else {
-                                device.class.label().to_uppercase()
-                            },
-                            cx,
-                        ))
-                        .when(device.terminal, |badges| {
-                            badges.child(arcade::status_pill(p, Tone::Success, "TERMINAL", cx))
-                        }),
-                ),
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(device.title()),
         )
-        .child(div().text_xs().text_color(rgb(p.muted)).child(detail))
-        .when(!this, |row| {
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(device.details(now())),
+        )
+        .when(this || device.terminal, |row| {
             row.child(
-                button(("revoke-device", index), format!("Revoke {label}"))
-                    .danger()
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .when(this, |badges| {
+                        badges.child(arcade::status_pill(p, Tone::Accent, "This device", cx))
+                    })
+                    .when(device.terminal, |badges| {
+                        badges.child(arcade::status_pill(p, Tone::Success, "TERMINAL", cx))
+                    }),
+            )
+        });
+    if let Some((_, input)) = app
+        .devices
+        .rename
+        .as_ref()
+        .filter(|(id, _)| id == &device.id)
+    {
+        let input = input.clone();
+        return card
+            .child(
+                Input::new(&input)
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .disabled(busy),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button(("save-device-name", index), "Save name")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let label = input.read(cx).value().to_string();
+                                perform(
+                                    app,
+                                    window,
+                                    cx,
+                                    Action::Rename {
+                                        id: id.clone(),
+                                        label,
+                                    },
+                                );
+                            })),
+                    )
+                    .child(
+                        button(("cancel-device-name", index), "Cancel")
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.devices.rename = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+    }
+    let revoke = id.clone();
+    let default_name = label.clone();
+    card.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                button(("rename-device", index), "Rename")
                     .disabled(busy)
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                        perform(
-                            app,
-                            window,
-                            cx,
-                            Action::Revoke {
-                                id: id.clone(),
-                                label: label.clone(),
-                            },
-                        );
+                        let input = cx.new(|cx| {
+                            InputState::new(window, cx).default_value(default_name.clone())
+                        });
+                        input.read(cx).focus_handle(cx).focus(window, cx);
+                        app.devices.rename = Some((id.clone(), input));
+                        cx.notify();
                     })),
             )
-        })
-}
-
-/// `last_used` is Unix seconds. Reading the clock here keeps the phone's
-/// relative label honest even if the host's clock differs by a little.
-fn used(last_used: i64) -> String {
-    if last_used <= 0 {
-        return "Never active".to_owned();
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs() as i64);
-    let delta = now.saturating_sub(last_used).max(0);
-    match delta {
-        0..60 => "Active now".to_owned(),
-        60..3_600 => format!("Active {} min ago", delta / 60),
-        3_600..86_400 => format!("Active {} h ago", delta / 3_600),
-        delta => format!("Active {} d ago", delta / 86_400),
-    }
+            .when(!this, |row| {
+                row.child(
+                    button(("revoke-device", index), "Revoke")
+                        .danger()
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                            perform(
+                                app,
+                                window,
+                                cx,
+                                Action::Revoke {
+                                    id: revoke.clone(),
+                                    label: label.clone(),
+                                },
+                            );
+                        })),
+                )
+            }),
+    )
 }
 
 fn expires_in(expires_at: i64) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    let now = now();
     match expires_at.saturating_sub(now) {
         ..=0 => "request expired".to_owned(),
         seconds if seconds < 60 => "expires in under a minute".to_owned(),

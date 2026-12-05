@@ -1313,7 +1313,7 @@ mod tests {
         let phone = registered
             .devices
             .iter()
-            .find(|d| d.label == "Phone")
+            .find(|d| d.id != live.id && d.label == "Phone")
             .unwrap();
         assert_eq!(phone.client, device_identity);
         let paired_at = phone.paired_at.unwrap();

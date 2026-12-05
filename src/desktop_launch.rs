@@ -94,6 +94,8 @@ const HOST_COMMANDS: &[&str] = &[
     "approve",
     "deny",
     "devices",
+    "rename",
+    "dismiss-pairing",
     "policy",
     "name",
     "labels",
@@ -126,6 +128,8 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
   push [on | off | service ORIGIN]  show or change push alerts to paired phones
   policy [set POLICY]       show or change the host mode policy
   devices                   list paired devices and their IDs
+  rename <device> <name>    change the label shown for a paired device
+  dismiss-pairing <id>      remove an entry for a dropped Tailscale pairing
   terminal <device> on|off  change a paired device’s terminal grant
   revoke <device-id>        disconnect a paired device
   doctor [--errors N]       check the host, remote access by its key, paired devices and stock clients
@@ -154,7 +158,16 @@ mod tests {
     #[test]
     fn the_host_wrapper_delegates_the_pairing_commands_its_output_names() {
         for command in [
-            "pair", "iroh", "pending", "approve", "deny", "devices", "terminal", "revoke",
+            "pair",
+            "iroh",
+            "pending",
+            "approve",
+            "deny",
+            "devices",
+            "terminal",
+            "revoke",
+            "rename",
+            "dismiss-pairing",
         ] {
             assert!(
                 HOST_COMMANDS.contains(&command),
