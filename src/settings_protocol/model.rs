@@ -123,6 +123,16 @@ pub struct Snapshot {
     /// keep every visible string in order and other values are private.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lossless_input_modalities: bool,
+    /// A reasoning-efforts cell is absent only when its key is absent. Lists
+    /// keep every visible string in order and other values are private.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lossless_reasoning_levels: bool,
+    /// Every provider adapter scalar is projected as text, integer, boolean,
+    /// private or a wrong-shape cell; an absent cell therefore means the key
+    /// is absent. Older helpers omitted inexpressible shapes, so their absent
+    /// cells are ambiguous and must not be edited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lossless_provider_scalars: bool,
     /// Reviewable catalog destinations for the registry revision in this snapshot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_catalog_endpoints: BTreeMap<String, String>,
@@ -235,7 +245,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn older_read_rows_replies_do_not_advertise_lossless_input_modalities() {
+    fn older_read_rows_replies_do_not_advertise_lossless_model_lists() {
         // Older helpers could return this same list from ["text", 1] by
         // dropping a non-string value, so the cell alone is not evidence.
         let wire = json!({
@@ -243,7 +253,8 @@ mod tests {
             "revisions": {"registry": "r1", "favorites": "", "legacy": "", "keys": ""},
             "registry": {"providers": [{
                 "id": "fixture", "fields": {}, "models": [{
-                    "input_modalities": {"type": "list", "value": ["text"]}
+                    "input_modalities": {"type": "list", "value": ["text"]},
+                    "reasoning_efforts": {"type": "list", "value": ["low"]}
                 }]
             }], "search": {}},
             "favorites": [], "credentials": [], "models": [], "presets": [], "issues": [],
@@ -251,13 +262,21 @@ mod tests {
         });
         let snapshot: Snapshot = serde_json::from_value(wire).unwrap();
         assert!(!snapshot.lossless_input_modalities);
+        assert!(!snapshot.lossless_reasoning_levels);
+        assert!(!snapshot.lossless_provider_scalars);
         assert!(snapshot.provider_catalog_endpoints.is_empty());
         let roundtrip = serde_json::to_value(snapshot).unwrap();
         assert!(roundtrip.get("lossless_input_modalities").is_none());
+        assert!(roundtrip.get("lossless_reasoning_levels").is_none());
+        assert!(roundtrip.get("lossless_provider_scalars").is_none());
         assert!(roundtrip.get("provider_catalog_endpoints").is_none());
         assert_eq!(
             roundtrip["registry"]["providers"][0]["models"][0]["input_modalities"],
             json!({"type": "list", "value": ["text"]})
+        );
+        assert_eq!(
+            roundtrip["registry"]["providers"][0]["models"][0]["reasoning_efforts"],
+            json!({"type": "list", "value": ["low"]})
         );
     }
 }

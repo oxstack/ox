@@ -28,13 +28,39 @@ fn reviewed_catalog_endpoint(vendor: &Vendor) -> Option<reqwest::Url> {
         && !private(Key::ModelsUrl, vendor.models_url.as_str()))
     .then(|| crate::discovery_url(vendor, None))
 }
+
+/// Provider scalars whose absence must prove the key is unset. A structured
+/// value (date, float, table, array) cannot become a typed scalar cell, so it
+/// is projected as private instead of omitted.
+fn provider_scalar(key: Key) -> bool {
+    matches!(
+        key,
+        Key::MaxOutputTokens
+            | Key::MaxTokensField
+            | Key::ChatReasoningEffort
+            | Key::DeveloperRole
+            | Key::IncludeStreamUsage
+            | Key::AnthropicVersion
+            | Key::AnthropicThinking
+            | Key::AnthropicThinkingBudgetTokens
+            | Key::OutputConfigEffort
+    )
+}
+
 fn cell(key: Key, item: &Item) -> Option<Cell> {
     // An editor must distinguish an absent override from one it cannot safely
     // replace. The generic projection below skips non-string array entries.
-    if key == Key::InputModalities
+    if matches!(key, Key::InputModalities | Key::ReasoningEfforts)
         && !item
             .as_array()
             .is_some_and(|array| array.iter().all(|value| value.is_str()))
+    {
+        return Some(Cell::Private);
+    }
+    if provider_scalar(key)
+        && item.as_str().is_none()
+        && item.as_integer().is_none()
+        && item.as_bool().is_none()
     {
         return Some(Cell::Private);
     }
@@ -124,6 +150,8 @@ pub(super) fn read(home: &Path) -> Result<Snapshot, RelayError> {
     let mut out = Snapshot {
         version: s.version,
         lossless_input_modalities: true,
+        lossless_reasoning_levels: true,
+        lossless_provider_scalars: true,
         api_provider: s.api_provider,
         chatgpt_account: s.chatgpt_account,
         claude_account: s.claude_account,

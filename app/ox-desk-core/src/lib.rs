@@ -3,6 +3,8 @@
 pub mod claude_models;
 #[path = "../../../src/claude_worker_contract.rs"]
 pub mod claude_worker_contract;
+#[path = "../../../src/settings_protocol/reasoning_levels.rs"]
+pub mod reasoning_levels;
 #[path = "../../../src/settings_protocol.rs"]
 pub mod settings_protocol;
 #[path = "../../../src/worker_checkout.rs"]
