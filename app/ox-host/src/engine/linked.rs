@@ -67,7 +67,12 @@ impl Engine {
         let result = self.admit_linked(&job);
         match result {
             Ok(Linked::Reply(status)) => self.answer(reply, Ok(status)),
-            Ok(Linked::Start(accepted)) => self.start_accepted(Ok(*accepted), reply),
+            Ok(Linked::Start(mut accepted)) => {
+                if let Accepted::Ask(asking) = &mut *accepted {
+                    asking.linked_job = Some(std::sync::Arc::new(job));
+                }
+                self.start_accepted(Ok(*accepted), reply)
+            }
             Err(error) => self.answer(reply, Err(error)),
         }
     }
@@ -83,7 +88,7 @@ impl Engine {
             if !owns(&owner, entry) {
                 return Err("This job number belongs to a different worker.".into());
             }
-            Some(self.job_status(r.job)?)
+            Some(self.job_status_with_link_ceiling(r.job, grant.ceiling)?)
         } else {
             self.unstarted_job(&owner, r.job)
         };
@@ -94,17 +99,24 @@ impl Engine {
                     .map_err(|e| e.to_string())?;
                 Ok(Linked::Reply(json!({"released":true})))
             }
-            Operation::Control { call } => {
+            Operation::Control { call, parent_level } => {
                 match call {
                     ParentCall::Status { job_id }
                     | ParentCall::Steer { job_id, .. }
                     | ParentCall::Cancel { job_id }
+                    | ParentCall::Answer { job_id, .. }
                         if *job_id == r.job => {}
                     _ => {
                         return Err(
-                            "A linked parent can inspect, steer or cancel this worker.".into()
+                            "A linked parent can inspect, answer, steer or cancel this worker."
+                                .into(),
                         );
                     }
+                }
+                if matches!(call, ParentCall::Answer { .. }) {
+                    let view =
+                        self.answer_linked_worker(&owner, grant.ceiling, *parent_level, call)?;
+                    return Ok(Linked::Reply(view));
                 }
                 if registered.is_none() {
                     let status = match fs::read_to_string(&marker) {
@@ -129,11 +141,19 @@ impl Engine {
                     return Ok(Linked::Reply(status));
                 }
                 // Use the same ownership, cancellation and native runtime controls as local parents.
-                let mut view = self.call_as(owner, call.clone())?;
-                if view["accepted"] == true {
-                    view = self.job_status(r.job)?;
-                    view["accepted"] = true.into();
-                }
+                let mut view = if matches!(call, ParentCall::Status { .. }) {
+                    registered.expect("status was found")
+                } else {
+                    let mut view = self.call_as(owner, call.clone())?;
+                    if self.workers.job(r.job).is_some() {
+                        let accepted = view["accepted"] == true;
+                        view = self.job_status_with_link_ceiling(r.job, grant.ceiling)?;
+                        if accepted {
+                            view["accepted"] = true.into();
+                        }
+                    }
+                    view
+                };
                 if let Some(status) = view["status"].as_str().filter(|s| terminal(s)) {
                     if let Some((_, _, entry)) = self.workers.job(r.job) {
                         let origin = entry.origin.clone();
@@ -272,6 +292,9 @@ impl Engine {
                         Accepted::Ask(a) => a.memory_brief = Some(capped),
                     }
                 }
+                if let Accepted::Ask(a) = &accepted {
+                    self.ensure(&a.target, None).map_err(|e| e.to_string())?;
+                }
                 let origin = match &accepted {
                     Accepted::Launch(_, l) => &l.origin,
                     Accepted::Ask(a) => &a.origin,
@@ -296,6 +319,47 @@ impl Engine {
                 Ok(Linked::Start(Box::new(accepted)))
             }
         }
+    }
+
+    pub(super) fn answer_linked_worker(
+        &mut self,
+        owner: &Resolved,
+        link_ceiling: Level,
+        parent_level: Option<Level>,
+        call: &ParentCall,
+    ) -> Result<Value, String> {
+        let ParentCall::Answer {
+            job_id,
+            request,
+            choice,
+            answers,
+        } = call
+        else {
+            unreachable!("linked answer operation")
+        };
+        let (scope, id, entry) = self
+            .workers
+            .job(*job_id)
+            .filter(|(_, _, entry)| owns(owner, entry))
+            .ok_or("The remote worker has no open request.")?;
+        let level = self
+            .parent_level(&entry.origin)
+            .zip(parent_level)
+            .map(|(original, current)| original.min(current).min(link_ceiling))
+            .ok_or("A linked worker's requests need a verified hosted parent.")?;
+        let (scope, id) = (scope.clone(), id.to_owned());
+        let answer = self.parent_answer(
+            &scope,
+            &id,
+            request.clone(),
+            *choice,
+            answers.clone(),
+            Some(level),
+        )?;
+        let mut view = self.job_status_with_link_ceiling(*job_id, link_ceiling)?;
+        view["answered"] = answer["answered"].clone();
+        view["request_id"] = answer["request_id"].clone();
+        Ok(view)
     }
 }
 

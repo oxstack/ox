@@ -90,6 +90,7 @@ async fn serve(app: &App, id: &str, socket: &mut Connection<Message>) -> io::Res
             request_id: r.request_id,
             acknowledged: 0,
             operation: Operation::Control {
+                parent_level: None,
                 call: ParentCall::Status { job_id: r.job },
             },
         };

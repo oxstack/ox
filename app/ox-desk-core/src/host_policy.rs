@@ -42,6 +42,24 @@ impl HostPolicy {
             Self::YoloAsksEveryTime => "YOLO asks every time",
         }
     }
+    /// What a YOLO launch does when an incoming link permits that mode.
+    pub fn linked_yolo_description(self) -> &'static str {
+        match self {
+            Self::FollowInterface | Self::AlwaysYolo => {
+                "This link can start YOLO workers when the parent has YOLO permission."
+            }
+            Self::YoloAsksEveryTime => {
+                "YOLO workers from this link ask for approval here before starting."
+            }
+            Self::AlwaysRead => "This host starts workers from this link in Read mode.",
+            Self::AlwaysWrite => {
+                "This host starts workers from this link in Write or a lower permitted mode."
+            }
+            Self::AlwaysClassifier => {
+                "This host starts workers from this link in Auto-review or a lower permitted mode."
+            }
+        }
+    }
     pub fn parse(input: &str) -> io::Result<Self> {
         let name = input.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         let name = match name.as_str() {
