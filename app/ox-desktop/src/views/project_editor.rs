@@ -70,6 +70,7 @@ struct Fields {
     default: Entity<InputState>,
     os: Entity<InputState>,
     named: Entity<InputState>,
+    background: Entity<InputState>,
     days: Entity<InputState>,
     minutes: Entity<InputState>,
     per_parent: Entity<InputState>,
@@ -133,6 +134,7 @@ impl Editor {
                 w,
                 cx,
             ),
+            background: field(&form.background_placement, "Named rule or off", w, cx),
             days: field(&form.result_max_age_days, "Not set", w, cx),
             minutes: field(&form.default_max_minutes, "Not set", w, cx),
             per_parent: field(&form.max_per_parent, "Not set", w, cx),
@@ -178,6 +180,7 @@ impl Editor {
             placement_default: value(&self.fields.default),
             placement_os: value(&self.fields.os),
             placement_named: value(&self.fields.named),
+            background_placement: value(&self.fields.background),
             result_max_age_days: value(&self.fields.days),
             default_max_minutes: value(&self.fields.minutes),
             max_per_parent: value(&self.fields.per_parent),
@@ -373,6 +376,8 @@ impl Editor {
             .child(labelled("Placement · default host", input(&self.fields.default).into_any_element()))
             .child(labelled("Placement · operating system", input(&self.fields.os).into_any_element()))
             .child(labelled("Placement · named rules", input(&self.fields.named).into_any_element()))
+            .child(labelled("Background preference", input(&self.fields.background).into_any_element()))
+            .child(small(p, "Suggest a named rule for long tasks that can run away from this host. Enter off to disable inherited advice."))
             .child(labelled(
                 "Results kept on",
                 self.choices(

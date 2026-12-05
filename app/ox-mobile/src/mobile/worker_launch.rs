@@ -25,13 +25,15 @@ use ox_desk_core::{
     store::Connection,
 };
 use std::rc::Rc;
-use uuid::Uuid;
 
 mod linked;
 
 #[derive(Clone)]
 enum Submission {
-    Waiting { request: String, host: Option<Uuid> },
+    Waiting {
+        request: String,
+        target: Option<worker_launch::Target>,
+    },
     Complete(&'static str),
     PreparingLinked,
     Unknown,
@@ -148,7 +150,7 @@ impl Mobile {
 
     pub(super) fn worker_reply(&self, events: &[LinkEvent]) -> Option<worker_launch::Reply> {
         let form = self.worker_form.as_ref()?;
-        let Submission::Waiting { request, host } = form.submission.as_ref()? else {
+        let Submission::Waiting { request, target } = form.submission.as_ref()? else {
             return None;
         };
         // This receiver belongs to the same subscription that sent the
@@ -156,7 +158,7 @@ impl Mobile {
         // receiver starts, even if another thread now owns the view.
         events
             .iter()
-            .find_map(|event| worker_launch::reply(request, *host, event))
+            .find_map(|event| worker_launch::reply(request, target.as_ref(), event))
     }
 
     pub(super) fn finish_worker(&mut self, reply: worker_launch::Reply) {
@@ -175,7 +177,7 @@ impl Mobile {
             worker_launch::Reply::Refused(error) => {
                 if let Some(linked) = &mut form.linked {
                     linked.invalidate_inventory();
-                    form.error = Some("The source host refused the linked worker. Check linked hosts before trying again.".into());
+                    form.error = Some(error);
                 } else {
                     form.error = Some(error);
                 }
@@ -255,7 +257,7 @@ impl Mobile {
                 Ok(request) => {
                     form.submission = Some(Submission::Waiting {
                         request,
-                        host: choice.map(|choice| choice.host),
+                        target: choice.map(|choice| choice.target.clone()),
                     });
                     form.error = None;
                     window.blur(cx);
@@ -417,7 +419,7 @@ impl Mobile {
                 )
                 .when(self.supports_linked_placement(), |card| {
                     card.child(
-                        button("choose-linked-worker-host", "Choose linked host").on_click(
+                        button("choose-linked-worker-host", "Choose host or rule").on_click(
                             cx.listener(|app, _, window, cx| app.load_linked_placement(window, cx)),
                         ),
                     )

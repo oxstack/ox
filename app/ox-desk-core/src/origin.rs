@@ -286,7 +286,7 @@ impl WorkerStart {
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             return None;
         }
-        let usage = "Use /worker [@host] codex[:<model>] [--mode <mode>] [--goal] <task> or /worker [@host] claude[:<model>] [--mode <mode>] [--workflow] <task>.";
+        let usage = "Use /worker [@host] codex[:<model>] [--mode <mode>] [--placement <rule>] [--goal] <task> or /worker [@host] claude[:<model>] [--mode <mode>] [--placement <rule>] [--workflow] <task>.";
         let rest = rest.trim_start();
         let (host, rest) = match rest.strip_prefix('@') {
             Some(named) => {
@@ -314,6 +314,7 @@ impl WorkerStart {
         };
         let mut task = words.next().unwrap_or("").trim_start();
         let (mut write, mut mode, mut permission) = (None, WorkerMode::Session, None);
+        let mut placement = None;
         loop {
             let (flag, after) = task.split_once(char::is_whitespace).unwrap_or((task, ""));
             match flag {
@@ -328,16 +329,26 @@ impl WorkerStart {
                     task = rest.trim_start();
                     continue;
                 }
+                "--placement" => {
+                    let after = after.trim_start();
+                    let (rule, rest) = after.split_once(char::is_whitespace).unwrap_or((after, ""));
+                    placement = Some(rule.to_owned());
+                    task = rest.trim_start();
+                    continue;
+                }
                 "--goal" => mode = WorkerMode::Goal,
                 "--workflow" => mode = WorkerMode::Workflow,
                 _ => break,
             }
             task = after.trim_start();
         }
+        if host.is_some() && placement.is_some() {
+            return Some(Err("Choose a worker host or a named placement rule.".into()));
+        }
         let start = Self {
             host,
             needs: None,
-            placement: None,
+            placement,
             parent: parent.to_owned(),
             runtime,
             model,
@@ -577,6 +588,19 @@ mod tests {
         assert_eq!(named.task, "inspect my changes");
         assert!(
             WorkerStart::parse_command("p", "/worker @ claude review")
+                .unwrap()
+                .is_err()
+        );
+        let named = WorkerStart::parse_command(
+            "p",
+            "/worker codex --placement background --mode read run the tests",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(named.placement.as_deref(), Some("background"));
+        assert_eq!(named.task, "run the tests");
+        assert!(
+            WorkerStart::parse_command("p", "/worker @build codex --placement background test")
                 .unwrap()
                 .is_err()
         );

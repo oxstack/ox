@@ -208,6 +208,20 @@ impl Engine {
                     Err(e) => list["placement_error"] = e.into(),
                     _ => (),
                 }
+                let background = rules
+                    .as_ref()
+                    .ok()
+                    .and_then(|rules| rules.as_ref())
+                    .and_then(|rules| rules.workers.background_placement.as_deref());
+                if let Ok(named) =
+                    crate::worker_placement::named_rules(&project, overlay.as_ref(), background)
+                    && !named.destinations.is_empty()
+                {
+                    list["named_placements"] = json!(named.destinations);
+                    if let Some(background) = named.background {
+                        list["background_placement"] = json!(background);
+                    }
+                }
                 if let Ok(Some(rules)) = &rules {
                     list["project_rules"] = rules.report();
                 }

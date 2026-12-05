@@ -293,6 +293,39 @@ mod tests {
     }
 
     #[test]
+    fn background_never_falls_back_to_parent_when_the_link_is_down() {
+        let parent = row("laptop", true, 0.0);
+        let mut server = row("n0rpan", false, 1.0);
+        server["host"]["labels"] = json!(["background"]);
+        let choose = |server: &Value| {
+            select(
+                vec![parent.clone(), server.clone()],
+                "label:background",
+                WorkerNeeds::default(),
+            )
+        };
+        assert_eq!(choose(&server).unwrap(), "n0rpan");
+
+        server["status"] = json!("unavailable");
+        assert!(
+            choose(&server)
+                .unwrap_err()
+                .contains("n0rpan (unavailable)")
+        );
+
+        server["status"] = json!("online");
+        server["grant"]["may_launch"] = false.into();
+        assert!(
+            choose(&server)
+                .unwrap_err()
+                .contains("launches are disabled")
+        );
+
+        server["grant"]["may_launch"] = true.into();
+        assert_eq!(choose(&server).unwrap(), "n0rpan");
+    }
+
+    #[test]
     fn an_os_only_project_rule_keeps_a_qualified_parent() {
         let mut laptop = row("laptop", true, 20.);
         let studio = row("studio", false, 0.);

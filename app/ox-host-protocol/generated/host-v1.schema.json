@@ -3170,6 +3170,13 @@
           ],
           "description": "Who answers worker approvals and questions. Replaces the Desktop preference\nfor this project."
         },
+        "background_placement": {
+          "description": "Named placement advice for long, portable workers. \"off\" clears inherited advice.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "default_max_minutes": {
           "description": "Wall-clock limit in minutes, 1 to 10080, for a worker whose request sets none.",
           "format": "uint32",

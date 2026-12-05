@@ -1,5 +1,6 @@
 //! Project rules belong to the parent project, including sessions opened in a Git subdirectory.
 use std::{
+    collections::BTreeMap,
     fs::OpenOptions,
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
@@ -85,7 +86,55 @@ pub fn result_settings(
 pub struct Overlay {
     pub default: Option<String>,
     pub os: Option<String>,
-    pub named: std::collections::BTreeMap<String, String>,
+    pub named: BTreeMap<String, String>,
+}
+
+#[allow(dead_code)]
+pub struct NamedPlacements {
+    pub destinations: BTreeMap<String, String>,
+    pub background: Option<String>,
+}
+
+/// Discover the named destinations a launcher can offer. Launches resolve the
+/// chosen rule again against the parent project.
+#[allow(dead_code)]
+pub fn named_rules(
+    project: &Path,
+    overlay: Option<&Overlay>,
+    background_override: Option<&str>,
+) -> Result<NamedPlacements, String> {
+    let doc = document(project)?;
+    let workers = doc.as_ref().and_then(|doc| doc.get("workers"));
+    let mut named = BTreeMap::new();
+    if let Some(rules) = workers.and_then(|workers| workers.get("placement")) {
+        for (name, value) in rules
+            .as_table_like()
+            .ok_or("[workers.placement] must be a table.")?
+            .iter()
+        {
+            if let Some(host) = value.as_str().filter(|host| !host.trim().is_empty()) {
+                named.insert(name.to_owned(), host.to_owned());
+            }
+        }
+    }
+    if let Some(overlay) = overlay {
+        named.extend(overlay.named.clone());
+    }
+    named.retain(|name, _| {
+        !matches!(name.as_str(), "default" | "os") && !name.trim().is_empty() && name.len() <= 128
+    });
+    let background = background_override
+        .or_else(|| {
+            workers
+                .and_then(|workers| workers.get("background_placement"))
+                .and_then(|value| value.as_str())
+        })
+        .filter(|name| *name != "off" && named.contains_key(*name))
+        .map(str::to_owned);
+    Ok(NamedPlacements {
+        destinations: named,
+        background,
+    })
 }
 
 // The gateway's lookup. The session host always passes its project's overlay.
@@ -215,6 +264,10 @@ mod tests {
         };
         // Without a file, the overlay alone decides.
         let o = overlay(Some("big"), None, &[("gpu", "label:gpu")]);
+        assert_eq!(
+            named_rules(&repo, Some(&o), None).unwrap().destinations,
+            o.named
+        );
         let r = rule_with(&repo, None, Some(&o)).unwrap();
         assert_eq!((r.host.as_deref(), r.os), (Some("big"), None));
         let r = rule_with(&repo, Some("gpu"), Some(&o)).unwrap();
@@ -224,7 +277,7 @@ mod tests {
 
         std::fs::write(
             repo.join("codeox.toml"),
-            "[workers.placement]\ndefault='file'\nheavy='label:heavy'\nos='linux'",
+            "[workers]\nbackground_placement='gpu'\n[workers.placement]\ndefault='file'\nheavy='label:heavy'\nos='linux'",
         )
         .unwrap();
         // The overlay's default wins; the file's os and named rules still apply.
@@ -237,6 +290,30 @@ mod tests {
         assert_eq!(r.host.as_deref(), Some("label:heavy"));
         let r = rule_with(&repo, Some("gpu"), Some(&o)).unwrap();
         assert_eq!(r.host.as_deref(), Some("label:gpu"));
+        let named_override = overlay(None, None, &[("heavy", "server"), ("gpu", "label:gpu")]);
+        assert_eq!(
+            named_rules(&repo, Some(&named_override), None)
+                .unwrap()
+                .destinations,
+            named_override.named
+        );
+        let choices = named_rules(&repo, Some(&o), None).unwrap();
+        assert_eq!(choices.destinations.len(), 2);
+        assert_eq!(choices.background.as_deref(), Some("gpu"));
+        assert_eq!(
+            named_rules(&repo, Some(&o), Some("off"))
+                .unwrap()
+                .background,
+            None
+        );
+        assert_eq!(
+            named_rules(&repo, Some(&o), Some("heavy"))
+                .unwrap()
+                .background
+                .as_deref(),
+            Some("heavy")
+        );
+        assert_eq!(named_rules(&repo, None, None).unwrap().background, None);
         // An overlay with only os keeps the file's default host.
         let r = rule_with(&repo, None, Some(&overlay(None, Some("macos"), &[]))).unwrap();
         assert_eq!(
