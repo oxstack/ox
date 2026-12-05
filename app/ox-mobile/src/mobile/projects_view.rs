@@ -1004,7 +1004,7 @@ impl Mobile {
                     .child(
                         button("paired-hosts", "Hosts")
                             .flex_1()
-                            .disabled(self.busy)
+                            .disabled(!self.can_open_hosts())
                             .on_click(window.listener_for(entity, |app, _, window, cx| {
                                 app.open_hosts(window, cx)
                             })),

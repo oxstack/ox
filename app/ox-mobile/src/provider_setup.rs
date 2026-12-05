@@ -9,13 +9,17 @@
 //! contacts no endpoint. Existing providers keep their fields when a static
 //! model or visible value is edited.
 
-use ox_desk_core::settings_protocol::{
-    self as protocol,
-    model::{Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values},
+use ox_desk_core::{
+    reasoning_levels::REASONING_LEVELS,
+    settings_protocol::{
+        self as protocol,
+        model::{Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values},
+    },
 };
 use std::net::IpAddr;
 use url::Url;
 
+pub(crate) mod adapter;
 pub(crate) mod provider_edit;
 
 /// The wire protocols the host accepts for a provider, in the order the screen
@@ -32,6 +36,7 @@ pub(crate) struct ProviderView {
     pub wire_api: Option<String>,
     pub env_key: Option<String>,
     pub models: Vec<ModelView>,
+    pub adapter: Vec<adapter::Field>,
     pub lossless_input_modalities: bool,
     /// At least one value in this provider is retained on the host.
     pub has_private: bool,
@@ -44,6 +49,7 @@ pub(crate) struct ModelView {
     pub alias: ModelAlias,
     pub context_window: Option<i64>,
     pub input_types: ModelInputTypes,
+    pub reasoning_levels: ModelReasoningLevels,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +127,61 @@ impl ModelInputTypes {
             _ => None,
         }
     }
+}
+
+/// The reasoning levels the host projected for one static model.
+///
+/// A missing value is the provider default. The host projects a list's visible
+/// strings in their saved order; anything else stays on the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelReasoningLevels {
+    Editable {
+        levels: Vec<String>,
+        /// The saved model has an explicit `reasoning_efforts` list, even when
+        /// that list is empty. Clearing it must remove the key instead of
+        /// leaving an empty override.
+        explicit: bool,
+    },
+    OlderHost,
+    Private,
+    Custom,
+}
+
+impl ModelReasoningLevels {
+    fn read(lossless: bool, value: Option<&Cell>) -> Self {
+        if !lossless {
+            // An older host could have hidden a mixed list by dropping its
+            // non-string entries, so a visible list is not proof there.
+            return Self::OlderHost;
+        }
+        match value {
+            None => Self::Editable {
+                levels: Vec::new(),
+                explicit: false,
+            },
+            Some(Cell::List(levels)) if supported_reasoning_levels(levels) => Self::Editable {
+                levels: levels.clone(),
+                explicit: true,
+            },
+            Some(Cell::Private) => Self::Private,
+            Some(_) => Self::Custom,
+        }
+    }
+
+    /// The ordered levels to show, or `None` when the value cannot be edited
+    /// without losing what the host retained.
+    pub(crate) fn editable(&self) -> Option<(&[String], bool)> {
+        match self {
+            Self::Editable { levels, explicit } => Some((levels, *explicit)),
+            Self::OlderHost | Self::Private | Self::Custom => None,
+        }
+    }
+}
+
+fn supported_reasoning_levels(levels: &[String]) -> bool {
+    levels
+        .iter()
+        .all(|level| REASONING_LEVELS.contains(&level.as_str()))
 }
 
 /// The values typed into the compact add form.
@@ -253,13 +314,13 @@ pub(crate) fn providers(snapshot: &Snapshot) -> Vec<ProviderView> {
             registry
                 .providers
                 .iter()
-                .map(|provider| view(provider, snapshot.lossless_input_modalities))
+                .map(|provider| view(provider, snapshot))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn view(provider: &ProviderRow, lossless_input_modalities: bool) -> ProviderView {
+fn view(provider: &ProviderRow, snapshot: &Snapshot) -> ProviderView {
     let mut has_private = provider
         .fields
         .values()
@@ -278,8 +339,12 @@ fn view(provider: &ProviderRow, lossless_input_modalities: bool) -> ProviderView
                     _ => None,
                 },
                 input_types: ModelInputTypes::read(
-                    lossless_input_modalities,
+                    snapshot.lossless_input_modalities,
                     fields.get(&Key::InputModalities),
+                ),
+                reasoning_levels: ModelReasoningLevels::read(
+                    snapshot.lossless_reasoning_levels,
+                    fields.get(&Key::ReasoningEfforts),
                 ),
             }
         })
@@ -291,7 +356,8 @@ fn view(provider: &ProviderRow, lossless_input_modalities: bool) -> ProviderView
         wire_api: text(&provider.fields, Key::WireApi),
         env_key: text(&provider.fields, Key::CredentialEnv),
         models,
-        lossless_input_modalities,
+        adapter: adapter::project(&provider.fields, snapshot.lossless_provider_scalars),
+        lossless_input_modalities: snapshot.lossless_input_modalities,
         has_private,
     }
 }
@@ -439,15 +505,30 @@ fn new_model(
 }
 
 /// Patch only the changed fields of the exact saved model.
+#[derive(Default)]
+pub(crate) struct StaticModelDraft<'a> {
+    pub name: &'a str,
+    pub context: &'a str,
+    pub input_types: Option<InputTypes>,
+    pub alias: Option<&'a str>,
+    pub reasoning: Option<&'a str>,
+    pub clear_reasoning: bool,
+}
+
 pub(crate) fn edit_static_model(
     revision: &str,
     provider: &str,
     original: &ModelView,
-    name: &str,
-    context: &str,
-    input_types: Option<InputTypes>,
-    alias: Option<&str>,
+    draft: StaticModelDraft<'_>,
 ) -> Result<protocol::Request, String> {
+    let StaticModelDraft {
+        name,
+        context,
+        input_types,
+        alias,
+        reasoning,
+        clear_reasoning,
+    } = draft;
     let Some(id) = original.id.as_ref().filter(|id| !id.is_empty()) else {
         return Err("Select a model with a visible ID.".into());
     };
@@ -479,6 +560,25 @@ pub(crate) fn edit_static_model(
     {
         fields.insert(Key::InputModalities, input_types.cell());
     }
+    if let Some(reasoning) = reasoning
+        && let ModelReasoningLevels::Editable { levels, explicit } = &original.reasoning_levels
+    {
+        let next = split_reasoning_levels(reasoning);
+        if !supported_reasoning_levels(&next) {
+            return Err(format!(
+                "Choose reasoning levels from {}.",
+                REASONING_LEVELS.join(", ")
+            ));
+        }
+        // Explicit empty lists survive unrelated edits. The reset button can
+        // remove a saved empty list, and an empty draft clears a nonempty list.
+        if next != *levels || (clear_reasoning && *explicit && next.is_empty()) {
+            fields.insert(
+                Key::ReasoningEfforts,
+                (!next.is_empty()).then_some(Cell::List(next)),
+            );
+        }
+    }
     if fields.is_empty() {
         return Err("Change a model setting before saving.".into());
     }
@@ -491,6 +591,15 @@ pub(crate) fn edit_static_model(
             fields,
         },
     ))
+}
+
+fn split_reasoning_levels(text: &str) -> Vec<String> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    text.split(',')
+        .map(|level| level.trim().to_owned())
+        .collect()
 }
 
 /// Remove one reviewed static row. The host matches the first row with this
@@ -947,15 +1056,21 @@ mod tests {
             alias: ModelAlias::Unset,
             context_window: Some(42000),
             input_types: ModelInputTypes::Editable(InputTypes::TextAndImages),
+            reasoning_levels: ModelReasoningLevels::Editable {
+                levels: Vec::new(),
+                explicit: false,
+            },
         };
         let request = edit_static_model(
             "r1",
             "fixture",
             &original,
-            "After",
-            "42000",
-            Some(InputTypes::TextAndImages),
-            None,
+            StaticModelDraft {
+                name: "After",
+                context: "42000",
+                input_types: Some(InputTypes::TextAndImages),
+                ..StaticModelDraft::default()
+            },
         )
         .unwrap();
         let protocol::Request::Edit {
@@ -980,9 +1095,31 @@ mod tests {
         assert_eq!(model.fields.len(), 1);
         assert!(matches!(&model.fields[&Key::Name], Some(Cell::Text(name)) if name == "After"));
         assert!(
-            edit_static_model("r1", "fixture", &original, "Before", "42000", None, None).is_err()
+            edit_static_model(
+                "r1",
+                "fixture",
+                &original,
+                StaticModelDraft {
+                    name: "Before",
+                    context: "42000",
+                    ..StaticModelDraft::default()
+                }
+            )
+            .is_err()
         );
-        assert!(edit_static_model("r1", "fixture", &original, "Before", "-3", None, None).is_err());
+        assert!(
+            edit_static_model(
+                "r1",
+                "fixture",
+                &original,
+                StaticModelDraft {
+                    name: "Before",
+                    context: "-3",
+                    ..StaticModelDraft::default()
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1007,9 +1144,21 @@ mod tests {
                 alias: before.map_or(ModelAlias::Unset, |alias| ModelAlias::Text(alias.into())),
                 context_window: None,
                 input_types: ModelInputTypes::OlderHost,
+                reasoning_levels: ModelReasoningLevels::Editable {
+                    levels: Vec::new(),
+                    explicit: false,
+                },
             };
-            let request =
-                edit_static_model("r1", "fixture", &original, "", "", None, Some(input)).unwrap();
+            let request = edit_static_model(
+                "r1",
+                "fixture",
+                &original,
+                StaticModelDraft {
+                    alias: Some(input),
+                    ..StaticModelDraft::default()
+                },
+            )
+            .unwrap();
             assert_eq!(model_fields(request), json!({"alias": expected}));
         }
     }
@@ -1036,10 +1185,11 @@ mod tests {
                 "r1",
                 "fixture",
                 model,
-                "New label",
-                "",
-                None,
-                Some("new-alias"),
+                StaticModelDraft {
+                    name: "New label",
+                    alias: Some("new-alias"),
+                    ..StaticModelDraft::default()
+                },
             )
             .unwrap();
             assert_eq!(
@@ -1048,10 +1198,29 @@ mod tests {
             );
         }
         assert!(
-            edit_static_model("r1", "fixture", &models[2], "", "", None, Some(" current "))
-                .is_err()
+            edit_static_model(
+                "r1",
+                "fixture",
+                &models[2],
+                StaticModelDraft {
+                    alias: Some(" current "),
+                    ..StaticModelDraft::default()
+                }
+            )
+            .is_err()
         );
-        assert!(edit_static_model("r1", "fixture", &models[3], "", "", None, Some("")).is_err());
+        assert!(
+            edit_static_model(
+                "r1",
+                "fixture",
+                &models[3],
+                StaticModelDraft {
+                    alias: Some(""),
+                    ..StaticModelDraft::default()
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1186,10 +1355,11 @@ mod tests {
                     "revision-1",
                     "fixture",
                     &model,
-                    "New name",
-                    "",
-                    Some(choice),
-                    None,
+                    StaticModelDraft {
+                        name: "New name",
+                        input_types: Some(choice),
+                        ..StaticModelDraft::default()
+                    },
                 )
                 .unwrap();
                 assert_eq!(
@@ -1227,13 +1397,137 @@ mod tests {
                 &snapshot.revisions.registry,
                 "fixture",
                 model,
-                "",
-                "",
-                Some(after),
-                None,
+                StaticModelDraft {
+                    input_types: Some(after),
+                    ..StaticModelDraft::default()
+                },
             )
             .unwrap();
             assert_eq!(model_fields(request), json!({"input_modalities":expected}));
+        }
+    }
+
+    fn reasoning_snapshot(cell: Option<Cell>, lossless: bool) -> Snapshot {
+        let mut snapshot = registry(json!([{
+            "id": "fixture", "fields": {}, "models": [{"id": {"type":"text", "value":"saved"}}]
+        }]));
+        snapshot.lossless_reasoning_levels = lossless;
+        if let Some(cell) = cell {
+            snapshot.registry.as_mut().unwrap().providers[0].models[0]
+                .insert(Key::ReasoningEfforts, cell);
+        }
+        snapshot
+    }
+
+    fn reasoning_edit(
+        snapshot: &Snapshot,
+        model: &ModelView,
+        text: Option<&str>,
+        clear: bool,
+    ) -> Result<protocol::Request, String> {
+        edit_static_model(
+            &snapshot.revisions.registry,
+            "fixture",
+            model,
+            StaticModelDraft {
+                reasoning: text,
+                clear_reasoning: clear,
+                ..StaticModelDraft::default()
+            },
+        )
+    }
+
+    #[test]
+    fn static_model_reasoning_levels_keep_order_and_clear_the_explicit_override() {
+        let snapshot =
+            reasoning_snapshot(Some(Cell::List(vec!["high".into(), "low".into()])), true);
+        let rows = providers(&snapshot);
+        let model = &rows[0].models[0];
+        let (levels, explicit) = model.reasoning_levels.editable().unwrap();
+        assert_eq!(levels, &["high".to_owned(), "low".to_owned()][..]);
+        assert!(explicit);
+
+        let request = reasoning_edit(&snapshot, model, Some("max, none , medium"), false).unwrap();
+        assert_eq!(
+            model_fields(request),
+            json!({"reasoning_efforts":{"type":"list","value":["max","none","medium"]}})
+        );
+        let request = reasoning_edit(&snapshot, model, Some("  "), false).unwrap();
+        assert_eq!(
+            model_fields(request),
+            json!({"reasoning_efforts": Value::Null})
+        );
+
+        // An explicit empty list still has a key to remove. Without the clear
+        // control the unchanged blank field is not an edit.
+        let empty = reasoning_snapshot(Some(Cell::List(Vec::new())), true);
+        let rows = providers(&empty);
+        let model = &rows[0].models[0];
+        let (levels, explicit) = model.reasoning_levels.editable().unwrap();
+        assert!(levels.is_empty());
+        assert!(explicit);
+        assert!(reasoning_edit(&empty, model, Some(""), false).is_err());
+        let request = reasoning_edit(&empty, model, Some(""), true).unwrap();
+        assert_eq!(
+            model_fields(request),
+            json!({"reasoning_efforts": Value::Null})
+        );
+
+        // A missing list is the provider default. It gains a list only when
+        // the user types one, and clearing it is a no-op.
+        let absent = reasoning_snapshot(None, true);
+        let rows = providers(&absent);
+        let model = &rows[0].models[0];
+        let (levels, explicit) = model.reasoning_levels.editable().unwrap();
+        assert!(levels.is_empty());
+        assert!(!explicit);
+        assert!(reasoning_edit(&absent, model, Some(""), false).is_err());
+        assert!(reasoning_edit(&absent, model, Some(""), true).is_err());
+        let error = reasoning_edit(&absent, model, Some("high, not-a-level"), false)
+            .err()
+            .expect("unsupported input is refused locally");
+        assert!(error.contains("Choose reasoning levels from"));
+        assert!(!error.contains("not-a-level"));
+        let request = reasoning_edit(&absent, model, Some("low, high"), false).unwrap();
+        assert_eq!(
+            model_fields(request),
+            json!({"reasoning_efforts":{"type":"list","value":["low","high"]}})
+        );
+    }
+
+    #[test]
+    fn old_private_or_unfamiliar_reasoning_levels_are_never_replaced() {
+        for (cell, lossless) in [
+            (Cell::List(vec!["low".into()]), false),
+            (Cell::Private, true),
+            (Cell::Text("low".into()), true),
+            (Cell::Integer(7), true),
+            (Cell::List(vec!["low".into(), "future".into()]), true),
+            (Cell::List(vec![" future".into()]), true),
+            (Cell::List(vec!["low,".into()]), true),
+            (Cell::List(vec!["".into()]), true),
+        ] {
+            let snapshot = reasoning_snapshot(Some(cell), lossless);
+            let rows = providers(&snapshot);
+            let model = &rows[0].models[0];
+            assert!(model.reasoning_levels.editable().is_none());
+            let request = edit_static_model(
+                &snapshot.revisions.registry,
+                "fixture",
+                model,
+                StaticModelDraft {
+                    name: "New name",
+                    reasoning: Some("high"),
+                    clear_reasoning: true,
+                    ..StaticModelDraft::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                model_fields(request),
+                json!({"name":{"type":"text","value":"New name"}}),
+                "an unknown reasoning projection must stay on the host"
+            );
         }
     }
 

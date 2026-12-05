@@ -889,7 +889,7 @@ impl Engine {
                 vec![],
             ),
             ox_desk_core::runtime::Runtime::Antigravity => (
-                handoff::context_turn(&source, &selection, &start.request, false),
+                handoff::context_turn(&source, &selection, &start.request, true),
                 vec![],
             ),
             ox_desk_core::runtime::Runtime::OpenCode => {

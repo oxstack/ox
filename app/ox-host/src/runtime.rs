@@ -339,6 +339,7 @@ impl RuntimeConfig {
                         provider: PROVIDER.into(),
                     },
                     self.path.clone(),
+                    self.ox.clone(),
                     self.desktop.join("antigravity-sessions.json"),
                     move |e| deliver(e),
                 )

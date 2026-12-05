@@ -115,7 +115,7 @@ fn sensitivity_ceiling(
 /// even for multibyte CJK/emoji text.
 pub const MAX_BRIEF_BYTES: usize = 1400;
 
-const RECALL_HINT: &str =
+pub(crate) const RECALL_HINT: &str =
     "(Use recall_ox_memory for additional saved preferences or project facts.)";
 
 fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
@@ -200,12 +200,7 @@ pub fn first_turn_brief(config: &MemoryConfig, project: &Path, route: &Route) ->
             )
             .ok()??
     };
-    let text = fit_utf8_bytes(&brief, MAX_BRIEF_BYTES);
-    if route.runtime == Runtime::Antigravity {
-        Some(text)
-    } else {
-        Some(format!("{text}\n{RECALL_HINT}"))
-    }
+    Some(fit_utf8_bytes(&brief, MAX_BRIEF_BYTES))
 }
 
 #[cfg(test)]
@@ -290,13 +285,11 @@ mod tests {
             first_turn_brief(&cfg, dir.path(), &Route::codex_api("ollama/qwen3".into())).unwrap();
         assert!(brief.contains("Use Claude subscription for private work."));
         assert!(!brief.contains("Local-only GPU calibration note."));
-        assert!(brief.ends_with(RECALL_HINT));
 
         let antigravity =
             first_turn_brief(&cfg, dir.path(), &Runtime::Antigravity.route(None)).unwrap();
         assert!(antigravity.contains("Use Claude subscription for private work."));
         assert!(!antigravity.contains("Local-only GPU calibration note."));
-        assert!(!antigravity.contains(RECALL_HINT));
 
         // Brief override takes precedence (used by remote worker jobs)
         let override_cfg = MemoryConfig {
@@ -361,9 +354,8 @@ mod tests {
             brief_override: None,
         };
         let rendered = first_turn_brief(&cfg, dir.path(), &Runtime::Claude.route(None)).unwrap();
-        assert!(rendered.len() <= MAX_BRIEF_BYTES + RECALL_HINT.len() + 1);
+        assert!(rendered.len() <= MAX_BRIEF_BYTES);
         assert!(rendered.contains("- [policy/global] あ"));
         assert!(rendered.contains("…"));
-        assert!(rendered.ends_with(RECALL_HINT));
     }
 }
