@@ -10,6 +10,9 @@ SIGNING_KEYS = (
     "beta-reports-active",
 )
 TEAM_KEY = "com.apple.developer.team-identifier"
+# App Attest for the OX relay gate. A profile carries it once the App ID has
+# the App Attest capability.
+APP_ATTEST_KEY = "com.apple.developer.devicecheck.appattest-environment"
 WIDGET_SUFFIX = ".LiveActivityWidget"
 
 
@@ -23,6 +26,22 @@ def apns_entitlement_state(entitlements):
     if value == "production":
         return "production"
     if value == "development":
+        return "development"
+    return "unrecognized"
+
+
+def app_attest_entitlement_state(entitlements):
+    """Return one fixed word for the App Attest environment entitlement."""
+    if not isinstance(entitlements, dict):
+        return "unavailable"
+    if APP_ATTEST_KEY not in entitlements:
+        return "absent"
+    value = entitlements[APP_ATTEST_KEY]
+    # A profile may list the environments it allows; signing names one.
+    values = value if isinstance(value, list) else [value]
+    if "production" in values:
+        return "production"
+    if "development" in values:
         return "development"
     return "unrecognized"
 

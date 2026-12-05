@@ -550,6 +550,7 @@ jobs:
       - name: Sign the app
         env:
           OX_IOS_REQUIRE_PRODUCTION_APNS: ${{ vars.OX_IOS_REQUIRE_PRODUCTION_APNS }}
+          OX_IOS_REQUIRE_APP_ATTEST: ${{ vars.OX_IOS_REQUIRE_APP_ATTEST }}
           OX_IOS_EXPECT_LIVE_ACTIVITY: ${{ needs.build.outputs.live_activity || 'missing' }}
           APPLE_IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.APPLE_IOS_DISTRIBUTION_P12_BASE64 }}
           APPLE_IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.APPLE_IOS_DISTRIBUTION_P12_PASSWORD }}
