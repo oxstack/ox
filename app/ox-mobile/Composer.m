@@ -70,6 +70,49 @@ static UIColor *OXCOnAccent(void) { return OXArcadeDynamicColor(0x12131f, 0xffff
 static UIColor *OXCError(void) { return OXArcadeDynamicColor(0xf3a598, 0xa82f35, 1.0); }
 static UIColor *OXCErrorFill(void) { return OXArcadeDynamicColor(0xf3a598, 0xa82f35, 0.16); }
 
+static UIView *OXMakeFlexSpacer(void) {
+    UIView *spacer = [[UIView alloc] init];
+    spacer.userInteractionEnabled = NO;
+    spacer.isAccessibilityElement = NO;
+    spacer.hidden = YES;
+    [spacer setContentHuggingPriority:UILayoutPriorityFittingSizeLevel
+                              forAxis:UILayoutConstraintAxisHorizontal];
+    [spacer setContentCompressionResistancePriority:UILayoutPriorityFittingSizeLevel
+                                            forAxis:UILayoutConstraintAxisHorizontal];
+    NSLayoutConstraint *height = [spacer.heightAnchor constraintEqualToConstant:0];
+    height.priority = UILayoutPriorityRequired - 1;
+    height.active = YES;
+    return spacer;
+}
+
+static CGFloat OXButtonFittingWidth(UIButton *button, CGFloat minWidth) {
+    if (button.hidden) {
+        return 0.0;
+    }
+    CGFloat fitted = ceil([button sizeThatFits:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)].width);
+    return MAX(minWidth, fitted);
+}
+
+static void OXMoveArrangedView(UIView *view, UIStackView *target, NSUInteger index) {
+    if (view.superview == target) {
+        NSUInteger current = [target.arrangedSubviews indexOfObject:view];
+        if (current == index) {
+            return;
+        }
+        [target removeArrangedSubview:view];
+        if (current != NSNotFound && current < index) {
+            index -= 1;
+        }
+    } else if ([view.superview isKindOfClass:UIStackView.class]) {
+        [(UIStackView *)view.superview removeArrangedSubview:view];
+        [view removeFromSuperview];
+    } else if (view.superview != nil) {
+        [view removeFromSuperview];
+    }
+    NSUInteger clamped = MIN(index, target.arrangedSubviews.count);
+    [target insertArrangedSubview:view atIndex:clamped];
+}
+
 // OX embeds a single GPUI window and composer on the main thread.
 static __weak OXComposer *composer;
 
@@ -83,6 +126,8 @@ static __weak OXComposer *composer;
     UIButton *_dismissKeyboard;
     UIButton *_send;
     UIButton *_stop;
+    UIView *_secondarySpacer;
+    UIStackView *_secondaryActions;
     UIView *_actionsSpacer;
     UIStackView *_actions;
     UIStackView *_footer;
@@ -269,23 +314,20 @@ static __weak OXComposer *composer;
                          action:@selector(dismissKeyboardFromButton)
                forControlEvents:UIControlEventTouchUpInside];
 
-    _actionsSpacer = [[UIView alloc] init];
-    _actionsSpacer.userInteractionEnabled = NO;
-    _actionsSpacer.isAccessibilityElement = NO;
-    _actionsSpacer.hidden = YES;
-    [_actionsSpacer setContentHuggingPriority:UILayoutPriorityFittingSizeLevel
-                                      forAxis:UILayoutConstraintAxisHorizontal];
-    [_actionsSpacer setContentCompressionResistancePriority:UILayoutPriorityFittingSizeLevel
-                                                    forAxis:UILayoutConstraintAxisHorizontal];
-    NSLayoutConstraint *spacerHeight = [_actionsSpacer.heightAnchor constraintEqualToConstant:0];
-    spacerHeight.priority = UILayoutPriorityRequired - 1;
-    spacerHeight.active = YES;
+    _secondarySpacer = OXMakeFlexSpacer();
+    _secondaryActions = [[UIStackView alloc] initWithArrangedSubviews:@[_secondarySpacer]];
+    _secondaryActions.spacing = 4;
+    _secondaryActions.alignment = UIStackViewAlignmentBottom;
+    _secondaryActions.hidden = YES;
+    [_secondaryActions setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                         forAxis:UILayoutConstraintAxisHorizontal];
 
+    _actionsSpacer = OXMakeFlexSpacer();
     _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_actionsSpacer, _stop, _send]];
     _actions.spacing = 4;
     _actions.alignment = UIStackViewAlignmentBottom;
     [_actions setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
-    _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _dismissKeyboard, _actions]];
+    _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _dismissKeyboard, _secondaryActions, _actions]];
     _footer.spacing = 4;
     [_footer setCustomSpacing:2 afterView:_editor];
     _footer.backgroundColor = OXArcadePanel();
@@ -445,47 +487,83 @@ static __weak OXComposer *composer;
 
 - (void)updateFooterLayout {
     BOOL stacked = [self shouldStackFooter];
-    UILayoutConstraintAxis axis = stacked ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
-    if (_footer.axis != axis) {
-        _footer.axis = axis;
+    CGFloat availableWidth = CGRectGetWidth(self.bounds)
+        - self.layoutMargins.left - self.layoutMargins.right
+        - _footer.layoutMargins.left - _footer.layoutMargins.right;
+    CGFloat attachW = OXButtonFittingWidth(_attach, 48.0);
+    CGFloat dismissW = OXButtonFittingWidth(_dismissKeyboard, 44.0);
+    CGFloat stopW = (_conversation && !_stop.hidden) ? OXButtonFittingWidth(_stop, 48.0) : 0.0;
+    CGFloat sendW = (_conversation && !_send.hidden) ? OXButtonFittingWidth(_send, 48.0) : 0.0;
+
+    BOOL hasUtilityAction = (attachW > 0.0) || (dismissW > 0.0);
+    BOOL hasTurnAction = (stopW > 0.0) || (sendW > 0.0);
+
+    NSUInteger singleRowCount = (attachW > 0.0 ? 1 : 0) + (dismissW > 0.0 ? 1 : 0)
+        + (stopW > 0.0 ? 1 : 0) + (sendW > 0.0 ? 1 : 0);
+    CGFloat singleRowWidth = attachW + dismissW + stopW + sendW
+        + (singleRowCount > 1 ? (singleRowCount - 1) * 4.0 : 0.0);
+
+    CGFloat turnRowWidth = stopW + sendW + ((stopW > 0.0 && sendW > 0.0) ? 4.0 : 0.0);
+    BOOL stackTurnActions = stacked && availableWidth > 0.0 && stopW > 0.0 && sendW > 0.0
+        && turnRowWidth > availableWidth;
+    // Wrap utility actions (Attach / Hide keyboard) onto a separate row above
+    // Stop / Steer whenever all visible stacked controls exceed the pill width.
+    BOOL splitActions = stacked && availableWidth > 0.0 && hasUtilityAction && hasTurnAction
+        && (singleRowWidth > availableWidth || stackTurnActions);
+    CGFloat utilityRowWidth = attachW + dismissW + ((attachW > 0.0 && dismissW > 0.0) ? 4.0 : 0.0);
+    BOOL stackUtilityActions = splitActions && attachW > 0.0 && dismissW > 0.0
+        && utilityRowWidth > availableWidth;
+    BOOL stackActions = stackTurnActions
+        || (!splitActions && stacked && availableWidth > 0.0 && singleRowCount > 1
+            && singleRowWidth > availableWidth);
+
+    UILayoutConstraintAxis footerAxis = stacked ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    if (_footer.axis != footerAxis) {
+        _footer.axis = footerAxis;
         _footer.alignment = stacked ? UIStackViewAlignmentFill : UIStackViewAlignmentBottom;
-        _actionsSpacer.hidden = !stacked;
-        [_actions setContentHuggingPriority:stacked ? UILayoutPriorityDefaultLow : UILayoutPriorityDefaultHigh
-                                    forAxis:UILayoutConstraintAxisHorizontal];
-        if (stacked) {
-            if (_attach.superview != _actions) {
-                [_footer removeArrangedSubview:_attach];
-                [_attach removeFromSuperview];
-                [_actions insertArrangedSubview:_attach atIndex:0];
-            }
-            if (_dismissKeyboard.superview != _actions) {
-                [_footer removeArrangedSubview:_dismissKeyboard];
-                [_dismissKeyboard removeFromSuperview];
-                NSUInteger spacerIndex = [_actions.arrangedSubviews indexOfObject:_actionsSpacer];
-                NSUInteger insertIndex = (spacerIndex == NSNotFound) ? 0 : spacerIndex + 1;
-                [_actions insertArrangedSubview:_dismissKeyboard atIndex:insertIndex];
-            }
-            [_footer setCustomSpacing:UIStackViewSpacingUseDefault afterView:_editor];
-        } else {
-            if (_attach.superview != _footer) {
-                [_actions removeArrangedSubview:_attach];
-                [_attach removeFromSuperview];
-                [_footer insertArrangedSubview:_attach atIndex:0];
-            }
-            if (_dismissKeyboard.superview != _footer) {
-                [_actions removeArrangedSubview:_dismissKeyboard];
-                [_dismissKeyboard removeFromSuperview];
-                NSUInteger editorIndex = [_footer.arrangedSubviews indexOfObject:_editor];
-                NSUInteger insertIndex = (editorIndex == NSNotFound) ? _footer.arrangedSubviews.count : editorIndex + 1;
-                [_footer insertArrangedSubview:_dismissKeyboard atIndex:insertIndex];
-            }
-            [_footer setCustomSpacing:2 afterView:_editor];
-        }
     }
-    BOOL hasTrailingAction = _conversation && (!_stop.hidden || !_send.hidden);
+
+    UILayoutConstraintAxis actionsAxis = stackActions ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    if (_actions.axis != actionsAxis) {
+        _actions.axis = actionsAxis;
+        _actions.alignment = stackActions ? UIStackViewAlignmentFill : UIStackViewAlignmentBottom;
+    }
+
+    UILayoutConstraintAxis secondaryAxis = stackUtilityActions ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    if (_secondaryActions.axis != secondaryAxis) {
+        _secondaryActions.axis = secondaryAxis;
+        _secondaryActions.alignment = stackUtilityActions ? UIStackViewAlignmentFill : UIStackViewAlignmentBottom;
+    }
+
+    _actionsSpacer.hidden = !stacked || stackActions;
+    _secondarySpacer.hidden = !splitActions || stackUtilityActions;
+    [_actions setContentHuggingPriority:stacked ? UILayoutPriorityDefaultLow : UILayoutPriorityDefaultHigh
+                                forAxis:UILayoutConstraintAxisHorizontal];
+
+    if (!stacked) {
+        OXMoveArrangedView(_attach, _footer, 0);
+        NSUInteger editorIndex = [_footer.arrangedSubviews indexOfObject:_editor];
+        OXMoveArrangedView(_dismissKeyboard, _footer,
+                           editorIndex == NSNotFound ? _footer.arrangedSubviews.count : editorIndex + 1);
+        [_footer setCustomSpacing:2 afterView:_editor];
+    } else if (splitActions) {
+        OXMoveArrangedView(_attach, _secondaryActions, 0);
+        NSUInteger spacerIndex = [_secondaryActions.arrangedSubviews indexOfObject:_secondarySpacer];
+        OXMoveArrangedView(_dismissKeyboard, _secondaryActions,
+                           spacerIndex == NSNotFound ? _secondaryActions.arrangedSubviews.count : spacerIndex + 1);
+        [_footer setCustomSpacing:UIStackViewSpacingUseDefault afterView:_editor];
+    } else {
+        OXMoveArrangedView(_attach, _actions, 0);
+        NSUInteger spacerIndex = [_actions.arrangedSubviews indexOfObject:_actionsSpacer];
+        OXMoveArrangedView(_dismissKeyboard, _actions,
+                           spacerIndex == NSNotFound ? _actions.arrangedSubviews.count : spacerIndex + 1);
+        [_footer setCustomSpacing:UIStackViewSpacingUseDefault afterView:_editor];
+    }
+
+    _secondaryActions.hidden = !splitActions;
     _actions.hidden = stacked
-        ? (_attach.hidden && _dismissKeyboard.hidden && !hasTrailingAction)
-        : !hasTrailingAction;
+        ? (splitActions ? !hasTurnAction : (!hasUtilityAction && !hasTurnAction))
+        : !hasTurnAction;
 }
 
 - (void)updateDismissKeyboardVisibilityAnimated:(BOOL)animated {
