@@ -3,7 +3,9 @@
 use super::*;
 use crate::sidebar_state::{GroupingMode, ThreadMetaKey};
 use ox_desk_core::host_protocol::{Scope as HostScope, SessionOutcome, SessionResult};
-use ox_desk_core::origin::{Origin, Relation};
+use ox_desk_core::origin::{
+    LinkedWorkerSession, LinkedWorkerSummary, Origin, Relation, linked_worker_roster,
+};
 use ox_desk_core::runtime::Runtime;
 use std::{
     collections::{HashMap, HashSet},
@@ -71,6 +73,9 @@ struct Hosted {
     /// The model the runtime confirmed, once it has answered.
     actual_model: Option<String>,
     result: Option<SessionResult>,
+    /// Jobs this session dispatched to linked worker hosts, from its compact
+    /// catalog roster. Older hosts send none.
+    linked: Vec<LinkedWorkerSummary>,
 }
 impl Hosted {
     fn from_view(
@@ -100,6 +105,7 @@ impl Hosted {
                 .or_else(|| view.detail["worker_marks"]["actual_model"].as_str())
                 .map(str::to_owned),
             result: view.last_result(),
+            linked: linked_worker_roster(&view.detail["linked_workers"]),
         })
     }
 }
@@ -332,6 +338,67 @@ fn walk_branch<K: Copy + Eq + Hash, N: Copy>(
     }
 }
 
+/// A node in the sidebar's worker tree: a catalog row, or the `index`th job its
+/// lead `K` dispatched to a linked worker host. Linked jobs are leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Branch<K> {
+    Thread(K),
+    Linked(K, usize),
+}
+
+/// Whether a linked job counts as running or waiting in its lead's branch badge.
+fn linked_activity(worker: &LinkedWorkerSummary) -> (bool, bool) {
+    let running = matches!(
+        worker.status.as_str(),
+        "preparing" | "starting" | "running" | "returning_result"
+    );
+    (running, worker.status == "waiting_for_operator")
+}
+
+/// The linked jobs to nest under a lead. A job whose receiving session is
+/// already a row of this catalog shows there instead, so it is not listed twice.
+pub(super) fn linked_children(
+    roster: &[LinkedWorkerSummary],
+    present: impl Fn(&LinkedWorkerSession) -> bool,
+) -> Vec<&LinkedWorkerSummary> {
+    roster
+        .iter()
+        .filter(|worker| worker.target.as_ref().is_none_or(|t| !present(t)))
+        .collect()
+}
+
+/// Count a lead's linked jobs into its branch totals.
+fn add_linked(tree: &mut Tree, workers: &[&LinkedWorkerSummary]) {
+    for worker in workers {
+        let (running, waiting) = linked_activity(worker);
+        tree.children += 1;
+        tree.descendants += 1;
+        tree.running += usize::from(running);
+        tree.waiting += usize::from(waiting);
+    }
+}
+
+/// The tree the sidebar lays out: each parent's catalog children, then the jobs
+/// it dispatched to linked hosts (`linked[parent]` of them), which fold with it.
+pub(super) fn nest_linked<K: Copy + Eq + Hash>(
+    children: impl IntoIterator<Item = (K, Vec<(K, i64)>)>,
+    linked: impl IntoIterator<Item = (K, usize)>,
+) -> HashMap<Branch<K>, Vec<(Branch<K>, i64)>> {
+    let mut tree: HashMap<Branch<K>, Vec<_>> = HashMap::new();
+    for (parent, kids) in children {
+        tree.entry(Branch::Thread(parent))
+            .or_default()
+            .extend(kids.into_iter().map(|(k, ts)| (Branch::Thread(k), ts)));
+    }
+    for (lead, count) in linked {
+        tree.entry(Branch::Thread(lead))
+            .or_default()
+            .extend((0..count).map(|i| (Branch::Linked(lead, i), 0)));
+    }
+    tree.retain(|_, kids| !kids.is_empty());
+    tree
+}
+
 /// One row of the Recent (timeline) sidebar.
 #[derive(Debug, PartialEq)]
 pub(super) enum TimelineRow<K, D> {
@@ -442,6 +509,7 @@ struct Indexed {
     origin: Option<Origin>,
     result: Option<(HostScope, SessionResult)>,
     matched: bool,
+    linked: Vec<LinkedWorkerSummary>,
 }
 
 impl Indexed {
@@ -457,6 +525,9 @@ impl Indexed {
         self.matched = matched;
         self.parent = self.parent.take().or(incoming.parent);
         self.origin = self.origin.take().or(incoming.origin);
+        if self.linked.is_empty() {
+            self.linked = incoming.linked;
+        }
         if incoming.result.as_ref().is_some_and(|(_, incoming)| {
             self.result
                 .as_ref()
@@ -853,7 +924,7 @@ impl Host {
             })
     }
 
-    fn located<'a>(
+    pub(super) fn located<'a>(
         &'a self,
         loc: Location,
         cx: &'a App,
@@ -919,6 +990,32 @@ impl Host {
             }
             Location::Hosted(index) => self.discovery.hosted.get(index)?.actual_model.clone(),
             Location::Saved(_) | Location::PinnedCache(_) => None,
+        }
+    }
+
+    /// The jobs an indexed row dispatched to linked worker hosts.
+    fn linked_at(&self, loc: Location, cx: &App) -> Vec<LinkedWorkerSummary> {
+        match loc {
+            Location::Live(pane, index) => {
+                let Some(pane) = self.panes.get(pane).map(|pane| pane.read(cx)) else {
+                    return Vec::new();
+                };
+                pane.store
+                    .as_ref()
+                    .and_then(|store| {
+                        let row = store.threads().get(index)?;
+                        store.session_mark(&row.id, "linked_workers")
+                    })
+                    .map(linked_worker_roster)
+                    .unwrap_or_default()
+            }
+            Location::Hosted(index) => self
+                .discovery
+                .hosted
+                .get(index)
+                .map(|hosted| hosted.linked.clone())
+                .unwrap_or_default(),
+            Location::Saved(_) | Location::PinnedCache(_) => Vec::new(),
         }
     }
 
@@ -1008,13 +1105,14 @@ impl Host {
         &self,
         key: &Key,
         children: &HashMap<&Key, Vec<(&Key, i64, Location)>>,
+        linked: &HashMap<&Key, Vec<&LinkedWorkerSummary>>,
         cx: &App,
         out: &mut HashMap<(PathBuf, String), Tree>,
     ) -> Tree {
         let mut total = Tree::default();
         for (child, ts, loc) in children.get(key).into_iter().flatten() {
             let own = self.status_at(*loc, cx);
-            let below = self.walk_tree(child, children, cx, out);
+            let below = self.walk_tree(child, children, linked, cx, out);
             let running = own == Some("Running");
             total.children += 1;
             total.descendants += 1 + below.descendants;
@@ -1028,6 +1126,10 @@ impl Host {
                 total.first_running.get_or_insert(first);
             }
         }
+        add_linked(
+            &mut total,
+            linked.get(key).map(Vec::as_slice).unwrap_or_default(),
+        );
         if total.children > 0 {
             out.insert((key.0.clone(), key.2.clone()), total.clone());
         }
@@ -1259,6 +1361,7 @@ impl Host {
                 origin: self.origin_at(loc, cx),
                 result,
                 matched,
+                linked: self.linked_at(loc, cx),
             };
             match entries.entry(key) {
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
@@ -1321,6 +1424,24 @@ impl Host {
         let by_project: HashMap<_, _> = entries
             .keys()
             .map(|k| ((k.0.clone(), k.2.clone()), k))
+            .collect();
+        // Jobs a lead dispatched to linked worker hosts nest under it, unless the
+        // receiving session is already a row here.
+        let linked: HashMap<&Key, Vec<&LinkedWorkerSummary>> = entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                let workers = linked_children(&entry.linked, |target| {
+                    by_scope.contains_key(&(
+                        target.scope.project.clone(),
+                        Scope {
+                            runtime: target.scope.route.runtime,
+                            api: target.scope.route.is_api(),
+                        },
+                        target.session.clone(),
+                    ))
+                });
+                (!workers.is_empty()).then_some((key, workers))
+            })
             .collect();
         let mut resolved_parents: HashMap<&Key, &Key> = HashMap::new();
         let mut links: HashMap<(PathBuf, String), ParentLink> = HashMap::new();
@@ -1456,7 +1577,7 @@ impl Host {
         // say what is running under it.
         let mut tree = HashMap::new();
         for (key, _, _) in &roots {
-            self.walk_tree(key, &children, cx, &mut tree);
+            self.walk_tree(key, &children, &linked, cx, &mut tree);
         }
         let worker_results = self.discovery.worker_results();
         self.workers.update(cx, |index, cx| {
@@ -1502,6 +1623,12 @@ impl Host {
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| (b.2).1.cmp(&(a.2).1))
         });
+        let mut children = nest_linked(
+            children.into_iter().map(|(parent, kids)| {
+                (parent, kids.into_iter().map(|(k, ts, _)| (k, ts)).collect())
+            }),
+            linked.iter().map(|(lead, workers)| (*lead, workers.len())),
+        );
         let mut catalog = Vec::new();
         let mut ordinal = 0;
         let push_thread = |catalog: &mut Vec<CatalogEntry>,
@@ -1522,10 +1649,25 @@ impl Host {
             });
             *ordinal += 1;
         };
-        fn node_key<'a>(node: &(&'a Key, i64, Location)) -> (&'a Key, i64) {
-            (node.0, node.1)
+        let push_linked =
+            |catalog: &mut Vec<CatalogEntry>, lead: &Key, index: usize, depth, is_last_child| {
+                catalog.push(CatalogEntry::Linked {
+                    lead: entries[lead].loc,
+                    worker: Box::new(linked[lead][index].clone()),
+                    depth,
+                    is_last_child,
+                });
+            };
+        fn node_key<'a>(node: &(Branch<&'a Key>, i64)) -> (Branch<&'a Key>, i64) {
+            *node
         }
-        let expanded = |key: &Key| {
+        fn branch_root(node: (&Key, i64, Location)) -> (Branch<&Key>, i64) {
+            (Branch::Thread(node.0), node.1)
+        }
+        let expanded = |node: Branch<&Key>| {
+            let Branch::Thread(key) = node else {
+                return false;
+            };
             let fold_key = (key.0.clone(), key.2.clone());
             tree_snapshot
                 .get(&fold_key)
@@ -1536,12 +1678,12 @@ impl Host {
                          ordinal: &mut usize,
                          root| {
             walk_branch(
-                root,
+                branch_root(root),
                 node_key,
                 children,
                 expanded,
-                |key, timestamp, depth, is_last_child| {
-                    push_thread(
+                |node, timestamp, depth, is_last_child| match node {
+                    Branch::Thread(key) => push_thread(
                         catalog,
                         ordinal,
                         key,
@@ -1549,7 +1691,10 @@ impl Host {
                         depth,
                         is_last_child,
                         false,
-                    )
+                    ),
+                    Branch::Linked(lead, index) => {
+                        push_linked(catalog, lead, index, depth, is_last_child)
+                    }
                 },
             );
         };
@@ -1599,6 +1744,7 @@ impl Host {
                         .then_with(|| (a.0).2.cmp(&(b.0).2))
                         .then_with(|| (a.0).0.cmp(&(b.0).0))
                 });
+                let recent: Vec<_> = recent.into_iter().map(branch_root).collect();
                 let rows = timeline_rows(
                     &recent,
                     node_key,
@@ -1613,7 +1759,7 @@ impl Host {
                             catalog.push(CatalogEntry::Day { day, count, folded })
                         }
                         TimelineRow::Thread {
-                            key,
+                            key: Branch::Thread(key),
                             timestamp,
                             depth,
                             is_last_child,
@@ -1626,6 +1772,12 @@ impl Host {
                             is_last_child,
                             false,
                         ),
+                        TimelineRow::Thread {
+                            key: Branch::Linked(lead, index),
+                            depth,
+                            is_last_child,
+                            ..
+                        } => push_linked(&mut catalog, lead, index, depth, is_last_child),
                     }
                 }
             }
@@ -1864,6 +2016,124 @@ impl Host {
             catalog.push(CatalogEntry::NoRunning);
         }
         self.catalog = catalog;
+    }
+}
+
+#[cfg(test)]
+mod linked_worker_tests {
+    use super::{
+        Branch, TimelineRow, Tree, add_linked, linked_children, nest_linked, timeline_rows,
+    };
+    use ox_desk_core::host_protocol::Scope;
+    use ox_desk_core::origin::{LinkedWorkerSession, LinkedWorkerSummary};
+    use ox_desk_core::store::Route;
+    use std::collections::HashSet;
+
+    fn job(job: u64, status: &str, session: Option<&str>) -> LinkedWorkerSummary {
+        LinkedWorkerSummary {
+            job,
+            host: "n0rpan-id".into(),
+            name: "n0rpan".into(),
+            title: Some(format!("Job {job}")),
+            route: Route::CODEX_SUBSCRIPTION,
+            status: status.into(),
+            ceiling: None,
+            actual_model: None,
+            target: session.map(|session| LinkedWorkerSession {
+                scope: Scope {
+                    project: "/work/ox".into(),
+                    route: Route::CODEX_SUBSCRIPTION,
+                },
+                session: session.into(),
+            }),
+            phone_target: None,
+        }
+    }
+
+    #[test]
+    fn a_linked_job_already_listed_in_this_catalog_is_not_nested_twice() {
+        let roster = [
+            job(1, "running", Some("here")),
+            job(2, "running", Some("remote")),
+            job(3, "starting", None),
+        ];
+        let nested = linked_children(&roster, |target| target.session == "here");
+        assert_eq!(
+            nested.iter().map(|w| w.job).collect::<Vec<_>>(),
+            [2, 3],
+            "a job without a session yet still nests"
+        );
+    }
+
+    #[test]
+    fn linked_jobs_count_in_the_leads_branch_badge() {
+        let roster = [
+            job(1, "running", None),
+            job(2, "returning_result", None),
+            job(3, "waiting_for_operator", None),
+            job(4, "completed", None),
+        ];
+        let mut tree = Tree {
+            children: 1,
+            descendants: 2,
+            running: 1,
+            ..Tree::default()
+        };
+        add_linked(&mut tree, &roster.iter().collect::<Vec<_>>());
+        assert_eq!(
+            (tree.children, tree.descendants, tree.running, tree.waiting),
+            (5, 6, 3, 1)
+        );
+        assert_eq!(
+            tree.first_running, None,
+            "a remote job cannot open as a thread"
+        );
+    }
+
+    #[test]
+    fn linked_jobs_nest_after_local_workers_and_fold_with_their_lead() {
+        let lay_out = |expanded: &[&str]| {
+            let mut tree = nest_linked([("lead", vec![("local", 50)])], [("lead", 2), ("solo", 1)]);
+            let expanded: HashSet<_> = expanded.iter().copied().collect();
+            let roots = [(Branch::Thread("lead"), 100), (Branch::Thread("solo"), 90)];
+            timeline_rows(
+                &roots,
+                |node| *node,
+                &mut tree,
+                |_| 0,
+                |_| false,
+                |node| matches!(node, Branch::Thread(key) if expanded.contains(key)),
+            )
+            .into_iter()
+            .filter_map(|row| match row {
+                TimelineRow::Thread {
+                    key,
+                    depth,
+                    is_last_child,
+                    ..
+                } => Some((key, depth, is_last_child)),
+                TimelineRow::Day { .. } => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lay_out(&["lead", "solo"]),
+            [
+                (Branch::Thread("lead"), 0, true),
+                (Branch::Thread("local"), 1, false),
+                (Branch::Linked("lead", 0), 1, false),
+                (Branch::Linked("lead", 1), 1, true),
+                (Branch::Thread("solo"), 0, true),
+                (Branch::Linked("solo", 0), 1, true),
+            ]
+        );
+        assert_eq!(
+            lay_out(&[]),
+            [
+                (Branch::Thread("lead"), 0, true),
+                (Branch::Thread("solo"), 0, true)
+            ]
+        );
     }
 }
 
@@ -2525,12 +2795,25 @@ mod parent_link_tests {
                 }),
                 result: None,
                 matched: true,
+                linked: if host {
+                    super::linked_worker_roster(&serde_json::json!([{
+                        "job": 7, "host": "n0rpan-id", "name": "n0rpan", "title": null,
+                        "route": Route::CODEX_SUBSCRIPTION, "status": "running", "target": null,
+                    }]))
+                } else {
+                    Vec::new()
+                },
             };
             let mut row = candidate(host_first);
             row.merge(candidate(!host_first));
             assert!(matches!(row.loc, Location::Saved(0)));
             assert_eq!(row.order.0, 2);
             assert_eq!(row.parent.as_deref(), Some("p"));
+            assert_eq!(
+                row.linked.iter().map(|w| w.job).collect::<Vec<_>>(),
+                [7],
+                "the host's compact linked-worker roster survives a richer native row"
+            );
             let parent = ParentLink::from_origin(row.origin.as_ref().unwrap()).unwrap();
             assert_eq!(
                 (parent.id.as_str(), parent.route),

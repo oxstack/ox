@@ -96,6 +96,13 @@ enum CatalogEntry {
         result: Option<SessionOutcome>,
         in_finished_shelf: bool,
     },
+    /// A job the lead at `lead` dispatched to a linked worker host, nested under it.
+    Linked {
+        lead: Location,
+        worker: Box<ox_desk_core::origin::LinkedWorkerSummary>,
+        depth: usize,
+        is_last_child: bool,
+    },
 }
 
 /// Inline editor state for renaming a thread row or creating/renaming a user section in the sidebar.
@@ -2264,6 +2271,84 @@ impl Host {
         cx.stop_propagation();
     }
 
+    /// A job a lead dispatched to a linked worker host, nested under the lead.
+    fn linked_row(
+        &self,
+        lead: Location,
+        worker: &ox_desk_core::origin::LinkedWorkerSummary,
+        depth: usize,
+        is_last_child: bool,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::get(cx);
+        let model = crate::kit::ListRow {
+            cartridge: activity::Cartridge::Worker,
+            title: worker
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("Worker #{}", worker.job)),
+            route: format!("Worker on {} · {}", worker.name, worker.route.label()),
+            status: Some(worker.status_label()),
+            depth,
+            is_last_child,
+            subordinate: Some(crate::kit::SubordinateKind::Worker),
+            ..Default::default()
+        };
+        let id = SharedString::from(format!("linked-worker-{}-{}", worker.host, worker.job));
+        let worker = worker.clone();
+        gpui::div()
+            .w(width)
+            .relative()
+            .px(px(crate::kit::GUTTER))
+            .child(model.render_with_menu(
+                p,
+                id,
+                None,
+                cx.listener(move |s, _, window, cx| {
+                    window.focus(&s.list_focus, cx);
+                    s.open_linked_worker(lead, &worker, window, cx);
+                }),
+            ))
+            .into_any_element()
+    }
+
+    /// Open a linked job's session on its worker host, as the lead's Workers panel
+    /// does. When this Desktop cannot reach that host, show the lead with its
+    /// Workers panel open instead; the panel says how to add the host.
+    fn open_linked_worker(
+        &mut self,
+        lead: Location,
+        worker: &ox_desk_core::origin::LinkedWorkerSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.as_ref().and_then(WeakEntity::upgrade);
+        if let Some((workspace, target)) = workspace.zip(worker.target.as_ref())
+            && let Some(destination) =
+                workspace
+                    .read(cx)
+                    .linked_session(&worker.host, &target.scope, &target.session, cx)
+        {
+            // The workspace switches hosts, which can update this view: run after it.
+            cx.defer_in(window, move |_, window, cx| {
+                workspace.update(cx, |s, cx| s.open_destination(&destination, window, cx));
+            });
+            return;
+        }
+        let Some((row, project, scope)) = self
+            .located(lead, cx)
+            .map(|(row, project, scope)| (row.clone(), project.to_owned(), scope))
+        else {
+            return;
+        };
+        self.with_project_dir(project, false, window, cx, move |s, project, window, cx| {
+            let id = row.id.clone();
+            s.activate_row_then(project, scope, row, None, false, window, cx);
+            s.panes[s.active].update(cx, |pane, cx| pane.show_worker_results(id, cx));
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_section_header(
         p: Palette,
@@ -2826,6 +2911,15 @@ impl Host {
                         )
                         .into_any_element(),
                     );
+                    continue;
+                }
+                CatalogEntry::Linked {
+                    lead,
+                    worker,
+                    depth,
+                    is_last_child,
+                } => {
+                    rows.push(self.linked_row(*lead, worker, *depth, *is_last_child, width, cx));
                     continue;
                 }
                 CatalogEntry::ViewFinished => {

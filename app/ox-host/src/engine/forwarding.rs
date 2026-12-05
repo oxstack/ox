@@ -1202,7 +1202,29 @@ mod tests {
                 engine.cold[&other].sessions[0].detail["linked_workers"][0]["job"],
                 13
             );
-            assert!(catalog_row(&rows[0]).detail["linked_workers"].is_null());
+            // The sidebar catalog carries only what nesting needs, never the
+            // ceiling, model or phone target of the full roster.
+            let lead = rows.iter().find(|row| row.id == "lead").unwrap();
+            let compact = catalog_row(lead).detail["linked_workers"].clone();
+            assert_eq!(
+                compact[0],
+                json!({
+                    "job": workers[0]["job"], "host": "studio", "name": workers[0]["name"],
+                    "title": "Review retry edge cases", "route": workers[0]["route"],
+                    "status": "completed", "target": workers[0]["target"],
+                })
+            );
+            assert_eq!(compact[1]["status"], "starting");
+            assert!(compact[1]["target"].is_null());
+            let summaries = ox_desk_core::origin::linked_worker_roster(&compact);
+            assert_eq!(summaries.len(), 2);
+            assert_eq!(summaries[0].ceiling, None);
+            assert_eq!(summaries[0].phone_target, None);
+            assert!(
+                catalog_row(rows.iter().find(|row| row.id == "sibling").unwrap()).detail
+                    ["linked_workers"]
+                    .is_null()
+            );
         }
     }
 }

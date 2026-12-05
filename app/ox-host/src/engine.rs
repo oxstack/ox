@@ -4274,6 +4274,10 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
     ]
     .into_iter()
     .filter_map(|k| Some((k.to_owned(), view.detail.get(k)?.clone())))
+    .chain(
+        catalog_linked_workers(&view.detail["linked_workers"])
+            .map(|jobs| ("linked_workers".to_owned(), jobs)),
+    )
     .collect::<serde_json::Map<_, _>>()
     .into();
     wire::SessionView {
@@ -4290,6 +4294,25 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
             .collect(),
         detail,
     }
+}
+/// The linked-worker roster a sidebar needs to nest remote workers under their
+/// lead: identity, host, title, route, status and target session. Ceilings,
+/// models and phone targets stay on the full session view.
+fn catalog_linked_workers(roster: &serde_json::Value) -> Option<serde_json::Value> {
+    let jobs: Vec<_> = roster
+        .as_array()?
+        .iter()
+        .filter_map(|job| {
+            let job = job.as_object()?;
+            Some(
+                ["job", "host", "name", "title", "route", "status", "target"]
+                    .into_iter()
+                    .filter_map(|k| Some((k.to_owned(), job.get(k)?.clone())))
+                    .collect::<serde_json::Map<_, _>>(),
+            )
+        })
+        .collect();
+    (!jobs.is_empty()).then(|| jobs.into())
 }
 fn catalog_detail(state: &ScopeState) -> serde_json::Value {
     let requests: std::collections::BTreeSet<_> = state
