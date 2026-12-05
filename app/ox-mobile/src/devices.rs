@@ -1,11 +1,12 @@
 //! Paired-device management for the phone.
 use crate::{
     arcade::{self, Palette, Tone},
-    mobile::{Mobile, button, column, scroll},
+    keyboard_on_tap,
+    mobile::{Mobile, button, column, keyboard, scroll},
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement, ParentElement as _,
-    Styled as _, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _,
@@ -69,6 +70,12 @@ impl Reply {
     }
 }
 
+struct Rename {
+    id: String,
+    input: Entity<InputState>,
+    _keyboard: Subscription,
+}
+
 #[derive(Default)]
 pub(crate) struct Devices {
     pub snapshot: Option<Reply>,
@@ -78,7 +85,7 @@ pub(crate) struct Devices {
     polling: Option<Task<()>>,
     visible: bool,
     invitation: invitation::State,
-    rename: Option<(String, Entity<InputState>)>,
+    rename: Option<Rename>,
 }
 
 impl Devices {
@@ -86,7 +93,13 @@ impl Devices {
         self.visible = false;
         self.polling = None;
         self.invitation.leave();
-        self.rename = None;
+        self.close_rename();
+    }
+
+    fn close_rename(&mut self) {
+        if self.rename.take().is_some() {
+            gpui_mobile::hide_keyboard();
+        }
     }
 }
 
@@ -204,7 +217,7 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, acti
             match result {
                 Ok((reply, notice)) => {
                     if renamed {
-                        app.devices.rename = None;
+                        app.devices.close_rename();
                     }
                     app.devices.snapshot = Some(reply);
                     app.devices.notice = notice;
@@ -589,19 +602,20 @@ fn device_row(
                     }),
             )
         });
-    if let Some((_, input)) = app
+    if let Some(rename) = app
         .devices
         .rename
         .as_ref()
-        .filter(|(id, _)| id == &device.id)
+        .filter(|draft| draft.id == device.id)
     {
-        let input = input.clone();
+        let input = rename.input.clone();
         return card
-            .child(
+            .child(keyboard_on_tap(
                 Input::new(&input)
                     .min_h(px(arcade::TOUCH_TARGET))
                     .disabled(busy),
-            )
+                input.read(cx).focus_handle(cx),
+            ))
             .child(
                 div()
                     .flex()
@@ -627,7 +641,7 @@ fn device_row(
                         button(("cancel-device-name", index), "Cancel")
                             .disabled(busy)
                             .on_click(cx.listener(|app, _, _, cx| {
-                                app.devices.rename = None;
+                                app.devices.close_rename();
                                 cx.notify();
                             })),
                     ),
@@ -647,8 +661,16 @@ fn device_row(
                         let input = cx.new(|cx| {
                             InputState::new(window, cx).default_value(default_name.clone())
                         });
-                        input.read(cx).focus_handle(cx).focus(window, cx);
-                        app.devices.rename = Some((id.clone(), input));
+                        let focus = input.read(cx).focus_handle(cx);
+                        let subscription = cx.subscribe_in(&input, window, |_, _, event, _, _| {
+                            keyboard(event);
+                        });
+                        app.devices.rename = Some(Rename {
+                            id: id.clone(),
+                            input,
+                            _keyboard: subscription,
+                        });
+                        window.on_next_frame(move |window, cx| focus.focus(window, cx));
                         cx.notify();
                     })),
             )
