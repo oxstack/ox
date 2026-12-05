@@ -726,20 +726,21 @@ def recovery(f):
         pid = f.events("spawn")[-1]["pid"]
         Path(f.control_socket).unlink()
         os.kill(pid, signal.SIGKILL)
+    def recovered(count):
+        return (len(f.events("spawn")) == count and len(f.events("history-reply")) == count
+                and f.stats()["connected"])
+
     disconnect()
-    wait(lambda: len(f.events("spawn")) == 2 and len(f.events("history-reply")) == 2)
-    wait(lambda: "preserve" in f.words())
-    disconnect()
-    wait(lambda: not f.stats()["connected"])
-    # The recovery screen words its message ("The session host stopped"), so wait for the
-    # Reconnect button itself rather than any one word.
-    wait(lambda: f.control("retry-connection"))
-    time.sleep(.5)
+    # Brief connections that fail again use the remaining retry budget.
+    for count in range(2, 5):
+        f.wait_for(f"automatic recovery {count - 1} and restored history", lambda: recovered(count))
+        disconnect()
+    f.wait_for("Reconnect after exhausting automatic retries", lambda: f.control("retry-connection"))
     automatic = len(f.events("spawn")) - 1
     f.press("retry-connection")
-    wait(lambda: len(f.events("spawn")) == 3 and len(f.events("history-reply")) == 3)
+    f.wait_for("manual recovery and restored history", lambda: recovered(5))
     survived = "preserve" in f.words()
-    record("reconnect", automatic == 1 and survived and not f.events("send"), automatic_restarts=automatic,
+    record("reconnect", automatic == 3 and survived and not f.events("send"), automatic_restarts=automatic,
            manual_restarts=1, draft_restored=survived, replayed_sends=len(f.events("send")))
 
 

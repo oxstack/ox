@@ -3,6 +3,51 @@ use ox_desk_core::{transcript::Row, transcript::item::Item};
 use std::{sync::mpsc, time::Duration};
 
 #[test]
+fn reconnect_retries_are_bounded_and_reset_after_a_stable_connection() {
+    let mut retries = super::ConnectionRetries::default();
+    let now = Instant::now();
+
+    assert_eq!(retries.next_delay(now), Some(Duration::from_secs(1)));
+    assert_eq!(retries.next_delay(now), Some(Duration::from_secs(3)));
+
+    // A successful snapshot followed by another immediate close keeps the
+    // remaining attempt rather than restarting the sequence.
+    retries.ready(now);
+    let short_connection = now + Duration::from_millis(500);
+    assert_eq!(
+        retries.next_delay(short_connection),
+        Some(Duration::from_secs(10))
+    );
+    assert_eq!(retries.next_delay(short_connection), None);
+
+    retries.ready(short_connection);
+    let stable_connection = short_connection + super::STABLE_CONNECTION;
+    retries.ready(stable_connection);
+    assert_eq!(
+        retries.next_delay(stable_connection),
+        Some(Duration::from_secs(1))
+    );
+}
+
+#[test]
+fn reconnect_retries_transport_errors_and_explains_the_manual_action() {
+    use std::io::ErrorKind;
+    assert!(super::retryable_open_error(ErrorKind::ConnectionReset));
+    assert!(super::retryable_open_error(ErrorKind::UnexpectedEof));
+    assert!(!super::retryable_open_error(ErrorKind::PermissionDenied));
+    assert!(!super::retryable_open_error(ErrorKind::Unsupported));
+
+    let diagnostic = "Connection reset by peer (os error 104)";
+    let message = super::reconnect_message(diagnostic);
+    assert!(message.contains("Press Reconnect"));
+    assert!(message.contains(diagnostic));
+    assert_eq!(
+        super::reconnect_message("Session host disconnected"),
+        "Lost the connection to the session host. Press Reconnect to try again."
+    );
+}
+
+#[test]
 fn header_state_reports_connecting_and_streaming_truthfully() {
     // No store yet is the fresh/unstarted state, not an ended session.
     assert_eq!(HeaderState::of(None, false), HeaderState::Idle);
