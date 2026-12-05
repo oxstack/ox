@@ -416,7 +416,9 @@ struct PreviewKey {
 enum ProjectsRefresh {
     #[default]
     Idle,
-    Loading { _task: Task<()> },
+    Loading {
+        _task: Task<()>,
+    },
     Interrupted,
 }
 
