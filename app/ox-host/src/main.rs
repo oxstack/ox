@@ -91,11 +91,8 @@ fn run(paths: Paths) -> io::Result<()> {
     unsafe {
         env::set_var("OX_HOST_LIFETIME_SOCKET", &lease.path);
     }
-    let mut engine = Engine::open(
-        runtime::RuntimeConfig::discover()?,
-        &paths.state_dir,
-        tx.clone(),
-    )?;
+    let runtime = runtime::RuntimeConfig::discover()?;
+    let mut engine = Engine::open(runtime.clone(), &paths.state_dir, tx.clone())?;
     let (mut signal_input, signal_output) = UnixStream::pair()?;
     signal_output.set_nonblocking(true)?;
     SIGNAL_FD.store(signal_output.as_raw_fd(), Ordering::Relaxed);
@@ -125,7 +122,7 @@ fn run(paths: Paths) -> io::Result<()> {
         }
     });
     updates::start(paths.clone(), tx.clone())?;
-    lease.listen(tx.clone())?;
+    lease.listen(tx.clone(), runtime)?;
     let jobs = tx.clone();
     let listener = guard.listener.try_clone()?;
     thread::spawn(move || {

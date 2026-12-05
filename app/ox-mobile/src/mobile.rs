@@ -412,6 +412,16 @@ struct PreviewKey {
     scope: Scope,
 }
 
+#[derive(Default)]
+enum ProjectsRefresh {
+    #[default]
+    Idle,
+    Loading {
+        _task: Task<()>,
+    },
+    Interrupted,
+}
+
 pub(crate) struct Mobile {
     screen: Screen,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -527,6 +537,7 @@ pub(crate) struct Mobile {
     pub(crate) running: running::Running,
     project_memory: ProjectMemoryState,
     pub(crate) directory: Directory,
+    projects_refresh: ProjectsRefresh,
     /// Defined projects: the open project, its forms and Home's recent threads.
     projects_ui: projects_view::ProjectsUi,
     /// The route of the last session this phone opened, which "New thread" uses.
@@ -1044,6 +1055,7 @@ impl Mobile {
             running: running::Running::default(),
             project_memory: ProjectMemoryState::default(),
             directory: Directory::default(),
+            projects_refresh: ProjectsRefresh::default(),
             projects_ui: projects_view::ProjectsUi::default(),
             last_route: None,
             start_thread_in: None,
@@ -2583,8 +2595,8 @@ impl Mobile {
         self.notice = None;
         // A tap or move can adopt a host whose project list was not read yet.
         if screen == Screen::Projects
-            && self.directory.support.projects
-            && self.directory.defined.is_none()
+            && (matches!(self.projects_refresh, ProjectsRefresh::Interrupted)
+                || (self.directory.support.projects && self.directory.defined.is_none()))
         {
             self.refresh_projects(window, cx);
         }
@@ -3049,6 +3061,7 @@ impl Mobile {
         self.folders = None;
         self.browsing_unavailable = false;
         self.directory = Directory::default();
+        self.projects_refresh = ProjectsRefresh::Idle;
         self.projects_ui.reset();
         self.favorite_models.clear();
         self.favorites_task = None;
@@ -3070,10 +3083,19 @@ impl Mobile {
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
+    fn can_open_hosts(&self) -> bool {
+        !self.busy || matches!(self.projects_refresh, ProjectsRefresh::Loading { .. })
+    }
+
     /// Show the saved host list. Reads this phone's storage only.
     fn open_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if !self.can_open_hosts() {
             return;
+        }
+        if matches!(self.projects_refresh, ProjectsRefresh::Loading { .. }) {
+            // Drop the old host's reply before the picker takes over the UI.
+            self.projects_refresh = ProjectsRefresh::Interrupted;
+            self.busy = false;
         }
         if self.screen != Screen::Hosts {
             self.hosts_back = if self.screen == Screen::Pair {
@@ -3095,9 +3117,14 @@ impl Mobile {
         let task = cx.background_spawn(async move { remote::hosts() });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 if app.screen != Screen::Hosts {
+                    if app.screen == Screen::Projects
+                        && matches!(app.projects_refresh, ProjectsRefresh::Interrupted)
+                    {
+                        app.refresh_projects(window, cx);
+                    }
                     cx.notify();
                     return;
                 }
@@ -3263,9 +3290,10 @@ impl Mobile {
         let task = cx.background_spawn(async move {
             remote::read_with_retry(executor, || remote::directory(client.clone())).await
         });
-        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+        let request = cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _window, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.projects_refresh = ProjectsRefresh::Idle;
                 app.busy = false;
                 match result {
                     Ok(mut directory) => {
@@ -3281,7 +3309,7 @@ impl Mobile {
                             directory.new_thread_route = app.directory.new_thread_route.take();
                         }
                         app.directory = directory;
-                        app.projects_loaded(_window, cx);
+                        app.projects_loaded(window, cx);
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -3293,16 +3321,17 @@ impl Mobile {
                     &app.origin,
                 );
                 if let Some((target, origin)) = invitation {
-                    app.open_invitation(target, origin, _window, cx);
+                    app.open_invitation(target, origin, window, cx);
                 }
                 #[cfg(any(
                     target_os = "ios",
                     all(target_os = "android", feature = "android-fcm")
                 ))]
-                app.pump_tap(_window, cx);
+                app.pump_tap(window, cx);
                 cx.notify();
             });
-        }));
+        });
+        self.projects_refresh = ProjectsRefresh::Loading { _task: request };
         cx.notify();
     }
 
@@ -6701,8 +6730,20 @@ impl Mobile {
         .size_0()
     }
 
-    /// A Done bar directly above the keyboard while a GPUI field holds it. The
-    /// iOS message composer is native and has its own.
+    #[cfg(target_os = "android")]
+    fn android_composer_inline_dismiss(&self, window: &Window, cx: &App) -> bool {
+        self.screen == Screen::Conversation
+            && self.cabinet.is_none()
+            && self.keyboard_px > 0
+            && !self
+                .native_transcript_entry
+                .as_ref()
+                .is_some_and(native_transcript::Entry::is_open)
+            && self.composer.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// A Done bar directly above the keyboard while a GPUI form field holds it.
+    /// Conversation composers integrate keyboard dismissal inside the composer.
     fn keyboard_done_bar(
         &self,
         window: &Window,
@@ -6720,7 +6761,15 @@ impl Mobile {
                 .is_some_and(native_transcript::Entry::is_open);
         #[cfg(target_os = "ios")]
         let visible = gpui_mobile::keyboard_height() > 0.0;
-        if !crate::keyboard_dismiss::done_bar(self.field_focused(window, cx), visible) {
+        #[cfg(target_os = "android")]
+        let composer_inline_dismiss = self.android_composer_inline_dismiss(window, cx);
+        #[cfg(not(target_os = "android"))]
+        let composer_inline_dismiss = false;
+        if !crate::keyboard_dismiss::done_bar(
+            self.field_focused(window, cx),
+            visible,
+            composer_inline_dismiss,
+        ) {
             return None;
         }
         let palette = Palette::get(cx);
@@ -7342,7 +7391,7 @@ impl Mobile {
                     .child(
                         button("paired-hosts", "Hosts")
                             .flex_1()
-                            .disabled(self.busy)
+                            .disabled(!self.can_open_hosts())
                             .on_click(window.listener_for(entity, |app, _, window, cx| {
                                 app.open_hosts(window, cx)
                             })),
@@ -11547,6 +11596,8 @@ impl Mobile {
                     controls.push(self.suggestion_list(suggestions, cx).into_any_element());
                 }
                 #[cfg(target_os = "android")]
+                let composer_inline_dismiss = self.android_composer_inline_dismiss(window, cx);
+                #[cfg(target_os = "android")]
                 controls.push(
                     column()
                         .flex_shrink_0()
@@ -11567,6 +11618,20 @@ impl Mobile {
                                 .items_center()
                                 .justify_end()
                                 .gap_2()
+                                .when(composer_inline_dismiss, |row| {
+                                    row.child(
+                                        button("keyboard-done", "Done")
+                                            .ghost()
+                                            .accessibility_label("Hide keyboard")
+                                            .on_click(cx.listener(|_, _, window, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                Self::dismiss_keyboard(window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .when(self.can_attach_from_composer(), |row| {
                                     row.child(
                                         button("attach-image", "+ Attach")

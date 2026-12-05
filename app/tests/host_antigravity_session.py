@@ -3,7 +3,8 @@
 Usage: python3 app/tests/host_antigravity_session.py OX_HOST OX [LINUX_AGY]
 The optional official binary exercises the signed-out service in an isolated home.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import base64
 import json
 import os
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 
 from host_fixture import session_host
 from host_stock_session import Client as SessionClient, ask, change
@@ -197,7 +199,7 @@ def run(root, host, helper, log):
 
     first = prompt_path.read_text()
     assert first.startswith("<ox-handoff>\n") and first.endswith("</ox-handoff>\n\n" + REQUEST), first
-    assert SOURCE_PLAN in first and "read_ox_thread" not in first, first
+    assert SOURCE_PLAN in first and "read_ox_thread" in first, first
     frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
     assert frames[-1]["params"]["prompt"][-1] == ACP_IMAGE
     methods = [frame["method"] for frame in frames if "method" in frame]
@@ -338,6 +340,7 @@ def yolo_with_memory(root, host, helper, log):
     assert before[0]["annotations"]["audience"] == ["assistant"], before
     resource = before[0]["resource"]["text"]
     assert "OX Desktop" in resource and PINNED_MEMORY in resource and LOCAL_MEMORY not in resource, resource
+    assert "list_ox_hosts" in resource and "recall_ox_memory" in resource, resource
     assert before[1:] == [{"type": "text", "text": first}, ACP_IMAGE], before
     assert [part for part in after if part["type"] != "resource"] == [ACP_IMAGE], after
     assert PINNED_MEMORY not in json.dumps(after) and LOCAL_MEMORY not in json.dumps(after), after
@@ -385,6 +388,71 @@ def text_only(root, host, helper, log):
     print("PASS: a text-only ACP server reports the attachment error before creating a session")
 
 
+class EnvProvider(BaseHTTPRequestHandler):
+    def do_POST(self):
+        assert self.path == "/v1/responses", self.path
+        assert self.headers.get("Authorization") == "Bearer fixture-host-only-key"
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert request["model"] == "fixture-model", request
+        event = {"type": "response.completed", "response": {"output": [
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "The host API key worked."}]}]}}
+        body = f"data: {json.dumps(event)}\n\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+@contextmanager
+def env_provider(root, env):
+    env["ANTIGRAVITY_FIXTURE_API_KEY"] = "fixture-host-only-key"
+    with HTTPServer(("127.0.0.1", 0), EnvProvider) as provider:
+        (root / "codex/codeox.toml").write_text(f"""
+[providers.fixture]
+base_url = "http://127.0.0.1:{provider.server_port}/v1"
+wire_api = "responses"
+env_key = "ANTIGRAVITY_FIXTURE_API_KEY"
+discovery = false
+[[providers.fixture.models]]
+id = "fixture-model"
+""")
+        worker = Thread(target=provider.serve_forever)
+        worker.start()
+        try:
+            yield
+        finally:
+            provider.shutdown()
+            worker.join()
+
+
+def worker_launch(root, host, helper, log):
+    env = setup(root, host, helper)
+    env["CLAUDE_CONFIG_DIR"] = str(root / "project/native")
+    install_claude(root)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    route = scope(root, "antigravity")
+    with env_provider(root, env), session_host(root / "bin/ox-host", root, env, log), \
+            closing(Client(env["OX_HOST_SOCKET"])) as target:
+        ready(target, route)
+        target.act(route, "start-worker", {"send_text": [None, "Start one OX worker"]})
+        session = response(target, "start-worker", {"opened"})["thread"]
+        target.until(lambda f: any(
+            c.get("session", {}).get("id") == session and
+            (c["session"]["detail"].get("last_result") or {}).get("turn") == "2"
+            for c in f.get("changes", [])))
+        state = snapshot(target, route)
+        row = next(row for row in state["sessions"] if row["id"] == session)
+        assert row["detail"]["worker_notice"]["status"] == "completed", row
+        assert texts(state["transcripts"][session], "assistant") == [
+            "Started the fixture worker.", "Received the fixture worker result."]
+    print("PASS: Antigravity uses a host-only API key, starts a worker, and receives its result")
+
+
 def check(test, *paths):
     with tempfile.TemporaryDirectory(prefix="ox-host-agy-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
@@ -394,9 +462,10 @@ def check(test, *paths):
             except Exception:
                 log.seek(0)
                 print(log.read(), file=sys.stderr, end="")
-                frames = root / "agy.jsonl"
-                if frames.is_file():
-                    print(frames.read_text(), file=sys.stderr, end="")
+                for name in ("agy-errors", "agy.jsonl"):
+                    output = root / name
+                    if output.is_file():
+                        print(output.read_text(), file=sys.stderr, end="")
                 raise
 
 
@@ -405,6 +474,7 @@ if __name__ == "__main__":
         raise SystemExit("Usage: host_antigravity_session.py OX_HOST OX [LINUX_AGY]")
     paths = [Path(value).resolve(strict=True) for value in sys.argv[1:]]
     check(run, *paths[:2])
+    check(worker_launch, *paths[:2])
     check(steer, *paths[:2])
     check(yolo_with_memory, *paths[:2])
     check(text_only, *paths[:2])
