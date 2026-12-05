@@ -306,6 +306,23 @@ fn incoming(
                     ))
                 }),
         );
+    let card = if grant.may_launch
+        && grant.ceiling == Level::Yolo
+        && let Some(policy) = inventory.mode_policy
+    {
+        card.child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(format!(
+                    "{} · {}",
+                    policy.label(),
+                    policy.linked_yolo_description()
+                )),
+        )
+    } else {
+        card
+    };
     let Some(edit) = link.memory_edit().filter(|edit| inventory.matches(edit)) else {
         return card;
     };

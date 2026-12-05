@@ -352,7 +352,7 @@ impl Engine {
 
     /// Hold a YOLO child for the operator and tell the parent at once.
     pub(super) fn ask_yolo(&mut self, asking: Asking, reply: Replier) -> io::Result<()> {
-        let parent = asking.origin.parent.scope.clone();
+        let approval_scope = asking.approval_scope().cloned();
         let origin = asking.origin.clone();
         self.ledger.change(|d| {
             d.worker_notices.observe(
@@ -366,8 +366,8 @@ impl Engine {
         self.asking.insert(job, asking);
         let status = crate::yolo::status(&self.asking[&job], self.operators().connected);
         self.answer(reply, Ok(status))?;
-        if let Some(parent) = parent.filter(|p| self.running.contains_key(p)) {
-            self.process(&parent, vec![], true)?;
+        if let Some(scope) = approval_scope.filter(|p| self.running.contains_key(p)) {
+            self.process(&scope, vec![], true)?;
         }
         Ok(())
     }
@@ -385,7 +385,7 @@ impl Engine {
         let a = self
             .asking
             .get(&job)
-            .filter(|a| a.origin.parent.scope.as_ref() == Some(scope))
+            .filter(|a| a.approval_scope() == Some(scope))
             .ok_or_else(|| io::Error::other("This YOLO request was already answered."))?;
         let mut origin = a.origin.clone();
         // The worker starts only for a parent that is still live.
@@ -394,7 +394,7 @@ impl Engine {
                 .get(scope)
                 .is_some_and(|l| l.store.catalog_row(t).is_some() && !l.store.is_ended(t))
         });
-        if !parent_live {
+        if a.linked_job.is_none() && !parent_live {
             self.withdraw_with(job, ENDED_PARENT)?;
             return Err(io::Error::other(ENDED_PARENT));
         }
@@ -427,9 +427,18 @@ impl Engine {
                 let start = a.start.clone();
                 let memory_brief = a.memory_brief.clone();
                 // A busy route keeps the request pending so the operator can retry.
-                let mut l = self
-                    .prepare_launch(&target, origin, Payload::Worker(start))
-                    .map_err(io::Error::other)?;
+                let linked_job = a.linked_job.clone();
+                let ceiling = origin.ceiling;
+                let prepare = || {
+                    self.prepare_launch(&target, origin, Payload::Worker(start))
+                        .map_err(io::Error::other)
+                };
+                let mut l = if let Some(job) = linked_job {
+                    job.commit_start(ceiling, prepare)
+                        .map_err(io::Error::other)?
+                } else {
+                    prepare()?
+                };
                 l.detached = true;
                 l.memory_brief = memory_brief;
                 self.asking.remove(&job);
@@ -1265,14 +1274,8 @@ impl Engine {
                 message: message.into(),
             });
         })?;
-        if let Some(parent) = a
-            .origin
-            .parent
-            .scope
-            .clone()
-            .filter(|p| self.running.contains_key(p))
-        {
-            self.process(&parent, vec![], true)?;
+        if let Some(scope) = a.approval_scope().filter(|p| self.running.contains_key(p)) {
+            self.process(scope, vec![], true)?;
         }
         Ok(Some(json!({"job_id": job_id, "status": "cancelled"})))
     }

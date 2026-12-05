@@ -96,7 +96,7 @@ pub(crate) fn merge(
 ) {
     let mut wanted: Vec<AskView> = asking
         .values()
-        .filter(|a| a.origin.parent.scope.as_ref() == Some(scope))
+        .filter(|a| a.approval_scope() == Some(scope))
         .map(view)
         .chain(activations)
         .map(|mut v| {
@@ -135,7 +135,12 @@ pub(crate) fn merge(
 /// What the parent agent reads for a job that is waiting for the operator.
 pub(crate) fn status(a: &Asking, operators: usize) -> Value {
     let o = &a.origin;
-    let message = if operators > 0 {
+    let message = if o.linked.is_some() {
+        format!(
+            "This {} worker waits for the receiving host’s operator to accept YOLO. Open the receiving host’s worker checkout in OX Desktop or on a paired phone to answer.",
+            o.runtime.name()
+        )
+    } else if operators > 0 {
         format!(
             "This {} worker would run in YOLO, so it waits for a person to accept it in OX Desktop or on a paired phone, on the session \"{}\". Tell the user to answer there.",
             o.runtime.name(),
@@ -158,6 +163,7 @@ pub(crate) fn status(a: &Asking, operators: usize) -> Value {
         "access_ceiling": o.ceiling,
         "can_steer": false,
         "progress": "Waiting for the operator to accept YOLO",
+        "message": message,
         "waiting_for_operator": {
             "reason": "yolo_acceptance",
             "answer_in": ["OX Desktop", "paired phone"],

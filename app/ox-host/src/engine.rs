@@ -188,8 +188,19 @@ pub(crate) struct Asking {
     pub(crate) start: WorkerStart,
     pub(crate) target: Scope,
     pub(crate) parent_title: String,
+    linked_job: Option<std::sync::Arc<ox_host_web::linked_jobs::VerifiedJob>>,
     pub(crate) memory_brief: Option<String>,
 }
+impl Asking {
+    pub(crate) fn approval_scope(&self) -> Option<&Scope> {
+        if self.origin.linked.is_some() {
+            Some(&self.target)
+        } else {
+            self.origin.parent.scope.as_ref()
+        }
+    }
+}
+
 /// A handoff waiting for its source's older history to load.
 struct Preparing {
     export_to: Option<(String, uuid::Uuid)>,
@@ -3198,9 +3209,7 @@ impl Engine {
                     }
                 }
                 Caller::Linked { .. } => {
-                    return Err(
-                        "Cross-host YOLO starts require a target-side operator request.".into(),
-                    );
+                    origin.yolo = Some(YoloAllowance::WorkerLink);
                 }
                 Caller::External(_) => {
                     origin.yolo = Some(YoloAllowance::HostPolicy);
@@ -3216,24 +3225,29 @@ impl Engine {
         start: WorkerStart,
         target: Scope,
     ) -> Result<Accepted, String> {
-        let session = origin
-            .parent
-            .session
-            .as_deref()
-            .ok_or("A YOLO request needs an open parent session.")?;
-        let parent_title = origin
-            .parent
-            .scope
-            .as_ref()
-            .and_then(|scope| self.running.get(scope))
-            .and_then(|live| live.store.catalog_row(session))
-            .map(|row| row.title().to_owned())
-            .unwrap_or_else(|| "OX session".to_owned());
+        let parent_title = if let Some(link) = &origin.linked {
+            format!("Linked host {}", link.host)
+        } else {
+            let session = origin
+                .parent
+                .session
+                .as_deref()
+                .ok_or("A YOLO request needs an open parent session.")?;
+            origin
+                .parent
+                .scope
+                .as_ref()
+                .and_then(|scope| self.running.get(scope))
+                .and_then(|live| live.store.catalog_row(session))
+                .map(|row| row.title().to_owned())
+                .unwrap_or_else(|| "OX session".to_owned())
+        };
         Ok(Accepted::Ask(Asking {
             origin,
             start,
             target,
             parent_title,
+            linked_job: None,
             memory_brief: None,
         }))
     }
@@ -3261,6 +3275,9 @@ impl Engine {
         })
     }
     fn job_status(&self, job_id: u64) -> Result<Value, String> {
+        self.job_status_with_link_ceiling(job_id, Level::Yolo)
+    }
+    fn job_status_with_link_ceiling(&self, job_id: u64, ceiling: Level) -> Result<Value, String> {
         let (scope, id, entry) = self
             .workers
             .job(job_id)
@@ -3281,7 +3298,13 @@ impl Engine {
             status["parent"] = json!(link.parent);
             status["linked_parent"] = json!(link);
         }
-        let requests = self.worker_requests(scope, id, &entry.origin);
+        let requests = self.worker_requests_with_level(
+            scope,
+            id,
+            &entry.origin,
+            self.parent_level(&entry.origin)
+                .map(|level| level.min(ceiling)),
+        );
         if !requests.is_empty() {
             let answerable = requests.iter().any(|r| r["parent_may_answer"] == true);
             if answerable && status["waiting_for_operator"].is_object() {
@@ -3295,8 +3318,13 @@ impl Engine {
         Ok(status)
     }
     /// The verified level of the hosted session that started this worker, bounded
-    /// by its own stamp. `None` when it is a terminal launch, closed or unverified.
+    /// by its authority at launch for a linked worker. Local parents are checked live.
     pub(super) fn parent_level(&self, origin: &Origin) -> Option<Level> {
+        if let Some(link) = &origin.linked {
+            link.parent.scope.as_ref()?;
+            link.parent.session.as_ref()?;
+            return Some(link.verified_level.min(link.link_ceiling));
+        }
         let scope = origin.parent.scope.as_ref()?;
         let session = origin.parent.session.as_deref()?;
         let live = self.running.get(scope)?;
@@ -3325,10 +3353,19 @@ impl Engine {
     }
     /// The open requests of one worker session, as its parent agent sees them.
     pub(super) fn worker_requests(&self, scope: &Scope, id: &str, origin: &Origin) -> Vec<Value> {
+        self.worker_requests_with_level(scope, id, origin, self.parent_level(origin))
+    }
+
+    fn worker_requests_with_level(
+        &self,
+        scope: &Scope,
+        id: &str,
+        origin: &Origin,
+        level: Option<Level>,
+    ) -> Vec<Value> {
         let Some(live) = self.running.get(scope) else {
             return vec![];
         };
-        let level = self.parent_level(origin);
         let setting = self.worker_approvals(origin);
         worker_asks(&live.store, id)
             .map(|ask| {
@@ -3658,7 +3695,10 @@ impl Engine {
                 choice,
                 answers,
                 ..
-            } => self.parent_answer(&scope, &id, request, choice, answers),
+            } => {
+                let level = self.parent_level(&self.workers.get(&scope, &id).unwrap().origin);
+                self.parent_answer(&scope, &id, request, choice, answers, level)
+            }
             ParentCall::Steer { text, .. } => {
                 let text = text.trim();
                 if text.is_empty() || text.len() > 24 * 1024 {
@@ -3718,13 +3758,13 @@ impl Engine {
         request: RequestId,
         choice: Option<usize>,
         answers: Option<Vec<String>>,
+        level: Option<Level>,
     ) -> Result<Value, String> {
         let origin = self
             .workers
             .get(scope, id)
             .map(|e| e.origin.clone())
             .ok_or("Unknown worker job for this parent session.")?;
-        let level = self.parent_level(&origin);
         let setting = self.worker_approvals(&origin);
         let live = self
             .running
@@ -4052,7 +4092,11 @@ impl Engine {
             && live.awaiting_input.is_empty()
             && live.terminal.is_none()
             && live.held_handoff.is_none()
-            && !self.mode_requests.values().any(|r| &r.scope == scope);
+            && !self.mode_requests.values().any(|r| &r.scope == scope)
+            && !self
+                .asking
+                .values()
+                .any(|a| a.approval_scope() == Some(scope));
         if !idle {
             return Ok(());
         }
@@ -7537,6 +7581,170 @@ mod tests {
                 permission: Some(ox_desk_core::modes::ModeRequest::Level(Ceiling::Yolo)),
                 ..inherit(runtime)
             }
+        }
+
+        fn linked_parent(
+            parent: &Scope,
+            level: Level,
+            ceiling: Level,
+        ) -> ox_desk_core::origin::LinkedParent {
+            ox_desk_core::origin::LinkedParent {
+                host: "sending-host".into(),
+                device: "linked-device".into(),
+                request_id: "launch-request".into(),
+                parent: workers_parent(parent, "a"),
+                verified_level: level,
+                link_ceiling: ceiling,
+            }
+        }
+
+        #[test]
+        fn a_yolo_link_allows_yolo_workers_with_follow_interface() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker) = scopes(root.path());
+            engine
+                .running
+                .insert(worker.clone(), live(&worker, vec![], &[], vec![]).0);
+
+            let caller = |ceiling| Caller::Linked {
+                stamp: Box::new(linked_parent(&parent, Level::Yolo, ceiling)),
+                project: worker.project.clone(),
+                job: 41,
+            };
+            let mut start = inherit(Runtime::Codex);
+            start.model = Some("fixture".into());
+            let origin = launched(engine.accept_launch(&caller(Level::Yolo), start.clone()));
+            assert_eq!(origin.ceiling, Level::Yolo);
+            assert_eq!(origin.yolo, Some(YoloAllowance::WorkerLink));
+
+            let capped = launched(engine.accept_launch(&caller(Level::Write), start.clone()));
+            assert_eq!(capped.ceiling, Level::Write);
+            assert!(capped.yolo.is_none());
+
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
+            let accepted = engine.accept_launch(&caller(Level::Yolo), start).unwrap();
+            let Accepted::Ask(asking) = accepted else {
+                panic!("expected a receiving host request")
+            };
+            assert_eq!(asking.approval_scope(), Some(&worker));
+            let (reply, response) = std::sync::mpsc::sync_channel(1);
+            engine.ask_yolo(asking, Replier::Channel(reply)).unwrap();
+            assert_eq!(
+                response.try_recv().unwrap().unwrap()["status"],
+                "waiting_for_operator"
+            );
+            assert_eq!(
+                engine.running[&worker].state.asks[0].id,
+                crate::yolo::request_id(41)
+            );
+            engine.reap_empty(&worker).unwrap();
+            assert!(engine.running.contains_key(&worker));
+        }
+
+        #[test]
+        fn linked_answers_use_both_hosts_authority_and_the_workers_request_rules() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker) = scopes(root.path());
+            let ask = |request, thread: &str| AskView {
+                command: None,
+                id: RequestId::Number(request),
+                token: "native".into(),
+                thread: Some(thread.into()),
+                turn: Some("t1".into()),
+                item: None,
+                choice_details: vec![None, Some("Always allow this host".into())],
+                title: "Allow network access?".into(),
+                detail: "example.org".into(),
+                choices: vec!["Allow once".into(), "Always allow".into()],
+                questions: vec![],
+                held_for_parent: false,
+                lock_screen: None,
+            };
+            let (l, log) = live(
+                &worker,
+                vec![
+                    view(&worker, "w", "needs_input", "workspace"),
+                    view(&worker, "r", "needs_input", "read_only"),
+                ],
+                &["w", "r"],
+                vec![ask(9, "w"), ask(10, "r")],
+            );
+            engine.running.insert(worker.clone(), l);
+            let local = ParentRef {
+                scope: None,
+                session: None,
+                project: worker.project.clone(),
+                runtime: Some(Runtime::Codex),
+            };
+            let mut w = origin(local.clone(), Level::Write);
+            let link = linked_parent(&parent, Level::Yolo, Level::Classifier);
+            let owner = crate::workers::Resolved::Linked {
+                source: link.host.clone(),
+                device: link.device.clone(),
+                request: link.request_id.clone(),
+            };
+            w.linked = Some(Box::new(link));
+            assert_eq!(engine.parent_level(&w), Some(Level::Classifier));
+            let mut r = origin(local, Level::Read);
+            r.job_id = 42;
+            r.linked = w.linked.clone();
+            engine.workers.stamp(&worker, "w", w);
+            engine.workers.stamp(&worker, "r", r);
+            engine.process(&worker, vec![], true).unwrap();
+
+            assert_eq!(
+                engine.job_status(41).unwrap()["requests"][0]["parent_may_answer"],
+                true
+            );
+            assert_eq!(
+                engine.job_status(42).unwrap()["requests"][0]["parent_may_answer"],
+                false
+            );
+            let call = |job_id, request, choice| ParentCall::Answer {
+                job_id,
+                request: RequestId::Number(request),
+                choice: Some(choice),
+                answers: None,
+            };
+            let write = call(41, 9, 0);
+            for (ceiling, current, answer) in [
+                (Level::Write, Some(Level::Yolo), write.clone()),
+                (Level::Yolo, Some(Level::Write), write.clone()),
+                (Level::Yolo, None, write.clone()),
+                (Level::Yolo, Some(Level::Yolo), call(41, 9, 1)),
+                (Level::Yolo, Some(Level::Yolo), call(42, 10, 0)),
+            ] {
+                assert!(
+                    engine
+                        .answer_linked_worker(&owner, ceiling, current, &answer)
+                        .is_err()
+                );
+            }
+            let other = crate::workers::Resolved::Linked {
+                source: "other-host".into(),
+                device: "linked-device".into(),
+                request: "launch-request".into(),
+            };
+            assert!(
+                engine
+                    .answer_linked_worker(&other, Level::Yolo, Some(Level::Yolo), &write)
+                    .is_err()
+            );
+            let result = engine
+                .answer_linked_worker(&owner, Level::Yolo, Some(Level::Yolo), &write)
+                .unwrap();
+            assert_eq!(result["answered"], true);
+            assert_eq!(result["request_id"], 9);
+            assert!(
+                log.lock().unwrap().iter().any(|(action, _)| matches!(
+                    action,
+                    Action::AnswerAsk(RequestId::Number(9), 0)
+                ))
+            );
         }
 
         #[test]

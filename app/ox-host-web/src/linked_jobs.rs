@@ -43,6 +43,8 @@ pub enum Operation {
     },
     Control {
         call: ParentCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_level: Option<Level>,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -214,12 +216,14 @@ mod tests {
         });
         let status = request(Operation::Control {
             call: ParentCall::Status { job_id: 42 },
+            parent_level: None,
         });
         assert!(
             send(
                 target,
                 &request(Operation::Control {
-                    call: ParentCall::Status { job_id: 7 }
+                    call: ParentCall::Status { job_id: 7 },
+                    parent_level: None,
                 })
             )
             .unwrap()

@@ -258,6 +258,7 @@ pub(crate) enum Kind {
     Start,
     Status,
     Steer,
+    Answer,
     Cancel,
 }
 
@@ -542,12 +543,6 @@ impl Engine {
                 },
             );
         }
-        if matches!(call, ParentCall::Answer { .. }) {
-            return self.answer(
-                reply,
-                Err(format!("Answer this worker’s requests on {}.", j.name)),
-            );
-        }
         if j.status == "preparing" || (j.checkout.is_none() && !j.active()) {
             let result = match call {
                 ParentCall::Cancel { .. } if j.active() => {
@@ -557,7 +552,9 @@ impl Engine {
                     self.record_forward(id, "cancelled", "Cancelled before the worker started.")?;
                     Ok(self.ledger.data.forwarded[&id].summary())
                 }
-                ParentCall::Steer { .. } => Err("The remote worker has not started.".into()),
+                ParentCall::Steer { .. } | ParentCall::Answer { .. } => {
+                    Err("The remote worker has not started.".into())
+                }
                 _ => Ok(j.summary()),
             };
             return self.answer(reply, result);
@@ -577,7 +574,7 @@ impl Engine {
                 .or_default()
                 .push_back((call, reply));
         } else {
-            self.remote_control(id, call, Some(reply));
+            self.remote_control(id, call, Some(reply))?;
         }
         Ok(())
     }
@@ -604,13 +601,41 @@ impl Engine {
         self.publish_forwarded(id);
         Ok(())
     }
-    fn remote_control(&mut self, id: u64, call: ParentCall, reply: Option<Replier>) {
+    fn remote_parent_level(&self, origin: &Origin) -> Result<Level, String> {
+        if self.worker_approvals(origin)
+            == ox_desk_core::desktop_behavior::WorkerApprovals::Operator
+        {
+            return Err("The operator answers worker requests under the sending host’s settings or project rules.".into());
+        }
+        if origin.by_operator {
+            return Err("A linked worker’s requests need a verified hosted parent.".into());
+        }
+        self.parent_level(origin)
+            .ok_or_else(|| "A linked worker’s requests need a verified hosted parent.".into())
+    }
+
+    fn remote_control(
+        &mut self,
+        id: u64,
+        call: ParentCall,
+        reply: Option<Replier>,
+    ) -> io::Result<()> {
+        let parent_level = if matches!(call, ParentCall::Answer { .. }) {
+            match self.remote_parent_level(&self.ledger.data.forwarded[&id].origin) {
+                Ok(level) => Some(level),
+                Err(error) => return self.answer(reply.expect("parent answer caller"), Err(error)),
+            }
+        } else {
+            None
+        };
         let kind = match &call {
             ParentCall::Cancel { .. } => Kind::Cancel,
             ParentCall::Steer { .. } => Kind::Steer,
+            ParentCall::Answer { .. } => Kind::Answer,
             _ => Kind::Status,
         };
-        self.send_remote(id, Operation::Control { call }, kind, reply);
+        self.send_remote(id, Operation::Control { call, parent_level }, kind, reply);
+        Ok(())
     }
     fn send_remote(&mut self, id: u64, op: Operation, kind: Kind, reply: Option<Replier>) {
         let j = self.ledger.data.forwarded[&id].clone();
@@ -766,7 +791,7 @@ impl Engine {
                     ParentCall::Status { job_id }
                 },
                 None,
-            );
+            )?;
         }
         Ok(())
     }
@@ -907,12 +932,57 @@ impl Engine {
                 .insert(id, Instant::now() + Duration::from_secs(60));
         }
         let mut view = view;
+        let job = &self.ledger.data.forwarded[&id];
+        self.apply_remote_parent_policy(&job.origin, &mut view);
         if let Some(o) = view.as_object_mut() {
             o.remove("linked_notices");
             o.remove("more_notices");
         }
-        Ok(Ok(self.ledger.data.forwarded[&id].decorate(view)))
+        Ok(Ok(job.decorate(view)))
     }
+
+    fn apply_remote_parent_policy(&self, origin: &Origin, view: &mut Value) {
+        let level = self.remote_parent_level(origin);
+        let Some(requests) = view.get_mut("requests").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut parent_may_answer = false;
+        for request in requests
+            .iter_mut()
+            .filter(|r| r["parent_may_answer"] == true)
+        {
+            let reason = match &level {
+                Err(reason) => Some(reason.as_str()),
+                Ok(level)
+                    if *level < Level::Classifier
+                        && request["questions"].as_array().is_none_or(Vec::is_empty) =>
+                {
+                    Some(
+                        "Your current mode asks a person before acting, so this approval goes to the operator.",
+                    )
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                request["parent_may_answer"] = false.into();
+                request["operator_needed"] = reason.into();
+            } else {
+                parent_may_answer = true;
+            }
+        }
+        if let Some(waiting) = view
+            .get_mut("waiting_for_operator")
+            .and_then(Value::as_object_mut)
+            && waiting
+                .get("parent_may_answer")
+                .is_some_and(|flag| flag == true)
+            && !parent_may_answer
+        {
+            waiting.insert("parent_may_answer".into(), false.into());
+            waiting.insert("message".into(), "The worker is waiting for the receiving host’s operator to answer in OX Desktop or on a paired phone.".into());
+        }
+    }
+
     fn backoff(&mut self, id: u64) {
         let failures = self.forward.failures.entry(id).or_default();
         *failures = (*failures + 1).min(5);
@@ -969,17 +1039,25 @@ impl Engine {
                     }
                     Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                         self.record_forward(id,"detached","The worker link is no longer available. Open the receiving host to inspect or stop the worker.")?;
-                        Ok(self.ledger.data.forwarded[&id].summary())
+                        if kind == Kind::Answer {
+                            Err(error.to_string())
+                        } else {
+                            Ok(self.ledger.data.forwarded[&id].summary())
+                        }
                     }
                     Err(error) => {
                         self.backoff(id);
                         let mut view = self.ledger.data.forwarded[&id].summary();
                         view["connection"] = "unavailable".into();
                         view["connection_error"] = error.to_string().into();
-                        if kind == Kind::Steer {
-                            Err(format!("The target did not confirm the steer: {error}"))
-                        } else {
-                            Ok(view)
+                        match kind {
+                            Kind::Steer => {
+                                Err(format!("The target did not confirm the steer: {error}"))
+                            }
+                            Kind::Answer => {
+                                Err(format!("The target did not confirm the answer: {error}"))
+                            }
+                            _ => Ok(view),
                         }
                     }
                 };
@@ -999,7 +1077,7 @@ impl Engine {
             .get_mut(&id)
             .and_then(VecDeque::pop_front)
         {
-            self.remote_control(id, call, Some(reply));
+            self.remote_control(id, call, Some(reply))?;
         }
         self.deliver_worker_notices()
     }
@@ -1032,7 +1110,7 @@ mod tests {
     /// of either host can be bypassed through it, and the receiving host's own operators
     /// answer.
     #[test]
-    fn a_parent_cannot_answer_a_forwarded_workers_request_through_the_link() {
+    fn a_terminal_parent_cannot_answer_a_forwarded_workers_request_through_the_link() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().canonicalize().unwrap();
         let scope = Scope {
@@ -1044,7 +1122,7 @@ mod tests {
             path: "/bin".into(),
             desktop: project.clone(),
         };
-        // Even a project rule that lets the parent answer does not open the link.
+        // A project rule that lets parents answer still requires a verified hosted parent.
         std::fs::write(
             dir.path().join("projects.json"),
             serde_json::to_vec(&json!({"version": 2, "projects": [
@@ -1086,7 +1164,10 @@ mod tests {
             )
             .unwrap();
         let refused = answered.try_recv().unwrap().unwrap_err();
-        assert_eq!(refused, "Answer this worker’s requests on Studio.");
+        assert_eq!(
+            refused,
+            "A linked worker’s requests need a verified hosted parent."
+        );
         assert!(engine.forward.queue.get(&21).is_none_or(|q| q.is_empty()));
     }
 

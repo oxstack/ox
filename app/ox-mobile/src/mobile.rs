@@ -6223,7 +6223,21 @@ impl Render for Mobile {
                 .catalog
                 .screen(self.directory.defined.as_deref(), cx)
                 .into_any_element(),
-            Screen::Sessions => self.sessions_screen(cx).into_any_element(),
+            Screen::Sessions => {
+                let project_ask = self.store().and_then(|store| {
+                    store
+                        .asks()
+                        .iter()
+                        .find(|ask| ask.thread.is_none() && ask.waits_for_yolo())
+                });
+                let approval =
+                    project_ask.map(|ask| self.approval(ask, window, cx).into_any_element());
+                column()
+                    .size_full()
+                    .children(approval)
+                    .child(self.sessions_screen(cx))
+                    .into_any_element()
+            }
             Screen::Conversation => self.conversation(window, cx).into_any_element(),
             Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
             Screen::StarredModels => self
