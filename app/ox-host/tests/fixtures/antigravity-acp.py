@@ -89,6 +89,7 @@ root = Path(__file__).resolve().parent.parent
 with (root / "agy-errors").open("a") as errors:
     os.dup2(errors.fileno(), sys.stderr.fileno())
 assert "GEMINI_API_KEY" not in os.environ
+assert "ANTIGRAVITY_FIXTURE_API_KEY" not in os.environ
 assert "OX_HOST_LIFETIME_SOCKET" not in os.environ
 assert "OX_HOST_HELPER_TOKEN" not in os.environ
 assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
@@ -112,6 +113,8 @@ for line in sys.stdin:
     if method in ("session/new", "session/load"):
         [worker_gateway] = params["mcpServers"]
         assert worker_gateway["name"] == "ox_workers"
+        assert {entry["name"] for entry in worker_gateway["env"]} == {
+            "OX_HOST_LIFETIME_SOCKET", "OX_HOST_HELPER_TOKEN"}
         assert Path(worker_gateway["command"]).resolve() == (root / "bin/ox").resolve()
         assert params["cwd"] == os.getcwd()
     if method == "initialize":
@@ -175,6 +178,10 @@ for line in sys.stdin:
             reply(key, stopReason="end_turn")
         elif text == "Start one OX worker":
             with worker_mcp(worker_gateway) as call:
+                delegated = call("tools/call", name="delegate_to_ox_model", arguments={
+                    "model": "fixture/fixture-model", "task": "Check the host API key."})
+                assert not delegated.get("isError"), delegated
+                assert delegated["structuredContent"]["answer"] == "The host API key worked.", delegated
                 started = call("tools/call", name="start_ox_worker", arguments={
                     "runtime": "claude", "mode": "session", "permission_mode": "read",
                     "host": "parent", "task": "Report the fixture result."})

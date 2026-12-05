@@ -83,44 +83,24 @@ struct WorkerGateway {
 }
 
 impl WorkerGateway {
-    fn hosted(ox: &Path, path: &std::ffi::OsStr, profile: &Profile) -> io::Result<Option<Self>> {
+    fn hosted(ox: &Path, profile: &Profile) -> io::Result<Option<Self>> {
         let Some(socket) = std::env::var("OX_HOST_LIFETIME_SOCKET").ok() else {
             return Ok(None);
         };
-        let project = profile.project.canonicalize()?;
-        let route = &profile.route;
         let credential =
             crate::helper_identity::Credential::awaiting_session(crate::host_protocol::Scope {
-                project: project.clone(),
-                route: route.clone(),
+                project: profile.project.canonicalize()?,
+                route: profile.route.clone(),
             })?;
         let (key, token) = credential.environment();
-        let mut env = vec![
-            json!({"name":"OX_HOST_LIFETIME_SOCKET","value":socket}),
-            json!({"name":"OX_HOST_WORKER_ROUTE","value":serde_json::to_string(route)?}),
-            json!({"name":"OX_MEMORY_MAX_SENSITIVITY",
-                "value":crate::memory::route_sensitivity_ceiling(route).as_str()}),
-            json!({"name":key,"value":token}),
-            json!({"name":"PATH","value":path.to_string_lossy()}),
-        ];
-        for name in [
-            "HOME",
-            "CODEX_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_STATE_HOME",
-            "OX_HOST_STATE_DIR",
-            "OX_MEMORY_PATH",
-            "OX_HOST_ID",
-        ] {
-            if let Ok(value) = std::env::var(name) {
-                env.push(json!({"name":name,"value":value}));
-            }
-        }
         let config = json!({
             "name":"ox_workers",
             "command": ox,
-            "args":["--ox-antigravity-mcp-v1",project],
-            "env":env,
+            "args":["--ox-antigravity-mcp-v1"],
+            "env":[
+                {"name":"OX_HOST_LIFETIME_SOCKET","value":socket},
+                {"name":key,"value":token}
+            ],
         });
         Ok(Some(Self { config, credential }))
     }
@@ -447,8 +427,7 @@ impl Store {
         self.seq += 1;
         let generation = self.seq;
         let deliver = Arc::clone(&self.agy().deliver);
-        let worker_gateway =
-            WorkerGateway::hosted(&self.agy().ox, &self.agy().path, &self.profile)?;
+        let worker_gateway = WorkerGateway::hosted(&self.agy().ox, &self.profile)?;
         let link = pipe::Link::spawn(
             &self.agy().path,
             &self.profile.project,

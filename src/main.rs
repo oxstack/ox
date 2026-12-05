@@ -205,6 +205,9 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     if args.first().is_some_and(|arg| arg == "update") {
         return update::run(&args[1..]).await;
     }
+    if args.len() == 1 && args[0] == "--ox-antigravity-mcp-v1" {
+        return Ok(host_lifetime::antigravity_mcp_proxy()?);
+    }
     let codex_home = std::env::var_os("CODEX_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -214,8 +217,8 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         return result;
     }
     match args.first().and_then(|arg| arg.to_str()) {
-        Some("--ox-antigravity-mcp-v1") if args.len() == 2 => {
-            return workers::antigravity_stdio(&codex_home, &args[1]).await;
+        Some("--ox-antigravity-mcp-server-v1") if args.len() == 1 => {
+            return workers::antigravity_stdio(&codex_home).await;
         }
         Some("--ox-desktop-settings-v1") if args.len() == 1 => {
             return desktop_settings::run(&codex_home).await;

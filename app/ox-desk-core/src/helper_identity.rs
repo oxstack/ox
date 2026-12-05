@@ -81,6 +81,15 @@ impl Drop for Credential {
     }
 }
 
+/// ACP can initialize or list its tools while the native session is opening.
+pub fn acp_scope(token: &str) -> io::Result<Scope> {
+    let registry = ACTIVE.lock().unwrap();
+    match registry.get(token) {
+        Some((scope, Parent::AwaitingSession | Parent::Session(_))) => Ok(scope.clone()),
+        _ => Err(invalid_identity()),
+    }
+}
+
 /// Return only the parent bound at launch. A multiplexed gateway must resolve
 /// its sole active thread in the host, regardless of any caller-supplied hint.
 pub fn verify(token: &str, scope: &Scope, hint: Option<&str>) -> io::Result<Option<String>> {
@@ -95,10 +104,14 @@ pub fn verify(token: &str, scope: &Scope, hint: Option<&str>) -> io::Result<Opti
             _ => {}
         }
     }
-    Err(io::Error::new(
+    Err(invalid_identity())
+}
+
+fn invalid_identity() -> io::Error {
+    io::Error::new(
         io::ErrorKind::PermissionDenied,
         "Invalid hosted helper identity",
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -120,6 +133,7 @@ mod tests {
         );
         let shared = Credential::issue(&mut command).unwrap().unwrap();
         assert_eq!(verify(&shared.0, &scope, Some("other")).unwrap(), None);
+        assert!(acp_scope(&shared.0).is_err());
         command.env("OX_HOST_WORKER_PARENT", "one");
         let single = Credential::issue(&mut command).unwrap().unwrap();
         assert_eq!(
@@ -145,6 +159,7 @@ mod tests {
         };
         let credential = Credential::awaiting_session(scope.clone()).unwrap();
         let (_, token) = credential.environment();
+        assert_eq!(acp_scope(token).unwrap(), scope);
         assert!(verify(token, &scope, None).is_err());
         assert!(verify(token, &scope, Some("antigravity:other")).is_err());
         credential.bind_session("antigravity:own");
