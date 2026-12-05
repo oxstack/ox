@@ -576,3 +576,24 @@ fn the_gate_is_reached_only_over_https() {
     let error = gate.post("/v1/attest/challenge", None).unwrap_err();
     assert!(error.starts_with("could not reach the gate"), "{error}");
 }
+
+#[test]
+fn the_driver_wakes_for_a_pending_retry_not_only_hourly() {
+    let hour = 60 * 60;
+    let mut state = State::default();
+    assert_eq!(sleep_for(&state, 1_000, hour), hour, "no retry pending");
+    state.failed(1_000, backoff(1));
+    assert_eq!(sleep_for(&state, 1_000, hour), FIRST_RETRY);
+    assert_eq!(sleep_for(&state, 1_000 + FIRST_RETRY - 1, hour), 1);
+    assert_eq!(
+        sleep_for(&state, 1_000 + FIRST_RETRY, hour),
+        hour,
+        "due now: the run retried"
+    );
+    state.failed(1_000, REJECTED_RETRY);
+    assert_eq!(
+        sleep_for(&state, 1_000, hour),
+        hour,
+        "a week's wait still checks hourly"
+    );
+}

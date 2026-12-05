@@ -264,6 +264,16 @@ impl State {
     }
 }
 
+/// How long the driver may sleep before its next run: until a pending retry
+/// falls due, or `check_every` seconds when none is sooner, and at least a
+/// second so a retry that is due now does not spin.
+pub(crate) fn sleep_for(state: &State, now: u64, check_every: u64) -> u64 {
+    let retry = (state.failures > 0 && state.retry_at > now).then(|| state.retry_at - now);
+    retry
+        .map_or(check_every, |retry| retry.min(check_every))
+        .max(1)
+}
+
 /// The delay before the next try after `failures` failures in a row.
 pub(crate) fn backoff(failures: u32) -> u64 {
     let doublings = failures.saturating_sub(1).min(16);
@@ -548,8 +558,9 @@ fn drive(nudges: std::sync::mpsc::Receiver<bool>) {
         while let Ok(more) = nudges.try_recv() {
             paired |= more;
         }
-        once(paired);
-        paired = match nudges.recv_timeout(CHECK_EVERY) {
+        // Wake for a pending retry, not only on the hourly check.
+        let sleep = once(paired).unwrap_or(CHECK_EVERY.as_secs());
+        paired = match nudges.recv_timeout(std::time::Duration::from_secs(sleep)) {
             Ok(paired) => paired,
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -557,8 +568,11 @@ fn drive(nudges: std::sync::mpsc::Receiver<bool>) {
     }
 }
 
+/// One run. Returns how long to sleep before the next, when the state was read.
 #[cfg(target_os = "ios")]
-fn once(paired: bool) {
+fn once(paired: bool) -> Option<u64> {
+    const CHECK_EVERY: u64 = 60 * 60;
+    let mut sleep = None;
     let result = (|| -> io::Result<Outcome> {
         let own = own_endpoint_id(&crate::endpoint_key()?);
         let hosts = crate::credentials::hosts()?;
@@ -578,6 +592,7 @@ fn once(paired: bool) {
             .unwrap_or_default();
         let gate = HttpGate::new(ox_host_web::relay::OX_GATE)?;
         let outcome = run(&mut state, &ids, now, paired, &ios::Device, &gate);
+        sleep = Some(sleep_for(&state, now, CHECK_EVERY));
         if state != before {
             save(&path, &state)?;
             crate::storage::protect(&path)?;
@@ -589,4 +604,5 @@ fn once(paired: bool) {
         Err(e) => eprintln!("OX: relay gate vouch failed: {e}"),
         Ok(_) => {}
     }
+    sleep
 }
