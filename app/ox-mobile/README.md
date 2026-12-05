@@ -149,14 +149,19 @@ prompt on Android are system dialogs and keep the system's behaviour.
 
 ## Try a live conversation
 
-1. On your desktop or host, enable Remote access and connect both devices
-   to the same Tailscale network. Open a pairing window or copy a fresh
-   pairing link in **Settings → Remote access**. Without Tailscale, run
-   `ox host pair --iroh` on the host and scan the QR code it prints. The
-   phone then reaches the host by its key from any network.
-2. On the phone, enter the host address for a pairing window, paste the
-   invitation link, or enter the host address and pairing code. Accept a
-   pending request on the host if you used a window.
+1. On your desktop, open **Settings → Remote access**, turn on **Remote
+   access by host key** and choose **Pair a device**. On a headless host, run
+   `ox host pair` and scan the QR code it prints. The phone then reaches the
+   host by its key from any network. The connection is encrypted end to end,
+   goes directly when the networks allow, and otherwise passes through a
+   relay that cannot read it.
+2. On the phone, scan the QR code or paste the invitation. For a pairing
+   window (`ox host pair --window`), enter the host's `iroh://` address
+   instead, then accept the pending request on the host.
+   **Paired hosts** shows each host's name, set with `ox host name`, with the
+   start of its address below it. A host paired through Tailscale shows
+   "This pairing used Tailscale, which OX no longer uses" and a **Remove**
+   button: pair it again, then remove the old row.
 3. On **Home**, tap **New thread** to start a conversation in a fresh scratch
    folder. OX uses the host default when available, then the phone’s last route, or asks you to choose. **New thread with…** opens the route picker directly. Open a conversation or start a new one, and verify
    that the streamed transcript is also visible on desktop.
@@ -927,8 +932,7 @@ checks the phone's terminal grant and shows its command review.
 
 ## Send selected keys to another host
 
-Run `ox host pair` on the destination and copy its full pairing link. Use
-`ox host pair --iroh` for a destination you reach by host key. On the phone,
+Run `ox host pair` on the destination and copy its full pairing link. On the phone,
 open **Host settings → Review key transfer** on the source host and tap
 **Pair from clipboard**. The source host pairs with the destination.
 You can also choose a destination it already knows.
@@ -947,7 +951,7 @@ sending selected keys.
 ## Link a worker host
 
 On the receiving host, run `ox host pair --worker-host` and copy the invitation.
-Add `--iroh` to reach that host by its key. In the source host's mobile settings,
+In the source host's mobile settings,
 open **Worker links** and tap **Pair from clipboard**. The linked host then
 appears under **Outgoing links**. Access follows the receiving host's grants
 and mode policy.

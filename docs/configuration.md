@@ -967,7 +967,7 @@ result_max_age_days = 30
 
 * **branch** creates `ox/<job>` on the target checkout’s origin, so branch CI can run. This is the default.
 * **ref** creates `refs/ox/jobs/<job>/result` on that origin.
-* **tailnet** keeps the entire exchange on your two hosts.
+* **direct** keeps the entire exchange on your two hosts, over their paired link. The old name `tailnet` still works.
 
 Branch and ref publication include the tracked snapshot you launched from, including local commits and uncommitted tracked edits. Stage or commit a new file in the worker to publish it. Other new, non-ignored files and transferred private inputs come back in an isolated checkout on the parent host. A refused push, a conflicting ref, or an unverified LFS or submodule dependency returns the result over the paired link. The job status gives the reason.
 
@@ -999,7 +999,7 @@ ox host project workers OX --json
 | Key | Value | Effect |
 | --- | --- | --- |
 | `placement.default`, `placement.os`, `placement.NAME` | host name, stable ID or `label:...`; OS | Same as `[workers.placement]`, key by key. |
-| `results` | `branch`, `ref` or `tailnet` | Where a remote worker's result is kept. |
+| `results` | `branch`, `ref` or `direct` | Where a remote worker's result is kept. |
 | `result_max_age_days` | 1 or more | When OX retires a result ref. |
 | `default_route` | `codex`, `claude`, `codex:ALIAS`, `claude:ALIAS` | Advice for the agent, reported by `list_ox_hosts`. Never enforced. |
 | `default_max_minutes` | 1 to 10080 | Time limit for a worker whose request sets none, remote workers included. |

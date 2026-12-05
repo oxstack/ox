@@ -93,6 +93,15 @@ pub(crate) struct Reply {
     pub this: Option<String>,
     #[serde(default)]
     pub window: Option<PairingWindow>,
+    /// Devices the host dropped because they had paired through Tailscale.
+    #[serde(default)]
+    pub legacy_tailscale: Vec<Dropped>,
+}
+
+/// A pairing the host dropped because it was made through Tailscale.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Dropped {
+    pub label: String,
 }
 
 impl Reply {
@@ -327,7 +336,7 @@ fn pairing_window(
             div()
                 .text_sm()
                 .text_color(rgb(p.muted))
-                .child("Open a five-minute pairing window for another device. On a host paired through Tailscale, that device signs in to the same Tailscale account."),
+                .child("Open a five-minute pairing window for another device. That device enters this host's iroh:// address, and you accept its request here."),
         );
     }
     let action_button = if open {
@@ -397,40 +406,53 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             ))
         })
         .when_some(snapshot, |view, reply| {
-            view.child(pairing_window(app, reply, busy, cx))
-                .child(invitation::controls(app, cx))
-                .when(!reply.pending.is_empty(), |view| {
-                    view.child(section("Waiting to pair", cx)).children(
-                        reply
-                            .pending
-                            .iter()
-                            .enumerate()
-                            .map(|(index, waiting)| pending_row(index, waiting, busy, cx)),
-                    )
-                })
-                .child(section("Paired devices", cx))
-                .when(
-                    reply.devices.is_empty() && reply.worker_hosts.is_empty(),
-                    |view| {
-                        view.child(arcade::banner(
-                            p,
-                            Tone::Muted,
-                            "NONE PAIRED",
-                            "No devices are paired with this host.",
-                            cx,
-                        ))
-                    },
-                )
-                .children(
+            view.when(!reply.legacy_tailscale.is_empty(), |view| {
+                let names = reply
+                    .legacy_tailscale
+                    .iter()
+                    .map(|old| old.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                view.child(arcade::banner(
+                    p,
+                    Tone::Warning,
+                    "PAIR AGAIN",
+                    format!("{names}: {}", ox_host_web::LEGACY_TAILSCALE_HELP),
+                    cx,
+                ))
+            })
+            .child(pairing_window(app, reply, busy, cx))
+            .child(invitation::controls(app, cx))
+            .when(!reply.pending.is_empty(), |view| {
+                view.child(section("Waiting to pair", cx)).children(
                     reply
-                        .devices
+                        .pending
                         .iter()
-                        .chain(&reply.worker_hosts)
                         .enumerate()
-                        .map(|(index, device)| {
-                            device_row(index, device, reply.this(device), busy, cx)
-                        }),
+                        .map(|(index, waiting)| pending_row(index, waiting, busy, cx)),
                 )
+            })
+            .child(section("Paired devices", cx))
+            .when(
+                reply.devices.is_empty() && reply.worker_hosts.is_empty(),
+                |view| {
+                    view.child(arcade::banner(
+                        p,
+                        Tone::Muted,
+                        "NONE PAIRED",
+                        "No devices are paired with this host.",
+                        cx,
+                    ))
+                },
+            )
+            .children(
+                reply
+                    .devices
+                    .iter()
+                    .chain(&reply.worker_hosts)
+                    .enumerate()
+                    .map(|(index, device)| device_row(index, device, reply.this(device), busy, cx)),
+            )
         });
     scroll("paired-devices").child(content)
 }

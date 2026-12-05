@@ -27,21 +27,6 @@ pub fn open(
 ) -> Result<(), String> {
     open_review(project, command, Box::new(|| Ok(())), Box::new(on_exit), cx)
 }
-pub fn open_checked(
-    project: PathBuf,
-    command: TerminalCommand,
-    prepare: impl FnOnce() -> Result<(), String> + Send + 'static,
-    on_exit: impl FnOnce(Option<i32>, &mut App) + 'static,
-    cx: &mut App,
-) -> Result<(), String> {
-    open_review(
-        project,
-        Some(command),
-        Box::new(prepare),
-        Box::new(on_exit),
-        cx,
-    )
-}
 fn open_review(
     project: PathBuf,
     command: Option<TerminalCommand>,

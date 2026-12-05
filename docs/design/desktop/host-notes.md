@@ -176,5 +176,5 @@ with a simulated Tailscale identity. They exercise signed pairing and session
 access with the Rust client. The continuity fixture starts a stock Claude
 session and checks that the packaged desktop and host preserve pending
 approvals and the live transcript across reconnects. The
-[real-tailnet check](tailnet-check.md) covers the physical phone, tailnet and
+[release checklist](release-checklist.md#remote-access-by-host-key) covers the physical phone, remote access and
 notification steps.

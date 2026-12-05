@@ -9,7 +9,7 @@ mod key_field;
 mod memory;
 mod new_threads;
 mod weather;
-pub(crate) use hosts::{HostDirectory, Hosts};
+pub(crate) use hosts::{HostDirectory, Hosts, host_renamed};
 mod rail;
 mod remote;
 mod sessions;

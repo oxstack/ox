@@ -206,7 +206,7 @@ pub fn finish(job: &Path, id: u64, completed: bool) -> io::Result<Report> {
         result.note = Some("The worker stopped before completion. Its partial changes were retained over the link.".into());
     }
     if completed
-        && policy.destination != Destination::Tailnet
+        && policy.destination != Destination::Direct
         && result.summary.commit != result.summary.snapshot
     {
         let publish = || -> io::Result<String> {
@@ -250,4 +250,21 @@ pub struct Local {
     pub report: Report,
     pub reference: String,
     pub checkout: PathBuf,
+}
+
+#[cfg(test)]
+mod destination_wire_tests {
+    use super::Destination;
+
+    #[test]
+    fn direct_delivery_keeps_the_name_an_older_worker_host_reads() {
+        assert_eq!(
+            serde_json::to_value(Destination::Direct).unwrap(),
+            serde_json::json!("tailnet")
+        );
+        for name in ["tailnet", "direct"] {
+            let read: Destination = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(read, Destination::Direct);
+        }
+    }
 }

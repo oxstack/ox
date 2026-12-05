@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import uuid
@@ -15,17 +14,7 @@ from host_stock_session import Client, change
 from keyboard_window import wait_for
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ox-host-web/tests"))
-from native_client import Forward, ThreadedTCP, admin, certificate, managed_server
-
-
-
-class FleetForward(Forward):
-    def handle(self):
-        try:
-            super().handle()
-        except ConnectionRefusedError:
-            if not getattr(self.server, "fixture_offline", False):
-                raise
+from iroh_fixture import invite as invitation_for, key_on
 
 
 def check_fleet(harness, gui, root, project, env, stack, log, launch, command, key, provider):
@@ -79,18 +68,10 @@ def check_fleet(harness, gui, root, project, env, stack, log, launch, command, k
         peer.until(lambda f: (s := change(f, "state")) and "start" in s["capabilities"])
     peer.act(scope, "seed", {"send_text": [None, "Inspect the remote navigation fixture"]})
     remote_id = peer.until(lambda f: f["type"] == "opened")["thread"]
-    public = ThreadedTCP(("127.0.0.1", 0), FleetForward)
-    port = public.server_address[1]
-    origin = f"https://studio.fixture.ts.net:{port}"
-    public.backend = admin(state, {"type": "enable", "origin": origin, "port": 0})["port"]
-    invite = admin(state, {"type": "pair", "login": "phone@example.test", "terminal": False})["pairing"]
-    (studio / "code").write_text(invite["short_code"])
-    certificate(studio)
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(studio / "server.pem", studio / "server.key")
-    public.socket = tls.wrap_socket(public.socket, server_side=True)
-    managed_server(stack, public)
-    env.update(OX_TEST_NATIVE_DIR=str(studio), OX_TEST_ORIGIN=origin, OX_TEST_LOOPBACK=f"127.0.0.1:{port}",
+    # The desktop test binary reaches Studio by its key on loopback.
+    origin, iroh_addr = key_on(state)
+    (studio / "code").write_text(invitation_for(state)["short_code"])
+    env.update(OX_TEST_NATIVE_DIR=str(studio), OX_TEST_ORIGIN=origin, OX_TEST_IROH_ADDR=iroh_addr,
                OX_TEST_PROJECT=str(project), DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(root / "unused-bus"))
     # The desktop gets a private bus with only our notification service. It cannot
     # activate an OS credential store or send a real desktop notification.
@@ -415,7 +396,6 @@ def check_fleet(harness, gui, root, project, env, stack, log, launch, command, k
     press_tree("tree-host", "Studio · collapsed")
     press_tree("tree-project", str(remote_project))
     wait_for("Studio's live session", lambda: control("tree-thread", "Inspect the remote"))
-    public.fixture_offline = True
     studio_host.terminate()
     studio_host.wait(timeout=12)
     wait_for("the offline session to remain visible and disabled",

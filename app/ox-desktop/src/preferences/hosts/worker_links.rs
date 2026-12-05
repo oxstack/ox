@@ -45,6 +45,20 @@ fn call<T: serde::de::DeserializeOwned>(
 fn directory(host: Option<&SavedHost>) -> io::Result<Directory> {
     call(host, Action::WorkerLinks)
 }
+/// Redeem the worker role of an invitation on this computer's own host, so
+/// it may launch workers on the host that made the invitation.
+pub(super) fn link_this_computer(address: String, code: String) -> io::Result<()> {
+    call::<serde::de::IgnoredAny>(None, Action::AddWorkerLink { address, code }).map(|_| ())
+}
+/// The name to show for a linked host: the one this desktop last heard from
+/// it, when it is paired here too, otherwise the one saved with the link.
+fn name<'a>(target: &'a Target, cx: &'a App) -> &'a str {
+    cx.global::<HostDirectory>()
+        .0
+        .iter()
+        .find(|h| h.id == target.id && h.origin == target.origin)
+        .map_or(target.name.as_str(), |h| h.name.as_str())
+}
 
 impl Hosts {
     pub(in crate::preferences) fn open_worker_links(
@@ -74,7 +88,7 @@ impl Hosts {
                 Some(host) => serde_json::from_value(host.settings(json!({"action":"invite_worker_host"}))?)?,
                 None => {
                     let paths = ox_host_service::Paths::discover()?;
-                    ox_host_web::access::run(&paths, ox_host_web::access::Operation::PairWorker { login: None }).map_err(io::Error::other)?.host.pairing
+                    ox_host_web::access::run(&paths, ox_host_web::access::Operation::PairWorker).map_err(io::Error::other)?.host.pairing
                         .ok_or_else(||io::Error::other("The host did not return a worker invitation."))?
                 }
             };
@@ -156,7 +170,7 @@ impl Hosts {
                 button(
                     p,
                     ("worker-pair-known", i),
-                    format!("Allow workers on {}", host.name),
+                    format!("Allow workers on {}", name(host, cx)),
                     false,
                     !self.busy,
                     cx.listener(move |s, _, _, cx| {
@@ -168,21 +182,39 @@ impl Hosts {
         }
         for (i, host) in links.hosts.iter().enumerate() {
             let id = host.id.clone();
-            section = section
-                .child(format!(
-                    "{} · Linked for workers · {}",
-                    host.name, host.origin
-                ))
-                .child(button(
-                    p,
-                    ("worker-remove-outgoing", i),
-                    "Remove outgoing link",
-                    false,
-                    !self.busy,
-                    cx.listener(move |s, _, _, cx| {
-                        s.link_action(Action::RemoveWorkerLink { host: id.clone() }, cx)
-                    }),
-                ));
+            section = section.child(if ox_host_web::is_legacy_tailscale(&host.origin) {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(name(host, cx).to_owned())
+                    .child(
+                        div()
+                            .text_size(p.text(crate::appearance::Step::Label))
+                            .text_color(rgb(p.warning))
+                            .child(ox_host_web::LEGACY_TAILSCALE_HELP),
+                    )
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(format!("{} · Linked for workers", name(host, cx)))
+                    .child(
+                        div()
+                            .text_size(p.text(crate::appearance::Step::Label))
+                            .text_color(rgb(p.muted))
+                            .child(ox_host_web::short_address(&host.origin)),
+                    )
+            });
+            section = section.child(button(
+                p,
+                ("worker-remove-outgoing", i),
+                "Remove outgoing link",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    s.link_action(Action::RemoveWorkerLink { host: id.clone() }, cx)
+                }),
+            ));
         }
         section = section
             .child(Input::new(&self.worker_address))

@@ -39,66 +39,69 @@ def wait(predicate):
         time.sleep(.025)
 
 
-def reserve_serve_port(state):
+LEGACY_HELP = ("This pairing used Tailscale, which OX no longer uses. Pair again: run "
+               "`ox host pair` on the host and scan or paste the invitation.")
+
+
+def legacy_tailscale_registry(state):
+    """A registry an earlier release wrote: one phone paired through Tailscale."""
+    path = state / "remote.json"
+    path.write_text(json.dumps({"origin": "https://workstation.fixture.ts.net:8443", "port": 48162,
+                                "devices": {"old": {"device": {
+                                    "class": "phone", "terminal": False, "id": "old",
+                                    "label": "Old phone", "login": "fixture@example.test",
+                                    "last_used": int(time.time())},
+                                    "token_hash": "unused", "key": "unused"}}}))
+    path.chmod(0o600)
+
+
+def remote_access_by_key(state):
+    """Remote access is the host key, administered over the private socket."""
     endpoint = state / "remote-admin.sock"
     wait(endpoint.is_socket)
 
-    def request(kind, lease=None, **args):
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
+    def request(kind, **args):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.connect(str(endpoint))
-            client.settimeout(2)
+            client.settimeout(4)
             client.sendall(json.dumps({"type": kind, **args}).encode() + b"\n")
             with client.makefile("rb") as reader:
-                reply = json.loads(reader.readline())
-            if lease is not None and "Ok" in reply:
-                lease.append(client)
-                client = None
-            return reply
-        finally:
-            if client is not None:
-                client.close()
+                line = reader.readline()
+        return json.loads(line) if line else None
 
-    origin = "https://workstation.fixture.ts.net:8443"
-    with socket.socket() as occupied:
-        occupied.bind(("127.0.0.1", 0))
-        port = occupied.getsockname()[1]
-        assert "Err" in request("reserve", origin=origin, port=port)
-    leases = []
-    try:
-        token = request("reserve", leases, origin=origin, port=port)["Ok"]["reservation"]
-        assert "Err" in request("reserve", origin=origin, port=port)
-        assert "Err" in request("disable")
-        assert "Err" in request("commit", ticket="another-ticket")
-        assert "Err" in request("pair", login="fixture@example.test")
-        assert request("status")["Ok"]["origin"] is None
-        leases.pop().close()
-        def reserve_again():
-            return "Ok" in request("reserve", leases, origin=origin, port=port)
-        wait(reserve_again)
-        assert "Err" in request("commit", ticket=token)
-        assert request("status")["Ok"]["enabled"] is False
-        leases.pop().close()
-        def enable():
-            return "Ok" in request("enable", origin=origin, port=port)
-        wait(enable)
-        request("reserve", leases, origin=origin, port=port)["Ok"]
-        assert "Err" in request("pair", login="fixture@example.test")
-        leases.pop().close()
-        wait(lambda: "Ok" in request("pair", login="fixture@example.test"))
-        status = request("status")["Ok"]
-        assert status["enabled"] and status["origin"] == origin and status["port"] == port
-        assert "Err" in request("reserve_removal", origin=origin, expected_enabled=False)
-        assert "Ok" in request("reserve_removal", leases, origin=origin, expected_enabled=True)
-        assert request("status")["Ok"]["enabled"] is True
-        assert "Err" in request("enable", origin=origin, port=port)
-        leases.pop().close()
-        wait(enable)
-        removal = request("reserve_removal", leases, origin=origin, expected_enabled=True)["Ok"]
-        assert request("commit", ticket=removal["reservation"])["Ok"]["enabled"] is False
-    finally:
-        for client in leases:
-            client.close()
+    status = request("status")["Ok"]
+    # The Tailscale pairing is gone, and the host says why.
+    assert status["devices"] == [], status
+    assert [(row["label"], row["class"]) for row in status["legacy_tailscale"]] == [("Old phone", "phone")]
+    # The Tailscale Serve requests are gone; the host answers nothing to them.
+    for kind, args in [("enable", {"origin": "https://workstation.fixture.ts.net:8443", "port": 48162}),
+                       ("reserve", {"origin": "https://workstation.fixture.ts.net:8443", "port": 48162}),
+                       ("disable", {})]:
+        reply = request(kind, **args)
+        assert reply is None or "Err" in reply, (kind, reply)
+    # An invitation is made for the key, so it needs the key listener.
+    assert "Err" in request("pair")
+    on = request("iroh", enabled=True)["Ok"]
+    origin = on["iroh"]
+    assert on["enabled"] and re.fullmatch(r"iroh://[0-9a-f]{64}", origin), on
+    assert on["iroh_sockets"], on
+    grants = {"device": True, "terminal": True, "worker": True}
+    pairing = request("pair", grants=grants)["Ok"]["pairing"]
+    assert pairing["url"].startswith(origin + "/#pair=") and pairing["grants"] == grants, pairing
+    # A worker host never gets terminal access, and an invitation grants something.
+    for refused in ({"device": False, "terminal": False, "worker": False},
+                    {"device": False, "terminal": True, "worker": True}):
+        assert "Err" in request("pair", grants=refused), refused
+    # Desktops from the previous release ask for terminal access with this field alone.
+    legacy = request("pair", terminal=True)["Ok"]["pairing"]
+    assert legacy["grants"] == {"device": True, "terminal": True, "worker": False}, legacy
+    off = request("iroh", enabled=False)["Ok"]
+    assert not off["enabled"] and "iroh" not in off, off
+    assert "Err" in request("pair")
+    assert "Err" in request("open_window")
+    # The key is the host's address for good: turning it on again keeps it.
+    assert request("iroh", enabled=True)["Ok"]["iroh"] == origin
+    return origin
 
 
 def run(ox, host, root):
@@ -123,6 +126,7 @@ def run(ox, host, root):
         return subprocess.run([ox, "host", *argv], env=env, text=True, capture_output=True, check=check, timeout=15)
     try:
         assert "stopped" in command("status").stdout
+        legacy_tailscale_registry(directories["state"])
         command("install")
         wait(sock.is_socket)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
@@ -141,70 +145,35 @@ def run(ox, host, root):
             import shlex
             args = shlex.split(next(line.removeprefix("ExecStart=") for line in unit.read_text().splitlines() if line.startswith("ExecStart=")))
             assert Path(args[0]).resolve() == host and args[1:] == ["run", "--socket", str(sock), "--state-dir", str(directories["state"])]
-        reserve_serve_port(directories["state"])
-        tailscale = binary / "tailscale"
-        tailscale.write_text("""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-mapping = Path(os.environ["OX_HOST_STATE_DIR"]) / "mock-serve.json"
-args = sys.argv[1:]
-node = "workstation.fixture.ts.net"
-if args == ["status", "--json", "--peers=false"]:
-    print(json.dumps({"BackendState": "Running", "Self": {"DNSName": node + ".", "UserID": 1},
-                      "User": {"1": {"LoginName": "fixture@example.test"}}}))
-elif args == ["serve", "status", "--json"]:
-    print(mapping.read_text() if mapping.exists() else "{}")
-elif len(args) == 4 and args[:2] == ["serve", "--bg"] and args[2].startswith("--https="):
-    port = args[2].removeprefix("--https=")
-    data = json.loads(mapping.read_text()) if mapping.exists() else {}
-    data.setdefault("TCP", {})[port] = {"HTTPS": True}
-    data.setdefault("Web", {})[f"{node}:{port}"] = {"Handlers": {"/": {"Proxy": args[3]}}}
-    mapping.write_text(json.dumps(data))
-elif len(args) == 3 and args[0] == "serve" and args[1].startswith("--https=") and args[2] == "off":
-    port = args[1].removeprefix("--https=")
-    if mapping.exists():
-        data = json.loads(mapping.read_text())
-        data.get("TCP", {}).pop(port, None)
-        data.get("Web", {}).pop(f"{node}:{port}", None)
-        mapping.write_text(json.dumps(data))
-else:
-    raise SystemExit(f"unexpected tailscale args: {args}")
-""")
-        tailscale.chmod(0o700)
-        (directories["state"] / "mock-serve.json").write_text(json.dumps({
-            "TCP": {"8443": {"HTTPS": True}},
-            "Web": {"workstation.fixture.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9999"}}}},
-        }))
-        conflict = command("pair", check=False)
-        assert conflict.returncode != 0 and "--port" in conflict.stderr, conflict
-        paired = command("pair", "--port", "9443", "--listen-port", "49162")
-        assert "https://workstation.fixture.ts.net:9443/#pair=" in paired.stdout, paired
-        assert "Invitation  https://workstation.fixture.ts.net:9443/#pair=" in paired.stdout, paired
-        assert "Address     https://workstation.fixture.ts.net:9443" in paired.stdout, paired
+        origin = remote_access_by_key(directories["state"])
+        for removed in (["--port", "9443"], ["--listen-port", "49162"], ["--for", "you@example.test"],
+                        ["--iroh"]):
+            refused = command("pair", *removed, check=False)
+            assert refused.returncode != 0, (removed, refused)
+        paired = command("pair")
+        assert f"Invitation  {origin}/#pair=" in paired.stdout, paired
+        assert f"Address     {origin}" in paired.stdout, paired
         code = re.search(r"^Code        (\S+)$", paired.stdout, re.MULTILINE)
         assert code and re.fullmatch(r"[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}", code.group(1)), paired
         assert any(block in paired.stdout for block in "█▀▄"), f"no QR code in {paired.stdout!r}"
-        assert "https://workstation.fixture.ts.net:9443 → 127.0.0.1:49162" in command("status").stdout
-        # A pairing window lets the phone enter a host address and wait for approval.
+        # Grants combine: one invitation for a device with terminal access that
+        # may also link this host as a worker host.
+        combined = command("pair", "--terminal", "--worker-host")
+        assert f"{origin}/#pair=" in combined.stdout and "terminal" in combined.stdout, combined
+        assert f"Remote access by host key: {origin}" in command("status").stdout
+        # A pairing window lets the phone enter the host key and wait for approval.
         window = command("pair", "--window")
-        assert "enter this address to ask to pair: https://workstation.fixture.ts.net:9443" in window.stdout, window
+        assert origin in window.stdout, window
         assert "No device is waiting to pair." in command("pending").stdout
-        # Subsequent pair without flags remembers the configured custom ports.
-        paired_again = command("pair")
-        assert "https://workstation.fixture.ts.net:9443/#pair=" in paired_again.stdout, paired_again
-        # Changing --listen-port on the same HTTPS port updates the OX-owned mapping in place.
-        relocated = command("pair", "--listen-port", "49200")
-        assert "https://workstation.fixture.ts.net:9443/#pair=" in relocated.stdout, relocated
-        assert "https://workstation.fixture.ts.net:9443 → 127.0.0.1:49200" in command("status").stdout
-        # Trying to switch to an already-occupied loopback port fails cleanly without tearing down active access.
-        with socket.socket() as occupied_loopback:
-            occupied_loopback.bind(("127.0.0.1", 0))
-            busy_port = str(occupied_loopback.getsockname()[1])
-            failed_move = command("pair", "--listen-port", busy_port, check=False)
-            assert failed_move.returncode != 0 and "--listen-port" in failed_move.stderr, failed_move
-            assert "https://workstation.fixture.ts.net:9443 → 127.0.0.1:49200" in command("status").stdout
+        devices = command("devices").stdout
+        assert "Old phone (phone): " + LEGACY_HELP in devices, devices
         doctor = command("doctor", check=False)
-        assert "remote access: https://workstation.fixture.ts.net:9443 → 127.0.0.1:49200 (tailnet only)" in doctor.stdout, doctor
+        assert f"remote access: on, {origin}" in doctor.stdout, doctor
+        assert "host key: " + str(directories["state"] / "iroh-key.json") in doctor.stdout, doctor
+        assert "home relay: " in doctor.stdout, doctor
+        assert "warn Old phone (phone): " + LEGACY_HELP in doctor.stdout, doctor
+        for gone in ("Tailscale Serve", "Funnel", "tailnet only"):
+            assert gone not in doctor.stdout, (gone, doctor)
         first = (directories["state"] / "mock-service-pid").read_text()
         command("install")
         assert (directories["state"] / "mock-service-pid").read_text() == first

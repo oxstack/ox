@@ -120,7 +120,29 @@ pub(crate) fn save(credential: &Credential) -> io::Result<String> {
         &mut storage(),
         &pairing_id()?,
         serde_json::to_value(credential)?,
+        credential.host_name(),
     )
+}
+
+/// Save the name a host reported on connect for the pairing with `identity`.
+pub(crate) fn rename(identity: &str, name: &str) -> io::Result<()> {
+    let _guard = lock();
+    credentials_store::rename(&mut storage(), identity, name)
+}
+
+/// Remove a pairing made through Tailscale and discard its device key. The
+/// host it named is not reachable any more, so nothing is revoked there.
+pub(crate) fn remove_tailscale(pairing: &str) -> io::Result<()> {
+    let removed = {
+        let _guard = lock();
+        credentials_store::remove_tailscale(&mut storage(), pairing)?
+    };
+    if let Some(credential) =
+        removed.and_then(|value| serde_json::from_value::<Credential>(value).ok())
+    {
+        let _ = credential.discard_key();
+    }
+    Ok(())
 }
 
 /// Remove one saved pairing. Returns the pairing that is active afterwards, or

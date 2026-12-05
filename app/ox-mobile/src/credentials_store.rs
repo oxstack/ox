@@ -46,6 +46,8 @@ const PAIRING_ID_LEN: usize = 32;
 /// not erased by a downgrade and re-save.
 type Extras = BTreeMap<String, Value>;
 const ROUTING_HINT: &str = "approval_routing_hint";
+/// The host's display name, saved at pairing and refreshed on connect.
+const HOST_NAME: &str = "host_name";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct RoutingBinding {
@@ -54,12 +56,18 @@ struct RoutingBinding {
 }
 
 /// One saved pairing as the host list shows it: the local reference that
-/// selects it and the canonical origin its credential holds. No key, token or
-/// other metadata leaves the envelope.
+/// selects it, the origin its credential holds and the host's name. No key,
+/// token or other metadata leaves the envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PairedHost {
     pub(crate) pairing: String,
     pub(crate) origin: String,
+    /// The name the host last reported, if it has.
+    pub(crate) name: Option<String>,
+    /// A pairing made through Tailscale, which OX no longer uses. It cannot
+    /// be opened; the list shows [`ox_host_web::LEGACY_TAILSCALE_HELP`] and
+    /// offers to remove it.
+    pub(crate) legacy: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +118,12 @@ pub(crate) struct Envelope {
     hosts: Vec<Entry>,
     #[serde(default, flatten)]
     extras: Extras,
+    /// Pairings made through Tailscale, which OX no longer uses. They are set
+    /// aside when the envelope is read, so every other host keeps working and
+    /// none of them can become active. They are written back unchanged until
+    /// the user removes them.
+    #[serde(skip)]
+    legacy_tailscale: Vec<Entry>,
 }
 
 /// One pairing. Its origin is read from `credential`; keeping a second copy
@@ -127,6 +141,25 @@ impl Entry {
         serde_json::from_value::<Credential>(self.credential.clone())
             .ok()
             .map(|credential| credential.identity())
+    }
+
+    fn host_name(&self) -> Option<String> {
+        self.extras
+            .get(HOST_NAME)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    /// Record the host's name. Returns whether it changed.
+    fn set_host_name(&mut self, name: Option<&str>) -> bool {
+        let Some(name) = name.map(str::trim).filter(|name| valid_host_name(name)) else {
+            return false;
+        };
+        if self.host_name().as_deref() == Some(name) {
+            return false;
+        }
+        self.extras.insert(HOST_NAME.into(), Value::from(name));
+        true
     }
 
     fn routing_binding(&self) -> Option<RoutingBinding> {
@@ -154,21 +187,51 @@ impl Envelope {
             active: None,
             hosts: Vec::new(),
             extras: Extras::new(),
+            legacy_tailscale: Vec::new(),
         }
     }
 
     /// Read a stored envelope and enforce every invariant before it is used.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let envelope: Self = serde_json::from_slice(bytes).map_err(|_| Error::InvalidJson)?;
+        let mut envelope: Self = serde_json::from_slice(bytes).map_err(|_| Error::InvalidJson)?;
+        envelope.set_aside_tailscale();
         envelope.validate()?;
         Ok(envelope)
     }
 
+    /// Move pairings whose credential names an HTTPS (Tailscale) origin out of
+    /// the host list. The active choice falls to the first remaining host.
+    fn set_aside_tailscale(&mut self) {
+        let mut kept = Vec::with_capacity(self.hosts.len());
+        for entry in std::mem::take(&mut self.hosts) {
+            if legacy_origin(&entry.credential).is_some() {
+                self.legacy_tailscale.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.hosts = kept;
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| !self.hosts.iter().any(|entry| &entry.pairing == active))
+            && !self.legacy_tailscale.is_empty()
+        {
+            self.active = self.hosts.first().map(|entry| entry.pairing.clone());
+        }
+    }
+
     /// Validate, then serialize. Extras and the serialized credentials are
-    /// emitted unchanged.
+    /// emitted unchanged, and pairings set aside as Tailscale ones are kept
+    /// after the others.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(|_| Error::Encode)
+        if self.legacy_tailscale.is_empty() {
+            return serde_json::to_vec(self).map_err(|_| Error::Encode);
+        }
+        let mut stored = self.clone();
+        stored.hosts.append(&mut stored.legacy_tailscale);
+        serde_json::to_vec(&stored).map_err(|_| Error::Encode)
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -233,17 +296,39 @@ impl Envelope {
     }
 
     /// The host list: each local pairing reference with the canonical origin
-    /// its credential holds. Decoding has already validated both.
+    /// its credential holds and the host's saved name, then the pairings made
+    /// through Tailscale. Decoding has already validated the usable ones.
     pub(crate) fn paired_hosts(&self) -> Result<Vec<PairedHost>, Error> {
-        self.hosts
+        let mut rows = self
+            .hosts
             .iter()
             .map(|entry| {
                 Ok(PairedHost {
                     pairing: entry.pairing.clone(),
                     origin: credential_origin(&entry.credential)?,
+                    name: entry.host_name(),
+                    legacy: false,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, Error>>()?;
+        rows.extend(self.legacy_tailscale.iter().filter_map(|entry| {
+            Some(PairedHost {
+                pairing: entry.pairing.clone(),
+                origin: legacy_origin(&entry.credential)?,
+                name: entry.host_name(),
+                legacy: true,
+            })
+        }));
+        Ok(rows)
+    }
+
+    /// Save the name the host reports for the pairing whose credential has
+    /// `identity`. Returns whether anything changed.
+    pub(crate) fn rename(&mut self, identity: &str, name: &str) -> bool {
+        self.hosts
+            .iter_mut()
+            .find(|entry| entry.credential_identity().as_deref() == Some(identity))
+            .is_some_and(|entry| entry.set_host_name(Some(name)))
     }
 
     /// Add a pairing. Its origin comes from the credential; the first pairing
@@ -283,6 +368,13 @@ impl Envelope {
     /// order, or the previous one when it was last; removing the last host
     /// leaves the envelope empty and inactive.
     pub(crate) fn remove(&mut self, pairing: &str) -> Result<Value, Error> {
+        if let Some(index) = self
+            .legacy_tailscale
+            .iter()
+            .position(|entry| entry.pairing == pairing)
+        {
+            return Ok(self.legacy_tailscale.remove(index).credential);
+        }
         let index = self
             .hosts
             .iter()
@@ -301,13 +393,20 @@ impl Envelope {
 
     /// Store a freshly paired credential and make it active. Pairing the same
     /// host again replaces its credential in place, because the host issued a
-    /// new device key and a second entry for one origin is invalid.
-    pub(crate) fn save_pairing(&mut self, pairing: &str, credential: Value) -> Result<(), Error> {
+    /// new device key and a second entry for one origin is invalid. `name` is
+    /// the host's name from the pairing reply, when it sent one.
+    pub(crate) fn save_pairing(
+        &mut self,
+        pairing: &str,
+        credential: Value,
+        name: Option<&str>,
+    ) -> Result<(), Error> {
         check_pairing(pairing)?;
         let origin = credential_origin(&credential)?;
         if let Some(entry) = self.hosts.iter_mut().find(|entry| entry.pairing == pairing) {
             entry.credential = credential;
             entry.extras.remove(ROUTING_HINT);
+            entry.set_host_name(name);
             return self.activate(pairing);
         }
         if let Some(entry) = self.hosts.iter_mut().find(|entry| {
@@ -315,10 +414,14 @@ impl Envelope {
         }) {
             entry.credential = credential;
             entry.extras.remove(ROUTING_HINT);
+            entry.set_host_name(name);
             let pairing = entry.pairing.clone();
             return self.activate(&pairing);
         }
         self.insert(pairing, credential)?;
+        if let Some(entry) = self.hosts.last_mut() {
+            entry.set_host_name(name);
+        }
         self.activate(pairing)
     }
 }
@@ -347,6 +450,20 @@ pub(crate) fn migrate(legacy: Option<&[u8]>, pairing: &str) -> Result<Migration,
         });
     };
     let credential: Value = serde_json::from_slice(bytes).map_err(|_| Error::InvalidJson)?;
+    // A single-host record from a Tailscale pairing is kept aside, never
+    // active, so the host list can show the helper and remove it.
+    if legacy_origin(&credential).is_some() {
+        check_pairing(pairing)?;
+        envelope.legacy_tailscale.push(Entry {
+            pairing: pairing.to_owned(),
+            credential,
+            extras: Extras::new(),
+        });
+        return Ok(Migration {
+            envelope,
+            write: true,
+        });
+    }
     envelope.insert(pairing, credential)?;
     Ok(Migration {
         envelope,
@@ -451,6 +568,44 @@ pub(crate) fn hosts(storage: &mut impl Storage) -> io::Result<Vec<PairedHost>> {
         .map_err(io::Error::other)
 }
 
+/// Save the name a host reported on connect for the pairing whose credential
+/// has `identity`, so a rename on the host reaches the host list. Nothing is
+/// written when the name is unchanged.
+pub(crate) fn rename(storage: &mut impl Storage, identity: &str, name: &str) -> io::Result<()> {
+    let Some(bytes) = storage.envelope()? else {
+        return Ok(());
+    };
+    let mut envelope = Envelope::decode(&bytes).map_err(unreadable)?;
+    if envelope.rename(identity, name) {
+        let bytes = envelope.encode().map_err(io::Error::other)?;
+        storage.write(&bytes)?;
+    }
+    Ok(())
+}
+
+/// Remove a pairing made through Tailscale and return its credential, so the
+/// caller can discard its key. Like [`remove`], it is reported only after a
+/// durable write. An absent pairing returns `None`.
+pub(crate) fn remove_tailscale(
+    storage: &mut impl Storage,
+    pairing: &str,
+) -> io::Result<Option<Value>> {
+    let Some(stored) = storage.envelope()? else {
+        return Ok(None);
+    };
+    let mut envelope = Envelope::decode(&stored).map_err(unreadable)?;
+    if !envelope
+        .legacy_tailscale
+        .iter()
+        .any(|entry| entry.pairing == pairing)
+    {
+        return Ok(None);
+    }
+    let credential = envelope.remove(pairing).map_err(io::Error::other)?;
+    persist(storage, &envelope)?;
+    Ok(Some(credential))
+}
+
 /// The credential saved under one local pairing reference, used to open that
 /// host. The caller builds the client before making the pairing active.
 pub(crate) fn credential(storage: &mut impl Storage, pairing: &str) -> io::Result<Option<Value>> {
@@ -527,10 +682,11 @@ pub(crate) fn save(
     storage: &mut impl Storage,
     pairing: &str,
     credential: Value,
+    name: Option<&str>,
 ) -> io::Result<String> {
     let mut envelope = stored_envelope(storage)?;
     envelope
-        .save_pairing(pairing, credential)
+        .save_pairing(pairing, credential, name)
         .map_err(io::Error::other)?;
     let active = envelope
         .active_pairing()
@@ -700,8 +856,21 @@ fn check_pairing(pairing: &str) -> Result<(), Error> {
     }
 }
 
+/// The origin of a credential made through Tailscale: an `https://` one.
+fn legacy_origin(value: &Value) -> Option<String> {
+    serde_json::from_value::<Credential>(value.clone())
+        .ok()
+        .map(|credential| credential.origin().to_owned())
+        .filter(|origin| ox_host_web::is_legacy_tailscale(origin))
+}
+
+/// A host name worth showing: not blank and short enough for one line.
+fn valid_host_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 128 && !name.chars().any(char::is_control)
+}
+
 /// Validate a credential with the format's own deserializer and require its
-/// origin to be the canonical HTTPS Tailscale origin the repository accepts.
+/// origin to be the canonical host key address the repository accepts.
 fn credential_origin(value: &Value) -> Result<String, Error> {
     let credential: Credential =
         serde_json::from_value(value.clone()).map_err(|_| Error::InvalidCredential)?;
@@ -717,8 +886,8 @@ mod tests {
     use serde_json::json;
     use std::io;
 
-    const A: &str = "https://alpha.example.ts.net";
-    const B: &str = "https://bravo.example.ts.net";
+    const A: &str = "iroh://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "iroh://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const TOKEN: &str = "synthetic-token-4f1c";
     const KEY: &str = "c3ludGhldGlj";
     // A synthetic valid P-256 scalar: 32 bytes of one.
@@ -763,6 +932,104 @@ mod tests {
         Envelope::empty()
             .insert(pairing, cred(origin, TOKEN))
             .unwrap_err()
+    }
+
+    #[test]
+    fn a_tailscale_row_is_set_aside_listed_and_removable() {
+        const TAILNET: &str = "https://alpha.example.ts.net";
+        let (one, two) = (id(1), id(2));
+        // The Tailscale row is the active one and comes first.
+        let envelope = Envelope::decode(&stored(
+            &one,
+            vec![entry(&one, TAILNET, TOKEN), entry(&two, B, "second")],
+        ))
+        .unwrap();
+        assert_eq!(
+            envelope.paired_hosts().unwrap(),
+            [
+                PairedHost {
+                    pairing: two.clone(),
+                    origin: B.into(),
+                    name: None,
+                    legacy: false,
+                },
+                PairedHost {
+                    pairing: one.clone(),
+                    origin: TAILNET.into(),
+                    name: None,
+                    legacy: true,
+                }
+            ]
+        );
+        assert_eq!(envelope.active_pairing(), Some(two.as_str()));
+        assert!(envelope.credential(&one).is_none());
+        // A write keeps it, after the usable hosts, until it is removed.
+        let written: Value = serde_json::from_slice(&envelope.encode().unwrap()).unwrap();
+        assert_eq!(written["hosts"].as_array().unwrap().len(), 2);
+        assert_eq!(written["hosts"][1]["pairing"], one.as_str());
+        assert_eq!(written["active"], two.as_str());
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![entry(&one, TAILNET, TOKEN), entry(&two, B, "second")],
+            )),
+            None,
+        );
+        assert_eq!(hosts(&mut storage).unwrap().len(), 2);
+        assert_eq!(storage.writes, 0);
+        activate(&mut storage, &two).unwrap();
+        assert!(String::from_utf8_lossy(storage.envelope.as_deref().unwrap()).contains(TAILNET));
+        // It cannot be chosen, only removed, and removing it returns its key.
+        assert!(activate(&mut storage, &one).is_err());
+        let removed = remove_tailscale(&mut storage, &one).unwrap().unwrap();
+        assert_eq!(removed["origin"], TAILNET);
+        assert!(!String::from_utf8_lossy(storage.envelope.as_deref().unwrap()).contains(TAILNET));
+        assert_eq!(remove_tailscale(&mut storage, &one).unwrap(), None);
+        assert_eq!(remove_tailscale(&mut storage, &two).unwrap(), None);
+        assert_eq!(hosts(&mut storage).unwrap().len(), 1);
+        // Only the Tailscale host: nothing active, one row to remove.
+        let only = Envelope::decode(&stored(&one, vec![entry(&one, TAILNET, TOKEN)])).unwrap();
+        assert_eq!(only.active_pairing(), None);
+        assert!(only.paired_hosts().unwrap()[0].legacy);
+        // A single-host record from a Tailscale pairing is kept aside too.
+        let migration = migrate(Some(&bytes(cred(TAILNET, TOKEN))), &one).unwrap();
+        assert!(migration.write);
+        assert_eq!(migration.envelope.active_pairing(), None);
+        assert!(migration.envelope.paired_hosts().unwrap()[0].legacy);
+        let reread = Envelope::decode(&migration.envelope.encode().unwrap()).unwrap();
+        assert!(reread.paired_hosts().unwrap()[0].legacy);
+    }
+
+    #[test]
+    fn the_host_name_is_saved_at_pairing_and_follows_a_rename() {
+        let (one, two) = (id(1), id(2));
+        let mut storage = Memory::new(None, None);
+        save(&mut storage, &one, cred(A, TOKEN), Some("Studio")).unwrap();
+        save(&mut storage, &two, cred(B, "second"), None).unwrap();
+        let names = |storage: &mut Memory| {
+            hosts(storage)
+                .unwrap()
+                .into_iter()
+                .map(|host| host.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&mut storage), [Some("Studio".into()), None]);
+        let writes = storage.writes;
+        rename(&mut storage, &identity(&cred(A, TOKEN)), "Studio").unwrap();
+        rename(&mut storage, &identity(&cred(A, TOKEN)), "  ").unwrap();
+        assert_eq!(storage.writes, writes, "an unchanged name writes nothing");
+        rename(&mut storage, &identity(&cred(B, "second")), "Laptop").unwrap();
+        rename(&mut storage, &identity(&cred(A, TOKEN)), "Big studio").unwrap();
+        assert_eq!(
+            names(&mut storage),
+            [Some("Big studio".into()), Some("Laptop".into())]
+        );
+        // Pairing the same host again keeps its name unless a new one came.
+        save(&mut storage, &id(3), cred(A, "again"), None).unwrap();
+        assert_eq!(names(&mut storage)[0].as_deref(), Some("Big studio"));
+        // A name for a pairing that is gone changes nothing.
+        rename(&mut storage, &identity(&cred(A, TOKEN)), "Old").unwrap();
+        assert_eq!(names(&mut storage)[0].as_deref(), Some("Big studio"));
     }
 
     #[test]
@@ -823,7 +1090,11 @@ mod tests {
         for (pairing, origin, token) in [
             (&one, A, TOKEN),
             (&two, B, "two"),
-            (&three, "https://charlie.example.ts.net", "three"),
+            (
+                &three,
+                "iroh://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "three",
+            ),
         ] {
             e.insert(pairing, cred(origin, token)).unwrap();
         }
@@ -838,7 +1109,10 @@ mod tests {
 
         assert_eq!(
             e.remove(&three).unwrap(),
-            cred("https://charlie.example.ts.net", "three")
+            cred(
+                "iroh://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "three"
+            )
         );
         assert_eq!(e.active_pairing(), None);
 
@@ -998,7 +1272,7 @@ mod tests {
                 Error::InvalidCredential,
             ),
             (
-                Some(bytes(cred("https://alpha.example.com", TOKEN))),
+                Some(bytes(cred("iroh://not-a-host-key", TOKEN))),
                 Error::InvalidOrigin,
             ),
         ];
@@ -1165,14 +1439,17 @@ mod tests {
     fn save_replaces_the_same_origin_and_activates_the_paired_host() {
         let (one, two) = (id(1), id(2));
         let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, "old")])), None);
-        assert_eq!(save(&mut storage, &two, cred(A, "new")).unwrap(), one);
+        assert_eq!(save(&mut storage, &two, cred(A, "new"), None).unwrap(), one);
         let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
         assert_eq!(envelope.active_pairing(), Some(one.as_str()));
         assert_eq!(envelope.credential(&one), Some(&cred(A, "new")));
         assert!(envelope.credential(&two).is_none());
 
         let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), None);
-        assert_eq!(save(&mut storage, &two, cred(B, "second")).unwrap(), two);
+        assert_eq!(
+            save(&mut storage, &two, cred(B, "second"), None).unwrap(),
+            two
+        );
         let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
         assert_eq!(envelope.active_pairing(), Some(two.as_str()));
         assert_eq!(envelope.credential(&one), Some(&cred(A, TOKEN)));
@@ -1181,7 +1458,7 @@ mod tests {
     #[test]
     fn save_never_overwrites_an_unreadable_envelope() {
         let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
-        let error = save(&mut storage, &id(1), cred(A, TOKEN)).unwrap_err();
+        let error = save(&mut storage, &id(1), cred(A, TOKEN), None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
         assert_eq!(storage.writes, 0);
@@ -1192,12 +1469,12 @@ mod tests {
     fn save_deletes_the_legacy_record_only_after_a_durable_write() {
         let mut storage = Memory::new(None, Some(bytes(cred(B, "legacy"))));
         storage.fail_write = true;
-        assert!(save(&mut storage, &id(1), cred(A, TOKEN)).is_err());
+        assert!(save(&mut storage, &id(1), cred(A, TOKEN), None).is_err());
         assert!(storage.legacy.is_some());
         assert_eq!(storage.deletes, 0);
 
         storage.fail_write = false;
-        save(&mut storage, &id(1), cred(A, TOKEN)).unwrap();
+        save(&mut storage, &id(1), cred(A, TOKEN), None).unwrap();
         assert!(storage.legacy.is_none());
         assert_eq!(storage.order, ["write", "write", "delete_legacy"]);
     }
@@ -1213,10 +1490,14 @@ mod tests {
                 PairedHost {
                     pairing: one.clone(),
                     origin: A.into(),
+                    name: None,
+                    legacy: false,
                 },
                 PairedHost {
                     pairing: two.clone(),
                     origin: B.into(),
+                    name: None,
+                    legacy: false,
                 },
             ]
         );
@@ -1317,7 +1598,7 @@ mod tests {
         save_routing_hint(&mut storage, &one, &first, Some(hint.clone())).unwrap();
         assert!(accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
 
-        save(&mut storage, &two, cred(B, "second")).unwrap();
+        save(&mut storage, &two, cred(B, "second"), None).unwrap();
         assert!(!accepts_approval_tap(&mut storage, &one, &first, &TapHint::Legacy).unwrap());
         assert!(!accepts_approval_tap(&mut storage, &two, &second, &routed).unwrap());
         save_routing_hint(&mut storage, &two, &second, Some(hint.clone())).unwrap();
@@ -1336,7 +1617,7 @@ mod tests {
         assert!(!accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
         save_routing_hint(&mut storage, &one, &first, Some(hint.clone())).unwrap();
         assert_eq!(
-            save(&mut storage, &id(3), cred(A, "replacement")).unwrap(),
+            save(&mut storage, &id(3), cred(A, "replacement"), None).unwrap(),
             one
         );
         let replacement = identity(A, "replacement");
@@ -1381,7 +1662,7 @@ mod tests {
     #[test]
     fn remove_keeps_the_other_hosts_and_returns_the_new_active() {
         let (one, two, three) = (id(1), id(2), id(3));
-        let charlie = "https://charlie.example.ts.net";
+        let charlie = "iroh://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let envelope = stored(
             &two,
             vec![
@@ -1573,7 +1854,7 @@ mod tests {
 
         let mut storage = Memory::new(Some(envelope.clone()), Some(b"stale legacy".to_vec()));
         storage.fail_read_legacy = true;
-        save(&mut storage, &id(3), cred(B, "second")).unwrap();
+        save(&mut storage, &id(3), cred(B, "second"), None).unwrap();
         assert_eq!(storage.writes, 1);
         assert_eq!(storage.deletes, 1);
 
@@ -1604,7 +1885,7 @@ mod tests {
     fn a_visible_write_succeeds_without_removing_the_legacy_record() {
         let mut storage = Memory::new(None, legacy());
         storage.visible_write = true;
-        save(&mut storage, &id(1), cred(A, TOKEN)).unwrap();
+        save(&mut storage, &id(1), cred(A, TOKEN), None).unwrap();
         assert_eq!(storage.writes, 1);
         assert_eq!(storage.deletes, 0);
         assert!(storage.legacy.is_some());

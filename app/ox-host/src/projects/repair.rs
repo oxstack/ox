@@ -295,7 +295,7 @@ fn thread_route(value: Value, notes: &mut Vec<String>) -> Option<Route> {
 fn expected(key: &str) -> &'static str {
     match key {
         "placement" => "a set of placement rules",
-        "results" => "branch, ref or tailnet",
+        "results" => "branch, ref or direct",
         "result_max_age_days" => "a number of days of at least one",
         "default_route" | "allowed_routes" => "a worker route list OX can use",
         "default_max_minutes" => "a number of minutes from 1 to 10080",

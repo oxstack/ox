@@ -85,14 +85,17 @@ pub enum Destination {
     #[default]
     Branch,
     Ref,
-    Tailnet,
+    /// Sent directly between the hosts. Stored jobs may still say `tailnet`.
+    // Sent as "tailnet" so a worker host of the previous release accepts it.
+    #[serde(rename = "tailnet", alias = "direct")]
+    Direct,
 }
 impl Destination {
     pub fn reference(self, job: u64) -> Option<String> {
         match self {
             Self::Branch => Some(format!("refs/heads/ox/{job}")),
             Self::Ref => Some(format!("refs/ox/jobs/{job}/result")),
-            Self::Tailnet => None,
+            Self::Direct => None,
         }
     }
 }
@@ -217,7 +220,7 @@ pub fn publish_checkout(
     ancestry(repo, &base.snapshot, &summary.commit)?;
     let reference = dest
         .reference(job)
-        .ok_or_else(|| io::Error::other("Tailnet delivery was selected."))?;
+        .ok_or_else(|| io::Error::other("Direct delivery was selected."))?;
     check_public_history(repo, base, &summary.commit)?;
     let remote = push_destination(registered)?;
     let fingerprint = destination_digest(&remote);

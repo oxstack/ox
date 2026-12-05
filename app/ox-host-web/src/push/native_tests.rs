@@ -39,12 +39,11 @@ fn paired_phone(state: &mut State, label: &str) -> String {
 fn paired_device(state: &mut State, label: &str, class: DeviceClass) -> String {
     let key = SigningKey::random(&mut OsRng);
     let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
-    let invite = state.invite(Some("me".into()), false).unwrap();
+    let invite = state.invite(crate::admin::Grants::DEVICE).unwrap();
     let code = invite.url.split_once("#pair=").unwrap().1;
     let signature: Signature = key.sign(code.as_bytes());
     let cookie = state
         .pair(
-            "me",
             code,
             &public,
             &B64.encode(signature.to_bytes()),
@@ -52,7 +51,7 @@ fn paired_device(state: &mut State, label: &str, class: DeviceClass) -> String {
             class,
         )
         .unwrap();
-    state.identity("me", &cookie).unwrap()
+    state.identity(&cookie).unwrap()
 }
 
 #[test]
@@ -61,7 +60,7 @@ fn preferences_survive_restart_and_apply_only_to_the_paired_device() {
     let (first, second) = {
         let mut state = State::load(dir.path()).unwrap();
         state
-            .set_origin(Some("https://test.tail.ts.net".into()), 0)
+            .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
             .unwrap();
         let first = paired_phone(&mut state, "First");
         let second = paired_phone(&mut state, "Second");
@@ -106,7 +105,7 @@ fn only_a_paired_phone_can_write_the_fcm_session_alert_opt_in() {
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     let initial = state.push_preferences(&phone, None).unwrap();
@@ -750,7 +749,7 @@ async fn native_sender_queues_one_generic_alert_for_each_live_phone_only() {
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     let installation = enroll_active(dir.path(), &phone, "routing-token-phone");
@@ -841,7 +840,7 @@ async fn native_sender_rechecks_the_pairing_immediately_before_each_send() {
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let first = paired_phone(&mut state, "First");
     let second = paired_phone(&mut state, "Second");
@@ -901,7 +900,7 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     enroll_active(dir.path(), &phone, "routing-token-phone");
@@ -989,7 +988,7 @@ async fn an_answered_ask_cancels_an_in_flight_enqueue() {
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     enroll_active(dir.path(), &phone, "routing-token-phone");
@@ -1108,7 +1107,7 @@ async fn a_sent_session_alert_resolves_for_its_recipient_on_the_exact_live_route
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     let other = paired_phone(&mut state, "Other phone");
@@ -1202,7 +1201,7 @@ async fn kinds_sent(
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     for (event, value) in edits {
@@ -1363,7 +1362,7 @@ async fn durable_fcm_session_alerts_need_the_opt_in_and_send_exact_typed_routes(
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let first = paired_phone(&mut state, "First");
     let second = paired_phone(&mut state, "Second");
@@ -1549,7 +1548,7 @@ async fn durable_fcm_session_alerts_send_nothing_when_off_or_unsupported() {
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let off = paired_phone(&mut state, "Off");
     let apple = paired_phone(&mut state, "Apple");
@@ -1601,7 +1600,7 @@ async fn durable_fcm_session_alerts_send_nothing_when_off_or_unsupported() {
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     enroll_active_provider(dir.path(), &phone, "routing-token-phone", Provider::Fcm);
@@ -1675,7 +1674,7 @@ async fn approval_action_requests(
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     let apns_opt_in = provider == Provider::Apns && opt_in;
@@ -1854,7 +1853,7 @@ async fn actionable_parts() -> ActionableSender {
     let dir = state_dir();
     let mut state = State::load(dir.path()).unwrap();
     state
-        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .set_iroh(Some(format!("iroh://{}", "c".repeat(64))))
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
     assert_eq!(

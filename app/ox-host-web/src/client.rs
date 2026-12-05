@@ -1,10 +1,10 @@
-//! Native paired client of the same Serve endpoints as the phone.
+//! Native paired client of a host's remote API, reached by the host's key.
 use crate::terminal_protocol::{Event, Input, OpenTerminal};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
 use ox_desk_core::host_protocol::{Scope, history_stream};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use reqwest::{Client, header};
+use reqwest::header;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -31,8 +31,8 @@ mod operator;
 pub use operator::Operator;
 
 /// Accepts and normalizes exactly the canonical address of an OX host: its
-/// key (`iroh://…`) or its HTTPS Tailscale origin. Shared with the phone's
-/// paired-host store so both sides judge a stored origin the same way.
+/// key (`iroh://…`). Shared with the phone's paired-host store so both sides
+/// judge a stored origin the same way.
 pub use crate::pairing::host_origin as canonical_origin;
 
 /// The host's answer to `PairedClient::edit_project`: the same data as
@@ -86,7 +86,7 @@ impl Invitation {
 
     /// Check a camera payload against the native pairing form’s invitation parser.
     pub fn is_qr_payload(text: &str) -> bool {
-        (text.starts_with("https://") || text.starts_with(crate::pairing::IROH_SCHEME))
+        text.starts_with(crate::pairing::IROH_SCHEME)
             && text.contains('#')
             && Self::parse(text, "").is_ok()
     }
@@ -103,6 +103,13 @@ pub struct Credential {
     origin: String,
     key: SavedKey,
     token: String,
+    /// What the redeemed invitation granted, when the host said so. Not saved.
+    #[serde(skip)]
+    grants: Option<crate::Grants>,
+    /// The host's display name from the pairing reply, when it sent one.
+    /// Not saved here; the caller stores it with the paired host.
+    #[serde(skip)]
+    host_name: Option<String>,
 }
 
 /// A saved credential defect that is decidable from the stored value alone.
@@ -125,66 +132,11 @@ pub struct PairedClient {
     local_pairing_id: String,
     key: DeviceKey,
     cookie: header::HeaderValue,
-    http: Client,
-    #[cfg(any(test, feature = "fixture-transport"))]
-    fixture: Option<(std::net::SocketAddr, tokio_tungstenite::Connector)>,
     settings_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
-fn http() -> io::Result<Client> {
-    Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(io::Error::other)
-}
-/// The byte stream under a socket: TCP to a Serve origin, or one QUIC stream
-/// to a host addressed by its key.
-pub(crate) enum Wire {
-    Tcp(tokio::net::TcpStream),
-    Iroh(crate::iroh_link::Stream),
-}
-impl tokio::io::AsyncRead for Wire {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        match self.get_mut() {
-            Wire::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            Wire::Iroh(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-        }
-    }
-}
-impl tokio::io::AsyncWrite for Wire {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Wire::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            Wire::Iroh(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-        }
-    }
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        match self.get_mut() {
-            Wire::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
-            Wire::Iroh(s) => std::pin::Pin::new(s).poll_flush(cx),
-        }
-    }
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        match self.get_mut() {
-            Wire::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            Wire::Iroh(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-        }
-    }
-}
+/// The byte stream under a socket: one QUIC stream to a host addressed by
+/// its key.
+pub(crate) type Wire = crate::iroh_link::Stream;
 
 /// A host's answer to one request, whichever way it travelled.
 struct Answer {
@@ -208,63 +160,29 @@ impl Answer {
     }
 }
 
-/// `POST {origin}/api/{path}` with a JSON body. A host addressed by its key
-/// gets the same request over its own stream.
+/// `POST /api/{path}` with a JSON body to the host addressed by `origin`,
+/// over a stream of its own.
 async fn send(
-    http: &Client,
     origin: &str,
     path: &str,
     cookie: Option<&header::HeaderValue>,
     data: &Value,
     timeout: Option<Duration>,
 ) -> io::Result<Answer> {
-    if crate::iroh_link::is_origin(origin) {
-        let answer = crate::iroh_link::post(
-            origin,
-            path,
-            cookie,
-            serde_json::to_vec(data)?,
-            timeout.unwrap_or(Duration::from_secs(12)),
-        )
-        .await?;
-        return Ok(Answer {
-            status: answer.status,
-            headers: answer.headers,
-            body: answer.body.to_vec(),
-        });
-    }
-    let mut request = http
-        .post(format!("{origin}/api/{path}"))
-        .header(header::ORIGIN, origin)
-        .json(data);
-    if let Some(cookie) = cookie {
-        request = request.header(header::COOKIE, cookie.clone());
-    }
-    if let Some(timeout) = timeout {
-        request = request.timeout(timeout);
-    }
-    let transport = |e: reqwest::Error| {
-        let kind = if e.is_timeout() {
-            io::ErrorKind::TimedOut
-        } else if e.is_connect() {
-            io::ErrorKind::NotConnected
-        } else {
-            io::ErrorKind::ConnectionAborted
-        };
-        io::Error::new(kind, e.without_url())
-    };
-    let response = request.send().await.map_err(transport)?;
-    let (status, headers) = (response.status(), response.headers().clone());
-    // A refusal is told by its status even when its body does not arrive.
-    let body = match response.bytes().await {
-        Ok(body) => body.to_vec(),
-        Err(_) if !status.is_success() => Vec::new(),
-        Err(e) => return Err(transport(e)),
-    };
+    #[cfg(any(test, feature = "fixture-transport"))]
+    fixture_transport::register(origin);
+    let answer = crate::iroh_link::post(
+        origin,
+        path,
+        cookie,
+        serde_json::to_vec(data)?,
+        timeout.unwrap_or(Duration::from_secs(12)),
+    )
+    .await?;
     Ok(Answer {
-        status,
-        headers,
-        body,
+        status: answer.status,
+        headers: answer.headers,
+        body: answer.body.to_vec(),
     })
 }
 async fn checked(answer: io::Result<Answer>, denied: &str) -> io::Result<Answer> {
@@ -453,52 +371,108 @@ pub(crate) async fn register_as(
     label: &str,
     source: Option<&str>,
 ) -> io::Result<Credential> {
-    let class = if source.is_some() { "host" } else { "desktop" };
-    register_kind(invite, label, class, source).await
+    register_kind(invite, label, "desktop", source).await
+}
+
+/// The role a pairing request names: a device of `kind`, or with a `source`
+/// host, a worker link.
+fn asked(kind: &str, source: Option<&str>) -> Value {
+    match source {
+        Some(source) => json!({"role": "worker", "source": source}),
+        None => json!({"role": "device", "kind": kind}),
+    }
+}
+
+/// The same request in the shape hosts before invitation grants read.
+fn legacy_asked(payload: &mut Value) {
+    let Some(fields) = payload.as_object_mut() else {
+        return;
+    };
+    let class = match fields.remove("role").as_ref().and_then(Value::as_str) {
+        Some("worker") => json!("host"),
+        _ => fields.remove("kind").unwrap_or(json!("desktop")),
+    };
+    fields.remove("kind");
+    fields.insert("class".into(), class);
+}
+
+/// Send a pairing request; a host from before invitation grants refuses the
+/// `role` field as unknown (422), and gets the older `class` field instead.
+async fn send_pairing(origin: &str, path: &str, mut payload: Value) -> io::Result<Answer> {
+    let answer = send(origin, path, None, &payload, None).await?;
+    if answer.status != reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        return Ok(answer);
+    }
+    legacy_asked(&mut payload);
+    send(origin, path, None, &payload, None).await
 }
 
 async fn register_kind(
     invite: Invitation,
     label: &str,
-    class: &str,
+    kind: &str,
     source: Option<&str>,
 ) -> io::Result<Credential> {
     #[cfg(any(test, feature = "fixture-transport"))]
-    let test_transport = fixture_transport::transport(&invite.origin);
-    #[cfg(any(test, feature = "fixture-transport"))]
-    let (http, (key, saved)) = match test_transport {
-        Some((http, _, _)) => (http, DeviceKey::software()),
-        None => (http()?, DeviceKey::generate()?),
+    let (key, saved) = if fixture_transport::enabled() {
+        DeviceKey::software()
+    } else {
+        DeviceKey::generate()?
     };
     #[cfg(not(any(test, feature = "fixture-transport")))]
-    let (http, (key, saved)) = (http()?, DeviceKey::generate()?);
-    let result: io::Result<String> = async {
+    let (key, saved) = DeviceKey::generate()?;
+    let result: io::Result<(String, Option<crate::Grants>, Option<String>)> = async {
         let (message, refusal) = if let Some(source) = source {
             (format!("{}.host.{source}", invite.code),
-             "Worker pairing was refused. Use a fresh worker invitation from the receiving host (ox host pair --worker-host). Both hosts need the invited Tailscale login.")
+             "Worker pairing was refused. The invitation does not allow a worker host, or it was used or expired. On the receiving host, run ox host pair --worker-host for a fresh one.")
         } else {
             (invite.code.clone(),
-             "Pairing was refused. Check your Tailscale login and get a fresh invitation with ox host pair.")
+             "Pairing was refused. The invitation was used, expired or does not allow a device. Get a fresh one with ox host pair.")
         };
-        let mut payload = json!({"code":invite.code, "signature":key.sign(&message)?,
-            "key":key.public()?, "class":class,"label":label});
-        if let Some(source) = source { payload["source"] = json!(source); }
-        checked(send(&http, &invite.origin, "pair", None, &payload, None).await, refusal)
-            .await?
-            .credential()
+        let mut payload = asked(kind, source);
+        payload["code"] = json!(invite.code);
+        payload["signature"] = json!(key.sign(&message)?);
+        payload["key"] = json!(key.public()?);
+        payload["label"] = json!(label);
+        let answer = checked(send_pairing(&invite.origin, "pair", payload).await, refusal).await?;
+        // Hosts before invitation grants answer with no body.
+        let reply = answer.json().ok();
+        let grants = reply
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v["grants"].clone()).ok());
+        let host_name = reply
+            .as_ref()
+            .and_then(|v| v["host_name"].as_str())
+            .filter(|name| !name.trim().is_empty() && name.chars().count() <= 128)
+            .map(str::to_owned);
+        Ok((answer.credential()?, grants, host_name))
     }.await;
-    let token = result.inspect_err(|_| {
+    let (token, grants, host_name) = result.inspect_err(|_| {
         let _ = key.discard();
     })?;
     Ok(Credential {
         origin: invite.origin,
         key: saved,
         token,
+        grants,
+        host_name,
     })
 }
 impl Credential {
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// What the invitation this credential came from granted, when the host
+    /// reported it. A host from before invitation grants does not.
+    pub fn invitation_grants(&self) -> Option<crate::Grants> {
+        self.grants
+    }
+
+    /// The host's display name as it answered the pairing: its profile name
+    /// or its hostname. A host from before this field does not send it.
+    pub fn host_name(&self) -> Option<&str> {
+        self.host_name.as_deref()
     }
 
     /// A deterministic local defect, if this saved credential has one.
@@ -547,16 +521,6 @@ impl Credential {
     }
 }
 
-/// An OX host another machine can see on the tailnet, and whether it is
-/// waiting for a device to pair right now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpenHost {
-    pub origin: String,
-    pub name: String,
-    pub tags: Vec<String>,
-    pub expires_at: i64,
-}
-
 /// The address the host holds for one tapped approval.
 ///
 /// A live ask is either on an existing thread, or a supported new-session
@@ -570,31 +534,6 @@ pub enum ApprovalLookup {
     },
     /// Unknown, already resolved or no longer reachable on this host.
     Unavailable,
-}
-
-/// Ask a host whether its pairing window is open. Only the window's state
-/// crosses the tailnet; the login it admits stays private.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub(crate) async fn window_status(origin: &str) -> io::Result<Option<(String, i64)>> {
-    let http = Client::builder()
-        .timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(io::Error::other)?;
-    let brief = Some(Duration::from_secs(4));
-    let response = send(&http, origin, "pair/window/status", None, &json!({}), brief)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
-    if !response.status.is_success() {
-        return Ok(None);
-    }
-    let value = response.json()?;
-    Ok(value["open"].as_bool().filter(|open| *open).map(|_| {
-        (
-            value["name"].as_str().unwrap_or_default().to_owned(),
-            value["expires_at"].as_i64().unwrap_or_default(),
-        )
-    }))
 }
 
 /// Enrol in a host whose pairing window the operator opened, instead of
@@ -611,24 +550,22 @@ pub(crate) async fn register_window(
     label: &str,
     source: Option<&str>,
 ) -> io::Result<Credential> {
-    let class = if source.is_some() { "host" } else { "desktop" };
-    register_window_kind(origin, label, class, source).await
+    register_window_kind(origin, label, "desktop", source).await
 }
 
 async fn register_window_kind(
     origin: &str,
     label: &str,
-    class: &str,
+    kind: &str,
     source: Option<&str>,
 ) -> io::Result<Credential> {
-    let (http, (key, saved)) = (http()?, DeviceKey::generate()?);
+    let (key, saved) = DeviceKey::generate()?;
     let result: io::Result<String> = async {
-        let mut payload = json!({"key":key.public()?, "class":class, "label":label});
-        if let Some(source) = source {
-            payload["source"] = json!(source);
-        }
+        let mut payload = asked(kind, source);
+        payload["key"] = json!(key.public()?);
+        payload["label"] = json!(label);
         let response = checked(
-            send(&http, origin, "pair/window", None, &payload, None).await,
+            send_pairing(origin, "pair/window", payload).await,
             "That host is not waiting for a device to pair. Open a pairing window there and try again.",
         )
         .await?;
@@ -641,7 +578,7 @@ async fn register_window_kind(
         let until = std::time::Instant::now() + Duration::from_secs(50);
         loop {
             let poll = json!({"request": id});
-            let response = send(&http, origin, "pair/window/poll", None, &poll, None)
+            let response = send(origin, "pair/window/poll", None, &poll, None)
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
             if response.status == reqwest::StatusCode::NO_CONTENT {
@@ -657,7 +594,7 @@ async fn register_window_kind(
                 // Withdraw the request so an operator who reads it later does
                 // not register a device whose credential nobody can collect.
                 let cancel = json!({"request": id});
-                let _ = send(&http, origin, "pair/window/cancel", None, &cancel, None).await;
+                let _ = send(origin, "pair/window/cancel", None, &cancel, None).await;
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("No one accepted this device on {origin} within a minute. Ask for a fresh pairing window there and try again."),
@@ -674,6 +611,8 @@ async fn register_window_kind(
         origin: origin.to_owned(),
         key: saved,
         token,
+        grants: None,
+        host_name: None,
     })
 }
 impl PairedClient {
@@ -744,26 +683,16 @@ impl PairedClient {
         let mut cookie = header::HeaderValue::from_str(&format!("{COOKIE}={}", credential.token))
             .map_err(io::Error::other)?;
         cookie.set_sensitive(true);
-        #[cfg(any(test, feature = "fixture-transport"))]
-        let (http, fixture) = match fixture_transport::transport(&origin) {
-            Some((http, addr, connector)) => (http, Some((addr, connector))),
-            None => (http()?, None),
-        };
-        #[cfg(not(any(test, feature = "fixture-transport")))]
-        let http = http()?;
         Ok(Self {
             origin,
             local_pairing_id: credential.identity(),
             key,
             cookie,
-            http,
-            #[cfg(any(test, feature = "fixture-transport"))]
-            fixture,
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 
-    /// The canonical HTTPS origin bound to this paired client.
+    /// The host key address bound to this paired client.
     pub fn origin(&self) -> &str {
         &self.origin
     }
@@ -779,14 +708,7 @@ impl PairedClient {
         denied: &str,
         timeout: Duration,
     ) -> io::Result<Value> {
-        let sent = send(
-            &self.http,
-            &self.origin,
-            path,
-            Some(&self.cookie),
-            &data,
-            Some(timeout),
-        );
+        let sent = send(&self.origin, path, Some(&self.cookie), &data, Some(timeout));
         checked(sent.await, denied).await?.json()
     }
     pub(crate) async fn proof(&self, purpose: &str, request: Option<&str>) -> io::Result<Value> {
@@ -893,15 +815,10 @@ impl PairedClient {
         Ok(response)
     }
     pub(crate) async fn websocket(&self, path: &str, first: Value) -> io::Result<Socket> {
-        let iroh = crate::iroh_link::is_origin(&self.origin);
-        let authority = self
-            .origin
-            .trim_start_matches("https://")
-            .trim_start_matches(crate::pairing::IROH_SCHEME);
+        let authority = self.origin.trim_start_matches(crate::pairing::IROH_SCHEME);
         // A stream to a host key is already encrypted to that key, so the
         // socket on it is plain.
-        let scheme = if iroh { "ws" } else { "wss" };
-        let mut req = format!("{scheme}://{authority}/api/{path}")
+        let mut req = format!("ws://{authority}/api/{path}")
             .into_client_request()
             .map_err(io::Error::other)?;
         req.headers_mut().insert(
@@ -921,30 +838,14 @@ impl PairedClient {
                 .max_frame_size(Some(LIMIT))
                 .max_message_size(Some(LIMIT))
         });
+        #[cfg(any(test, feature = "fixture-transport"))]
+        fixture_transport::register(&self.origin);
         let connect = async {
-            #[cfg(any(test, feature = "fixture-transport"))]
-            if let Some((addr, tls)) = &self.fixture {
-                let stream = Wire::Tcp(tokio::net::TcpStream::connect(addr).await?);
-                return tokio_tungstenite::client_async_tls_with_config(
-                    req,
-                    stream,
-                    config,
-                    Some(tls.clone()),
-                )
-                .await;
-            }
-            let stream = if iroh {
-                Wire::Iroh(crate::iroh_link::open(&self.origin).await?)
-            } else {
-                let url = url::Url::parse(&self.origin).map_err(io::Error::other)?;
-                let host = url.host_str().unwrap_or_default();
-                let port = url.port_or_known_default().unwrap_or(443);
-                Wire::Tcp(tokio::net::TcpStream::connect((host, port)).await?)
-            };
+            let stream = crate::iroh_link::open(&self.origin).await?;
             tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await
         };
         let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
-        if iroh && !matches!(connected, Ok(Ok(_))) {
+        if !matches!(connected, Ok(Ok(_))) {
             crate::iroh_link::forget(&self.origin);
         }
         let (mut socket, _) = connected?.map_err(websocket_error)?;
@@ -1130,7 +1031,7 @@ mod tests {
 
     fn credential(key: &str, token: &str) -> Credential {
         serde_json::from_value(json!({
-            "origin": "https://build.tail.ts.net",
+            "origin": format!("iroh://{}", "ab".repeat(32)),
             "key": { "Software": key },
             "token": token,
         }))
@@ -1169,41 +1070,50 @@ mod tests {
     }
 
     #[test]
-    fn manual_pairing_defaults_to_serve_port_and_invites_preserve_their_origin() {
-        for address in ["build.tail.ts.net", "https://build.tail.ts.net/"] {
+    fn an_invitation_is_a_host_key_with_a_code_or_a_link() {
+        let origin = format!("iroh://{}", "ab".repeat(32));
+        for address in [origin.clone(), format!("{origin}/"), format!(" {origin} ")] {
             assert_eq!(
-                Invitation::parse(address, "0123-4567-89AB").unwrap().origin,
-                "https://build.tail.ts.net:8443"
+                Invitation::parse(&address, "0123-4567-89AB")
+                    .unwrap()
+                    .origin,
+                origin
             );
         }
-        assert_eq!(
-            Invitation::parse("https://build.tail.ts.net:443/", "0123-4567-89AB")
-                .unwrap()
-                .origin,
-            "https://build.tail.ts.net"
-        );
-        assert!(
-            Invitation::parse(
-                &format!("https://build.tail.ts.net#pair={}", "a".repeat(43)),
-                ""
-            )
-            .is_ok()
-        );
-        for origin in [
-            "https://build.tail.ts.net",
-            "https://build.tail.ts.net:9443",
+        let link = format!("{origin}/#pair={}", "a".repeat(43));
+        assert_eq!(Invitation::parse(&link, "").unwrap().origin, origin);
+        assert!(Invitation::is_qr_payload(&link));
+        // A Tailscale Serve address no longer names an OX host.
+        for address in [
+            "build.tail.ts.net".to_owned(),
+            format!("https://build.tail.ts.net/#pair={}", "a".repeat(43)),
         ] {
-            let link = format!("{origin}/#pair={}", "a".repeat(43));
-            assert_eq!(Invitation::parse(&link, "").unwrap().origin, origin);
+            assert!(Invitation::parse(&address, "0123-4567-89AB").is_err());
+            assert!(!Invitation::is_qr_payload(&address));
         }
+    }
+
+    #[test]
+    fn a_pairing_request_names_its_role_and_falls_back_to_the_older_class() {
+        let mut device = asked("phone", None);
+        assert_eq!(device, json!({"role": "device", "kind": "phone"}));
+        device["code"] = json!("c");
+        legacy_asked(&mut device);
+        assert_eq!(device, json!({"class": "phone", "code": "c"}));
+        let mut worker = asked("desktop", Some("source-host"));
+        assert_eq!(worker, json!({"role": "worker", "source": "source-host"}));
+        legacy_asked(&mut worker);
+        assert_eq!(worker, json!({"class": "host", "source": "source-host"}));
     }
 
     #[test]
     fn a_pairing_identity_is_stable_opaque_and_not_shared_with_another_pairing() {
         let credential = |token: &str| Credential {
-            origin: "https://build.tail.ts.net".into(),
+            origin: format!("iroh://{}", "ab".repeat(32)),
             key: SavedKey::Software(B64.encode([0u8; 32])),
             token: token.into(),
+            grants: None,
+            host_name: None,
         };
         let first = credential("secret-token-a");
         let second = credential("secret-token-b");

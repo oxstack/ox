@@ -16,7 +16,8 @@ This page covers the standalone `ox` CLI: the small relay that lets stock Codex 
   ask it to start a Codex goal or a Claude Code workflow on an API model. ox
   runs it in the background and gives you a job ID.
 - **One gateway for every device.** `ox serve` shares the same providers with
-  Codex Desktop, Claude Desktop, T3 Code and other machines on your tailnet.
+  Codex Desktop, Claude Desktop, T3 Code and your other machines through a
+  private HTTPS proxy.
   The provider keys stay on the host.
 - **It tells you the fix.** `ox doctor` ends with the one command to run next,
   `ox doctor --fix` repairs what ox can repair itself, and every ox error
@@ -144,7 +145,7 @@ The table covers the standalone CLI. On a managed desktop installation, `ox upda
 | Add Brave citations or configure Claude Code Auto mode | [Search and Claude settings](configuration.md#web-search-with-brave) |
 | Resume a session, switch models, or keep my usual ChatGPT sign-in | [Sessions and sign-in](configuration.md#sessions-and-sign-in) |
 | Keep my subscription and delegate to an API model | [API workers](configuration.md#subscription-main-session-with-api-workers) |
-| Share one ox gateway on a tailnet, or connect desktop clients and T3 Code | [Home-server setup](shared-gateway.md) |
+| Share one ox gateway with other machines, or connect desktop clients and T3 Code | [Home-server setup](shared-gateway.md) |
 | Install by hand, switch channels, or build from source | [Install options](configuration.md#install-options) |
 | See supported clients, API versions, and feature boundaries | [Compatibility](compatibility.md) |
 | Reproduce the checks or measure the relay | [Verification and performance](verification.md) |

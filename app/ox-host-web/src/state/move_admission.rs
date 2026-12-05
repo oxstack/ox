@@ -305,7 +305,6 @@ pub(super) mod tests {
     pub(in crate::state) const TARGET: &str = "06f2bbe4-12bb-4243-ab20-657f19c02d36";
     pub(in crate::state) const TRANSFER: &str = "ddcba183-5073-4e9a-9825-e8730784ce5e";
     const OTHER_TRANSFER: &str = "9686915e-959f-4306-9811-67ca77da16a3";
-    const LOGIN: &str = "owner@example.test";
     const PLAN: &[u8] = b"the exact proposed move plan";
 
     pub(in crate::state) fn sign(key: &SigningKey, text: &str) -> String {
@@ -317,13 +316,15 @@ pub(super) mod tests {
         let key = SigningKey::random(&mut OsRng);
         let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
         let code = state
-            .local_worker_invite(Some(LOGIN.into()))
+            .invite(crate::admin::Grants {
+                worker: true,
+                ..crate::admin::Grants::NONE
+            })
             .unwrap()
             .short_code
             .unwrap();
         let token = state
             .pair(
-                LOGIN,
                 &code,
                 &public,
                 &sign(&key, &format!("{code}.host.{source}")),
@@ -334,7 +335,16 @@ pub(super) mod tests {
                 },
             )
             .unwrap();
-        (state.identity(LOGIN, &token).unwrap(), key)
+        (state.identity(&token).unwrap(), key)
+    }
+
+    /// Load the registry as the host does at start, with its key listener on.
+    pub(in crate::state) fn reload(dir: &std::path::Path) -> State {
+        let mut state = State::load(dir).unwrap();
+        state
+            .set_iroh(Some(format!("iroh://{}", "d".repeat(64))))
+            .unwrap();
+        state
     }
 
     pub(in crate::state) fn fixture() -> (tempfile::TempDir, State, Binding) {
@@ -343,10 +353,7 @@ pub(super) mod tests {
             .tempdir()
             .unwrap();
         std::fs::write(dir.path().join("host-id"), TARGET).unwrap();
-        let mut state = State::load(dir.path()).unwrap();
-        state
-            .set_origin(Some("https://destination.tail.ts.net".into()), 49184)
-            .unwrap();
+        let state = reload(dir.path());
         (
             dir,
             state,
@@ -377,7 +384,7 @@ pub(super) mod tests {
         state.reserve_move_plan(&device, &plan).unwrap();
         drop(state);
 
-        let mut state = State::load(dir.path()).unwrap();
+        let mut state = reload(dir.path());
         let manifest = Binding::for_plan(SOURCE, TARGET, TRANSFER, b"final manifest");
         let other_plan = Binding::for_plan(SOURCE, TARGET, TRANSFER, b"changed plan");
         assert!(
@@ -444,7 +451,7 @@ pub(super) mod tests {
             std::fs::read_to_string(dir.path().join(admission_name(TRANSFER).unwrap())).unwrap();
         assert!(!stored.contains(std::str::from_utf8(PLAN).unwrap()));
         drop(state);
-        let mut state = State::load(dir.path()).unwrap();
+        let mut state = reload(dir.path());
         state.issue_move_admission(&device, &binding).unwrap();
         state.check_move_admission(&device, &binding).unwrap();
 
@@ -509,7 +516,7 @@ pub(super) mod tests {
         state.issue_move_admission(&replacement, &next).unwrap();
         state.revoke_move_admission(OTHER_TRANSFER).unwrap();
         state.revoke_move_admission(OTHER_TRANSFER).unwrap();
-        let mut state = State::load(dir.path()).unwrap();
+        let mut state = reload(dir.path());
         assert!(state.check_move_admission(&replacement, &binding).is_err());
         assert!(state.issue_move_admission(&replacement, &binding).is_err());
         assert!(state.check_move_admission(&replacement, &next).is_err());

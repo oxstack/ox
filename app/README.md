@@ -45,14 +45,14 @@ For help with an error in Desktop or Mobile, choose **Send to agent** next to **
 
 ## Keep sessions running and pair a phone
 
-Desktop starts the packaged OX session host on first use. Close and reopen the window to reconnect to an active turn or pending request. Run `ox host status` to see whether the host is running, the local socket and state paths, and whether it starts at login. Run `ox host install` to start it at login through systemd on Linux or launchd on macOS. Use `ox host uninstall` to remove that login service; sessions, pairings and Codex and Claude Code data stay. `ox host uninstall --purge` also deletes OX's host state. `ox host doctor` checks the host, Tailscale Serve, paired devices and the stock clients, and names the fix for anything blocking.
+Desktop starts the packaged OX session host on first use. Close and reopen the window to reconnect to an active turn or pending request. Run `ox host status` to see whether the host is running, the local socket and state paths, and whether it starts at login. Run `ox host install` to start it at login through systemd on Linux or launchd on macOS. Use `ox host uninstall` to remove that login service; sessions, pairings and Codex and Claude Code data stay. `ox host uninstall --purge` also deletes OX's host state. `ox host doctor` checks the host, remote access by its key, paired devices and the stock clients, and names the fix for anything blocking.
 
-1. Connect the laptop and phone to Tailscale. In **Settings → Remote access** on the laptop, select **Enable Tailscale Serve** (if HTTPS port 8443 already serves another application, enter a different **Tailscale HTTPS port** or run `ox host pair --port <port>`). If Serve asks for administrator access, choose **Run in OX terminal**, check the command and run it. Type your password at the terminal prompt. OX checks the resulting mapping before it offers a pairing QR.
-2. [Install OX Mobile](../README.md#pair-a-phone) on your phone. On the laptop, choose **Pair a device**.
-3. In OX Mobile, choose **Scan pairing QR code**, allow the camera, and scan the laptop screen. You can also paste the invitation or enter the host address and code. Each installation has its own entry in Remote access.
+1. In **Settings → Remote access** on the laptop, turn on **Remote access by host key**. The page shows the host's `iroh://` address. Devices reach the host by its key. The connection is encrypted end to end, goes directly when the networks allow, and otherwise passes through a relay that cannot read it.
+2. [Install OX Mobile](../README.md#pair-a-phone) on your phone. On the laptop, choose **Pair a device**, or run `ox host pair`.
+3. In OX Mobile, choose **Scan pairing QR code**, allow the camera, and scan the laptop screen. You can also paste the invitation. Each installation has its own entry in Remote access.
 4. On iPhone, use **Host settings → Notifications** to turn alerts on. See the [native guide](ox-mobile/README.md#try-a-live-conversation) for first use and Android setup.
 
-The phone and desktop show live sessions across projects. The phone groups consecutive tool calls into one collapsed row. Tap the count, then a specific call, to read its command and output. Assistant replies render headings, lists, tables and code inline. Start a thread on either device, then open its row on the other to follow the same reply, answer an approval, steer a worker or press Stop. The session settings use the runtime’s confirmed mode, including YOLO. Your selection on one screen stays independent of what you open on the other. Device revocation and disabling remote access take effect on open connections. [Tailscale Serve](https://tailscale.com/kb/1312/serve)
+The phone and desktop show live sessions across projects. The phone groups consecutive tool calls into one collapsed row. Tap the count, then a specific call, to read its command and output. Assistant replies render headings, lists, tables and code inline. Start a thread on either device, then open its row on the other to follow the same reply, answer an approval, steer a worker or press Stop. The session settings use the runtime’s confirmed mode, including YOLO. Your selection on one screen stays independent of what you open on the other. Device revocation and disabling remote access take effect on open connections.
 
 When OX Desktop is in the background, a session alert names the host. Click it to open the thread on that host. Open **Settings → Notifications** to choose alerts for approvals, questions, finished turns, completed Codex goals and failures. If you enable both turn and goal alerts, a turn that completes a goal sends one goal alert. The switches apply to this computer. Turn on **Include thread titles** if you want them in OS notifications. Turn on **Include request and result details** to show what an alert is about, and **Allow once or deny from the notification** to answer an approval from its alert; the buttons appear only for a request that offers exactly “allow once” and “deny”. On Wayland, clicking an alert selects the thread, and the compositor determines whether to switch to the OX workspace.
 
@@ -66,7 +66,11 @@ To use the laptop terminal from the desktop, open the command palette and choose
 
 ### Migrating from the browser app
 
-If you used OX in your browser or from a Home Screen shortcut, reopen that private address online to see the migration page. Install [OX Mobile](ox-mobile/README.md#try-a-live-conversation) and pair it with a fresh invitation for the same host. Your sessions are saved on the host. Enable notifications again in OX Mobile if you want alerts from that host.
+OX no longer serves the browser app. If you used OX in your browser or from a Home Screen shortcut, install [OX Mobile](ox-mobile/README.md#try-a-live-conversation) and pair it with a fresh invitation for the same host. Your sessions are saved on the host. Enable notifications again in OX Mobile if you want alerts from that host.
+
+### Hosts paired through Tailscale
+
+OX no longer uses Tailscale. A phone or desktop paired through Tailscale shows the old host with this note: "This pairing used Tailscale, which OX no longer uses. Pair again: run `ox host pair` on the host and scan or paste the invitation." Pair again, then choose **Remove** on the old row. The host drops these pairings when it starts, and `ox host devices` and `ox host doctor` list them.
 
 ## Appearance and controls
 

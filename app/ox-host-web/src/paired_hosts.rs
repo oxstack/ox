@@ -161,6 +161,39 @@ impl SavedHost {
             },
         )
     }
+    /// Whether this pairing was made through Tailscale, which OX no longer
+    /// uses. It cannot be opened; it can only be removed.
+    pub fn is_legacy_tailscale(&self) -> bool {
+        crate::is_legacy_tailscale(&self.origin)
+    }
+    /// Remember the name the host reports now, so a rename on the host shows
+    /// up in this desktop's lists. Returns whether the saved name changed.
+    pub fn save_name(&self, name: &str) -> io::Result<bool> {
+        self.save_name_at(&directory()?.join("hosts.json"), name)
+    }
+    pub(crate) fn save_name_at(&self, registry: &Path, name: &str) -> io::Result<bool> {
+        let name = name.trim();
+        // Compare with the registry, not this snapshot: the desktop keeps the
+        // snapshot it opened with, so a rename back to its name must still land.
+        if name.is_empty() || name.chars().count() > 128 {
+            return Ok(false);
+        }
+        let mut changed = false;
+        ox_desk_core::state_file::update_preference_at(
+            registry,
+            Vec::new,
+            |mut rows: Vec<SavedHost>| {
+                for row in rows.iter_mut().filter(|row| row.same_pairing(self)) {
+                    if row.name != name {
+                        row.name = name.to_owned();
+                        changed = true;
+                    }
+                }
+                rows
+            },
+        )?;
+        Ok(changed)
+    }
     pub fn connect(&self) -> io::Result<std::os::unix::net::UnixStream> {
         let c = self.client()?;
         client::runtime()?.block_on(c.session())
@@ -184,14 +217,29 @@ pub fn device_label() -> String {
 }
 
 pub fn pair(address: &str, code: &str, label: &str) -> io::Result<SavedHost> {
-    enroll(
-        Invitation::parse(address, code)?,
-        label,
+    pair_invitation(address, code, label).map(|(host, _)| host)
+}
+/// Pair this desktop by an invitation and report what the invitation
+/// granted, when the host said so. The same invitation may also grant a
+/// worker link, which this machine's host redeems separately.
+pub fn pair_invitation(
+    address: &str,
+    code: &str,
+    label: &str,
+) -> io::Result<(SavedHost, Option<crate::Grants>)> {
+    let invite = Invitation::parse(address, code)?;
+    let origin = invite.origin.clone();
+    let credential = client::runtime()?.block_on(client::register_as(invite, label, None))?;
+    let grants = credential.invitation_grants();
+    let host = finish(
+        origin,
+        credential,
         &directory()?.join("hosts.json"),
         false,
         None,
         |_, _| true,
-    )
+    )?;
+    Ok((host, grants))
 }
 /// Pair with a host that is waiting for a device, using the pairing window its
 /// operator opened instead of an invitation.
@@ -215,6 +263,7 @@ pub(crate) use crate::pairing::window_origin;
 pub fn window_address(address: &str, code: &str) -> bool {
     code.trim().is_empty() && !address.contains("#pair=")
 }
+#[cfg(feature = "server")]
 pub(crate) fn enroll(
     invite: Invitation,
     label: &str,
@@ -353,7 +402,9 @@ fn prepare_pairing(
     let storage = keys::save(&key_id, credential, background)?;
     Ok(SavedHost {
         id,
-        name: name.unwrap_or_else(|| origin.clone()),
+        name: name
+            .or_else(|| credential.host_name().map(str::to_owned))
+            .unwrap_or_else(|| origin.clone()),
         origin,
         key_id,
         storage,
@@ -534,32 +585,58 @@ impl KeyReview {
 
 #[cfg(test)]
 mod tests {
-    use super::{window_address, window_origin};
+    use super::{SavedHost, read_hosts, window_address, window_origin};
+
     #[test]
-    fn an_invitation_link_is_never_mistaken_for_a_waiting_host() {
-        // A pasted invitation carries its code in the fragment.
-        assert!(!window_address(
-            "https://lab.tail1234.ts.net:7443/#pair=abc",
-            ""
-        ));
-        assert!(window_address("https://lab.tail1234.ts.net:7443", ""));
-        assert!(window_address("lab.tail1234.ts.net", "  "));
-        // A typed code, or a short one, is redeemed as an invitation.
-        assert!(!window_address(
-            "https://lab.tail1234.ts.net:7443",
-            "Y02Z-1NET-TDH8"
-        ));
+    fn a_rename_on_the_host_reaches_the_saved_row_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("hosts.json");
+        let row = |id: &str, key: &str, name: &str| {
+            serde_json::json!({
+                "id": id, "name": name, "key_id": key, "storage": "Keychain",
+                "origin": format!("iroh://{}", key.repeat(64 / key.len())),
+            })
+        };
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(&[
+                row("0123abcd-0123-4abc-8def-0123456789ab", "a", "Studio"),
+                row("0123abcd-0123-4abc-8def-0123456789ac", "b", "Laptop"),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let hosts = read_hosts(&registry).unwrap();
+        let studio: &SavedHost = &hosts[0];
+        assert!(!studio.save_name_at(&registry, " Studio ").unwrap());
+        assert!(!studio.save_name_at(&registry, "  ").unwrap());
+        assert!(studio.save_name_at(&registry, "Big studio").unwrap());
+        let names: Vec<_> = read_hosts(&registry)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.name)
+            .collect();
+        assert_eq!(names, ["Big studio", "Laptop"]);
+        // Renamed back while this snapshot still says "Studio".
+        assert!(studio.save_name_at(&registry, "Studio").unwrap());
+        assert_eq!(read_hosts(&registry).unwrap()[0].name, "Studio");
     }
     #[test]
-    fn a_waiting_host_needs_only_an_address() {
-        assert_eq!(
-            window_origin("lab.tail1234.ts.net").unwrap(),
-            "https://lab.tail1234.ts.net:8443"
-        );
-        assert_eq!(
-            window_origin("https://lab.tail1234.ts.net:7443/").unwrap(),
-            "https://lab.tail1234.ts.net:7443"
-        );
+    fn an_invitation_link_is_never_mistaken_for_a_waiting_host() {
+        let host = format!("iroh://{}", "a".repeat(64));
+        // A pasted invitation carries its code in the fragment.
+        assert!(!window_address(&format!("{host}/#pair=abc"), ""));
+        assert!(window_address(&host, ""));
+        assert!(window_address(&host, "  "));
+        // A typed code is redeemed as an invitation.
+        assert!(!window_address(&host, "Y02Z-1NET-TDH8"));
+    }
+    #[test]
+    fn a_waiting_host_needs_only_its_key_address() {
+        let host = format!("iroh://{}", "a".repeat(64));
+        assert_eq!(window_origin(&format!(" {host}/ ")).unwrap(), host);
+        assert!(window_origin("lab.tail1234.ts.net").is_err());
+        assert!(window_origin("https://lab.tail1234.ts.net:7443/").is_err());
         assert!(window_origin("https://example.com").is_err());
         assert!(window_origin("").is_err());
     }

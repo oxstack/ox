@@ -54,14 +54,8 @@ impl PairingCode {
         {
             return None;
         }
-        // A bare address in the recipient's manual form defaults to port 8443.
         // A host addressed by its key has no port to complete.
-        let address =
-            if origin.starts_with("iroh://") || origin.strip_prefix("https://")?.contains(':') {
-                origin.to_owned()
-            } else {
-                format!("{origin}:443")
-            };
+        let address = origin.to_owned();
         if Invitation::parse(&address, &reply.short_code).ok()?.origin != origin {
             return None;
         }
@@ -86,10 +80,43 @@ impl PairingCode {
     }
 }
 
+/// The host refuses terminal access this phone does not have itself. A grant
+/// is named only when it is on, so a host of the previous release, which
+/// knows no grants, still issues a plain invitation.
+pub(crate) fn pair_device_request(terminal: bool, worker: bool) -> serde_json::Value {
+    let mut request = serde_json::json!({"action":"pair_device"});
+    if terminal {
+        request["terminal"] = true.into();
+    }
+    if worker {
+        request["worker"] = true.into();
+    }
+    request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_invitation_request_names_only_the_grants_that_are_on() {
+        assert_eq!(
+            pair_device_request(false, false),
+            json!({"action":"pair_device"})
+        );
+        assert_eq!(
+            pair_device_request(true, true),
+            json!({"action":"pair_device","terminal":true,"worker":true})
+        );
+        assert_eq!(
+            pair_device_request(false, true),
+            json!({"action":"pair_device","worker":true})
+        );
+    }
+
+    const ONE: &str = "iroh://1111111111111111111111111111111111111111111111111111111111111111";
+    const OTHER: &str = "iroh://2222222222222222222222222222222222222222222222222222222222222222";
 
     fn fixture(origin: &str) -> Reply {
         serde_json::from_value(json!({
@@ -109,39 +136,21 @@ mod tests {
     #[test]
     fn invitation_preserves_exact_recipient_address_and_manual_code() {
         let now = Instant::now();
-        for (origin, address) in [
-            (
-                "https://one.example.ts.net",
-                "https://one.example.ts.net:443",
-            ),
-            (
-                "https://one.example.ts.net:8443",
-                "https://one.example.ts.net:8443",
-            ),
-            (
-                "https://one.example.ts.net:10000",
-                "https://one.example.ts.net:10000",
-            ),
-        ] {
-            let code = PairingCode::from_reply(fixture(origin), origin, wall_clock(1_100), now)
-                .expect("valid fixture");
-            assert_eq!(code.address, address);
-            assert_eq!(code.code, "0123-4ABC-5678");
-            assert_eq!(
-                Invitation::parse(&code.address, &code.code).unwrap().origin,
-                origin
-            );
-        }
+        let code = PairingCode::from_reply(fixture(ONE), ONE, wall_clock(1_100), now)
+            .expect("valid fixture");
+        assert_eq!(code.address, ONE);
+        assert_eq!(code.code, "0123-4ABC-5678");
+        assert_eq!(
+            Invitation::parse(&code.address, &code.code).unwrap().origin,
+            ONE
+        );
     }
 
     #[test]
     fn invitation_rejects_another_host_wrong_port_and_invalid_codes() {
         let now = Instant::now();
-        let origin = "https://one.example.ts.net";
-        for wrong in [
-            "https://other.example.ts.net",
-            "https://one.example.ts.net:8443",
-        ] {
+        let origin = ONE;
+        for wrong in [OTHER, "https://one.example.ts.net"] {
             assert!(
                 PairingCode::from_reply(fixture(wrong), origin, wall_clock(1_100), now).is_none()
             );
@@ -163,7 +172,7 @@ mod tests {
     #[test]
     fn invitation_ends_at_deadline_and_expired_reply_is_discarded() {
         let now = Instant::now();
-        let origin = "https://one.example.ts.net";
+        let origin = ONE;
         let code =
             PairingCode::from_reply(fixture(origin), origin, wall_clock(1_299), now).unwrap();
         assert_eq!(code.remaining(now), Some(Duration::from_secs(1)));
@@ -176,7 +185,7 @@ mod tests {
 
     #[test]
     fn invitation_reply_requires_same_open_screen_and_pairing() {
-        let origin = "https://one.example.ts.net";
+        let origin = ONE;
         let generation = 3;
         let owner = Owner {
             generation,
@@ -186,45 +195,37 @@ mod tests {
         assert!(owner.owns(generation, true, Some("phone"), origin));
         assert!(!owner.owns(generation, false, Some("phone"), origin));
         assert!(!owner.owns(generation, true, Some("other phone"), origin));
-        assert!(!owner.owns(
-            generation,
-            true,
-            Some("phone"),
-            "https://other.example.ts.net"
-        ));
+        assert!(!owner.owns(generation, true, Some("phone"), OTHER));
         assert!(!owner.owns(generation + 1, true, Some("phone"), origin));
     }
 
     #[test]
     fn qr_predicate_accepts_pair_only_and_pair_with_exact_thread() {
         assert!(is_pairing_invitation(&format!(
-            "https://one.example.ts.net/#pair={}",
+            "{ONE}/#pair={}",
             "A".repeat(43)
         )));
-        assert!(is_pairing_invitation(
-            "https://one.example.ts.net/#pair=0123-4567-89AB"
-        ));
+        assert!(is_pairing_invitation(&format!(
+            "{ONE}/#pair=0123-4567-89AB"
+        )));
         let scope = ox_desk_core::host_protocol::Scope {
             project: "/checkout".into(),
             route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
         };
         let target = ox_host_web::phone_link::session_target(&scope, "thread-1").unwrap();
         assert!(is_pairing_invitation(&format!(
-            "https://one.example.ts.net/#pair={}&thread={target}",
+            "{ONE}/#pair={}&thread={target}",
             "A".repeat(43)
         )));
         assert!(is_pairing_invitation(&format!(
-            "https://one.example.ts.net/#thread={target}&pair={}",
+            "{ONE}/#thread={target}&pair={}",
             "A".repeat(43)
         )));
         for text in [
-            format!(
-                "https://one.example.ts.net/#pair={}&thread=thread-1",
-                "A".repeat(43)
-            ),
-            format!("https://one.example.ts.net/#pair={}&ask=1", "A".repeat(43)),
-            format!("https://one.example.ts.net/#thread={target}"),
-            format!("http://one.example.ts.net/#pair={}", "A".repeat(43)),
+            format!("{ONE}/#pair={}&thread=thread-1", "A".repeat(43)),
+            format!("{ONE}/#pair={}&ask=1", "A".repeat(43)),
+            format!("{ONE}/#thread={target}"),
+            format!("https://one.example.ts.net/#pair={}", "A".repeat(43)),
         ] {
             assert!(!is_pairing_invitation(&text), "accepted {text}");
         }

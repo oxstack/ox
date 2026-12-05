@@ -298,7 +298,7 @@ impl Workbench {
                 .destination
                 .origin
                 .as_deref()
-                .and_then(|origin| ox_host_web::serve::session_url(origin, &ready.thread));
+                .and_then(|origin| ox_host_web::session_url(origin, &ready.thread));
             actions = actions.child(button(
                 p,
                 "open-moved-session",

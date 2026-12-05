@@ -505,21 +505,25 @@ pub struct ProjectPlacement {
     pub named: BTreeMap<String, String>,
 }
 
-/// Where a remote worker's results are kept: a branch, a ref, or on the tailnet.
+/// Where a remote worker's results are kept: a branch, a ref, or sent directly
+/// between the hosts. `tailnet`, the earlier name of `direct`, is still read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectResults {
     Branch,
     Ref,
-    Tailnet,
+    // Sent as "tailnet" so clients and hosts of the previous release still
+    // read it; "direct" is read too. Change the wire name with a protocol version.
+    #[serde(rename = "tailnet", alias = "direct")]
+    Direct,
 }
 impl ProjectResults {
     pub fn name(self) -> &'static str {
         match self {
             Self::Branch => "branch",
             Self::Ref => "ref",
-            Self::Tailnet => "tailnet",
+            Self::Direct => "direct",
         }
     }
 }
@@ -1378,6 +1382,20 @@ mod project_discovery_tests {
         assert_eq!(parsed.max_permission, Some(crate::modes::Level::Classifier));
         assert_eq!(serde_json::to_value(&parsed).unwrap(), full);
         assert!(crate::projects::validate_workers(&parsed).is_ok());
+    }
+
+    #[test]
+    fn direct_results_keep_the_wire_name_the_previous_release_reads() {
+        // Clients and hosts of the previous release only know "tailnet".
+        assert_eq!(
+            serde_json::to_value(ProjectResults::Direct).unwrap(),
+            serde_json::json!("tailnet")
+        );
+        for name in ["tailnet", "direct"] {
+            let read: ProjectResults = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(read, ProjectResults::Direct);
+        }
+        assert_eq!(ProjectResults::Direct.name(), "direct");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Release checklist
 
-Run this before tagging a release. CI covers most of it. The manual section covers what CI cannot do: sleep, reboot, a real network and a real tailnet.
+Run this before tagging a release. CI covers most of it. The manual section covers what CI cannot do: sleep, reboot, a real network and a real phone reaching the host by its key.
 
 ## What CI already proves
 
@@ -14,8 +14,8 @@ Run this before tagging a release. CI covers most of it. The manual section cove
 | Upgrade mid-turn | turn keeps running during the drain, new turns refused with the reason, new host under a new epoch, client reconnects, session idle and continues | `app/tests/host_upgrade_session.py`, Claude floor and latest |
 | Host crash | SIGKILL mid-approval: new epoch, approval retired, session interrupted, stale answer refused, no native child left | `app/tests/host_stock_session.py` |
 | Restart retirements | YOLO requests declined, unstarted handoffs failed, reasons name the update | `ox-host` `durable` and `handover` unit tests |
-| Remote rules | loopback bind, identity only via Serve, invitation and pairing expiry, revocation, Funnel refused, push payloads | `ox-host-web` unit tests, listed in [tailnet-check.md](tailnet-check.md) |
-| Diagnostics | doctor fails on a stopped host, a broken configured Serve mapping or Funnel, and warns for a stock client below its tested baseline | `ox-host` `doctor` unit tests |
+| Remote rules | no identity from headers on the host key, invitation grants and roles, pairing window approval, invitation and pairing expiry, revocation, Tailscale pairings dropped on load, push payloads | `ox-host-web` `server` and `state` unit tests, for example `the_host_key_grants_nothing_to_headers_and_closes_with_the_key`, `an_invitation_refuses_every_role_it_does_not_grant` and `devices_paired_through_tailscale_are_dropped_on_load_and_listed_for_repairing` |
+| Diagnostics | doctor fails on a stopped host, reports the host key listener, key location and home relay, and warns for a stock client below its tested baseline | `ox-host` `doctor` unit tests |
 
 The required **OX merge check** runs on GitHub’s proposed merge commit. The fast lane targets ten minutes on a warm cache. The check also waits for the native, focused application, or packaged tests selected for that change.
 
@@ -54,15 +54,20 @@ Write the result of each line as pass, fail (with what happened) or skipped (wit
 - [ ] Turn Wi-Fi off mid-turn for 2 minutes, then on. Expected: the stock client retries or the turn fails with a network error; the session is not stuck; the next turn works. The phone reconnects.
 - [ ] With the network off, answer a pending approval on the desktop. It reaches the runtime.
 
-### Lost Tailscale
+### Remote access by host key
 
-- [ ] Stop Tailscale on the laptop mid-turn (`tailscale down`), wait a minute, `tailscale up`. Expected: the turn continues on the laptop; the phone shows disconnected, then reconnects and catches up; no approval is answered twice.
-- [ ] `ox host doctor` while Tailscale is down: remote access is reported as a blocking problem with the fix.
-- [ ] Turn on Funnel for port 8443 (`tailscale funnel 8443 on`): doctor reports it as blocking and the phone's requests are refused. Turn it off again.
+Use the phone on cellular, away from the laptop's network, for these checks.
 
-### Real tailnet
-
-- [ ] Run [tailnet-check.md](tailnet-check.md) end to end and attach its results table.
+- [ ] In **Settings → Remote access**, turn on **Remote access by host key**. The page shows the host's `iroh://` address. `ox host doctor` reports the listener on, where the host key is kept, and the home relay connected.
+- [ ] Run `ox host pair`, scan the QR code in OX Mobile, and paste a second invitation into **Add host** on another desktop. Both pair. **Paired hosts** on the phone and **Settings → Hosts** on the desktop show the host's name, not its address.
+- [ ] Wait six minutes and try an unused invitation: pairing fails. Try an invitation that was already used on another unpaired device: pairing fails.
+- [ ] Run `ox host pair --worker-host` and paste it into **Add host** on another OX Desktop with **Also let this computer run workers on it** ticked. The host appears in **Settings → Hosts** and in **Manage worker hosts**.
+- [ ] Run `ox host pair --window`, enter the printed address on an unpaired phone, then approve the request with `ox host pending` and `ox host approve <id>`. The phone pairs only after approval.
+- [ ] Turn Wi-Fi off on the laptop mid-turn for a minute, then on. Expected: the turn continues on the laptop; the phone shows disconnected, then reconnects and catches up; no approval is answered twice.
+- [ ] Revoke the phone with `ox host revoke <device-id>` while a session is open. It stops updating within about a second, any open terminal closes, and a fresh connection is refused until it pairs again.
+- [ ] Turn remote access off. The phone cannot connect, and `ox host doctor` reports remote access off.
+- [ ] Lock the phone with an approval pending. The alert shows generic text only, no command, title or file name. Tapping it opens the exact approval from the host.
+- [ ] On a phone or desktop still holding a host paired through Tailscale, the old host row shows "This pairing used Tailscale, which OX no longer uses" and a **Remove** button. `ox host devices` on the host lists the dropped pairing with the same helper.
 
 ### Uninstall
 

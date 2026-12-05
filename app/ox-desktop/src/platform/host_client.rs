@@ -1311,7 +1311,7 @@ mod process_monitor_tests {
         let paired: super::super::hosts::SavedHost = serde_json::from_value(serde_json::json!({
             "id": "0123abcd-0123-4abc-8def-0123456789ab",
             "name": "Studio",
-            "origin": "https://studio.example.ts.net",
+            "origin": "iroh://5f0c3b7a9e2d4c6f8a1b3d5e7f9a2c4e6b8d0f1a3c5e7092b4d6f8a0c2e4f6a8",
             "key_id": "fixture",
             "storage": "Keychain"
         }))

@@ -170,10 +170,9 @@ impl Workspace {
             .nth(1)
             .is_some()
         {
-            let origin = entry
-                .link
-                .remote()
-                .map_or("This computer", |h| h.origin.as_str());
+            let origin = entry.link.remote().map_or("This computer".into(), |h| {
+                ox_host_web::short_address(&h.origin)
+            });
             format!("{name} ({origin})")
         } else {
             name.to_owned()

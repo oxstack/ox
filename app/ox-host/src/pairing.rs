@@ -1,318 +1,141 @@
 //! Same-user administration for a host without a desktop session.
 use ox_host_service::Paths;
 use ox_host_web::{
+    Grants,
     access::{self, Operation},
-    admin::{self, DeviceClass, Request},
+    admin::{self, DeviceClass, Request, Role},
 };
-use std::{
-    io::{self, IsTerminal},
-    process::Command,
-};
+use std::io;
 
-const PAIR_USAGE: &str = "Usage: ox host pair [--terminal | --worker-host | --window] [--for LOGIN] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-       ox host pair --iroh [--terminal | --worker-host | --window]
-  --iroh              pair by this host's own key, without Tailscale. The connection is encrypted
-                      end to end and goes directly between the devices when the networks allow
-  --terminal          grant terminal access on this host to the device that redeems the invitation
-  --worker-host       create an invitation for another OX host to launch workers here
-  --window            wait five minutes for any device on the tailnet to pair, with no code to carry
-  --for LOGIN         only this Tailscale login may redeem it (default: any login the tailnet lets reach this host)
-  --port PORT         Tailscale Serve HTTPS port (default 8443, range 1024..65535)
-  --listen-port PORT  local loopback listener port (default 48162, range 1024..65535)";
+const PAIR_USAGE: &str = "Usage: ox host pair [--terminal] [--worker-host] [--window]
+  Pairs by this host's own key. The connection is encrypted end to end to that key and goes
+  directly between the devices when the networks allow, otherwise through a relay that cannot
+  read it. Pairing turns remote access on.
+  --terminal      also grant terminal access on this host to the device that redeems the invitation
+  --worker-host   also let another OX host launch workers here with the same invitation
+  --window        wait five minutes for a device that has this host's address to ask to pair,
+                  with no code to carry; you approve each request";
 
-pub struct PairOptions {
-    pub operation: Operation,
-    pub https_port: Option<u16>,
-    pub loopback_port: Option<u16>,
-    pub for_login: Option<String>,
-    /// Pair by the host's own key instead of through Tailscale Serve.
-    pub iroh: bool,
+/// What `ox host pair` was asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PairRequest {
+    /// An invitation that grants exactly this.
+    Invitation(Grants),
+    /// A pairing window.
+    Window,
 }
 
-fn parse_port(flag: &str, value: &str) -> Result<u16, String> {
-    let port: u16 = value
-        .parse()
-        .map_err(|_| format!("{flag} takes a port from 1024 to 65535."))?;
-    if !ox_host_web::serve::valid_https_port(port) {
-        return Err(format!("{flag} takes a port from 1024 to 65535."));
-    }
-    Ok(port)
-}
-
-pub fn parse_pair_args(args: &[String]) -> Result<Option<PairOptions>, String> {
-    let mut terminal = false;
-    let mut worker = false;
+pub fn parse_pair_args(args: &[String]) -> Result<Option<PairRequest>, String> {
+    let mut grants = Grants::DEVICE;
     let mut window = false;
-    let mut https_port = None;
-    let mut loopback_port = None;
-    let mut for_login = None;
-    let mut iroh = false;
-    let mut iter = args.iter().map(String::as_str);
-    while let Some(arg) = iter.next() {
-        match arg {
+    for arg in args {
+        match arg.as_str() {
             "-h" | "--help" => {
                 println!("{PAIR_USAGE}");
                 return Ok(None);
             }
-            "--terminal" => terminal = true,
-            "--worker-host" => worker = true,
+            "--terminal" => grants.terminal = true,
+            "--worker-host" => grants.worker = true,
             "--window" => window = true,
-            "--iroh" => iroh = true,
-            "--for" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--for takes a Tailscale login.".to_owned())?;
-                for_login = Some(parse_login(value)?);
+            "--iroh" | "--for" | "--port" | "--listen-port" => {
+                return Err(format!(
+                    "{arg} is gone: OX pairs by the host's key now, not through Tailscale.\n{PAIR_USAGE}"
+                ));
             }
-            _ if arg.starts_with("--for=") => {
-                for_login = Some(parse_login(&arg["--for=".len()..])?);
-            }
-            "--port" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--port takes a port from 1024 to 65535.".to_owned())?;
-                https_port = Some(parse_port("--port", value)?);
-            }
-            "--listen-port" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--listen-port takes a port from 1024 to 65535.".to_owned())?;
-                loopback_port = Some(parse_port("--listen-port", value)?);
-            }
-            _ if arg.starts_with("--port=") => {
-                https_port = Some(parse_port("--port", &arg["--port=".len()..])?);
-            }
-            _ if arg.starts_with("--listen-port=") => {
-                loopback_port = Some(parse_port("--listen-port", &arg["--listen-port=".len()..])?);
+            _ if ["--for=", "--port=", "--listen-port="]
+                .iter()
+                .any(|flag| arg.starts_with(flag)) =>
+            {
+                return Err(format!(
+                    "{} is gone: OX pairs by the host's key now, not through Tailscale.\n{PAIR_USAGE}",
+                    arg.split('=').next().unwrap_or(arg)
+                ));
             }
             _ => return Err(PAIR_USAGE.into()),
         }
     }
-    if [terminal, worker, window].iter().filter(|on| **on).count() > 1 {
-        return Err("Choose one of --terminal, --worker-host or --window.".into());
-    }
-    if iroh && (for_login.is_some() || https_port.is_some() || loopback_port.is_some()) {
+    if window && (grants.terminal || grants.worker) {
         return Err(
-            "--for, --port and --listen-port configure Tailscale Serve. Leave them out with --iroh."
+            "--window takes no grants: you approve each request, and it pairs in the role it asks for."
                 .into(),
         );
     }
-    access::validate_ports(https_port, loopback_port)?;
-    let operation = if window {
-        Operation::OpenWindow {
-            login: for_login.clone(),
-        }
-    } else if worker {
-        Operation::PairWorker { login: None }
+    Ok(Some(if window {
+        PairRequest::Window
     } else {
-        Operation::Pair {
-            terminal,
-            login: None,
-        }
-    };
-    Ok(Some(PairOptions {
-        operation,
-        https_port,
-        loopback_port,
-        for_login,
-        iroh,
+        PairRequest::Invitation(grants)
     }))
 }
 
-fn parse_login(value: &str) -> Result<String, String> {
-    let login = value.trim();
-    if login.is_empty()
-        || login.len() > 254
-        || !login.is_ascii()
-        || login.bytes().any(|b| b.is_ascii_control() || b == b' ')
-    {
-        return Err("--for takes an ASCII Tailscale login such as you@example.com.".into());
-    }
-    Ok(login.to_owned())
-}
-
 pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
-    let Some(opts) = parse_pair_args(args)? else {
+    let Some(request) = parse_pair_args(args)? else {
         return Ok(());
     };
-    if opts.iroh {
-        return pair_iroh(paths, opts.operation);
-    }
-    pair_with_ports(
+    let reply = access::run(
         paths,
-        opts.operation,
-        opts.https_port,
-        opts.loopback_port,
-        opts.for_login,
-    )
-}
-
-/// Pair by the host's own key. Nothing here touches Tailscale: the host
-/// starts answering on its key, and the invitation or window is made for it.
-fn pair_iroh(paths: &Paths, operation: Operation) -> Result<(), String> {
-    access::status(paths)?;
-    let request = |r: Request| admin::request(&paths.state_dir, &r).map_err(|e| e.to_string());
-    let origin = request(Request::Iroh { enabled: true })?
+        match request {
+            PairRequest::Window => Operation::OpenWindow,
+            PairRequest::Invitation(grants) => Operation::Pair(grants),
+        },
+    )?
+    .host;
+    let origin = reply
         .iroh
+        .clone()
         .ok_or("The host did not start answering on its key")?;
-    let login = Some(ox_host_web::iroh_link::LOGIN.to_owned());
-    match operation {
-        Operation::OpenWindow { .. } => {
-            request(Request::OpenWindow { login })?
+    match request {
+        PairRequest::Window => {
+            reply
                 .window
                 .ok_or("The host did not open a pairing window")?;
             println!("Waiting five minutes for a device to pair.");
-            println!("On your phone, enter this address to ask to pair: {origin}");
+            println!(
+                "On your phone, or in Add host on OX Desktop, enter this address to ask to pair: {origin}"
+            );
             println!(
                 "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id>`."
             );
             println!("Anyone who has this address may ask. Nothing pairs until you approve it.");
         }
-        Operation::PairWorker { .. } => {
-            let pairing = request(Request::WorkerInvitation { login })?
+        PairRequest::Invitation(grants) => {
+            let pairing = reply
                 .pairing
                 .ok_or("The host did not issue an invitation")?;
-            println!(
-                "The new link starts with every grant on: worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off."
-            );
-            println!(
-                "Paste this invitation in Settings → Remote access → Worker host links on the sending host. It expires in five minutes.\n{}",
-                pairing.url
-            );
-        }
-        Operation::Pair { terminal, .. } => {
-            let pairing = request(Request::Pair { login, terminal })?
-                .pairing
-                .ok_or("The host did not issue an invitation")?;
-            if terminal {
-                println!(
-                    "This invitation grants terminal access on this host to the device that redeems it."
-                );
-            }
-            println!(
-                "Scan this invitation with OX on your phone, or enter the address and code below. It expires in five minutes."
-            );
+            print!("{}", invitation_notes(grants));
             println!("{}", invitation_output(&pairing, Some(&origin))?);
         }
-        _ => return Err(PAIR_USAGE.into()),
     }
     Ok(())
+}
+
+/// What the operator should know about an invitation before handing it out.
+fn invitation_notes(grants: Grants) -> String {
+    let mut out = String::new();
+    if grants.terminal {
+        out.push_str(
+            "This invitation grants terminal access on this host to the device that redeems it.\n",
+        );
+    }
+    if grants.worker {
+        out.push_str("It also lets another OX host launch workers here. The worker link starts with every grant on: worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
+    }
+    out.push_str("Scan this invitation with OX on your phone, or paste it into Add host on OX Desktop. It expires in five minutes.\n");
+    out
 }
 
 /// Turn the host's own key on or off as a way in, or say which it is.
 pub fn iroh(paths: &Paths, args: &[String]) -> Result<(), String> {
     const USAGE: &str = "Usage: ox host iroh [on|off]";
-    access::status(paths)?;
-    let request = |r: Request| admin::request(&paths.state_dir, &r).map_err(|e| e.to_string());
     let reply = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => request(Request::Status)?,
-        ["on"] => request(Request::Iroh { enabled: true })?,
-        ["off"] => request(Request::Iroh { enabled: false })?,
+        [] => access::run(paths, Operation::Status)?,
+        ["on"] => access::run(paths, Operation::Iroh(true))?,
+        ["off"] => access::run(paths, Operation::Iroh(false))?,
         _ => return Err(USAGE.into()),
-    };
+    }
+    .host;
     match reply.iroh {
         Some(origin) => println!("Remote access by host key: {origin}"),
         None => println!("Remote access by host key: off"),
-    }
-    Ok(())
-}
-
-pub fn pair_with_ports(
-    paths: &Paths,
-    operation: Operation,
-    https_port: Option<u16>,
-    loopback_port: Option<u16>,
-    for_login: Option<String>,
-) -> Result<(), String> {
-    let enable = if https_port.is_some() || loopback_port.is_some() {
-        Operation::EnableOn {
-            https_port,
-            loopback_port,
-        }
-    } else {
-        Operation::Enable
-    };
-    for _ in 0..2 {
-        let report = access::run(paths, enable.clone())?;
-        let Some(help) = report.denied else {
-            break;
-        };
-        if !io::stdin().is_terminal() {
-            return Err(format!(
-                "{} Run ox host pair in an interactive terminal to authorize Tailscale Serve.",
-                help.error
-            ));
-        }
-        eprintln!(
-            "Tailscale requires permission to enable private HTTPS. Running {}",
-            help.suggested()
-        );
-        let lease = help.prepare()?;
-        let status = Command::new("sudo")
-            .args(help.args())
-            .status()
-            .map_err(|e| e.to_string())?;
-        if let Some(error) = help.finish(status.code(), Some(lease))?.notice {
-            return Err(error);
-        }
-    }
-    let terminal = matches!(operation, Operation::Pair { terminal: true, .. });
-    let worker = matches!(operation, Operation::PairWorker { .. });
-    let window = matches!(operation, Operation::OpenWindow { .. });
-    let reply = access::run_with(paths, operation, for_login)?.host;
-    if window {
-        let window = reply
-            .window
-            .ok_or("The host did not open a pairing window")?;
-        println!("Waiting five minutes for a device to pair.");
-        if let Some(origin) = reply.origin.as_deref() {
-            println!("On your phone, enter this address to ask to pair: {origin}");
-        }
-        println!("On desktop, choose this host under Add host.");
-        println!(
-            "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id>`."
-        );
-        if let Some(login) = window.login.as_deref() {
-            println!("Only {login} may pair.");
-        } else {
-            println!("Any device your tailnet lets reach this host may pair.");
-        }
-        return Ok(());
-    }
-    let pairing = reply
-        .pairing
-        .ok_or("The host did not issue an invitation")?;
-    if let Some(login) = pairing.invited_login.as_deref() {
-        println!("Only {login} may redeem this invitation.");
-    } else {
-        println!(
-            "Anyone your tailnet lets reach this host can redeem this invitation. Pass --for LOGIN to name one."
-        );
-    }
-    if terminal {
-        println!(
-            "This invitation grants terminal access on this host to the device that redeems it."
-        );
-    }
-    if worker {
-        println!(
-            "The new link starts with every grant on: worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off."
-        );
-        println!(
-            "Paste this invitation in Settings → Remote access → Worker host links on the sending host. It expires in five minutes.\n{}",
-            pairing.url
-        );
-    } else {
-        let manual = reply.origin.is_some() && pairing.short_code.is_some();
-        println!(
-            "Scan this invitation with OX on your phone, or {} below. It expires in five minutes.",
-            if manual {
-                "enter the address and code"
-            } else {
-                "paste the invitation link"
-            }
-        );
-        println!("{}", invitation_output(&pairing, reply.origin.as_deref())?);
     }
     Ok(())
 }
@@ -337,11 +160,6 @@ fn invitation_output(pairing: &admin::Pairing, origin: Option<&str>) -> Result<S
     if let Some(origin) = origin {
         out.push_str("\nAddress     ");
         out.push_str(origin);
-        if origin.starts_with("https://") && !origin.trim_start_matches("https://").contains(':') {
-            // A bare host entered with a manual code defaults to OX's port 8443.
-            // Show 443 explicitly when Tailscale Serve uses the standard HTTPS port.
-            out.push_str(":443");
-        }
     }
     if let Some(code) = pairing.short_code.as_deref() {
         out.push_str("\nCode        ");
@@ -357,14 +175,13 @@ pub fn pending(paths: &Paths) -> Result<(), String> {
     }
     for row in rows {
         println!(
-            "{}  {}  {}  {}{}",
+            "{}  {}  {}{}",
             row.id,
             row.label,
-            row.login,
-            match row.class {
-                DeviceClass::Host => "worker host",
-                DeviceClass::Phone => "phone",
-                DeviceClass::Desktop => "desktop",
+            match (row.role, row.class) {
+                (Role::Worker, _) | (_, DeviceClass::Host) => "worker host",
+                (Role::Device, DeviceClass::Phone) => "phone",
+                (Role::Device, DeviceClass::Desktop) => "desktop",
             },
             if row.approved {
                 "  accepted, waiting for the device"
@@ -389,23 +206,44 @@ pub fn deny(paths: &Paths, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn class_name(class: DeviceClass) -> &'static str {
+    match class {
+        DeviceClass::Host => "worker host",
+        DeviceClass::Phone => "phone",
+        DeviceClass::Desktop => "desktop",
+    }
+}
+
+/// One line per pairing the host dropped because it used Tailscale.
+pub fn legacy_lines(legacy: &[admin::LegacyPairing]) -> Vec<String> {
+    legacy
+        .iter()
+        .map(|l| {
+            format!(
+                "{} ({}): {}",
+                l.label,
+                class_name(l.class),
+                ox_host_web::LEGACY_TAILSCALE_HELP
+            )
+        })
+        .collect()
+}
+
 pub fn devices(paths: &Paths) -> Result<(), String> {
     let reply = access::status(paths)?;
     if reply.devices.is_empty() {
         println!("No paired devices. Run ox host pair to add one.");
     }
+    for line in legacy_lines(&reply.legacy_tailscale) {
+        println!("{line}");
+    }
     for device in reply.devices {
-        let class = match device.class {
-            DeviceClass::Host => "worker host",
-            DeviceClass::Phone => "phone",
-            DeviceClass::Desktop => "desktop",
-        };
+        let class = class_name(device.class);
         if let Some(worker) = &device.worker {
             println!(
-                "{}  {}  {class}  {}  launches {}  ceiling {}  memory sync {}  session moves {}",
+                "{}  {}  {class}  launches {}  ceiling {}  memory sync {}  session moves {}",
                 device.id,
                 device.label,
-                device.login,
                 if worker.may_launch { "on" } else { "off" },
                 worker.ceiling.name(),
                 if worker.may_sync_memory { "on" } else { "off" },
@@ -418,10 +256,7 @@ pub fn devices(paths: &Paths) -> Result<(), String> {
         } else {
             "terminal off"
         };
-        println!(
-            "{}  {}  {class}  {}  {grant}",
-            device.id, device.label, device.login
-        );
+        println!("{}  {}  {class}  {grant}", device.id, device.label);
     }
     Ok(())
 }
@@ -659,111 +494,117 @@ Policies: follow-interface (default), always-read, always-write, always-classifi
 mod tests {
     use super::*;
 
+    fn args(words: &[&str]) -> Result<Option<PairRequest>, String> {
+        parse_pair_args(&words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
     #[test]
-    fn pair_cli_parses_ports_and_rejects_conflicting_or_privileged_values() {
-        let args = |words: &[&str]| {
-            parse_pair_args(&words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    fn pair_flags_combine_into_the_grants_of_one_invitation() {
+        let grants = |words: &[&str]| match args(words).unwrap().unwrap() {
+            PairRequest::Invitation(grants) => grants,
+            PairRequest::Window => panic!("expected an invitation"),
         };
-        let plain = args(&[]).unwrap().unwrap();
-        assert!(matches!(
-            plain.operation,
-            Operation::Pair {
-                terminal: false,
-                login: None
-            }
-        ));
-        assert_eq!(plain.for_login, None);
-        assert_eq!((plain.https_port, plain.loopback_port), (None, None));
-
-        let custom = args(&["--terminal", "--port", "9443", "--listen-port=49100"])
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            custom.operation,
-            Operation::Pair {
+        assert_eq!(grants(&[]), Grants::DEVICE);
+        assert_eq!(
+            grants(&["--terminal"]),
+            Grants {
                 terminal: true,
-                login: None
+                ..Grants::DEVICE
             }
-        ));
-        assert_eq!(
-            (custom.https_port, custom.loopback_port),
-            (Some(9443), Some(49100))
         );
-
-        let worker = args(&["--worker-host", "--port=10443"]).unwrap().unwrap();
-        assert!(matches!(
-            worker.operation,
-            Operation::PairWorker { login: None }
-        ));
-        assert_eq!(worker.https_port, Some(10443));
-
-        let named = args(&["--worker-host", "--for", "you@example.com"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(named.for_login.as_deref(), Some("you@example.com"));
+        // A worker host invitation pairs a device too, so the same invitation
+        // pasted in Desktop's Add host links both.
+        assert_eq!(grants(&["--worker-host"]), access::WORKER_HOST);
         assert_eq!(
-            args(&["--for=you@example.com"]).unwrap().unwrap().for_login,
-            Some("you@example.com".into())
-        );
-        assert!(matches!(
-            args(&["--for", "you@example.com"])
-                .unwrap()
-                .unwrap()
-                .operation,
-            Operation::Pair {
-                terminal: false,
-                login: None
+            grants(&["--terminal", "--worker-host"]),
+            Grants {
+                device: true,
+                terminal: true,
+                worker: true,
             }
-        ));
-        assert!(args(&["--for"]).is_err());
-        assert!(args(&["--for", "two words"]).is_err());
-        assert!(args(&["--for", ""]).is_err());
-
-        let window = args(&["--window", "--for", "you@example.com"])
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            window.operation,
-            Operation::OpenWindow { login: Some(ref login) } if login == "you@example.com"
-        ));
-        assert_eq!(
-            args(&["--window"]).unwrap().unwrap().for_login,
-            None,
-            "an open window needs no login"
         );
+        assert_eq!(
+            grants(&["--worker-host", "--terminal"]),
+            grants(&["--terminal", "--worker-host"])
+        );
+        assert_eq!(args(&["--window"]).unwrap(), Some(PairRequest::Window));
         assert!(args(&["--window", "--terminal"]).is_err());
         assert!(args(&["--window", "--worker-host"]).is_err());
-
         assert!(args(&["--help"]).unwrap().is_none());
-        assert!(args(&["--terminal", "--worker-host"]).is_err());
-        assert!(args(&["--port", "443"]).is_err());
-        assert!(args(&["--listen-port", "80"]).is_err());
-        assert!(args(&["--port", "9443", "--listen-port", "9443"]).is_err());
-        assert!(args(&["--port"]).is_err());
+        assert!(args(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn tailscale_flags_are_refused_with_the_reason() {
+        for removed in [
+            &["--iroh"][..],
+            &["--for", "you@example.com"],
+            &["--for=you@example.com"],
+            &["--port", "9443"],
+            &["--port=9443"],
+            &["--listen-port", "49100"],
+            &["--listen-port=49100"],
+            &["--worker-host", "--iroh"],
+        ] {
+            let error = args(removed).unwrap_err();
+            assert!(
+                error.contains("not through Tailscale"),
+                "{removed:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn invitation_notes_name_every_grant() {
+        let plain = invitation_notes(Grants::DEVICE);
+        assert!(!plain.contains("terminal") && !plain.contains("workers"));
+        let both = invitation_notes(Grants {
+            device: true,
+            terminal: true,
+            worker: true,
+        });
+        assert!(both.contains("terminal access") && both.contains("launch workers"));
+    }
+
+    #[test]
+    fn dropped_tailscale_pairings_print_the_helper() {
+        let lines = legacy_lines(&[admin::LegacyPairing {
+            label: "Pocket".into(),
+            class: DeviceClass::Phone,
+            dropped_at: 0,
+        }]);
+        assert_eq!(
+            lines,
+            [format!(
+                "Pocket (phone): {}",
+                ox_host_web::LEGACY_TAILSCALE_HELP
+            )]
+        );
     }
 
     fn invitation() -> admin::Pairing {
         admin::Pairing {
             short_code: Some("1A2B-3C4D-5E6F".into()),
-            url: "https://studio.fixture.ts.net:8443/#pair=secret".into(),
+            url: format!("{ORIGIN}/#pair=secret"),
             qr_svg: String::new(),
             expires_at: 0,
-            invited_login: None,
+            grants: Grants::DEVICE,
         }
     }
+
+    const ORIGIN: &str = "iroh://5f0b2a6c7d8e9f001122334455667788990011223344556677889900aabbccdd";
 
     #[test]
     fn an_invitation_prints_one_qr_and_both_manual_forms() {
         let pairing = invitation();
-        let origin = "https://studio.fixture.ts.net:8443";
-        let output = invitation_output(&pairing, Some(origin)).unwrap();
+        let output = invitation_output(&pairing, Some(ORIGIN)).unwrap();
 
-        // The QR is the invitation itself, not the bare origin: scanning it
+        // The QR is the invitation itself, not the bare address: scanning it
         // carries the secret into the phone's pairing form.
         assert!(output.contains(&qr(&pairing.url).unwrap()));
-        assert!(!output.contains(&qr(origin).unwrap()));
-        assert!(output.contains("\n\nInvitation  https://studio.fixture.ts.net:8443/#pair=secret"));
-        assert!(output.contains("\nAddress     https://studio.fixture.ts.net:8443"));
+        assert!(!output.contains(&qr(ORIGIN).unwrap()));
+        assert!(output.contains(&format!("\n\nInvitation  {ORIGIN}/#pair=secret")));
+        assert!(output.contains(&format!("\nAddress     {ORIGIN}")));
         assert!(output.contains("\nCode        1A2B-3C4D-5E6F"));
     }
 
@@ -775,15 +616,8 @@ mod tests {
         };
         let output = invitation_output(&pairing, None).unwrap();
         assert!(output.contains(&qr(&pairing.url).unwrap()));
-        assert!(output.contains("\nInvitation  https://studio.fixture.ts.net:8443/#pair=secret"));
+        assert!(output.contains(&format!("\nInvitation  {ORIGIN}/#pair=secret")));
         assert!(!output.contains("\nAddress"));
         assert!(!output.contains("\nCode"));
-    }
-
-    #[test]
-    fn the_manual_address_names_standard_https_explicitly() {
-        let output =
-            invitation_output(&invitation(), Some("https://studio.fixture.ts.net")).unwrap();
-        assert!(output.contains("\nAddress     https://studio.fixture.ts.net:443"));
     }
 }

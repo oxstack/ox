@@ -83,7 +83,7 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) {
             appearance::init(cx);
             sky::start(cx);
             cx.set_global(app::ClientOnly(client_only));
-            cx.set_global(preferences::HostDirectory(
+            cx.set_global(preferences::HostDirectory::new(
                 platform::hosts::list().unwrap_or_default(),
             ));
             updates::start(smoke, cx);
@@ -198,7 +198,7 @@ fn paired_fleet_window() {
     if std::env::var_os("OX_TEST_CLIENT_ONLY").is_some() {
         args.push("--client-only".into());
     } else if std::env::var_os("OX_TEST_SAVED_PAIRING").is_none() {
-        platform::hosts::pair(
+        platform::hosts::pair_invitation(
             &std::env::var("OX_TEST_ORIGIN").unwrap(),
             &std::fs::read_to_string(root.join("code")).unwrap(),
             "Fleet window fixture",

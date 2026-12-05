@@ -60,7 +60,7 @@ impl Mobile {
 
     fn check_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Local identity only. The fixture's Store handles every conversation action.
-        let origin = "https://scroll-fixture.ts.net";
+        let origin = "iroh://4444444444444444444444444444444444444444444444444444444444444444";
         let credential = serde_json::from_value(json!({
             "origin": origin, "token": "scroll-fixture",
             "key": {"Software": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"}

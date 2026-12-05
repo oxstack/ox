@@ -2,12 +2,10 @@
 //!
 //! Each check prints `ok`, `warn` or `FAIL` with the fix. Any FAIL is a
 //! blocking problem and makes the command exit non-zero: the host is stopped,
-//! remote access is on but Tailscale Serve does not route to the host or
-//! Funnel exposes it, or a stock client is below OX's floor.
+//! remote access is on but the host key listener is not running, or a stock
+//! client is below OX's floor.
 use crate::{control, durable::Ledger, handover, runtime::RuntimeConfig};
 use ox_host_service::{Paths, errlog};
-use ox_host_web::serve::Config;
-use serde_json::Value;
 use std::{
     io,
     path::PathBuf,
@@ -64,7 +62,7 @@ pub(crate) fn run(paths: &Paths, args: &[String]) -> io::Result<()> {
     let mut report = Report::default();
     let running = host(paths, &mut report);
     if running {
-        remote(paths, &mut report, &Tailscale::find());
+        remote(paths, &mut report);
     } else {
         report.add(
             Level::Warn,
@@ -184,47 +182,7 @@ fn host(paths: &Paths, report: &mut Report) -> bool {
     }
 }
 
-pub(crate) struct Tailscale {
-    pub binary: Option<PathBuf>,
-}
-impl Tailscale {
-    fn find() -> Self {
-        let mut candidates: Vec<PathBuf> =
-            search_path().iter().map(|p| p.join("tailscale")).collect();
-        candidates.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale".into());
-        Self {
-            binary: candidates.into_iter().find(|p| p.is_file()),
-        }
-    }
-    fn json(&self, args: &[&str]) -> Result<Value, String> {
-        let binary = self
-            .binary
-            .as_ref()
-            .ok_or("Tailscale is not installed or not on PATH")?;
-        let out = Command::new(binary)
-            .args(args)
-            .output()
-            .map_err(|e| format!("could not run tailscale: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-        }
-        serde_json::from_slice(&out.stdout).map_err(|_| "unreadable tailscale output".into())
-    }
-}
-
-/// What Tailscale Serve does with OX's HTTPS port, judged by the same rules
-/// as the desktop's Remote access setup.
-pub(crate) fn serve_state(dir: &std::path::Path, v: &Value, authority: &str, port: u16) -> Config {
-    let https_port = authority.rsplit_once(':').map(|(_, p)| p).unwrap_or("8443");
-    ox_host_web::serve::configuration(
-        v,
-        authority,
-        https_port,
-        &ox_host_web::serve::proxy_target(dir, port),
-    )
-}
-
-fn remote(paths: &Paths, report: &mut Report, tailscale: &Tailscale) {
+fn remote(paths: &Paths, report: &mut Report) {
     let status =
         match ox_host_web::admin::request(&paths.state_dir, &ox_host_web::admin::Request::Status) {
             Ok(s) => s,
@@ -239,72 +197,86 @@ fn remote(paths: &Paths, report: &mut Report, tailscale: &Tailscale) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
+    for (level, line) in remote_lines(&paths.state_dir, &status, now) {
+        report.add(level, line);
+    }
+}
+
+fn class_name(class: ox_host_web::admin::DeviceClass) -> &'static str {
+    match class {
+        ox_host_web::admin::DeviceClass::Phone => "phone",
+        ox_host_web::admin::DeviceClass::Desktop => "desktop",
+        ox_host_web::admin::DeviceClass::Host => "worker host",
+    }
+}
+
+/// Remote access as the host reports it: whether it answers on its key,
+/// where the key is kept, its home relay, and what is paired.
+fn remote_lines(
+    state_dir: &std::path::Path,
+    status: &ox_host_web::admin::Reply,
+    now: i64,
+) -> Vec<(Level, String)> {
+    let mut lines = Vec::new();
     if status.devices.is_empty() {
-        report.info("paired devices: none");
+        lines.push((Level::Ok, "paired devices: none".to_owned()));
     }
     for d in &status.devices {
-        report.info(format!(
-            "paired device: {} ({}), last contact {}{}",
-            d.label,
-            d.login,
-            ago(now, d.last_used),
-            if d.terminal { ", terminal allowed" } else { "" }
+        lines.push((
+            Level::Ok,
+            format!(
+                "paired device: {} ({}), last contact {}{}",
+                d.label,
+                class_name(d.class),
+                ago(now, d.last_used),
+                if d.terminal { ", terminal allowed" } else { "" }
+            ),
         ));
     }
     for host in &status.worker_hosts {
         if let Some(grant) = &host.worker {
-            report.info(format!(
-                "worker host: {} ({}), launches {}, ceiling {}, memory sync {}, session moves {}, last contact {}",
+            lines.push((Level::Ok, format!(
+                "worker host: {}, launches {}, ceiling {}, memory sync {}, session moves {}, last contact {}",
                 host.label,
-                host.login,
                 if grant.may_launch { "on" } else { "off" },
                 grant.ceiling.name(),
                 if grant.may_sync_memory { "on" } else { "off" },
                 if grant.may_accept_moves { "on" } else { "off" },
                 ago(now, host.last_used)
-            ));
+            )));
         }
     }
-    if !status.enabled {
-        report.info("remote access: off");
-        return;
+    for line in crate::pairing::legacy_lines(&status.legacy_tailscale) {
+        lines.push((Level::Warn, line));
     }
-    let origin = status.origin.clone().unwrap_or_default();
-    let authority = origin.trim_start_matches("https://").to_owned();
-    let https_port = status
-        .https_port
-        .or_else(|| ox_host_web::serve::https_port(&origin))
-        .unwrap_or(ox_host_web::access::DEFAULT_HTTPS_PORT);
-    match tailscale.json(&["serve", "status", "--json"]) {
-        Err(e) => report.add(
-            Level::Fail,
-            format!("remote access: on for {origin}, but Tailscale Serve could not be read: {e}"),
-        ),
-        Ok(v) => match serve_state(&paths.state_dir, &v, &authority, status.port) {
-            Config::Owned => report.info(format!(
-                "remote access: {origin} → 127.0.0.1:{} (tailnet only)",
-                status.port
-            )),
-            Config::Public => report.add(
-                Level::Fail,
-                format!(
-                    "remote access: Funnel exposes port {https_port} to the internet. OX refuses public access; run `tailscale funnel --https={https_port} off`."
-                ),
+    let Some(origin) = status.iroh.as_deref().filter(|_| status.enabled) else {
+        lines.push((Level::Ok, "remote access: off".to_owned()));
+        return lines;
+    };
+    lines.push((Level::Ok, format!("remote access: on, {origin}")));
+    lines.push((
+        Level::Ok,
+        format!("host key: {}", state_dir.join("iroh-key.json").display()),
+    ));
+    match &status.iroh_relay {
+        Some(relay) if relay.connected => {
+            lines.push((Level::Ok, format!("home relay: {} connected", relay.url)))
+        }
+        Some(relay) => lines.push((
+            Level::Warn,
+            format!(
+                "home relay: {} not connected ({}). Devices on other networks find and reach this host through it; check this host's internet connection.",
+                relay.url,
+                relay.error.as_deref().unwrap_or("no connection yet")
             ),
-            Config::Free => report.add(
-                Level::Fail,
-                format!(
-                    "remote access: on for {origin}, but Tailscale Serve is off. Run `ox host pair` or turn Remote access off and on in Desktop settings."
-                ),
-            ),
-            Config::Conflict => report.add(
-                Level::Fail,
-                format!(
-                    "remote access: Tailscale Serve port {https_port} does not route {origin} to the host. Run `ox host pair --port <port>` to use another port, or turn Remote access off and on in Desktop settings."
-                ),
-            ),
-        },
+        )),
+        None => lines.push((
+            Level::Warn,
+            "home relay: none. Only devices that can reach this host directly can connect."
+                .to_owned(),
+        )),
     }
+    lines
 }
 
 fn ago(now: i64, then: i64) -> String {
@@ -488,26 +460,60 @@ mod tests {
     }
 
     #[test]
-    fn serve_status_is_routed_off_other_or_funnel() {
+    fn remote_access_reports_the_key_listener_relay_and_dropped_pairings() {
+        use ox_host_web::admin::{DeviceClass, LegacyPairing, RelayHealth, Reply};
         let dir = std::path::Path::new("/private/host");
-        let authority = "box.tail.ts.net:8443";
-        let routed = json!({"TCP":{"8443":{"HTTPS":true}},"Web":{authority:{"Handlers":{"/":{"Proxy":"unix:/private/host/serve-48162.sock"}}}}});
-        assert_eq!(serve_state(dir, &routed, authority, 48162), Config::Owned);
-        assert_eq!(serve_state(dir, &json!({}), authority, 48162), Config::Free);
-        assert_eq!(serve_state(dir, &routed, authority, 1234), Config::Conflict);
-        let mut funnel = routed.clone();
-        funnel["AllowFunnel"] = json!({authority: true});
-        assert_eq!(serve_state(dir, &funnel, authority, 48162), Config::Public);
-        let foreground = json!({"Foreground": {"session": funnel}});
+        let mut reply: Reply = serde_json::from_value(json!({
+            "enabled": false, "devices": [], "pairing": null,
+        }))
+        .unwrap();
+        let text = |lines: Vec<(Level, String)>| {
+            lines
+                .into_iter()
+                .map(|(level, line)| format!("{level:?} {line}"))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            serve_state(dir, &foreground, authority, 48162),
-            Config::Public
+            text(remote_lines(dir, &reply, 0)),
+            ["Ok paired devices: none", "Ok remote access: off"]
         );
-        let custom_authority = "box.tail.ts.net:9443";
-        let custom_routed = json!({"TCP":{"9443":{"HTTPS":true}},"Web":{custom_authority:{"Handlers":{"/":{"Proxy":"unix:/private/host/serve-49000.sock"}}}}});
-        assert_eq!(
-            serve_state(dir, &custom_routed, custom_authority, 49000),
-            Config::Owned
+        let origin = format!("iroh://{}", "a".repeat(64));
+        reply.enabled = true;
+        reply.iroh = Some(origin.clone());
+        reply.iroh_relay = Some(RelayHealth {
+            url: "https://relay.example./".into(),
+            connected: true,
+            error: None,
+        });
+        reply.legacy_tailscale = vec![LegacyPairing {
+            label: "Pocket".into(),
+            class: DeviceClass::Phone,
+            dropped_at: 0,
+        }];
+        let lines = text(remote_lines(dir, &reply, 0));
+        assert!(
+            lines.contains(&format!("Ok remote access: on, {origin}")),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"Ok host key: /private/host/iroh-key.json".to_owned()));
+        assert!(lines.contains(&"Ok home relay: https://relay.example./ connected".to_owned()));
+        assert!(lines.contains(&format!(
+            "Warn Pocket (phone): {}",
+            ox_host_web::LEGACY_TAILSCALE_HELP
+        )));
+        reply.iroh_relay.as_mut().unwrap().connected = false;
+        reply.iroh_relay.as_mut().unwrap().error = Some("timed out".into());
+        let lines = text(remote_lines(dir, &reply, 0));
+        assert!(
+            lines.iter().any(|l| l
+                .starts_with("Warn home relay: https://relay.example./ not connected (timed out)")),
+            "{lines:?}"
+        );
+        reply.iroh_relay = None;
+        assert!(
+            text(remote_lines(dir, &reply, 0))
+                .iter()
+                .any(|l| l.starts_with("Warn home relay: none"))
         );
     }
 

@@ -187,7 +187,7 @@ mod tests {
             fs::write(job.join("checkout/tracked"), format!("edit {id}")).unwrap();
             let dest = match id {
                 2 => Destination::Ref,
-                4 => Destination::Tailnet,
+                4 => Destination::Direct,
                 _ => Destination::Branch,
             };
             configure(
