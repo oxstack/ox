@@ -1084,11 +1084,37 @@ impl Store {
         }
         self.changed.mark(Changed::NOTICE);
     }
-    pub(super) fn compose_reply(&mut self, op: Operation, reply: Reply) -> io::Result<()> {
+    pub(super) fn compose_reply(
+        &mut self,
+        op: Operation,
+        reply: Reply,
+        can_start_turn: impl FnOnce(&str) -> bool,
+    ) -> io::Result<()> {
         match (op, reply) {
             (Operation::New(s), Reply::Opened(reply)) => self.first_send(s, *reply),
             (Operation::Inject(s), Reply::Acknowledged) => self.transmit(s),
-            (Operation::Account(s), Reply::Account(account)) if account.chatgpt() => {
+            (Operation::Account(mut s), Reply::Account(account)) if account.chatgpt() => {
+                let id = s.owner.as_deref().expect("opened thread");
+                let t = &self.transcripts[id];
+                // The message has never reached Codex. If its intended turn just
+                // completed, the same input can start a follow-up on this session.
+                if s.expected_turn.is_some()
+                    && t.last_finished == s.expected_turn
+                    && t.active_turn.is_none()
+                    && s.command.is_none()
+                    && s.worker_notice.is_none()
+                    && matches!(self.drafts[&s.owner].sent, Some(SentInput::Draft(..)))
+                    && self.ready_to_send(Some(id))
+                {
+                    if !can_start_turn(id) {
+                        self.compose_failed(
+                            Operation::Account(s),
+                            "The next turn is reserved for the host move.".into(),
+                        );
+                        return Ok(());
+                    }
+                    s.expected_turn = None;
+                }
                 self.transmit(s)
             }
             (Operation::Account(s), Reply::Account(_)) => {
@@ -1561,6 +1587,112 @@ mod tests {
                 store.take_codex_input_delivery(owner),
                 Some(Err(UNCONFIRMED_INPUT.into()))
             );
+        }
+    }
+
+    fn steer_during_turn_completion(owner: &str) -> Store {
+        use crate::codex::activity::{Activity, Change};
+        let mut store = ready();
+        let thread = store.transcripts.entry(owner.into()).or_default();
+        thread.ready = true;
+        thread.verified = true;
+        thread.active_turn = Some("finishing".into());
+        store
+            .send_client_message(Some(owner.into()), "follow up".into(), vec![])
+            .unwrap();
+        assert!(store.track_codex_input(owner));
+        assert!(matches!(
+            &store.pending[&store.seq].1,
+            Pending::Compose(Operation::Account(s)) if s.expected_turn.as_deref() == Some("finishing")
+        ));
+
+        store.apply(LinkEvent::Frame(Frame::Activity(Activity {
+            thread: owner.into(),
+            turn: "finishing".into(),
+            change: Change::TurnCompleted {
+                error: None,
+                interrupted: false,
+            },
+        })));
+        store
+    }
+
+    fn subscription_account_reply(account_request: i64) -> LinkEvent {
+        LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(account_request),
+            result: Ok(Reply::Account(
+                serde_json::from_value(serde_json::json!({"account":{"type":"chatgpt"}})).unwrap(),
+            )),
+        })
+    }
+
+    #[test]
+    fn a_steer_becomes_a_follow_up_when_its_turn_finishes_during_the_account_check() {
+        use crate::codex::reply::TurnStatus;
+        let owner = "existing";
+        let mut store = steer_during_turn_completion(owner);
+        let account_request = store.seq;
+        store.apply(subscription_account_reply(account_request));
+
+        assert_eq!(store.seq, account_request + 1, "send one follow-up");
+        assert!(matches!(
+            &store.pending[&store.seq].1,
+            Pending::Compose(Operation::Send(s)) if s.expected_turn.is_none()
+        ));
+        assert_eq!(store.take_codex_input_delivery(owner), None);
+        store.apply(LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(store.seq),
+            result: Ok(Reply::Turn(TurnStatus {
+                id: "follow-up".into(),
+                status: "inProgress".into(),
+            })),
+        }));
+        assert_eq!(store.take_codex_input_delivery(owner), Some(Ok(())));
+        assert_eq!(
+            store.transcript(owner).unwrap().active_turn(),
+            Some("follow-up")
+        );
+        assert_eq!(store.notice(), None);
+    }
+
+    #[test]
+    fn a_finished_steer_cannot_start_a_turn_reserved_for_a_host_move() {
+        let owner = "moving";
+        let mut store = steer_during_turn_completion(owner);
+        let account_request = store.seq;
+        store.apply_checking_follow_up(subscription_account_reply(account_request), |thread| {
+            assert_eq!(thread, owner);
+            false
+        });
+        assert_eq!(store.seq, account_request);
+        assert_eq!(
+            store.take_codex_input_delivery(owner),
+            Some(Err("The next turn is reserved for the host move.".into()))
+        );
+        assert_eq!(store.notice(), None);
+    }
+
+    #[test]
+    fn a_finished_steer_requires_the_verified_thread_to_stay_idle() {
+        use crate::codex::activity::{Activity, Change};
+        let owner = "existing";
+        for replacement_turn in [false, true] {
+            let mut store = steer_during_turn_completion(owner);
+            if replacement_turn {
+                store.apply(LinkEvent::Frame(Frame::Activity(Activity {
+                    thread: owner.into(),
+                    turn: "replacement".into(),
+                    change: Change::TurnStarted,
+                })));
+            } else {
+                store.transcripts.get_mut(owner).unwrap().verified = false;
+            }
+            let account_request = store.seq;
+            store.apply_checking_follow_up(subscription_account_reply(account_request), |_| {
+                panic!("a changed thread cannot start a follow-up")
+            });
+            assert_eq!(store.seq, account_request);
+            assert!(store.take_codex_input_delivery(owner).unwrap().is_err());
         }
     }
 
