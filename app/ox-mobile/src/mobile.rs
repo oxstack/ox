@@ -103,6 +103,7 @@ mod linked_worker;
 mod memory_view;
 mod projects_view;
 mod route_selector;
+mod routines;
 pub(crate) mod scroll_rows;
 mod tool_group;
 use scroll_rows::mobile_list;
@@ -135,6 +136,7 @@ pub(crate) enum Screen {
     Folders,
     Routes,
     ProjectMemory,
+    Routines,
     Catalog,
     Sessions,
     Conversation,
@@ -536,6 +538,7 @@ pub(crate) struct Mobile {
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
     project_memory: ProjectMemoryState,
+    routines: routines::Routines,
     pub(crate) directory: Directory,
     projects_refresh: ProjectsRefresh,
     /// Defined projects: the open project, its forms and Home's recent threads.
@@ -1054,6 +1057,7 @@ impl Mobile {
             updates: updates::Updates::default(),
             running: running::Running::default(),
             project_memory: ProjectMemoryState::default(),
+            routines: routines::Routines::default(),
             directory: Directory::default(),
             projects_refresh: ProjectsRefresh::default(),
             projects_ui: projects_view::ProjectsUi::default(),
@@ -2463,6 +2467,7 @@ impl Mobile {
                 | Screen::Settings
                 | Screen::Conversation
                 | Screen::LinkedWorkers
+                | Screen::Routines
                 | Screen::Project
         );
         if !uses_catalog {
@@ -2565,7 +2570,11 @@ impl Mobile {
         }
         if screen == Screen::Conversation {
             match self.screen {
-                Screen::Projects | Screen::Project | Screen::Catalog | Screen::Sessions => {
+                Screen::Projects
+                | Screen::Project
+                | Screen::Catalog
+                | Screen::Sessions
+                | Screen::Routines => {
                     self.conversation_back = self.screen;
                 }
                 Screen::Routes if leaving_route_pick == RoutePick::NewThread => {
@@ -2577,6 +2586,11 @@ impl Mobile {
             }
         }
         self.screen = screen;
+        if from == Screen::Routines && screen != Screen::Routines {
+            self.leave_routines();
+        } else if from == Screen::Conversation && screen == Screen::Routines {
+            self.refresh_routines(window, cx);
+        }
         if screen == Screen::Routes {
             let preferred = self.route_picker_preferred();
             self.projects_ui.make_default = false;
@@ -3047,6 +3061,7 @@ impl Mobile {
             self.alerts = android_alerts::Alerts::default();
         }
         self.running.reset();
+        self.routines = routines::Routines::default();
         self.project_memory.reset();
         self.updates.reset();
         self.devices = devices::Devices::default();
@@ -4236,8 +4251,8 @@ impl Mobile {
                         .ok_or(retry)
                 } else if listed {
                     Ok(())
-                } else if from == Screen::Conversation {
-                    // A worker can name a lead older than this subscription's first page.
+                } else if matches!(from, Screen::Conversation | Screen::Routines) {
+                    // A run or worker can link to a thread older than the first page.
                     self.discover_lead(pending, window, cx);
                     return;
                 } else {
@@ -4272,7 +4287,7 @@ impl Mobile {
         let lookup = cx.background_spawn(async move {
             let rows = remote::session_history(client)?;
             session_tree::discovered_lead(&scope, &id, rows).ok_or_else(|| {
-                io::Error::other("The lead is no longer available in this project and route.")
+                io::Error::other("This thread is no longer available in its project and route.")
             })
         });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -5968,6 +5983,7 @@ impl Render for Mobile {
             Screen::Folders => "Choose a folder",
             Screen::Routes => self.route_pick.title(),
             Screen::ProjectMemory => "OX Memory",
+            Screen::Routines => self.routines.title(),
             Screen::Catalog => "Activity",
             Screen::Sessions => "Sessions",
             Screen::Conversation => self
@@ -6163,7 +6179,9 @@ impl Render for Mobile {
                         .on_click(cx.listener(move |app, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
-                            if app.screen == Screen::Pair {
+                            if app.screen == Screen::Routines {
+                                app.routines_back(window, cx);
+                            } else if app.screen == Screen::Pair {
                                 app.leave_pair(window, cx);
                             } else if app.screen == Screen::Project && app.projects_ui.show_settings
                             {
@@ -6219,6 +6237,7 @@ impl Render for Mobile {
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
             Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
+            Screen::Routines => self.routines_screen(cx).into_any_element(),
             Screen::Catalog => self
                 .catalog
                 .screen(self.directory.defined.as_deref(), cx)
@@ -7045,7 +7064,9 @@ impl Mobile {
         };
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         self.interrupt_tap();
-        if self.screen == Screen::Pair {
+        if self.screen == Screen::Routines {
+            self.routines_back(window, cx);
+        } else if self.screen == Screen::Pair {
             self.leave_pair(window, cx);
         } else {
             self.navigate(back, window, cx);
@@ -7069,6 +7090,7 @@ impl Mobile {
             Screen::TextSize => Some(self.text_size_back),
             Screen::EnterKey => Some(self.enter_key_back),
             Screen::Projects => None,
+            Screen::Routines => Some(self.routines.destination()),
             // Without an open host the list came from removing one, so there
             // is no project screen to go back to; every row still opens.
             // Settings opens the host list, so it gets its own screen back.

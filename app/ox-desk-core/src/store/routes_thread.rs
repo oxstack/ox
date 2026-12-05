@@ -46,6 +46,18 @@ pub enum Choice {
 }
 
 impl Store {
+    /// Reserve the next-session settings for an independent host dispatch.
+    pub fn swap_draft_launch_settings(
+        &mut self,
+        access: Option<crate::runtime::Access>,
+        options: Option<Options>,
+    ) -> (Option<crate::runtime::Access>, Option<Options>) {
+        (
+            std::mem::replace(&mut self.next_preset, access),
+            std::mem::replace(&mut self.next_options, options),
+        )
+    }
+
     pub fn thread_route(&self, id: Option<&str>) -> Route {
         if let Some(remote) = self.remote() {
             return id

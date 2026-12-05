@@ -161,6 +161,7 @@ impl Engine {
                     peer: true,
                     submitted: false,
                     announced: true,
+                    published_to_routines: false,
                 });
                 outbox.messages.push(message);
                 let excess = outbox.messages.len().saturating_sub(RECENT);

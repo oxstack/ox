@@ -703,6 +703,47 @@ impl HostLink {
             }
         }
     }
+    pub(crate) fn routine(
+        &self,
+        request: ox_desk_core::routines::RoutineRequest,
+    ) -> io::Result<ox_desk_core::routines::RoutineResponse> {
+        if let Some(host) = self.remote() {
+            let reply = host
+                .settings(serde_json::json!({
+                    "action": "routine",
+                    "request": request,
+                }))
+                .map_err(io::Error::other)?;
+            return serde_json::from_value(reply).map_err(io::Error::other);
+        }
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::routines::CAPABILITY)
+        {
+            return Err(io::Error::other("Update this host to use Routines."));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let id = "desktop-routines".to_owned();
+        write_frame(
+            &mut stream,
+            &Client::Routine {
+                id: id.clone(),
+                request,
+                host: None,
+            },
+        )?;
+        loop {
+            match read_frame(&mut input)? {
+                Server::Routines {
+                    id: reply,
+                    response,
+                } if reply == id => return Ok(response),
+                Server::Error { message, .. } => return Err(io::Error::other(message)),
+                _ => {}
+            }
+        }
+    }
     /// Change the host's defined projects. Returns every project after the edit; a refusal
     /// is the host's sentence for the user.
     /// Send a project edit made against `revision`. A paired host takes it only as a signed

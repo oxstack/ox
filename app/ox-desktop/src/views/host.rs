@@ -989,6 +989,55 @@ impl Host {
         }
     }
 
+    fn open_routines(
+        &mut self,
+        project: Option<ox_desk_core::host_protocol::Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = cx.weak_entity();
+        let handle = window.window_handle();
+        let target_project = project.clone();
+        let mut routes = self
+            .discovery
+            .defined
+            .as_ref()
+            .map_or_else(Vec::new, |defined| defined.routes.clone());
+        let current_route = self.panes[self.active].read(cx).route.clone();
+        if !routes.contains(&current_route) {
+            routes.insert(0, current_route.clone());
+        }
+        let target_host = super::routines::Target {
+            link: self.link.clone(),
+            name: self
+                .link
+                .remote()
+                .map_or_else(|| "This computer".into(), |host| host.name.clone()),
+            project: target_project,
+            projects: self
+                .discovery
+                .defined
+                .as_ref()
+                .map_or_else(Vec::new, |defined| defined.projects.clone()),
+            routes,
+            current_route,
+        };
+        self.message = super::routines::open(
+            target_host,
+            move |scope, thread, cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = target.update(cx, |s, cx| {
+                        s.show_thread(scope, Some(thread), None, window, cx)
+                    });
+                    window.activate_window();
+                });
+            },
+            cx,
+        )
+        .err();
+        cx.notify();
+    }
+
     /// The sidebar footer: an icon rail on the keyline, and the one running indicator.
     fn sidebar_footer(
         &self,
@@ -1042,6 +1091,13 @@ impl Host {
                 "Remote access",
                 true,
                 cx.listener(|s, _, w, cx| s.show_remote(w, cx)),
+            ))
+            .child(crate::kit::toolbar_button(
+                p,
+                "sidebar-routines",
+                "Routines",
+                true,
+                cx.listener(|s, _, w, cx| s.open_routines(None, w, cx)),
             ))
             .child(usage)
             .child(div().flex_1())
@@ -3312,6 +3368,22 @@ impl Host {
                                             .cloned();
                                         if project.is_some() {
                                             s.open_project_editor(project, Vec::new(), cx);
+                                        }
+                                    });
+                                },
+                            ));
+                            let (h, pid) = (host.clone(), menu_id.clone());
+                            menu = menu.item(crate::kit::menu_item("Routines").on_click(
+                                move |_, window, cx| {
+                                    let _ = h.update(cx, |s, cx| {
+                                        if let Some(project) = s
+                                            .discovery
+                                            .defined
+                                            .as_ref()
+                                            .and_then(|defined| defined.find(&pid))
+                                            .cloned()
+                                        {
+                                            s.open_routines(Some(project), window, cx);
                                         }
                                     });
                                 },

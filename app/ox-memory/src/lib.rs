@@ -29,6 +29,9 @@ pub fn agent_guidance() -> &'static str {
     }
 }
 
+/// Model guidance for finding definitions in the current project on demand.
+pub const ROUTINE_DISCOVERY_HINT: &str = "Use list_ox_routines to find routines for this project.";
+
 /// Maximum characters allowed in a single memory entry.
 pub const MAX_TEXT_CHARS: usize = 500;
 /// Maximum number of tags stored on a single memory entry.

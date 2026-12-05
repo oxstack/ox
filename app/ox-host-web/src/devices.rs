@@ -26,6 +26,9 @@ pub struct WorkerGrant {
     /// links start with it on. A link stored without the field reads as `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub may_accept_moves: bool,
+    /// Allows the linked source to use the owner's routine definitions and runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_manage_routines: bool,
     pub ceiling: ox_desk_core::modes::Level,
 }
 

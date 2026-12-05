@@ -19,6 +19,8 @@ pub(super) struct Directory {
     incoming: Vec<admin::Device>,
     #[serde(default)]
     supports_session_moves: bool,
+    #[serde(default)]
+    supports_routine_access: bool,
 }
 
 fn local(request: admin::Request) -> io::Result<admin::Reply> {
@@ -109,6 +111,19 @@ impl Hosts {
         self.work(cx, move || {
             let may_accept_moves = (before.may_accept_moves != after.may_accept_moves)
                 .then_some(after.may_accept_moves);
+            if before.may_manage_routines != after.may_manage_routines {
+                let enabled = after.may_manage_routines;
+                match selected.as_ref() {
+                    Some(host) => {
+                        let result = host.settings(json!({"action":"routine_access", "id":id, "before":before, "enabled":enabled}))?;
+                        if let Some(error) = result["error"].as_str() {
+                            return Err(io::Error::other(error));
+                        }
+                    }
+                    None => { local(admin::Request::RoutineAccess { id, before, enabled })?; }
+                }
+                return directory(selected.as_ref());
+            }
             match selected.as_ref() {
                 Some(host) => {
                     let mut edit = json!({"action":"edit_worker_link", "id":id, "before":before, "may_launch":after.may_launch, "ceiling":after.ceiling, "may_sync_memory":after.may_sync_memory});
@@ -327,6 +342,37 @@ impl Hosts {
                     )
                 }),
             ));
+            if links.supports_routine_access {
+                let id = incoming.id.clone();
+                let grant = before.clone();
+                section = section.child(
+                    button(
+                        p,
+                        ("worker-routine-access", i),
+                        if grant.may_manage_routines {
+                            "Routine access · On"
+                        } else {
+                            "Routine access · Off"
+                        },
+                        grant.may_manage_routines,
+                        !self.busy,
+                        cx.listener(move |s, _, _, cx| {
+                            s.worker_access(
+                                id.clone(),
+                                grant.clone(),
+                                WorkerGrant {
+                                    may_manage_routines: !grant.may_manage_routines,
+                                    ..grant.clone()
+                                },
+                                cx,
+                            )
+                        }),
+                    )
+                    .tooltip(
+                        "Let this host read and manage routines here within its access ceiling.",
+                    ),
+                );
+            }
             let mut limits = div().flex().gap_2().flex_wrap();
             for level in Level::ALL {
                 let id = incoming.id.clone();

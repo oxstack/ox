@@ -546,6 +546,15 @@ impl Render for Workspace {
                     ));
                 }
             }
+            if self.inventory.contains_key(&self.active) {
+                items = items.child(kit::toolbar_button(
+                    p,
+                    "fleet-routines",
+                    "Routines",
+                    true,
+                    cx.listener(|s, _, w, cx| s.open_routines(s.active.clone(), None, w, cx)),
+                ));
+            }
             items = items.child(kit::choice_button(
                 p,
                 "manage-hosts",

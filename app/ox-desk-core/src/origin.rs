@@ -462,6 +462,12 @@ pub fn model_line(report: &serde_json::Value) -> Option<String> {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ParentCall {
+    /// Discover or manage routines with the caller's verified project and mode.
+    Routine {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        request: crate::routines::RoutineRequest,
+    },
     ListHosts,
     ListSessions,
     MessageSession {

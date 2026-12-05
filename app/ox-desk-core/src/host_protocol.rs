@@ -87,6 +87,18 @@ pub struct Cursor {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Client {
+    Routine {
+        id: String,
+        request: crate::routines::RoutineRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    /// Forwarded by the local gateway after authenticating the paired device.
+    RoutineDevice {
+        id: String,
+        request: crate::routines::RoutineRequest,
+        device: String,
+    },
     /// Read a phase from an already-running scope. No subscription or launch.
     ReadLiveActivity {
         scope: Scope,
@@ -595,6 +607,10 @@ where
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Server {
+    Routines {
+        id: String,
+        response: crate::routines::RoutineResponse,
+    },
     LiveActivity {
         status: LiveActivityStatus,
     },

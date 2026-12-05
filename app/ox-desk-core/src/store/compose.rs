@@ -229,12 +229,22 @@ impl Store {
         if has_tools && hosted {
             context.push("Use list_ox_hosts to discover paired worker hosts and their capabilities when choosing where to run a worker.".into());
         }
+        if has_tools && self.memory.is_some() {
+            context.push(ox_memory::agent_guidance().into());
+            context.push(ox_memory::ROUTINE_DISCOVERY_HINT.into());
+        }
         let attachment = self.memory.as_ref().and_then(|config| {
+            let budget = crate::links::claude::context::CONTEXT_LIMIT
+                .saturating_sub(context.iter().map(|part| part.len() + 2).sum());
+            if budget < 8 {
+                return None;
+            }
             let brief = crate::memory::first_turn_brief(
                 config,
                 &self.profile.project,
                 &self.profile.route,
             )?;
+            let brief = crate::memory::fit_utf8_bytes(&brief, budget);
             let entries = brief.lines().filter(|line| line.starts_with("- [")).count();
             context.push(brief);
             (entries > 0).then(|| crate::memory::Attachment {
@@ -245,9 +255,6 @@ impl Store {
                     .is_some_and(|brief| !brief.trim().is_empty()),
             })
         });
-        if has_tools && self.memory.is_some() {
-            context.push(ox_memory::agent_guidance().into());
-        }
         (
             (!context.is_empty()).then(|| context.join("\n\n")),
             attachment,
@@ -529,9 +536,13 @@ impl Store {
             .insert(owner.clone(), Draft::with_input(text, images));
         match self.submit(owner.as_deref()) {
             Ok(()) => {
-                // A peer message may wake a session while its user is writing.
-                if matches!(self.sender, Some(crate::surface::Sender::PeerNotice { .. }))
-                    && let Some(previous) = previous
+                // A background send must preserve the person's unsent draft.
+                if matches!(
+                    self.sender,
+                    Some(
+                        crate::surface::Sender::PeerNotice { .. } | crate::surface::Sender::Routine
+                    )
+                ) && let Some(previous) = previous
                     && let Some(current) = self.drafts.get_mut(&owner)
                 {
                     previous.restore_before(current);
@@ -2488,7 +2499,9 @@ mod tests {
         ] {
             store.profile.route = runtime.route(None);
             let (context, attachment) = store.first_turn_context();
-            assert!(context.unwrap().contains(ox_memory::agent_guidance()));
+            let context = context.unwrap();
+            assert!(context.contains(ox_memory::agent_guidance()));
+            assert!(context.contains(ox_memory::ROUTINE_DISCOVERY_HINT));
             assert!(attachment.is_none());
             assert!(store.sender_context().is_none());
         }
@@ -2497,6 +2510,36 @@ mod tests {
         let (context, receipt) = store.first_turn_context_with_tools(true);
         assert!(context.unwrap().contains(ox_memory::agent_guidance()));
         assert!(receipt.is_none());
+    }
+
+    #[test]
+    fn first_turn_keeps_routine_discovery_and_memory_within_the_claude_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.json");
+        ox_memory::MemoryStore::open(&path)
+            .upsert(ox_memory::NewMemory {
+                id: None,
+                scope: ox_memory::Scope::Global,
+                kind: ox_memory::Kind::Fact,
+                sensitivity: ox_memory::Sensitivity::Private,
+                text: "文".repeat(500),
+                tags: Vec::new(),
+                pin: true,
+                source_host: "host-a".into(),
+            })
+            .unwrap();
+
+        let mut store = ready();
+        store.profile.route =
+            crate::runtime::Runtime::Claude.route(Some(format!("fixture/{}", "a".repeat(350))));
+        store.enable_memory(path, "host-a".into());
+        store.sender = Some(crate::surface::Sender::Unknown);
+        let (context, receipt) = store.first_turn_context();
+        let context = context.unwrap();
+        assert!(context.contains(ox_memory::ROUTINE_DISCOVERY_HINT));
+        assert!(context.contains('文'));
+        assert!(context.len() <= crate::links::claude::context::CONTEXT_LIMIT);
+        assert_eq!(receipt.unwrap().entries, 1);
     }
 
     #[test]

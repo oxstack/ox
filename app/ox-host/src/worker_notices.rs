@@ -47,6 +47,8 @@ pub(crate) struct Notice {
     pub peer: bool,
     pub submitted: bool,
     pub announced: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub published_to_routines: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -197,6 +199,7 @@ impl Notices {
             peer: false,
             submitted: false,
             announced: false,
+            published_to_routines: false,
         });
     }
 }

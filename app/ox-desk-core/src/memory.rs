@@ -132,7 +132,7 @@ fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
     truncated
 }
 
-fn fit_utf8_bytes(text: &str, max_bytes: usize) -> String {
+pub(crate) fn fit_utf8_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }

@@ -43,21 +43,30 @@ impl Surface {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Sender {
     /// A person, through a client that declared its surface.
-    Person { surface: Surface },
+    Person {
+        surface: Surface,
+    },
     /// A person through a client that declared nothing: an older client or a relay-only
     /// consumer. It receives generic OX guidance and no surface claim.
     Unknown,
     /// The task a host-owned worker was launched with.
     WorkerTask,
+    Routine,
     /// A parent agent's follow-up to its worker.
     ParentAgent,
     /// A host-generated status update sent to a worker's parent.
-    WorkerNotice { id: u64 },
+    WorkerNotice {
+        id: u64,
+    },
     /// A local session message delivered through the same durable outbox.
-    PeerNotice { id: u64 },
+    PeerNotice {
+        id: u64,
+    },
     /// The first turn of a cross-runtime handoff, requested by a person. `from` is the
     /// requesting surface, when that client declared one.
-    Handoff { from: Option<Surface> },
+    Handoff {
+        from: Option<Surface>,
+    },
 }
 impl Sender {
     /// A person's send from a connection that declared `surface`, or did not.
@@ -77,6 +86,9 @@ impl Sender {
                     "This message was sent through OX. This session uses {session}. {SETTINGS_HINT}"
                 )
             }
+            Self::Routine => format!(
+                "The user saved this instruction as an OX routine. This session uses {session}."
+            ),
             Self::WorkerTask => format!(
                 "This message is your assigned task as an OX worker. This worker uses {session}."
             ),

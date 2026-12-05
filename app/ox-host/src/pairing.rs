@@ -117,7 +117,7 @@ fn invitation_notes(grants: Grants) -> String {
         );
     }
     if grants.worker {
-        out.push_str("It also lets another OX host launch workers here. The worker link starts with every grant on: worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
+        out.push_str("It also lets another OX host launch workers here. The link starts with worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves. Routine access is granted separately.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
     }
     out.push_str("Scan this invitation with OX on your phone, or paste it into Add host on OX Desktop. It expires in five minutes.\n");
     out
@@ -240,11 +240,16 @@ pub fn devices(paths: &Paths) -> Result<(), String> {
         println!("  {}", device.details(now));
         if let Some(worker) = &device.worker {
             println!(
-                "  Launches {} · Ceiling {} · Memory sync {} · Session moves {}",
+                "  Launches {} · Ceiling {} · Memory sync {} · Session moves {} · Routines {}",
                 if worker.may_launch { "on" } else { "off" },
                 worker.ceiling.name(),
                 if worker.may_sync_memory { "on" } else { "off" },
-                if worker.may_accept_moves { "on" } else { "off" }
+                if worker.may_accept_moves { "on" } else { "off" },
+                if worker.may_manage_routines {
+                    "on"
+                } else {
+                    "off"
+                }
             );
         } else {
             println!(
@@ -374,6 +379,31 @@ pub fn memory_sync(paths: &Paths, id: &str, enabled: bool) -> Result<(), String>
     .map_err(|e| e.to_string())?;
     println!(
         "Memory sync {} for {}.",
+        if enabled { "enabled" } else { "disabled" },
+        device.label
+    );
+    Ok(())
+}
+
+/// Grant or revoke routine access from a linked worker host.
+pub fn routine_access(paths: &Paths, id: &str, enabled: bool) -> Result<(), String> {
+    let devices = access::status(paths)?.devices;
+    let device = match_device(&devices, id)?;
+    let before = device
+        .worker
+        .clone()
+        .ok_or("That device is not a worker host link.")?;
+    admin::request(
+        &paths.state_dir,
+        &Request::RoutineAccess {
+            id: device.id.clone(),
+            before,
+            enabled,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    println!(
+        "Routine access {} for {}.",
         if enabled { "enabled" } else { "disabled" },
         device.label
     );

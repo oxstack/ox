@@ -64,6 +64,10 @@ impl Engine {
     }
 
     pub(super) fn linked_job(&mut self, job: VerifiedJob, reply: Replier) -> io::Result<()> {
+        if matches!(&job.request.operation, Operation::Routine { .. }) {
+            let result = self.linked_routine(&job);
+            return self.answer(reply, result);
+        }
         let result = self.admit_linked(&job);
         match result {
             Ok(Linked::Reply(status)) => self.answer(reply, Ok(status)),
@@ -89,6 +93,7 @@ impl Engine {
         };
         let marker = job.directory.join("worker-start");
         match &r.operation {
+            Operation::Routine { .. } => unreachable!("routine operation dispatched above"),
             Operation::ReleaseResult { commit } => {
                 ox_host_web::worker_result::request_retirement(&job.directory, commit)
                     .map_err(|e| e.to_string())?;

@@ -281,6 +281,9 @@ fn serve(
                 launch,
             };
             match request.map(Gateway::Call) {
+                Ok(request @ Gateway::Call(ParentCall::Routine { host: Some(_), .. })) => {
+                    answer(&mut socket, &tx, caller, request, 80)?
+                }
                 // Transcript loading and live peer discovery can outlast a local call.
                 Ok(
                     request @ Gateway::Call(

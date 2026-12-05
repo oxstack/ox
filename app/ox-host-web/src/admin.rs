@@ -96,6 +96,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         may_accept_moves: Option<bool>,
     },
+    #[cfg(feature = "client")]
+    RoutineAccess {
+        id: String,
+        before: WorkerGrant,
+        enabled: bool,
+    },
     /// Open a window in which a device may ask to pair without an
     /// invitation code. Each request waits for the operator's decision.
     /// Build it with [`Request::open_window`].

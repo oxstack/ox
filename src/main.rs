@@ -31,6 +31,7 @@ mod opencode_host_protocol;
 mod picker;
 mod provider;
 mod ps;
+mod routine_cli;
 mod search;
 mod settings_protocol;
 mod setup;
@@ -198,6 +199,9 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     }
     if args.first().is_some_and(|arg| arg == "weather") {
         return weather::run(&args[1..]).await;
+    }
+    if args.first().is_some_and(|arg| arg == "routine") {
+        return routine_cli::run(&args[1..]).await;
     }
     if args.first().is_some_and(|arg| arg == "memory") {
         return memory_cli::run(&args[1..]);
@@ -526,7 +530,7 @@ const NO_PROVIDER: &str = "no ox API provider configured. Run `ox setup` to add 
 
 const OX_COMMANDS: &[&str] = &[
     "setup", "doctor", "provider", "serve", "update", "weather", "login", "help", "codex",
-    "claude", "browser", "opencode",
+    "claude", "browser", "opencode", "routine",
 ];
 /// Stock Codex subcommands that `ox <word>` forwards unchanged.
 const CODEX_COMMANDS: &[&str] = &[

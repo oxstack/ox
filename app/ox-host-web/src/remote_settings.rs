@@ -93,6 +93,11 @@ enum DeviceAction {
         #[serde(default)]
         may_accept_moves: Option<bool>,
     },
+    RoutineAccess {
+        id: String,
+        before: crate::admin::WorkerGrant,
+        enabled: bool,
+    },
     HostUpdate {
         command: crate::host_updates::Command,
     },
@@ -511,6 +516,17 @@ pub(super) async fn settings(
                         Err(_) => return Err(StatusCode::CONFLICT),
                     },
                 ),
+                DeviceAction::RoutineAccess {
+                    id: target,
+                    before,
+                    enabled,
+                } => Some(match state.routine_access(target, before, *enabled) {
+                    Ok(()) => json!({"status":"applied"}),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        json!({"error": error.to_string()})
+                    }
+                    Err(_) => return Err(StatusCode::CONFLICT),
+                }),
                 DeviceAction::RenameDevice { id: target, label } => {
                     Some(match state.rename_device(target, label) {
                         Ok(()) => json!({"status":"applied"}),
@@ -670,6 +686,14 @@ pub(super) async fn settings(
     }
     // Project definitions, worker rules included, are host configuration: the
     // signature above covers this exact edit, and the session host applies it.
+    if let Ok(super::project_edits::RoutineRequest::Routine { request }) =
+        serde_json::from_str(text)
+    {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        return super::project_edits::routine(&app, &id, request).await;
+    }
     if let Ok(request) = serde_json::from_str::<super::project_edits::ProjectRequest>(text) {
         let _slot = HELPERS
             .try_acquire()

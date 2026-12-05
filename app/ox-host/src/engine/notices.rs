@@ -292,6 +292,9 @@ impl Engine {
                     .change(|d| d.worker_notices.pending.retain(|n| n.id != notice.id))?;
                 continue;
             }
+            if self.route_worker_event(&notice)? {
+                continue;
+            }
             // A worker outcome waiting for a person's draft should not hold
             // peer messages, which preserve that draft when they wake the session.
             let parent = (notice.scope.clone(), notice.session.clone(), notice.peer);

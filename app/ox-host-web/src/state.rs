@@ -848,11 +848,17 @@ impl State {
         }
         let mut grant = crate::admin::WorkerGrant {
             source: source.to_ascii_lowercase(),
-            // A new link starts with every grant on. The receiving host
-            // turns off what it does not want this source to do.
+            // Routine definitions can contain private instructions and can
+            // launch unattended turns, so the owner grants access separately.
             may_launch: true,
             may_sync_memory: true,
             may_accept_moves: true,
+            may_manage_routines: self.disk.devices.values().any(|r| {
+                r.device
+                    .worker
+                    .as_ref()
+                    .is_some_and(|prior| prior.source == source && prior.may_manage_routines)
+            }),
             ceiling: ox_desk_core::modes::Level::Yolo,
         };
         // A replacement key keeps restrictions the receiver already set for
@@ -867,6 +873,7 @@ impl State {
             grant.may_launch &= prior.may_launch;
             grant.may_sync_memory &= prior.may_sync_memory;
             grant.may_accept_moves &= prior.may_accept_moves;
+            grant.may_manage_routines &= prior.may_manage_routines;
             grant.ceiling = grant.ceiling.min(prior.ceiling);
         }
         Some(grant)
@@ -977,6 +984,27 @@ impl State {
         if let Some(allowed) = may_accept_moves {
             grant.may_accept_moves = allowed;
         }
+        self.update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))?;
+        self.signal();
+        Ok(())
+    }
+    pub(crate) fn routine_access(
+        &mut self,
+        id: &str,
+        before: &crate::admin::WorkerGrant,
+        enabled: bool,
+    ) -> io::Result<()> {
+        let mut grant = self
+            .worker_grant(id)
+            .ok_or_else(|| io::Error::other("Unknown worker link"))?
+            .clone();
+        if &grant != before {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Worker access changed. Refresh this link before saving.",
+            ));
+        }
+        grant.may_manage_routines = enabled;
         self.update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))?;
         self.signal();
         Ok(())
@@ -1828,6 +1856,7 @@ mod tests {
                     source: SOURCE.into(),
                     may_launch: true,
                     may_sync_memory: true,
+                    may_manage_routines: false,
                     may_accept_moves: true,
                     ceiling: ox_desk_core::modes::Level::Yolo,
                 }),

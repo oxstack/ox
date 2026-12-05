@@ -31,6 +31,7 @@ use std::{
 };
 
 pub(crate) enum Message {
+    RoutineAgentReply(Replier, Result<Value, String>),
     Connect(u64, Peer),
     Disconnect(u64),
     Request(u64, Box<Client>),
@@ -421,6 +422,7 @@ pub(crate) struct Engine {
     state_dir: PathBuf,
     idle: Duration,
     next_reap: Instant,
+    routine_clock: routines::RoutineClock,
     /// Alerts for parent-answerable worker requests, held until their grace ends.
     held_alerts: Vec<HeldAlert>,
     last_mode_policy: Option<HostPolicy>,
@@ -436,6 +438,8 @@ mod move_receive;
 mod move_send;
 mod notices;
 mod opencode;
+mod routine_access;
+mod routines;
 mod session_messages;
 mod source_moves;
 mod target_moves;
@@ -531,6 +535,7 @@ impl Engine {
             state_dir: dir.to_owned(),
             idle: idle_timeout(std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref()),
             next_reap: Instant::now() + REAP_EVERY,
+            routine_clock: routines::RoutineClock::default(),
             held_alerts: Vec::new(),
             last_mode_policy: HostPolicy::read(dir).ok(),
             schema_reader: Default::default(),
@@ -542,6 +547,7 @@ impl Engine {
         move_receive::receiver(self.state_dir.clone(), self.host_id, self.tx.clone())
     }
     pub(crate) fn serve(&mut self, rx: Receiver<Message>) -> io::Result<()> {
+        self.recover_routines()?;
         self.recover_worker_results();
         self.advance_source_moves()?;
         self.drive_move_transfers()?;
@@ -588,6 +594,7 @@ impl Engine {
                 )
                 .chain(self.forward_deadline())
                 .chain(self.held_alerts.iter().map(|held| held.due))
+                .chain((!self.ledger.data.routines.is_empty()).then_some(self.routine_clock.next))
                 .chain(Some(self.next_reap))
                 .min();
             let msg = if deadline.is_some_and(|at| at <= Instant::now()) {
@@ -659,6 +666,7 @@ impl Engine {
                         self.reap_idle(now)?;
                     }
                     self.poll_forwarded(now)?;
+                    self.poll_routines(now)?;
                     self.raise_held_alerts(now)?;
                     {
                         self.advance_source_moves()?;
@@ -709,6 +717,7 @@ impl Engine {
                     };
                     self.worker_results.insert(id, state);
                 }
+                Some(Message::RoutineAgentReply(reply, result)) => self.answer(reply, result)?,
                 Some(Message::LinkedJob(job, reply)) => self.linked_job(*job, reply)?,
                 Some(Message::MoveReceive(request)) => self.receive_move(*request),
                 Some(Message::MoveSend(outcome)) => self.move_outcome(*outcome)?,
@@ -730,6 +739,9 @@ impl Engine {
                     Gateway::Call(ParentCall::ListHosts) => self.list_hosts(&caller, reply)?,
                     Gateway::Call(call @ ParentCall::ReadThread { .. }) => {
                         self.read_thread(&caller, call, reply)?
+                    }
+                    Gateway::Call(ParentCall::Routine { host, request }) => {
+                        self.routine_agent(&caller, host, request, reply)?
                     }
                     Gateway::Call(call) => self.dispatch_parent_call(&caller, call, reply)?,
                 },
@@ -830,6 +842,9 @@ impl Engine {
     /// The stamp for a person's send on connection `id`: its declared surface, or an
     /// unknown OX client when it declared none.
     fn sender(&self, id: u64) -> Sender {
+        if id == routines::ROUTINE_CLIENT {
+            return Sender::Routine;
+        }
         Sender::from_client(self.clients.get(&id).and_then(|c| c.surface))
     }
     fn reply(&mut self, id: u64, frame: Server) -> io::Result<()> {
@@ -914,6 +929,7 @@ impl Engine {
                     "live_catalog",
                     "project_directory",
                     wire::PROJECTS,
+                    ox_desk_core::routines::CAPABILITY,
                     wire::PROJECT_WORKER_RULES,
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
@@ -1204,7 +1220,12 @@ impl Engine {
                 if matches!(call, ParentCall::ListHosts) {
                     return self.list_hosts(&caller, reply);
                 }
-                self.dispatch_parent_call(&caller, call, reply)
+                match call {
+                    ParentCall::Routine { host, request } => {
+                        self.routine_agent(&caller, host, request, reply)
+                    }
+                    call => self.dispatch_parent_call(&caller, call, reply),
+                }
             }
             Client::Act {
                 id: key,
@@ -1498,6 +1519,19 @@ impl Engine {
                 };
                 self.reply(id, frame)
             }
+            Client::RoutineDevice {
+                id: key,
+                request,
+                device,
+            } => {
+                let response = self.routine_request(request, &format!("device:{device}"));
+                self.reply(id, Server::Routines { id: key, response })
+            }
+            Client::Routine {
+                id: key,
+                host,
+                request,
+            } => self.routine_client(id, key, host, request),
             Client::EditProject {
                 id: key,
                 edit,
@@ -2688,6 +2722,13 @@ impl Engine {
         if live.opening.is_none() {
             live.fork_origin = None;
         }
+        for (client, frame) in &created {
+            if *client == routines::ROUTINE_CLIENT
+                && let Server::Opened { id, thread, .. } = frame
+            {
+                self.record_routine_thread(id, scope, thread)?;
+            }
+        }
         if changes.is_empty() {
             if let Some((id, frame)) = handoff {
                 self.reply(id, frame)?;
@@ -2779,6 +2820,7 @@ impl Engine {
             self.ledger
                 .update(SavedScope::from_state(&self.running[scope].state))?;
         }
+        self.observe_routine_threads(scope)?;
         self.broadcast(scope, changes)?;
         if let Some((id, frame)) = handoff {
             self.reply(id, frame)?;
@@ -3613,6 +3655,9 @@ impl Engine {
             | ParentCall::Steer { job_id, .. }
             | ParentCall::Answer { job_id, .. }
             | ParentCall::Cancel { job_id } => *job_id,
+            ParentCall::Routine { .. } => {
+                return Err("Routine calls are answered separately.".into());
+            }
             ParentCall::ReadThread { .. } => {
                 return Err("read_ox_thread is answered separately.".into());
             }
@@ -3652,7 +3697,8 @@ impl Engine {
             | ParentCall::MessageSession { .. }
             | ParentCall::Bind { .. }
             | ParentCall::Status { .. }
-            | ParentCall::ReadThread { .. } => self.job_status(job_id),
+            | ParentCall::ReadThread { .. }
+            | ParentCall::Routine { .. } => self.job_status(job_id),
             ParentCall::Answer {
                 request,
                 choice,

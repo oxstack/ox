@@ -106,7 +106,8 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                 .collect::<Vec<_>>();
             Ok(
                 json!({"hosts":rows.iter().map(describe).collect::<Vec<_>>(), "available":known, "incoming":incoming,
-                    "supports_session_moves": app.moves.is_some()}),
+                    "supports_session_moves": app.moves.is_some(),
+                    "supports_routine_access": app.jobs.is_some()}),
             )
         }
         Action::LinkPairedHost { host } => {
