@@ -6701,8 +6701,20 @@ impl Mobile {
         .size_0()
     }
 
-    /// A Done bar directly above the keyboard while a GPUI field holds it. The
-    /// iOS message composer is native and has its own.
+    #[cfg(target_os = "android")]
+    fn android_composer_inline_dismiss(&self, window: &Window, cx: &App) -> bool {
+        self.screen == Screen::Conversation
+            && self.cabinet.is_none()
+            && self.keyboard_px > 0
+            && !self
+                .native_transcript_entry
+                .as_ref()
+                .is_some_and(native_transcript::Entry::is_open)
+            && self.composer.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// A Done bar directly above the keyboard while a GPUI form field holds it.
+    /// Conversation composers integrate keyboard dismissal inside the composer.
     fn keyboard_done_bar(
         &self,
         window: &Window,
@@ -6720,7 +6732,15 @@ impl Mobile {
                 .is_some_and(native_transcript::Entry::is_open);
         #[cfg(target_os = "ios")]
         let visible = gpui_mobile::keyboard_height() > 0.0;
-        if !crate::keyboard_dismiss::done_bar(self.field_focused(window, cx), visible) {
+        #[cfg(target_os = "android")]
+        let composer_inline_dismiss = self.android_composer_inline_dismiss(window, cx);
+        #[cfg(not(target_os = "android"))]
+        let composer_inline_dismiss = false;
+        if !crate::keyboard_dismiss::done_bar(
+            self.field_focused(window, cx),
+            visible,
+            composer_inline_dismiss,
+        ) {
             return None;
         }
         let palette = Palette::get(cx);
@@ -11547,6 +11567,8 @@ impl Mobile {
                     controls.push(self.suggestion_list(suggestions, cx).into_any_element());
                 }
                 #[cfg(target_os = "android")]
+                let composer_inline_dismiss = self.android_composer_inline_dismiss(window, cx);
+                #[cfg(target_os = "android")]
                 controls.push(
                     column()
                         .flex_shrink_0()
@@ -11567,6 +11589,20 @@ impl Mobile {
                                 .items_center()
                                 .justify_end()
                                 .gap_2()
+                                .when(composer_inline_dismiss, |row| {
+                                    row.child(
+                                        button("keyboard-done", "Done")
+                                            .ghost()
+                                            .accessibility_label("Hide keyboard")
+                                            .on_click(cx.listener(|_, _, window, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                Self::dismiss_keyboard(window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .when(self.can_attach_from_composer(), |row| {
                                     row.child(
                                         button("attach-image", "+ Attach")
