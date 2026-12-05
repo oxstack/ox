@@ -312,7 +312,8 @@ impl Hosts {
         // machine is waiting in a pairing window, so nothing is redeemed.
         if entry.is_window() {
             let paired = move || {
-                hosts::pair_window(&entry.address, &hosts::device_label()).map(|h| (h, None))
+                hosts::pair_window(&entry.address, &hosts::desktop_pairing_label())
+                    .map(|h| (h, None))
             };
             return self.pair(w, cx, paired, true);
         }
@@ -320,7 +321,13 @@ impl Hosts {
         let paired = move || {
             add::add(
                 link_workers,
-                || hosts::pair_invitation(&entry.address, &entry.code, &hosts::device_label()),
+                || {
+                    hosts::pair_invitation(
+                        &entry.address,
+                        &entry.code,
+                        &hosts::desktop_pairing_label(),
+                    )
+                },
                 || worker_links::link_this_computer(entry.address.clone(), entry.code.clone()),
             )
         };

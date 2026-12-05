@@ -486,6 +486,7 @@ mod tests {
             error: None,
         });
         reply.legacy_tailscale = vec![LegacyPairing {
+            id: String::new(),
             label: "Pocket".into(),
             class: DeviceClass::Phone,
             dropped_at: 0,

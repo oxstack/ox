@@ -197,6 +197,8 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   policy [set POLICY]       show or set the starting mode for this host
   labels [set LABEL…]       show or replace placement labels
   devices                   list paired devices and their IDs
+  rename <device> <name>    change the label shown for a paired device
+  dismiss-pairing <id>      remove an entry for a dropped Tailscale pairing
   terminal <device> on|off  change a paired device’s terminal grant
   memory-sync [<device> on|off]
                             sync non-local memories with workers, or change a worker link’s memory-sync grant
@@ -302,6 +304,20 @@ fn entry() -> io::Result<()> {
         }
         (Some("terminal"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
             pairing::terminal(&paths, id, setting == "on").map_err(io::Error::other)
+        }
+        (Some("rename"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {
+            println!("Usage: ox host rename <device> <name>");
+            Ok(())
+        }
+        (Some("rename"), [id, label]) => {
+            pairing::rename(&paths, id, label).map_err(io::Error::other)
+        }
+        (Some("dismiss-pairing"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {
+            println!("Usage: ox host dismiss-pairing <id>");
+            Ok(())
+        }
+        (Some("dismiss-pairing"), [id]) => {
+            pairing::dismiss_pairing(&paths, id).map_err(io::Error::other)
         }
         (Some("revoke"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {
             println!("Usage: ox host revoke <device-id>");

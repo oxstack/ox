@@ -211,9 +211,15 @@ Command-Return submits from a hardware keyboard.
 Enter to send a conversation message. Tap **Send** when you use the onscreen
 keyboard. The setting is saved on this phone.
 
-**Settings → Paired devices** lists the devices paired with this host, marks
-this phone, revokes another device, and approves or declines a device waiting
-in an open pairing window.
+**Settings → Paired devices** lists this host's pairings by most recent use and
+marks the entry for the phone in your hand **This device**. Each entry shows
+its last use and, when available, its pairing date, platform, OX version and
+push alert status. Use **Rename** to distinguish phones with the same name,
+**Revoke** to disconnect another device, or **Remove** to clear a dropped
+Tailscale entry. You can also approve or decline devices waiting to pair.
+
+New phones use the device name or model made available by iOS or Android.
+For example, an iPhone that exposes its generic name starts as **iPhone · iOS**.
 
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 

@@ -44,14 +44,17 @@ LEGACY_HELP = ("This pairing used Tailscale, which OX no longer uses. Pair again
 
 
 def legacy_tailscale_registry(state):
-    """A registry an earlier release wrote: one phone paired through Tailscale."""
+    """An earlier registry with a Tailscale pairing and a key pairing."""
     path = state / "remote.json"
+
+    def phone(id, label, login):
+        return {"device": {"class": "phone", "terminal": False, "id": id,
+                           "label": label, "login": login, "last_used": int(time.time())},
+                "token_hash": "unused", "key": "unused"}
+
     path.write_text(json.dumps({"origin": "https://workstation.fixture.ts.net:8443", "port": 48162,
-                                "devices": {"old": {"device": {
-                                    "class": "phone", "terminal": False, "id": "old",
-                                    "label": "Old phone", "login": "fixture@example.test",
-                                    "last_used": int(time.time())},
-                                    "token_hash": "unused", "key": "unused"}}}))
+                                "devices": {"old": phone("old", "Old phone", "fixture@example.test"),
+                                            "key-phone": phone("key-phone", "Current phone", "ox-iroh")}}))
     path.chmod(0o600)
 
 
@@ -71,7 +74,7 @@ def remote_access_by_key(state):
 
     status = request("status")["Ok"]
     # The Tailscale pairing is gone, and the host says why.
-    assert status["devices"] == [], status
+    assert [row["id"] for row in status["devices"]] == ["key-phone"], status
     assert [(row["label"], row["class"]) for row in status["legacy_tailscale"]] == [("Old phone", "phone")]
     # The Tailscale Serve requests are gone; the host answers nothing to them.
     for kind, args in [("enable", {"origin": "https://workstation.fixture.ts.net:8443", "port": 48162}),
@@ -166,12 +169,18 @@ def run(ox, host, root):
         assert origin in window.stdout, window
         assert "No device is waiting to pair." in command("pending").stdout
         devices = command("devices").stdout
-        assert "Old phone (phone): " + LEGACY_HELP in devices, devices
+        assert "key-phone  Current phone · Phone" in devices and "Last used " in devices, devices
+        assert "Legacy Tailscale pairings" in devices, devices
+        assert "old  Old phone · Phone · Dropped " in devices and LEGACY_HELP in devices, devices
         doctor = command("doctor", check=False)
         assert f"remote access: on, {origin}" in doctor.stdout, doctor
         assert "host key: " + str(directories["state"] / "iroh-key.json") in doctor.stdout, doctor
         assert "home relay: " in doctor.stdout, doctor
         assert "warn Old phone (phone): " + LEGACY_HELP in doctor.stdout, doctor
+        command("rename", "key-", "Work phone")
+        command("dismiss-pairing", "old")
+        devices = command("devices").stdout
+        assert "key-phone  Work phone · Phone" in devices and "Old phone" not in devices, devices
         for gone in ("Tailscale Serve", "Funnel", "tailnet only"):
             assert gone not in doctor.stdout, (gone, doctor)
         first = (directories["state"] / "mock-service-pid").read_text()

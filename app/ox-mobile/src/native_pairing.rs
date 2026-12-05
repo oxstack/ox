@@ -101,3 +101,34 @@ pub(crate) fn show_error(message: &str) {
         Ok(())
     });
 }
+
+pub(crate) fn device_identity() -> Option<(String, String)> {
+    bridge::with_env(|env| {
+        let activity = bridge::activity(env)?;
+        let class = bridge::find_app_class(env, CLASS)?;
+        let result = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("deviceIdentity"),
+                jni::jni_sig!("(Landroid/app/Activity;)[Ljava/lang/String;"),
+                &[JValue::Object(&activity)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                error.to_string()
+            })?;
+        let fields = unsafe { JObjectArray::<JObject>::from_raw(env, result.as_raw()) };
+        let name = fields
+            .get_element(env, 0)
+            .map_err(|error| error.to_string())?;
+        let version = fields
+            .get_element(env, 1)
+            .map_err(|error| error.to_string())?;
+        Ok((
+            bridge::get_string(env, &name),
+            bridge::get_string(env, &version),
+        ))
+    })
+    .ok()
+}

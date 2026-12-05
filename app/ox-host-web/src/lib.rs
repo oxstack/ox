@@ -9,6 +9,7 @@ pub mod approval_ref;
 mod bridge;
 #[cfg(feature = "client")]
 pub mod client;
+pub mod devices;
 pub mod host_profile;
 pub mod host_updates;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]

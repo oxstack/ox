@@ -28,6 +28,8 @@ pub enum Operation {
         id: String,
     },
     Revoke(String),
+    RenameDevice(String, String),
+    DismissLegacyPairing(String),
     TerminalGrant(String, bool),
 }
 
@@ -45,6 +47,7 @@ pub fn status(paths: &ox_host_service::Paths) -> Result<Reply, String> {
         match admin::request(&paths.state_dir, &Request::Status) {
             Ok(mut status) => {
                 status.devices.append(&mut status.worker_hosts);
+                crate::devices::sort_by_last_used(&mut status.devices);
                 return Ok(status);
             }
             Err(e)
@@ -74,8 +77,8 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
     if needs_key && prior.iroh.is_none() {
         request(Request::Iroh { enabled: true })?;
     }
-    let host = match op {
-        Operation::Status => prior,
+    let mut host = match op {
+        Operation::Status => return Ok(Report { host: prior }),
         Operation::Iroh(enabled) => request(Request::Iroh { enabled })?,
         Operation::Pair(grants) => request(Request::pair(grants))?,
         Operation::PairWorker => request(Request::pair(WORKER_HOST))?,
@@ -83,8 +86,12 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
         Operation::CloseWindow => request(Request::CloseWindow)?,
         Operation::ApprovePending { id } => request(Request::ApprovePending { id })?,
         Operation::DenyPending { id } => request(Request::DenyPending { id })?,
+        Operation::RenameDevice(id, label) => request(Request::RenameDevice { id, label })?,
+        Operation::DismissLegacyPairing(id) => request(Request::DismissLegacyPairing { id })?,
         Operation::Revoke(id) => request(Request::Revoke { id })?,
         Operation::TerminalGrant(id, enabled) => request(Request::TerminalGrant { id, enabled })?,
     };
+    host.devices.append(&mut host.worker_hosts);
+    crate::devices::sort_by_last_used(&mut host.devices);
     Ok(Report { host })
 }

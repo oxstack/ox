@@ -95,7 +95,12 @@ pub(crate) fn cached_client() -> io::Result<Option<(String, String, PairedClient
 
 fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> {
     let origin = credential.origin();
-    PairedClient::new(origin, credential).map(|client| (origin.to_owned(), client))
+    PairedClient::new(origin, credential).map(|client| {
+        (
+            origin.to_owned(),
+            client.with_identity(crate::device_identity::local().1),
+        )
+    })
 }
 
 /// Every saved pairing with its canonical origin. This reads the phone's
@@ -256,16 +261,17 @@ pub(crate) struct Pairing {
 
 pub(crate) fn pair(address: String, code: String) -> io::Result<Pairing> {
     let runtime = client::runtime()?;
+    let (label, identity) = crate::device_identity::local();
     let (credential, target) = if code.trim().is_empty() && !address.contains('#') {
         (
-            runtime.block_on(client::register_phone_window(&address, "OX Mobile"))?,
+            runtime.block_on(client::register_phone_window(&address, &label, &identity))?,
             None,
         )
     } else {
         let invitation = Invitation::parse(&address, &code)?;
         let target = invitation.target().map(str::to_owned);
         (
-            runtime.block_on(client::register_phone(invitation, "OX Mobile"))?,
+            runtime.block_on(client::register_phone(invitation, &label, &identity))?,
             target,
         )
     };

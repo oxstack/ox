@@ -212,6 +212,7 @@ pub(crate) async fn post(
     cookie: Option<&hyper::header::HeaderValue>,
     body: Vec<u8>,
     timeout: Duration,
+    identity: Option<&crate::devices::ClientIdentity>,
 ) -> io::Result<Answer> {
     let exchange = async {
         let stream = open(origin).await?;
@@ -227,6 +228,14 @@ pub(crate) async fn post(
             .header(hyper::header::CONNECTION, "close");
         if let Some(cookie) = cookie {
             request = request.header(hyper::header::COOKIE, cookie);
+        }
+        if let Some(identity) = identity {
+            if let Some(platform) = &identity.platform {
+                request = request.header(crate::devices::PLATFORM_HEADER, platform.as_str());
+            }
+            if let Some(version) = &identity.app_version {
+                request = request.header(crate::devices::VERSION_HEADER, version.as_str());
+            }
         }
         let request = request
             .body(Full::new(Bytes::from(body)))

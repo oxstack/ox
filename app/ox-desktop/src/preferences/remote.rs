@@ -5,6 +5,7 @@ use crate::{
     platform::remote::{self, Operation, Report},
 };
 use gpui::{prelude::*, *};
+use gpui_component::input::{Input, InputState};
 use ox_host_web::{
     Grants, Role,
     admin::{Device, DeviceClass, PendingPair},
@@ -32,6 +33,7 @@ pub(super) struct Remote {
     /// What the next invitation adds to a device pairing.
     terminal: bool,
     worker_host: bool,
+    rename: Option<(String, Entity<InputState>)>,
 }
 impl EventEmitter<ox_desk_core::error_report::ErrorReport> for Remote {}
 impl Remote {
@@ -47,6 +49,7 @@ impl Remote {
             confirm_grant: None,
             terminal: false,
             worker_host: false,
+            rename: None,
         };
         view.submit(Operation::Status, cx);
         view
@@ -81,11 +84,13 @@ impl Remote {
         }
     }
     fn submit(&mut self, op: Operation, cx: &mut Context<Self>) {
-        self.perform(move || remote::run(op), cx);
+        let renamed = matches!(op, Operation::RenameDevice(..));
+        self.perform(move || remote::run(op), renamed, cx);
     }
     fn perform(
         &mut self,
         work: impl FnOnce() -> Result<Report, String> + Send + 'static,
+        renamed: bool,
         cx: &mut Context<Self>,
     ) {
         if self.busy {
@@ -106,6 +111,9 @@ impl Remote {
                 s.finished += 1;
                 match result {
                     Ok(mut r) => {
+                        if renamed {
+                            s.rename = None;
+                        }
                         if let Some(pair) = &mut r.access.host.pairing {
                             if let Some((_, target)) = &s.session {
                                 match ox_host_web::phone_link::invitation_link(&pair.url, target) {
@@ -284,21 +292,71 @@ impl Remote {
     }
     fn device(&self, p: Palette, device: &Device, cx: &Context<Self>) -> Div {
         let id = device.id.clone();
+        let label = device.label.clone();
+        let mut line = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(device.title())
+            .child(Self::note(p, device.details(ox_host_web::devices::now())));
+        if let Some((_, input)) = self.rename.as_ref().filter(|(id, _)| id == &device.id) {
+            let input = input.clone();
+            return line.child(Input::new(&input).disabled(self.busy)).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button(
+                        p,
+                        "save-device-name",
+                        "Save name",
+                        false,
+                        !self.busy,
+                        cx.listener(move |s, _, _, cx| {
+                            let name = input.read(cx).value().to_string();
+                            s.submit(Operation::RenameDevice(id.clone(), name), cx);
+                        }),
+                    ))
+                    .child(button(
+                        p,
+                        "cancel-device-name",
+                        "Cancel",
+                        false,
+                        !self.busy,
+                        cx.listener(|s, _, _, cx| {
+                            s.rename = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        let revoke = id.clone();
         let mut row = div()
             .flex()
             .flex_wrap()
             .gap_2()
             .items_center()
-            .child(format!("{} · {}", device.label, kind(device.class)))
             .child(button(
+                p,
+                format!("rename-{}", device.id),
+                "Rename",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, window, cx| {
+                    let input =
+                        cx.new(|cx| InputState::new(window, cx).default_value(label.clone()));
+                    input.read(cx).focus_handle(cx).focus(window, cx);
+                    s.rename = Some((id.clone(), input));
+                    cx.notify();
+                }),
+            ))
+            .child(crate::kit::danger_button(
                 p,
                 format!("revoke-{}", device.id),
                 "Revoke",
-                false,
                 !self.busy,
-                cx.listener(move |s, _, _, cx| s.submit(Operation::Revoke(id.clone()), cx)),
+                cx.listener(move |s, _, _, cx| s.submit(Operation::Revoke(revoke.clone()), cx)),
             ));
-        let mut line = div().flex().flex_col().gap_1();
         if device.class != DeviceClass::Host {
             let grant = device.id.clone();
             let enable = !device.terminal;
@@ -412,17 +470,32 @@ impl Render for Remote {
         };
         let host = &report.access.host;
         if !host.legacy_tailscale.is_empty() {
-            let names = host
-                .legacy_tailscale
-                .iter()
-                .map(|old| old.label.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            view = view.child(
-                div()
-                    .text_color(rgb(p.warning))
-                    .child(format!("{names}: {}", ox_host_web::LEGACY_TAILSCALE_HELP)),
-            );
+            view = view
+                .child(Self::section(p, "Legacy Tailscale pairings"))
+                .child(Self::note(p, ox_host_web::LEGACY_TAILSCALE_HELP));
+            for old in &host.legacy_tailscale {
+                let id = old.id.clone();
+                view = view.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .child(format!("{} · {}", old.label, old.class.label()))
+                        .child(Self::note(p, old.dropped(ox_host_web::devices::now())))
+                        .when(!id.is_empty(), |row| {
+                            row.child(crate::kit::danger_button(
+                                p,
+                                format!("dismiss-legacy-{id}"),
+                                "Remove",
+                                !self.busy,
+                                cx.listener(move |s, _, _, cx| {
+                                    s.submit(Operation::DismissLegacyPairing(id.clone()), cx)
+                                }),
+                            ))
+                        }),
+                );
+            }
         }
         let address = host.iroh.clone().filter(|_| host.enabled);
         let mut toggle = div()
