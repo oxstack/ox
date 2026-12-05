@@ -276,7 +276,31 @@ fn remote_lines(
                 .to_owned(),
         )),
     }
+    if let Some(relay) = status.relay.as_ref().filter(|r| r.url.is_some()) {
+        let level = if relay.error.is_some() || relay.fallback {
+            Level::Warn
+        } else {
+            Level::Ok
+        };
+        for line in relay.lines() {
+            lines.push((level, line.to_lowercase_first()));
+        }
+    }
     lines
+}
+
+trait LowerFirst {
+    fn to_lowercase_first(&self) -> String;
+}
+impl LowerFirst for String {
+    /// Doctor lines start in lower case.
+    fn to_lowercase_first(&self) -> String {
+        let mut chars = self.chars();
+        match chars.next() {
+            Some(first) => first.to_lowercase().chain(chars).collect(),
+            None => String::new(),
+        }
+    }
 }
 
 fn ago(now: i64, then: i64) -> String {
@@ -515,6 +539,25 @@ mod tests {
             text(remote_lines(dir, &reply, 0))
                 .iter()
                 .any(|l| l.starts_with("Warn home relay: none"))
+        );
+        reply.relay = Some(ox_host_web::relay::Status {
+            url: Some(ox_host_web::relay::OX_RELAY.into()),
+            gate: Some(ox_host_web::relay::OX_GATE.into()),
+            last_vouch: Some(1_800_000_000),
+            admitted_until: Some(1_802_592_000),
+            vouched: 3,
+            ..Default::default()
+        });
+        let lines = text(remote_lines(dir, &reply, 0));
+        assert!(
+            lines.contains(&"Ok relay: https://relay-hel1.oxstack.eu".to_owned()),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"Ok admitted until: 2027-02-14 08:00 UTC".to_owned()));
+        reply.relay.as_mut().unwrap().error = Some("the gate answered 401".into());
+        assert!(
+            text(remote_lines(dir, &reply, 0))
+                .contains(&"Warn vouch failed: the gate answered 401".to_owned())
         );
     }
 

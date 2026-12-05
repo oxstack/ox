@@ -192,6 +192,8 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
                             launch workers here with the same invitation
   pair --window             wait five minutes for a device with this host's address to ask to pair
   iroh [on|off]             show, start or stop remote access by this host's own key
+  relay [set URL [--gate ORIGIN] [--token-stdin] | off]
+                            show or set this host's own iroh relay and its operator token
   update [setting]          install when idle or set automatic, download, manual, stable or dev
   name [NAME]               show or set the name shown to clients
   policy [set POLICY]       show or set the starting mode for this host
@@ -292,6 +294,7 @@ fn entry() -> io::Result<()> {
         (Some("restart"), rest) => control::restart(&paths, control::timeout(rest)?),
         (Some(kind @ ("name" | "labels")), rest) => pairing::profile(&paths, kind, rest),
         (Some("push"), rest) => pairing::push(&paths, rest),
+        (Some("relay"), rest) => pairing::relay(&paths, rest),
         (Some("project"), rest) => projects::cli(&paths.state_dir, rest),
         (Some("policy"), rest) => pairing::mode_policy(&paths, rest),
         (Some("update"), rest) => updates::cli(&paths, rest),

@@ -36,6 +36,18 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) {
     let _package = ox_host_service::managed_install::hold_generation();
     ox_host_service::configure_allocator();
     app::install_panic_hook();
+    // Keep this desktop's iroh endpoint key with its device keys, so a relay
+    // that admits only known keys keeps knowing it.
+    ox_host_web::iroh_link::set_key_source(|| {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = ox_desk_core::desktop_behavior::directory()
+            .ok_or_else(|| std::io::Error::other("Desktop state directory unavailable"))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        ox_host_web::iroh_link::load_or_create_key(&dir.join("iroh-endpoint-key.json"))
+    });
     let started = std::time::Instant::now();
     let mut args = args.peekable();
     let mut client_only = false;

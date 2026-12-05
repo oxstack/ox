@@ -3,14 +3,19 @@
 A Cloudflare Worker that tells the OX iroh relay which endpoint ids to admit.
 `iroh-relay` asks it about every endpoint that connects, after checking that
 the client owns the key. The source is public, so the gate relies on no secret
-shipped in a client. An id is admitted in one of two ways:
+shipped in a client. An id is admitted in one of three ways:
 
 - A phone proves with [Apple App Attest](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server)
   that it runs the signed OX app, then vouches for endpoint ids: its own and
   its hosts'. Those are admitted for 30 days.
 - A host that opens a pairing signs a request with its endpoint key and is
   admitted for 15 minutes. That covers the first pairing, before any phone can
-  vouch for the host.
+  vouch for the host. A device that redeems an invitation does the same for
+  its own key, so it can reach a host that uses this relay.
+- The relay's operator vouches with the operator token for endpoint ids: an
+  OX host given the token (`ox host relay set`) vouches for its own key and
+  for the keys of its paired devices and linked hosts. Those are admitted for
+  30 days. This covers Desktop, Android and hosts, which App Attest does not.
 
 ```sh
 node --test relay-gate/test/*.test.js
@@ -50,6 +55,18 @@ of `ox-relay-gate/pairing/1\n<endpointId>\n<issuedAt>`. `issuedAt` may be five
 minutes either side of the gate's clock. The id is admitted until 15 minutes
 from now; a longer admission it already has is kept. The answer is
 `{ "status": "admitted", "admittedUntil": <ms> }`.
+
+### `/v1/operator/vouch`: the operator admits endpoint ids
+
+```json
+{ "endpointIds": ["<hex>", "..."] }
+```
+
+Sent with `Authorization: Bearer <OPERATOR_TOKEN>`, compared like the hook
+token. `endpointIds` holds one to 64 distinct ids. Each is admitted until 30
+days from now; a longer admission is kept. The answer is
+`{ "status": "admitted", "admittedUntil": <ms> }`. Without the secret the
+route answers `503 not_configured`.
 
 ### `/v1/attest/challenge`
 
@@ -96,7 +113,7 @@ is then admitted until 30 days from now. The answer is
 | --- | --- |
 | `200 admitted`, `registered` | Done. |
 | `400 invalid_request` | The request is not the shape above. |
-| `401 unauthorized` | The hook token is missing or wrong, or a pairing signature does not verify. |
+| `401 unauthorized` | The hook or operator token is missing or wrong, or a pairing signature does not verify. |
 | `403 attestation_rejected`, `assertion_rejected` | Apple's checks failed. `reason` names the check. |
 | `404 not_found`, `405 method_not_allowed` | Another path or method. |
 | `409 unknown_key` | The key id is not registered; register again. |
@@ -124,9 +141,9 @@ to the relay's next question from any location:
 - Which endpoint ids are admitted by a pairing alone right now.
 
 An expired entry never counts, and an alarm deletes expired entries every 15
-minutes while anything is stored. The hook token is a Worker secret. The gate
+minutes while anything is stored. The hook token and the operator token are Worker secrets. The gate
 stores no address and writes no log; Cloudflare's rate limiter counts requests
-per address. It does not store which key vouched for which id, and it does not
+per address. It does not store which key, or whether the operator, vouched for which id, and it does not
 keep Apple's attestation receipt.
 
 ## Limits
@@ -138,6 +155,8 @@ keep Apple's attestation receipt.
 - Five pairing requests a minute per address, through a second rate limit
   binding.
 - 30 vouches per attested key in any 24 hours, of up to eight ids each.
+- Up to 64 ids per operator vouch. Operator vouches have no daily count: the
+  token is the operator's.
 - 60 requests a minute per address on every route but the hook, through a
   Workers rate limit binding. Cloudflare counts that per location and loosely.
   The firm limit is a rate limiting rule on the hostname, as for the
@@ -153,10 +172,12 @@ Deploy from `main` with **Run workflow** on the Relay gate workflow, which runs
 Cloudflare API, declares the Durable Object binding `GATE` and, on the first
 upload, the migration that creates the SQLite-backed class `RelayGate`. It then
 asks the deployed gate for a challenge and requires the hook to answer `false`
-for an id of zeros and `401` without the token. It needs `curl` and `jq`.
+for an id of zeros and `401` without the token, and the operator route to
+answer `401` without its token. It needs `curl` and `jq`.
 
 ```sh
 RELAY_HOOK_TOKEN="$(openssl rand -base64 32)" \
+OPERATOR_TOKEN="$(openssl rand -base64 32)" \
 CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... \
 APPLE_APP_IDS=TEAMID1234.dev.ox.mobile \
 relay-gate/deploy.sh
@@ -167,6 +188,7 @@ relay-gate/deploy.sh
 | `CLOUDFLARE_API_TOKEN` | secret | Workers Scripts Write, and Workers Routes Write on the zone when a hostname is set |
 | `CLOUDFLARE_ACCOUNT_ID` | variable | The Cloudflare account id |
 | `RELAY_HOOK_TOKEN` | secret | The bearer token the relay sends to `/v1/admit` |
+| `OPERATOR_TOKEN` | secret, `OX_RELAY_OPERATOR_TOKEN` in the workflow | The bearer token OX hosts send to `/v1/operator/vouch`; give the same value to `ox host relay set` |
 | `APPLE_APP_IDS` | variable | The allowed app ids, `TEAMID.bundle.id`, comma separated, at most eight |
 | `ALLOW_DEVELOPMENT_ATTEST` | variable, optional | `true` also accepts keys from App Attest's development environment. Leave it unset in production. |
 | `OX_RELAY_GATE_HOSTNAME`, `CLOUDFLARE_ZONE_ID` | variables, optional | Serve on this hostname in this zone and turn the `workers.dev` address off. Without both, the gate is served on its `workers.dev` address. |

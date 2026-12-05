@@ -1162,3 +1162,20 @@ If there is no `codeox.toml`, `ox codex` follows the old Responses provider sett
 value in `config.toml`. For a new session, choose the qualified alias explicitly.
 To resume a legacy session, keep its original mode and model slug available. A
 `model_catalog_json` override prevents legacy startup.
+
+## Use your own iroh relay
+
+A host reaches paired devices directly when the networks allow and otherwise through an iroh relay that cannot read the traffic. Without a setting it uses iroh's public relays. To make your own relay the host's home:
+
+```sh
+printf '%s\n' "$OX_RELAY_OPERATOR_TOKEN" | ox host relay set https://relay-hel1.oxstack.eu --token-stdin
+ox host relay          # relay, gate, last vouch and how long the admission lasts
+ox host relay off      # back to iroh's public relays
+```
+
+Without `--token-stdin` the command asks for the operator token without echo. A relay other than `relay-hel1.oxstack.eu` needs its gate: `--gate https://gate.example`. [Relay gate](../relay-gate/README.md)
+
+- **What the host does.** The key listener uses only your relay as its home and publishes the gate's origin in its address record. It vouches at the gate (`/v1/operator/vouch`) for its own key, the key it dials linked hosts with, the keys its paired devices and incoming worker links last connected with, and the keys of the worker hosts it links to. It vouches at start, whenever a device connects with a key it has not vouched for, and every day; each vouch admits for 30 days. When your relay has not been connected for a minute, the listener also uses iroh's public relays, and returns to yours when it answers and the last vouch holds, checked every 15 minutes. `ox host doctor` shows the home relay and the vouch.
+- **What a device does.** Desktop, the phone and the host keep their iroh endpoint key between starts. Desktop keeps it in `iroh-endpoint-key.json` in its state directory, the phone in its app-private storage (excluded from backups on iOS), and the host in `iroh-client-key.json` in its state directory, each private to the user. Before it pairs, or after a failed connection, a device reads the host's address record; when it names a gate, the device admits its own key there for 15 minutes with a request signed by that key (`/v1/pairing`). Once it is paired and connected, the host vouches for it.
+- **What is stored.** The relay URL, the gate and the operator token are in `relay.json` in the host state directory, mode 0600. The token is never printed and is sent only to the gate.
+- **Mixed versions.** A host of the previous release refuses `ox host relay`; update it first. Devices of the previous release start with a new endpoint key each time, so the host cannot vouch for them; they reach a host on your relay only directly or while it falls back to the public relays. A device paired before this release is vouched for after its first connection on this release; connect each device once before you switch the relay on, or pair it again.

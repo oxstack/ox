@@ -206,6 +206,14 @@ fn launch(cx: &mut App) {
     stacksafe::set_minimum_stack_size(MINIMUM_STACK);
     stacksafe::set_stack_allocation_size(STACK_SEGMENT);
     gpui_component::init(cx);
+    // The endpoint key a relay admits, kept in the app's private storage
+    // (excluded from backups on iOS) across launches.
+    ox_host_web::iroh_link::set_key_source(|| {
+        let path = storage::path("iroh-endpoint-key.json")?;
+        let key = ox_host_web::iroh_link::load_or_create_key(&path)?;
+        storage::protect(&path)?;
+        Ok(key)
+    });
     cx.open_window(WindowOptions::default(), |window, cx| {
         let app = cx.new(|cx| mobile::Mobile::new(window, cx));
         cx.new(|cx| Root::new(app, window, cx))

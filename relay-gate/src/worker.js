@@ -9,6 +9,9 @@
 // - A host that opens a pairing signs a request with its endpoint key and is
 //   admitted for 15 minutes, a few times a day. That covers the first pairing,
 //   before any phone can vouch for it.
+// - The relay's operator vouches with a secret token for the endpoint ids of
+//   their own hosts and devices. Those last 30 days. An OX host given the
+//   token does this for itself and everything paired with it.
 //
 // The code is public, so nothing here depends on a secret shipped in a client.
 // All state lives in one SQLite-backed Durable Object, because an admission
@@ -28,6 +31,7 @@ const PAIRINGS_PER_DAY = 5;
 const MAX_OPEN_PAIRINGS = 200;
 const VOUCHES_PER_DAY = 30;
 const MAX_ENDPOINT_IDS = 8;
+const MAX_OPERATOR_IDS = 64;
 /** An attested key nobody has used for this long is forgotten. */
 const KEY_IDLE_MS = 180 * DAY_MS;
 const SWEEP_INTERVAL_MS = 15 * 60_000;
@@ -44,6 +48,7 @@ const VOUCH_CONTEXT = 'ox-relay-gate/vouch/1';
 const PAIRING_FIELDS = new Set(['endpointId', 'issuedAt', 'signature']);
 const REGISTER_FIELDS = new Set(['platform', 'keyId', 'attestation', 'challenge']);
 const VOUCH_FIELDS = new Set(['platform', 'keyId', 'assertion', 'challenge', 'endpointIds']);
+const OPERATOR_FIELDS = new Set(['endpointIds']);
 const ENDPOINT_ID = /^[0-9a-f]{64}$/;
 const BASE64URL_32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const BASE64URL_64 = /^[A-Za-z0-9_-]{85}[AQgw]$/;
@@ -94,6 +99,7 @@ const ROUTES = new Map([
   ['/v1/attest/challenge', challenge],
   ['/v1/attest/register', register],
   ['/v1/vouch', vouch],
+  ['/v1/operator/vouch', operatorVouch],
 ]);
 
 /** An empty request body, as opposed to one that is not JSON. */
@@ -134,10 +140,7 @@ export async function handle(request, env, deps = {}) {
 async function admit(request, env, { gate }) {
   const token = env.RELAY_HOOK_TOKEN;
   if (typeof token !== 'string' || token === '') return reply(503, 'not_configured');
-  const header = request.headers.get('authorization') ?? '';
-  if (!header.startsWith('Bearer ') || !(await sameText(header.slice(7), token))) {
-    return reply(401, 'unauthorized');
-  }
+  if (!(await bearer(request, token))) return reply(401, 'unauthorized');
   const endpointId = request.headers.get('x-iroh-endpoint-id') ?? '';
   if (!ENDPOINT_ID.test(endpointId)) return reply(400, 'invalid_request');
   const answer = await gate('admitted', { endpointId });
@@ -233,13 +236,7 @@ async function vouch(request, env, { gate }) {
     return reply(400, 'invalid_request');
   }
   if (typeof issued !== 'string' || !BASE64URL_32.test(issued)) return reply(400, 'invalid_request');
-  if (!Array.isArray(endpointIds) || endpointIds.length < 1 || endpointIds.length > MAX_ENDPOINT_IDS) {
-    return reply(400, 'invalid_request');
-  }
-  if (!endpointIds.every((id) => typeof id === 'string' && ENDPOINT_ID.test(id))) {
-    return reply(400, 'invalid_request');
-  }
-  if (new Set(endpointIds).size !== endpointIds.length) return reply(400, 'invalid_request');
+  if (!validEndpointIds(endpointIds, MAX_ENDPOINT_IDS)) return reply(400, 'invalid_request');
   const appIds = readAppIds(env);
   if (!appIds) return reply(503, 'not_configured');
 
@@ -267,6 +264,23 @@ async function vouch(request, env, { gate }) {
   if (result.status === 'counter') return reply(403, 'assertion_rejected', { reason: 'counter' });
   if (result.status === 'rate_limited') return reply(429, 'rate_limited');
   return reply(422, 'expired');
+}
+
+/**
+ * The relay's operator admits endpoint ids for 30 days with the operator
+ * token: their own hosts, and the devices and hosts paired with them.
+ */
+async function operatorVouch(request, env, { gate }) {
+  if (!(await withinRateLimit(request, env))) return reply(429, 'rate_limited');
+  const token = env.OPERATOR_TOKEN;
+  if (typeof token !== 'string' || token === '') return reply(503, 'not_configured');
+  if (!(await bearer(request, token))) return reply(401, 'unauthorized');
+  const input = await readBody(request);
+  if (!hasOnly(input, OPERATOR_FIELDS)) return reply(400, 'invalid_request');
+  const { endpointIds } = input;
+  if (!validEndpointIds(endpointIds, MAX_OPERATOR_IDS)) return reply(400, 'invalid_request');
+  const result = await gate('operator', { endpointIds });
+  return reply(200, 'admitted', { admittedUntil: result.admittedUntil });
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +760,7 @@ export class RelayGate {
       ['key', (input) => this.key(input)],
       ['register', (input) => this.register(input)],
       ['vouch', (input) => this.vouch(input)],
+      ['operator', (input) => this.operator(input)],
     ]);
   }
 
@@ -828,6 +843,14 @@ export class RelayGate {
       vouches: [...recent, now],
       usedAt: now,
     });
+    return this.admitVouched(endpointIds, now);
+  }
+
+  async operator({ endpointIds }) {
+    return this.admitVouched(endpointIds, this.now());
+  }
+
+  async admitVouched(endpointIds, now) {
     const admittedUntil = now + ADMIT_VOUCH_MS;
     for (const endpointId of endpointIds) await this.extend(endpointId, admittedUntil);
     // Vouched hosts free their place among those admitted by a pairing alone.
@@ -909,6 +932,23 @@ async function withinRateLimit(request, env, limiter = env.RATE_LIMIT) {
   const key = request.headers.get('cf-connecting-ip') ?? 'unknown';
   const { success } = await limiter.limit({ key });
   return success;
+}
+
+/** `Authorization: Bearer <token>`, compared without leaking where it differs. */
+async function bearer(request, token) {
+  const header = request.headers.get('authorization') ?? '';
+  return header.startsWith('Bearer ') && sameText(header.slice(7), token);
+}
+
+/** One to `max` distinct endpoint ids. */
+function validEndpointIds(endpointIds, max) {
+  return (
+    Array.isArray(endpointIds) &&
+    endpointIds.length >= 1 &&
+    endpointIds.length <= max &&
+    endpointIds.every((id) => typeof id === 'string' && ENDPOINT_ID.test(id)) &&
+    new Set(endpointIds).size === endpointIds.length
+  );
 }
 
 /** `TEAMID.bundle.id`, comma separated. A list with a bad entry is no list. */

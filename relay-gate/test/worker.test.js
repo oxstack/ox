@@ -7,6 +7,7 @@ const NOW = 1_800_000_000_000;
 const MINUTE = 60_000;
 const DAY = 86_400_000;
 const HOOK_TOKEN = 'hook-token-for-tests';
+const OPERATOR_TOKEN = 'operator-token-for-tests';
 const APP_ID = 'TEAM123456.dev.ox.mobile';
 const OTHER_ID = 'cd'.repeat(32);
 const encoder = new TextEncoder();
@@ -292,7 +293,13 @@ function world(extraEnv = {}) {
       };
     },
   };
-  const env = { GATE: namespace, RELAY_HOOK_TOKEN: HOOK_TOKEN, APPLE_APP_IDS: APP_ID, ...extraEnv };
+  const env = {
+    GATE: namespace,
+    RELAY_HOOK_TOKEN: HOOK_TOKEN,
+    OPERATOR_TOKEN,
+    APPLE_APP_IDS: APP_ID,
+    ...extraEnv,
+  };
   const send = (request) => handle(request, env, { now: () => clock.now, appAttestRoot: pki.root });
 
   const post = async (path, body, headers = {}) => {
@@ -363,7 +370,7 @@ test('an unknown path is not found and only POST is allowed', async () => {
     assert.equal(response.status, 404, path);
     assert.deepEqual(await response.json(), { status: 'not_found' });
   }
-  for (const path of ['/v1/admit', '/v1/pairing', '/v1/attest/challenge', '/v1/attest/register', '/v1/vouch']) {
+  for (const path of ['/v1/admit', '/v1/pairing', '/v1/attest/challenge', '/v1/attest/register', '/v1/vouch', '/v1/operator/vouch']) {
     const response = await send(new Request(`https://gate.example${path}`));
     assert.equal(response.status, 405, path);
     assert.equal(response.headers.get('allow'), 'POST');
@@ -1194,6 +1201,111 @@ test('a key vouches 30 times in 24 hours', async () => {
   phone.counter = 30;
   stage.clock.now = NOW + DAY;
   assert.equal((await stage.vouch(phone, [OTHER_ID])).status, 200);
+});
+
+// ---------------------------------------------------------------------------
+// /v1/operator/vouch
+
+const operatorIds = (count) => Array.from({ length: count }, (_, index) => index.toString(16).padStart(64, '0'));
+const operator = (post, body, token = OPERATOR_TOKEN, headers = {}) =>
+  post('/v1/operator/vouch', body, { authorization: `Bearer ${token}`, ...headers });
+
+test('the operator admits endpoint ids for 30 days', async () => {
+  const { post, admits, clock } = world();
+  const ids = [OTHER_ID, 'ef'.repeat(32)];
+  assert.deepEqual(await admits(ids[0]), FALSE);
+  assert.deepEqual(await operator(post, { endpointIds: ids }), {
+    status: 200,
+    body: { status: 'admitted', admittedUntil: NOW + 30 * DAY },
+  });
+  for (const id of ids) assert.deepEqual(await admits(id), TRUE);
+  assert.deepEqual(await admits('ab'.repeat(32)), FALSE);
+  clock.now = NOW + 30 * DAY - 1;
+  assert.deepEqual(await admits(ids[1]), TRUE);
+  clock.now = NOW + 30 * DAY;
+  assert.deepEqual(await admits(ids[1]), FALSE);
+});
+
+test('an operator vouch needs the operator token, not the hook token', async () => {
+  const { post, admits } = world();
+  const body = { endpointIds: [OTHER_ID] };
+  const refused = { status: 401, body: { status: 'unauthorized' } };
+  for (const headers of [
+    {},
+    { authorization: `Bearer ${HOOK_TOKEN}` },
+    { authorization: `Bearer ${OPERATOR_TOKEN}x` },
+    { authorization: `Bearer ${OPERATOR_TOKEN.slice(0, -1)}` },
+    { authorization: `bearer ${OPERATOR_TOKEN}` },
+    { authorization: OPERATOR_TOKEN },
+    { authorization: 'Bearer ' },
+  ]) {
+    assert.deepEqual(await post('/v1/operator/vouch', body, headers), refused, JSON.stringify(headers));
+  }
+  assert.deepEqual(await admits(OTHER_ID), FALSE);
+});
+
+test('a Worker without an operator token admits nobody by operator vouch', async () => {
+  for (const OPERATOR_TOKEN of [undefined, '']) {
+    const { post, admits } = world({ OPERATOR_TOKEN });
+    for (const token of ['', 'undefined']) {
+      assert.deepEqual(await operator(post, { endpointIds: [OTHER_ID] }, token), {
+        status: 503,
+        body: { status: 'not_configured' },
+      });
+    }
+    assert.deepEqual(await admits(OTHER_ID), FALSE);
+  }
+});
+
+test('an operator vouch takes one to 64 distinct ids and nothing else', async () => {
+  const { post, admits } = world();
+  const invalid = { status: 400, body: { status: 'invalid_request' } };
+  for (const body of [
+    {},
+    { endpointIds: [] },
+    { endpointIds: operatorIds(65) },
+    { endpointIds: [OTHER_ID, OTHER_ID] },
+    { endpointIds: ['AB'.repeat(32)] },
+    { endpointIds: ['ab'.repeat(31)] },
+    { endpointIds: [7] },
+    { endpointIds: OTHER_ID },
+    { endpointIds: [OTHER_ID], platform: 'ios' },
+    [OTHER_ID],
+    'not json',
+  ]) {
+    assert.deepEqual(await operator(post, body), invalid, JSON.stringify(body));
+  }
+  assert.deepEqual(await admits(OTHER_ID), FALSE);
+  const all = operatorIds(64);
+  assert.equal((await operator(post, { endpointIds: all })).status, 200);
+  for (const id of [all[0], all[63]]) assert.deepEqual(await admits(id), TRUE);
+});
+
+test('an operator vouch asks the rate limiter before reading the token', async () => {
+  const keys = [];
+  const { post, admits } = world({ RATE_LIMIT: { limit: async ({ key }) => (keys.push(key), { success: false }) } });
+  assert.deepEqual(
+    await operator(post, { endpointIds: [OTHER_ID] }, OPERATOR_TOKEN, { 'cf-connecting-ip': '203.0.113.8' }),
+    { status: 429, body: { status: 'rate_limited' } },
+  );
+  assert.deepEqual(keys, ['203.0.113.8']);
+  assert.deepEqual(await admits(OTHER_ID), FALSE);
+});
+
+test('an operator vouch lengthens other admissions, frees pairing places and is never shortened', async () => {
+  const stage = world();
+  const machine = await host();
+  assert.equal((await stage.post('/v1/pairing', await machine.request())).status, 200);
+  assert.equal((await operator(stage.post, { endpointIds: [machine.endpointId] })).status, 200);
+  assert.deepEqual(await stage.storage.get('open'), {});
+  assert.deepEqual(await stage.post('/v1/pairing', await machine.request()), {
+    status: 200,
+    body: { status: 'admitted', admittedUntil: NOW + 30 * DAY },
+  });
+  stage.clock.now = NOW + DAY;
+  assert.equal((await operator(stage.post, { endpointIds: [machine.endpointId] })).body.admittedUntil, NOW + 31 * DAY);
+  stage.clock.now = NOW + 31 * DAY - 1;
+  assert.deepEqual(await stage.admits(machine.endpointId), TRUE);
 });
 
 // ---------------------------------------------------------------------------
