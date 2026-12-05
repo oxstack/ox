@@ -949,7 +949,15 @@ def remote_access(f):
     # The GUI talks to the real packaged host, which answers on its own key.
     f.press("settings")
     f.click(wait(lambda: f.words().get("remote")))
-    f.click(wait(lambda: f.words().get("enable")))
+    # The page's buttons are pressed by name: OCR cannot read the light text
+    # on the primary pairing button. A button appears once the page has loaded.
+    def press(label):
+        try:
+            f.press(label)
+            return True
+        except RuntimeError:
+            return False
+    wait(lambda: press("remote-enable"))
     state = Path(f.env["XDG_STATE_HOME"]) / "ox/host"
 
     def key_on():
@@ -959,9 +967,9 @@ def remote_access(f):
             return False
     wait(key_on)
     assert (state / "iroh-key.json").exists()
-    f.click(wait(lambda: f.words().get("pair")))
+    wait(lambda: press("remote-pair"))
     wait(lambda: "scan" in f.words())
-    f.click(wait(lambda: f.words().get("disable")))
+    wait(lambda: press("remote-disable"))
     wait(lambda: not key_on())
     wait(lambda: "enable" in f.words())
     record("remote-access", True, enabled_host_key=True, paired_qr_visible=True,
