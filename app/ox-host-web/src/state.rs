@@ -1,3 +1,4 @@
+use crate::devices::{ClientIdentity, sort_by_last_used, valid_label};
 use crate::{
     admin::{Device, DeviceClass, Grants, LegacyPairing, Pairing, Reply, Role},
     iroh_link::LOGIN,
@@ -72,6 +73,10 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Registered {
+    /// Most recent activity in this process. Checkpointed with the registry
+    /// at most once per minute unless other identity fields change.
+    #[serde(skip)]
+    last_seen: i64,
     #[serde(default)]
     terminal_generation: u64,
     pub device: Device,
@@ -83,9 +88,12 @@ pub(crate) struct Registered {
     approval_actions: bool,
 }
 impl Registered {
+    fn last_used(&self) -> i64 {
+        self.device.last_used.max(self.last_seen)
+    }
+
     fn current(&self) -> bool {
-        self.device.class == DeviceClass::Host
-            || self.device.last_used.saturating_add(INACTIVE) > now()
+        self.device.class == DeviceClass::Host || self.last_used().saturating_add(INACTIVE) > now()
     }
 }
 // Older releases only read the operator registry. Keeping worker credentials
@@ -178,6 +186,7 @@ pub(crate) enum Purpose {
 pub(crate) struct Enrollment<'a> {
     pub class: DeviceClass,
     pub source: Option<&'a str>,
+    pub client: ClientIdentity,
 }
 impl Enrollment<'_> {
     fn role(&self) -> Role {
@@ -193,11 +202,13 @@ impl From<DeviceClass> for Enrollment<'_> {
         Self {
             class,
             source: None,
+            client: ClientIdentity::default(),
         }
     }
 }
 
 struct Challenge {
+    client: ClientIdentity,
     id: String,
     purpose: Purpose,
     expires: i64,
@@ -240,6 +251,7 @@ const PENDING_MAX: usize = 8;
 
 /// A pair request that the operator has not answered yet.
 struct Pending {
+    client: ClientIdentity,
     key: String,
     label: String,
     class: DeviceClass,
@@ -309,7 +321,7 @@ impl State {
                 .disk
                 .legacy_tailscale
                 .iter()
-                .any(|l| l.dropped_at.saturating_add(INACTIVE) <= now);
+                .any(|l| l.id.is_empty() || l.dropped_at.saturating_add(INACTIVE) <= now);
         if stale {
             state.update(|d| {
                 d.devices.retain(|_, r| r.current());
@@ -318,6 +330,7 @@ impl State {
                     .values()
                     .filter(|r| r.device.login != LOGIN)
                     .map(|r| LegacyPairing {
+                        id: r.device.id.clone(),
                         label: r.device.label.clone(),
                         class: r.device.class,
                         dropped_at: now,
@@ -325,6 +338,11 @@ impl State {
                     .collect::<Vec<_>>();
                 d.devices.retain(|_, r| r.device.login == LOGIN);
                 d.legacy_tailscale.extend(dropped);
+                for entry in &mut d.legacy_tailscale {
+                    if entry.id.is_empty() {
+                        entry.id = random();
+                    }
+                }
                 d.legacy_tailscale
                     .retain(|l| l.dropped_at.saturating_add(INACTIVE) > now);
             })?;
@@ -471,9 +489,12 @@ impl State {
             .devices
             .values()
             .filter(|r| r.current())
-            .map(|r| r.device.clone())
+            .map(|r| Device {
+                last_used: r.last_used(),
+                ..r.device.clone()
+            })
             .collect();
-        devices.sort_by(|a, b| b.last_used.cmp(&a.last_used).then(a.id.cmp(&b.id)));
+        sort_by_last_used(&mut devices);
         let (worker_hosts, devices) = devices
             .into_iter()
             .partition(|d| d.class == DeviceClass::Host);
@@ -620,13 +641,12 @@ impl State {
     ) -> Option<String> {
         let registration = registration.into();
         let role = registration.role();
-        let Enrollment { class, source } = registration;
-        if code.len() > 43
-            || label.trim().is_empty()
-            || label.chars().count() > 64
-            || label.chars().any(char::is_control)
-            || source.is_some() != (role == Role::Worker)
-        {
+        let Enrollment {
+            class,
+            source,
+            client,
+        } = registration;
+        if code.len() > 43 || !valid_label(label) || source.is_some() != (role == Role::Worker) {
             return None;
         }
         let h = if code.len() == 43 {
@@ -663,7 +683,7 @@ impl State {
         // Terminal access comes from the invitation alone, and only a device
         // can hold it.
         let terminal = role == Role::Device && invitation.grants.terminal;
-        let (token, _) = self.register(key, label, class, terminal, worker)?;
+        let (token, _) = self.register(key, label, class, terminal, worker, client)?;
         let invitation = self.invites.get_mut(&h)?;
         invitation.used = invitation.used.with(role);
         let granted = invitation.grants;
@@ -705,16 +725,18 @@ impl State {
     ) -> Option<crate::admin::PendingPair> {
         let registration = registration.into();
         let role = registration.role();
-        let Enrollment { class, source } = registration;
+        let Enrollment {
+            class,
+            source,
+            client,
+        } = registration;
         let window = self.window.as_ref().filter(|w| w.expires > now())?;
         // Abandoned requests must not keep the window full forever.
         self.pending.retain(|_, p| p.expires > now());
         if self.iroh.is_none()
             || window.paired + (self.pending.len() as u8) >= WINDOW_PAIRS
             || source.is_some() != (role == Role::Worker)
-            || label.trim().is_empty()
-            || label.chars().count() > 64
-            || label.chars().any(char::is_control)
+            || !valid_label(label)
         {
             return None;
         }
@@ -723,6 +745,7 @@ impl State {
         }
         let id = random();
         let entry = Pending {
+            client,
             key: key.to_owned(),
             label: label.trim().to_owned(),
             class,
@@ -757,7 +780,8 @@ impl State {
             None => None,
         };
         let (key, label, class) = (entry.key.clone(), entry.label.clone(), entry.class);
-        let (token, device) = self.register(&key, &label, class, false, worker)?;
+        let client = entry.client.clone();
+        let (token, device) = self.register(&key, &label, class, false, worker, client)?;
         let entry = self.pending.get_mut(id)?;
         entry.token = Some(token);
         entry.device = Some(device);
@@ -847,11 +871,14 @@ impl State {
         class: DeviceClass,
         terminal: bool,
         worker: Option<crate::admin::WorkerGrant>,
+        client: ClientIdentity,
     ) -> Option<(String, String)> {
         // Returns the credential and the exact device it belongs to.
         let t = random();
         let id = random();
+        let paired_at = now();
         let registered = Registered {
+            last_seen: paired_at,
             terminal_generation: 0,
             device: Device {
                 class,
@@ -860,7 +887,10 @@ impl State {
                 id: id.clone(),
                 login: LOGIN.into(),
                 label: label.trim().into(),
-                last_used: now(),
+                last_used: paired_at,
+                paired_at: Some(paired_at),
+                client,
+                push_alerts: false,
             },
             token_hash: digest(&t),
             key: key.into(),
@@ -947,10 +977,22 @@ impl State {
         if !self.alive(id) {
             return false;
         }
-        if self.disk.devices[id].device.last_used + 3600 < now() {
-            let _ = self.update(|d| d.devices.get_mut(id).unwrap().device.last_used = now());
-        }
+        self.record_use(id, ClientIdentity::default());
         true
+    }
+    fn record_use(&mut self, id: &str, reported: ClientIdentity) {
+        let registration = self.disk.devices.get_mut(id).unwrap();
+        registration.last_seen = now().max(registration.last_seen);
+        let last_used = registration.last_used();
+        if last_used.saturating_sub(registration.device.last_used) >= 60
+            || registration.device.client.differs_from(&reported)
+        {
+            let _ = self.update(|d| {
+                let device = &mut d.devices.get_mut(id).unwrap().device;
+                device.last_used = last_used;
+                device.client.refresh(reported);
+            });
+        }
     }
     pub fn terminal_generation(&self, id: &str) -> Option<u64> {
         let r = self.disk.devices.get(id)?;
@@ -984,6 +1026,44 @@ impl State {
         self.signal();
         Ok(())
     }
+    pub fn rename_device(&mut self, id: &str, label: &str) -> io::Result<()> {
+        if !valid_label(label) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a device name of 1 to 64 characters without control characters.",
+            ));
+        }
+        let device = &self
+            .disk
+            .devices
+            .get(id)
+            .filter(|r| r.current())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Unknown paired device"))?
+            .device;
+        let label = label.trim();
+        if device.label == label {
+            return Ok(());
+        }
+        self.update(|d| d.devices.get_mut(id).unwrap().device.label = label.to_owned())
+    }
+    pub fn dismiss_legacy_pairing(&mut self, id: &str) -> io::Result<()> {
+        if self
+            .disk
+            .legacy_tailscale
+            .iter()
+            .any(|entry| entry.id == id)
+        {
+            self.update(|d| d.legacy_tailscale.retain(|entry| entry.id != id))?;
+        }
+        Ok(())
+    }
+    pub fn push_alerts_enabled(&self, id: &str) -> bool {
+        self.disk.devices.get(id).is_some_and(|r| {
+            r.device.class == DeviceClass::Phone
+                && r.current()
+                && r.push_preferences.alerts_enabled()
+        })
+    }
     pub fn revoke(&mut self, id: &str) -> io::Result<()> {
         self.update(|d| {
             d.devices.remove(id);
@@ -994,7 +1074,12 @@ impl State {
         self.signal();
         Ok(())
     }
-    pub fn challenge(&mut self, id: &str, purpose: Purpose) -> Option<String> {
+    pub fn challenge(
+        &mut self,
+        id: &str,
+        purpose: Purpose,
+        client: Option<ClientIdentity>,
+    ) -> Option<String> {
         self.challenges.retain(|_, c| c.expires > now());
         if !self.alive(id)
             || (self.device_class(id)? == DeviceClass::Host) != (purpose == Purpose::Worker)
@@ -1007,6 +1092,7 @@ impl State {
         self.challenges.insert(
             nonce.clone(),
             Challenge {
+                client: client.unwrap_or_default(),
                 id: id.into(),
                 purpose,
                 expires: now() + 60,
@@ -1070,9 +1156,7 @@ impl State {
         {
             return false;
         }
-        if r.device.last_used + 3600 < now() {
-            let _ = self.update(|d| d.devices.get_mut(id).unwrap().device.last_used = now());
-        }
+        self.record_use(id, c.client);
         true
     }
     pub(crate) fn push_preferences(
@@ -1197,6 +1281,7 @@ mod tests {
     fn worker() -> Enrollment<'static> {
         Enrollment {
             class: DeviceClass::Host,
+            client: Default::default(),
             source: Some(SOURCE),
         }
     }
@@ -1373,7 +1458,7 @@ mod tests {
             .unwrap();
         let host = s.identity(&host).unwrap();
         assert!(s.terminal_generation(&host).is_none());
-        assert!(s.challenge(&host, Purpose::Terminal).is_none());
+        assert!(s.challenge(&host, Purpose::Terminal, None).is_none());
 
         // Nothing, or terminal access without a device, is not an invitation.
         assert!(s.invite(Grants::NONE).is_err());
@@ -1490,6 +1575,7 @@ mod tests {
                 "Host",
                 Enrollment {
                     class: DeviceClass::Host,
+                    client: Default::default(),
                     source: None
                 }
             )
@@ -1501,6 +1587,7 @@ mod tests {
                 "Phone",
                 Enrollment {
                     class: DeviceClass::Phone,
+                    client: Default::default(),
                     source: Some(SOURCE)
                 }
             )
@@ -1543,6 +1630,81 @@ mod tests {
     }
 
     #[test]
+    fn pairing_window_retains_the_reported_identity_and_rename_only_changes_the_label() {
+        let _unpin = Unpin;
+        let start = 1_960_000_000;
+        at(start);
+        let dir = private();
+        let mut state = open(dir.path());
+        let (key, public) = device_key();
+        state.open_window().unwrap();
+        let identity = ClientIdentity::new(Some("Android"), Some("1.2.3"));
+        let request = state
+            .request_window(
+                &public,
+                "Pixel · Android",
+                Enrollment {
+                    class: DeviceClass::Phone,
+                    source: None,
+                    client: identity.clone(),
+                },
+            )
+            .unwrap();
+        at(start + 10);
+        state.approve_pending(&request.id).unwrap();
+        let PollState::Approved(cookie) = state.poll_window(&request.id) else {
+            panic!("approved pairing");
+        };
+        let id = state.identity(&cookie).unwrap();
+        assert_eq!(state.disk.devices[&id].device.paired_at, Some(start + 10));
+
+        for invalid in ["   ", "multi\nline", &"a".repeat(65)] {
+            assert_eq!(
+                state.rename_device(&id, invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        state.rename_device(&id, "  Work phone  ").unwrap();
+        let nonce = state
+            .challenge(
+                &id,
+                Purpose::Connect,
+                Some(ClientIdentity::new(None, Some("1.2.4"))),
+            )
+            .unwrap();
+        assert!(!state.prove(&id, Purpose::Connect, &nonce, "invalid signature"));
+        assert_eq!(state.disk.devices[&id].device.client, identity);
+        at(start + 12);
+        state
+            .register(
+                &public,
+                "Second phone",
+                DeviceClass::Phone,
+                false,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        at(start + 15);
+        assert!(state.active_device(&id));
+        assert_eq!(state.disk.devices[&id].device.last_used, start + 10);
+        let devices = state.reply(None).devices;
+        assert_eq!(devices[0].id, id);
+        assert_eq!(devices[0].last_used, start + 15);
+        at(start + 310);
+        let nonce = state.challenge(&id, Purpose::Connect, None).unwrap();
+        assert!(state.prove(&id, Purpose::Connect, &nonce, &sign(&key, &nonce)));
+
+        let reopened = open(dir.path());
+        assert_eq!(reopened.identity(&cookie).as_deref(), Some(id.as_str()));
+        let device = &reopened.reply(None).devices[0];
+        assert_eq!(device.label, "Work phone");
+        assert_eq!(device.client, identity);
+        assert_eq!(device.paired_at, Some(start + 10));
+        assert_eq!(device.last_used, start + 310);
+    }
+
+    #[test]
     fn devices_paired_through_tailscale_are_dropped_on_load_and_listed_for_repairing() {
         use crate::admin::WorkerGrant;
         let _unpin = Unpin;
@@ -1550,6 +1712,7 @@ mod tests {
         at(start);
         let dir = private();
         let registered = |id: &str, label: &str, class, login: &str| Registered {
+            last_seen: 0,
             terminal_generation: 0,
             device: Device {
                 class,
@@ -1565,6 +1728,9 @@ mod tests {
                 label: label.into(),
                 login: login.into(),
                 last_used: start,
+                paired_at: None,
+                client: Default::default(),
+                push_alerts: false,
             },
             token_hash: digest(id),
             key: "fixture-key".into(),
@@ -1713,23 +1879,23 @@ mod tests {
         let mut s = open(dir.path());
         let id = s.identity(&cookie).unwrap();
         assert!(s.identity(&"x".repeat(43)).is_none());
-        let nonce = s.challenge(&id, Purpose::Connect).unwrap();
+        let nonce = s.challenge(&id, Purpose::Connect, None).unwrap();
         assert!(!s.prove(&id, Purpose::Terminal, &nonce, &sign(&key, &nonce)));
-        let nonce = s.challenge(&id, Purpose::Connect).unwrap();
+        let nonce = s.challenge(&id, Purpose::Connect, None).unwrap();
         let signed = sign(&key, &nonce);
         assert!(s.prove(&id, Purpose::Connect, &nonce, &signed));
         assert!(!s.prove(&id, Purpose::Connect, &nonce, &signed));
         let request = r#"{"action":"read_rows"}"#;
-        let nonce = s.challenge(&id, Purpose::Settings).unwrap();
+        let nonce = s.challenge(&id, Purpose::Settings, None).unwrap();
         let signed = sign(&key, &format!("{nonce}.{}", digest(request)));
         assert!(!s.prove_settings(&id, &nonce, &signed, r#"{"action":"read_advanced"}"#));
-        let nonce = s.challenge(&id, Purpose::Settings).unwrap();
+        let nonce = s.challenge(&id, Purpose::Settings, None).unwrap();
         let signed = sign(&key, &format!("{nonce}.{}", digest(request)));
         assert!(s.prove_settings(&id, &nonce, &signed, request));
         assert!(!s.prove_settings(&id, &nonce, &signed, request));
         let invitation = s.device_invite(&id, Grants::DEVICE).unwrap();
         let pending_code = long_code(&invitation);
-        let next = s.challenge(&id, Purpose::Connect).unwrap();
+        let next = s.challenge(&id, Purpose::Connect, None).unwrap();
         s.revoke(&id).unwrap();
         assert!(
             s.pair(
@@ -1753,10 +1919,24 @@ mod tests {
         let mut state = open(dir.path());
         let (key, public) = device_key();
         let (cookie, phone) = state
-            .register(&public, "Phone", DeviceClass::Phone, false, None)
+            .register(
+                &public,
+                "Phone",
+                DeviceClass::Phone,
+                false,
+                None,
+                Default::default(),
+            )
             .unwrap();
         let (_, second) = state
-            .register(&public, "Second phone", DeviceClass::Phone, false, None)
+            .register(
+                &public,
+                "Second phone",
+                DeviceClass::Phone,
+                false,
+                None,
+                Default::default(),
+            )
             .unwrap();
         state
             .push_preferences(
@@ -1781,7 +1961,7 @@ mod tests {
 
         let mut state = open(dir.path());
         assert_eq!(state.identity(&cookie).as_deref(), Some(phone.as_str()));
-        let nonce = state.challenge(&phone, Purpose::Connect).unwrap();
+        let nonce = state.challenge(&phone, Purpose::Connect, None).unwrap();
         assert!(state.prove(&phone, Purpose::Connect, &nonce, &sign(&key, &nonce)));
         assert_eq!(state.approval_actions(&phone, None).unwrap(), Some(true));
         assert!(!state.push_preferences(&phone, None).unwrap().subscribed);
@@ -1812,7 +1992,14 @@ mod tests {
         let mut state = open(dir.path());
         let mut register = |label, class| {
             state
-                .register("fixture-key", label, class, false, None)
+                .register(
+                    "fixture-key",
+                    label,
+                    class,
+                    false,
+                    None,
+                    ClientIdentity::default(),
+                )
                 .unwrap()
                 .1
         };
@@ -1905,6 +2092,7 @@ mod tests {
                 "Worker",
                 Enrollment {
                     class: DeviceClass::Host,
+                    client: Default::default(),
                     source: None
                 }
             )
@@ -2061,7 +2249,7 @@ mod tests {
         let token = redeem(&mut state, &invite, &format!("{invite}.host.{SOURCE}")).unwrap();
         let id = state.identity(&token).unwrap();
         for purpose in [Purpose::Connect, Purpose::Settings, Purpose::Terminal] {
-            assert!(state.challenge(&id, purpose).is_none());
+            assert!(state.challenge(&id, purpose, None).is_none());
         }
         assert!(state.terminal_grant(&id, true).is_err());
         let original = state.worker_grant(&id).unwrap().clone();
@@ -2102,10 +2290,10 @@ mod tests {
             .unwrap();
         let mut restored = open(tmp.path());
         assert_eq!(restored.identity(&token), Some(id.clone()));
-        let challenge = restored.challenge(&id, Purpose::Worker).unwrap();
+        let challenge = restored.challenge(&id, Purpose::Worker, None).unwrap();
         let signature = sign(&key, &format!("{challenge}.{}", digest("info")));
         assert!(!restored.prove_worker(&id, &challenge, &signature, "revoke_self"));
-        let challenge = restored.challenge(&id, Purpose::Worker).unwrap();
+        let challenge = restored.challenge(&id, Purpose::Worker, None).unwrap();
         let signature = sign(&key, &format!("{challenge}.{}", digest("info")));
         assert!(restored.prove_worker(&id, &challenge, &signature, "info"));
         assert!(!restored.prove_worker(&id, &challenge, &signature, "info"));
@@ -2169,14 +2357,14 @@ mod tests {
         assert!(state.terminal_generation(&id).is_none());
         state.terminal_grant(&id, true).unwrap();
         let old = state.terminal_generation(&id).unwrap();
-        let nonce = state.challenge(&id, Purpose::Terminal).unwrap();
+        let nonce = state.challenge(&id, Purpose::Terminal, None).unwrap();
         state.terminal_grant(&id, false).unwrap();
         state.terminal_grant(&id, true).unwrap();
         assert_ne!(state.terminal_generation(&id).unwrap(), old);
         let request = r#"{"preset":"shell"}"#;
         let sig = sign(&key, &format!("{nonce}.{}", digest(request)));
         assert!(state.prove_terminal(&id, &nonce, &sig, request).is_none());
-        let nonce = state.challenge(&id, Purpose::Terminal).unwrap();
+        let nonce = state.challenge(&id, Purpose::Terminal, None).unwrap();
         let sig = sign(&key, &format!("{nonce}.{}", digest(request)));
         assert!(
             state
@@ -2239,7 +2427,9 @@ mod tests {
         assert_eq!(state.identity(&cookie).as_deref(), Some(id.as_str()));
         state
             .update(|disk| {
-                disk.devices.get_mut(&id).unwrap().device.last_used = now() - INACTIVE - 3
+                let registration = disk.devices.get_mut(&id).unwrap();
+                registration.device.last_used = now() - INACTIVE - 3;
+                registration.last_seen = 0;
             })
             .unwrap();
         assert!(!state.active_device(&id));

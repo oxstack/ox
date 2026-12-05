@@ -11,6 +11,7 @@ client = ["dep:qrcode", "dep:tempfile", "dep:getrandom", "dep:secret-service", "
 server = ["client", "tokio/fs", "hyper/server", "hyper-util/service", "dep:flume", "dep:axum", "dep:base64", "dep:ox-desk-core", "dep:p256", "dep:reqwest", "dep:ring", "dep:tempfile", "dep:tokio", "dep:uuid"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 getrandom = {version="0.3", optional=true}
 flume = { version="0.12", optional=true, default-features=false, features=["async"] }

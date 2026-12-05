@@ -428,3 +428,32 @@ void ox_ios_haptic(uint8_t kind) {
         });
     }
 }
+
+// UIDevice exposes a generic name when the user-assigned name is private.
+size_t ox_ios_device_identity(bool version, uint8_t *buffer, size_t capacity) {
+    @autoreleasepool {
+        if (version) {
+            NSString *value = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+            NSData *bytes = [value dataUsingEncoding:NSUTF8StringEncoding];
+            if (bytes.length == 0 || bytes.length > capacity) return 0;
+            memcpy(buffer, bytes.bytes, bytes.length);
+            return bytes.length;
+        }
+        __block size_t copied = 0;
+        void (^copyName)(void) = ^{
+            UIDevice *device = UIDevice.currentDevice;
+            NSString *name = device.name.length ? device.name : device.model;
+            // At most 64 Unicode scalars are shown by the host.
+            NSUInteger length = MIN(name.length, 128);
+            if (length && CFStringIsSurrogateHighCharacter([name characterAtIndex:length - 1])) length--;
+            NSData *bytes = [[name substringToIndex:length] dataUsingEncoding:NSUTF8StringEncoding];
+            if (bytes.length && bytes.length <= capacity) {
+                memcpy(buffer, bytes.bytes, bytes.length);
+                copied = bytes.length;
+            }
+        };
+        if (NSThread.isMainThread) copyName();
+        else dispatch_sync(dispatch_get_main_queue(), copyName);
+        return copied;
+    }
+}

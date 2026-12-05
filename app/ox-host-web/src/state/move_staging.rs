@@ -638,7 +638,7 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .challenge(&self.device, Purpose::Worker)
+                .challenge(&self.device, Purpose::Worker, None)
                 .unwrap();
             let signature = sign(&self.key, &format!("{nonce}.{}", digest(request)));
             Proof { nonce, signature }

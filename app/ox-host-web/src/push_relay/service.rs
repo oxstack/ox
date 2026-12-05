@@ -376,6 +376,18 @@ impl Service {
         .unwrap_or_default()
     }
 
+    pub(crate) async fn alert_devices(&self) -> Vec<String> {
+        let Some(config) = self.config().await else {
+            return Vec::new();
+        };
+        self.active_deliveries()
+            .await
+            .into_iter()
+            .filter(|delivery| config.supports(delivery.provider))
+            .map(|delivery| delivery.device)
+            .collect()
+    }
+
     /// The current active installation and generation for one device, read
     /// again just before a send. `None` while a registration or revocation is
     /// pending, while the record is revoked, or while the state is not known

@@ -1,4 +1,5 @@
 //! Native paired client of a host's remote API, reached by the host's key.
+use crate::devices::{ClientIdentity, platform};
 use crate::terminal_protocol::{Event, Input, OpenTerminal};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
@@ -128,6 +129,7 @@ pub enum LocalCorruption {
 
 #[derive(Clone)]
 pub struct PairedClient {
+    identity: ClientIdentity,
     origin: String,
     local_pairing_id: String,
     key: DeviceKey,
@@ -168,6 +170,7 @@ async fn send(
     cookie: Option<&header::HeaderValue>,
     data: &Value,
     timeout: Option<Duration>,
+    identity: Option<&ClientIdentity>,
 ) -> io::Result<Answer> {
     #[cfg(any(test, feature = "fixture-transport"))]
     fixture_transport::register(origin);
@@ -177,6 +180,7 @@ async fn send(
         cookie,
         serde_json::to_vec(data)?,
         timeout.unwrap_or(Duration::from_secs(12)),
+        identity,
     )
     .await?;
     Ok(Answer {
@@ -357,12 +361,23 @@ impl DeviceKey {
         Ok(B64.encode(sig.to_bytes()))
     }
 }
+#[path = "../../../src/version.rs"]
+mod version;
+
+fn built_identity() -> ClientIdentity {
+    ClientIdentity::new(Some(platform()), Some(version::VERSION))
+}
+
 pub async fn register(invite: Invitation, label: &str) -> io::Result<Credential> {
-    register_kind(invite, label, "desktop", None).await
+    register_kind(invite, label, "desktop", None, &built_identity()).await
 }
 /// Pair a native phone with the same permissions and sender surface as the web phone.
-pub async fn register_phone(invite: Invitation, label: &str) -> io::Result<Credential> {
-    register_kind(invite, label, "phone", None).await
+pub async fn register_phone(
+    invite: Invitation,
+    label: &str,
+    identity: &ClientIdentity,
+) -> io::Result<Credential> {
+    register_kind(invite, label, "phone", None, identity).await
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -371,7 +386,7 @@ pub(crate) async fn register_as(
     label: &str,
     source: Option<&str>,
 ) -> io::Result<Credential> {
-    register_kind(invite, label, "desktop", source).await
+    register_kind(invite, label, "desktop", source, &built_identity()).await
 }
 
 /// The role a pairing request names: a device of `kind`, or with a `source`
@@ -398,13 +413,18 @@ fn legacy_asked(payload: &mut Value) {
 
 /// Send a pairing request; a host from before invitation grants refuses the
 /// `role` field as unknown (422), and gets the older `class` field instead.
-async fn send_pairing(origin: &str, path: &str, mut payload: Value) -> io::Result<Answer> {
-    let answer = send(origin, path, None, &payload, None).await?;
+async fn send_pairing(
+    origin: &str,
+    path: &str,
+    mut payload: Value,
+    identity: &ClientIdentity,
+) -> io::Result<Answer> {
+    let answer = send(origin, path, None, &payload, None, Some(identity)).await?;
     if answer.status != reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         return Ok(answer);
     }
     legacy_asked(&mut payload);
-    send(origin, path, None, &payload, None).await
+    send(origin, path, None, &payload, None, Some(identity)).await
 }
 
 async fn register_kind(
@@ -412,6 +432,7 @@ async fn register_kind(
     label: &str,
     kind: &str,
     source: Option<&str>,
+    identity: &ClientIdentity,
 ) -> io::Result<Credential> {
     #[cfg(any(test, feature = "fixture-transport"))]
     let (key, saved) = if fixture_transport::enabled() {
@@ -434,7 +455,7 @@ async fn register_kind(
         payload["signature"] = json!(key.sign(&message)?);
         payload["key"] = json!(key.public()?);
         payload["label"] = json!(label);
-        let answer = checked(send_pairing(&invite.origin, "pair", payload).await, refusal).await?;
+        let answer = checked(send_pairing(&invite.origin, "pair", payload, identity).await, refusal).await?;
         // Hosts before invitation grants answer with no body.
         let reply = answer.json().ok();
         let grants = reply
@@ -539,9 +560,13 @@ pub enum ApprovalLookup {
 /// Enrol in a host whose pairing window the operator opened, instead of
 /// carrying an invitation to it. The host only queues the request: the
 /// operator there accepts it, and this waits for that decision.
-pub async fn register_phone_window(address: &str, label: &str) -> io::Result<Credential> {
+pub async fn register_phone_window(
+    address: &str,
+    label: &str,
+    identity: &ClientIdentity,
+) -> io::Result<Credential> {
     let origin = crate::pairing::window_origin(address)?;
-    register_window_kind(&origin, label, "phone", None).await
+    register_window_kind(&origin, label, "phone", None, identity).await
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -550,7 +575,7 @@ pub(crate) async fn register_window(
     label: &str,
     source: Option<&str>,
 ) -> io::Result<Credential> {
-    register_window_kind(origin, label, "desktop", source).await
+    register_window_kind(origin, label, "desktop", source, &built_identity()).await
 }
 
 async fn register_window_kind(
@@ -558,6 +583,7 @@ async fn register_window_kind(
     label: &str,
     kind: &str,
     source: Option<&str>,
+    identity: &ClientIdentity,
 ) -> io::Result<Credential> {
     let (key, saved) = DeviceKey::generate()?;
     let result: io::Result<String> = async {
@@ -565,7 +591,7 @@ async fn register_window_kind(
         payload["key"] = json!(key.public()?);
         payload["label"] = json!(label);
         let response = checked(
-            send_pairing(origin, "pair/window", payload).await,
+            send_pairing(origin, "pair/window", payload, identity).await,
             "That host is not waiting for a device to pair. Open a pairing window there and try again.",
         )
         .await?;
@@ -578,7 +604,7 @@ async fn register_window_kind(
         let until = std::time::Instant::now() + Duration::from_secs(50);
         loop {
             let poll = json!({"request": id});
-            let response = send(origin, "pair/window/poll", None, &poll, None)
+            let response = send(origin, "pair/window/poll", None, &poll, None, None)
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
             if response.status == reqwest::StatusCode::NO_CONTENT {
@@ -594,7 +620,7 @@ async fn register_window_kind(
                 // Withdraw the request so an operator who reads it later does
                 // not register a device whose credential nobody can collect.
                 let cancel = json!({"request": id});
-                let _ = send(origin, "pair/window/cancel", None, &cancel, None).await;
+                let _ = send(origin, "pair/window/cancel", None, &cancel, None, None).await;
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("No one accepted this device on {origin} within a minute. Ask for a fresh pairing window there and try again."),
@@ -688,8 +714,14 @@ impl PairedClient {
             local_pairing_id: credential.identity(),
             key,
             cookie,
+            identity: built_identity(),
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    pub fn with_identity(mut self, identity: ClientIdentity) -> Self {
+        self.identity = identity;
+        self
     }
 
     /// The host key address bound to this paired client.
@@ -708,7 +740,15 @@ impl PairedClient {
         denied: &str,
         timeout: Duration,
     ) -> io::Result<Value> {
-        let sent = send(&self.origin, path, Some(&self.cookie), &data, Some(timeout));
+        let identity = (path == "challenge").then_some(&self.identity);
+        let sent = send(
+            &self.origin,
+            path,
+            Some(&self.cookie),
+            &data,
+            Some(timeout),
+            identity,
+        );
         checked(sent.await, denied).await?.json()
     }
     pub(crate) async fn proof(&self, purpose: &str, request: Option<&str>) -> io::Result<Value> {

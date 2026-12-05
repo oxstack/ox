@@ -216,6 +216,10 @@ pub fn device_label() -> String {
     "OX Desktop".into()
 }
 
+pub fn desktop_pairing_label() -> String {
+    crate::devices::pairing_label(&device_label(), "OX Desktop")
+}
+
 pub fn pair(address: &str, code: &str, label: &str) -> io::Result<SavedHost> {
     pair_invitation(address, code, label).map(|(host, _)| host)
 }

@@ -6,8 +6,11 @@ import android.app.Application;
 import android.app.Dialog;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -29,6 +32,24 @@ import java.util.concurrent.ExecutionException;
 /** Accessible native pairing entry. Rust handles pairing and owns the result. */
 public final class NativePairing {
     private NativePairing() {}
+
+    public static String[] deviceIdentity(Activity activity) {
+        String name = null;
+        try {
+            name = Settings.Global.getString(activity.getContentResolver(), Settings.Global.DEVICE_NAME);
+        } catch (SecurityException ignored) {
+            // Some devices restrict the setting. Build.MODEL needs no permission.
+        }
+        if (name == null || name.trim().isEmpty()) name = Build.MODEL;
+        String version = "";
+        try {
+            String installed = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0).versionName;
+            if (installed != null) version = installed;
+        } catch (PackageManager.NameNotFoundException ignored) {
+            // The label and platform still identify the pairing.
+        }
+        return new String[] {name, version};
+    }
 
     // All state below is read and updated only on Android's UI thread.
     private static Entry entry;

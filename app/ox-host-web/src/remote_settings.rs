@@ -96,6 +96,13 @@ enum DeviceAction {
     HostUpdate {
         command: crate::host_updates::Command,
     },
+    RenameDevice {
+        id: String,
+        label: String,
+    },
+    DismissLegacyPairing {
+        id: String,
+    },
     RevokeDevice {
         id: String,
     },
@@ -371,22 +378,7 @@ pub(super) async fn settings(
                         }
                     })?))
                 }
-                DeviceAction::Devices => {
-                    let reply = state.reply(None);
-                    // "origin" is the address this device reaches the host on.
-                    Some(json!({
-                        "devices": reply.devices,
-                        "worker_hosts": reply.worker_hosts,
-                        "self": id,
-                        "origin": reply.iroh,
-                        "window": reply.window,
-                        "pending": reply.pending,
-                        "legacy_tailscale": reply.legacy_tailscale,
-                        "host_name": state.display_name(),
-                        "legacy_tailscale_help": (!reply.legacy_tailscale.is_empty())
-                            .then_some(crate::LEGACY_TAILSCALE_HELP),
-                    }))
-                }
+                DeviceAction::Devices => None,
                 DeviceAction::OpenPairingWindow => Some(
                     serde_json::to_value(state.open_window().map_err(|_| StatusCode::CONFLICT)?)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
@@ -519,6 +511,26 @@ pub(super) async fn settings(
                         Err(_) => return Err(StatusCode::CONFLICT),
                     },
                 ),
+                DeviceAction::RenameDevice { id: target, label } => {
+                    Some(match state.rename_device(target, label) {
+                        Ok(()) => json!({"status":"applied"}),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            json!({"error": error.to_string()})
+                        }
+                        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+                    })
+                }
+                DeviceAction::DismissLegacyPairing { id: target } => {
+                    state
+                        .dismiss_legacy_pairing(target)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    Some(json!({"status":"applied"}))
+                }
                 DeviceAction::RevokeDevice { id: target } => {
                     state
                         .revoke(target)
@@ -538,6 +550,25 @@ pub(super) async fn settings(
                 return Ok(Json(data));
             }
         }
+    }
+    if matches!(device_action, Some(DeviceAction::Devices)) {
+        let reply = super::device_reply(&app, None).await;
+        let state = app.state.lock().unwrap();
+        if !state.alive(&id) {
+            return Err(DENY);
+        }
+        return Ok(Json(json!({
+            "devices": reply.devices,
+            "worker_hosts": reply.worker_hosts,
+            "self": id,
+            "origin": reply.iroh,
+            "window": reply.window,
+            "pending": reply.pending,
+            "legacy_tailscale": reply.legacy_tailscale,
+            "host_name": state.display_name(),
+            "legacy_tailscale_help": (!reply.legacy_tailscale.is_empty())
+                .then_some(crate::LEGACY_TAILSCALE_HELP),
+        })));
     }
     if let Some(action) = native_push {
         return match action {
@@ -1301,7 +1332,7 @@ mod lookup_tests {
             .state
             .lock()
             .unwrap()
-            .challenge(id, Purpose::Settings)
+            .challenge(id, Purpose::Settings, None)
             .unwrap();
         let digest = B64.encode(Sha256::digest(request.as_bytes()));
         Envelope {
@@ -1399,6 +1430,54 @@ mod lookup_tests {
         assert_eq!(ids, expected);
         assert_eq!(reply["legacy_tailscale"], json!([]));
         assert_eq!(reply["legacy_tailscale_help"], json!(null));
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_legacy_pairing_keeps_other_notes_with_the_same_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let dropped_at = crate::devices::now() - 600;
+        let old_disk = json!({"devices": {}, "legacy_tailscale": [
+            {"label":"Old phone", "class":"phone", "dropped_at":dropped_at},
+            {"label":"Old phone", "class":"phone", "dropped_at":dropped_at}
+        ]});
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.path().join("remote.json"))
+            .unwrap()
+            .write_all(old_disk.to_string().as_bytes())
+            .unwrap();
+        let path = dir.path().join("missing.sock");
+        let host = app(dir.path(), path.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (desktop, cookie) = pair(
+            &mut host.state.lock().unwrap(),
+            &key,
+            "Desktop",
+            crate::admin::DeviceClass::Desktop,
+        );
+        let notes = host.state.lock().unwrap().reply(None).legacy_tailscale;
+        assert_ne!(notes[0].id, notes[1].id);
+        assert_eq!(notes[0].dropped_at, dropped_at);
+        let request = json!({"action":"dismiss_legacy_pairing","id":notes[0].id}).to_string();
+        let reply = call(
+            host.clone(),
+            &cookie,
+            signed(&host, &desktop, &key, &request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["status"], "applied");
+        drop(host);
+        let reopened = app(dir.path(), path);
+        assert_eq!(
+            reopened.state.lock().unwrap().reply(None).legacy_tailscale,
+            notes[1..]
+        );
     }
 
     #[tokio::test]

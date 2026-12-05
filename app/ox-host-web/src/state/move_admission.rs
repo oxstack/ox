@@ -331,6 +331,7 @@ pub(super) mod tests {
                 "Linked sender",
                 Enrollment {
                     class: DeviceClass::Host,
+                    client: Default::default(),
                     source: Some(source),
                 },
             )
@@ -423,17 +424,17 @@ pub(super) mod tests {
         // The destination opted out of moves and kept worker launches.
         accept_moves(&mut state, &device, false);
         assert!(state.worker_grant(&device).unwrap().may_launch);
-        let nonce = state.challenge(&device, Purpose::Worker).unwrap();
+        let nonce = state.challenge(&device, Purpose::Worker, None).unwrap();
         let signature = sign(&key, &format!("{nonce}.{}", digest(&plan)));
         assert!(!state.prove_move_admission(&device, &nonce, &signature, &plan, &binding));
         assert!(state.issue_move_admission(&device, &binding).is_err());
         accept_moves(&mut state, &device, true);
         assert!(state.check_move_admission(&device, &binding).is_err());
         state.issue_move_admission(&device, &binding).unwrap();
-        let nonce = state.challenge(&device, Purpose::Worker).unwrap();
+        let nonce = state.challenge(&device, Purpose::Worker, None).unwrap();
         let signature = sign(&key, &format!("{nonce}.{}", digest(&plan)));
         assert!(!state.prove_move_admission(&device, &nonce, &signature, "other plan", &binding));
-        let nonce = state.challenge(&device, Purpose::Worker).unwrap();
+        let nonce = state.challenge(&device, Purpose::Worker, None).unwrap();
         let signature = sign(&key, &format!("{nonce}.{}", digest(&plan)));
         assert!(state.prove_move_admission(&device, &nonce, &signature, &plan, &binding));
         assert!(!state.prove_move_admission(&device, &nonce, &signature, &plan, &binding));

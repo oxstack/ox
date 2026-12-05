@@ -1,3 +1,4 @@
+use crate::devices::{ClientIdentity, PLATFORM_HEADER, VERSION_HEADER};
 #[path = "project_edits.rs"]
 mod project_edits;
 #[path = "project_picker.rs"]
@@ -299,9 +300,15 @@ async fn administer(
         Request::TerminalGrant { id, enabled } => {
             app.state.lock().unwrap().terminal_grant(&id, enabled)?
         }
+        Request::RenameDevice { id, label } => {
+            app.state.lock().unwrap().rename_device(&id, &label)?
+        }
+        Request::DismissLegacyPairing { id } => {
+            app.state.lock().unwrap().dismiss_legacy_pairing(&id)?
+        }
         Request::Revoke { id } => app.state.lock().unwrap().revoke(&id)?,
     }
-    let mut reply = app.state.lock().unwrap().reply(pairing);
+    let mut reply = device_reply(app, pairing).await;
     reply.enabled = iroh.is_some();
     reply.iroh_sockets = iroh.as_ref().map(|l| l.sockets()).unwrap_or_default();
     reply.iroh_relay = iroh.as_ref().and_then(|l| l.relay());
@@ -367,6 +374,21 @@ pub(crate) fn iroh_router(app: App) -> Router {
             0,
         )))))
 }
+async fn device_reply(app: &App, pairing: Option<crate::admin::Pairing>) -> Reply {
+    let enrolled = match &app.push_relay {
+        Some(service) => service.alert_devices().await,
+        None => Vec::new(),
+    };
+    let state = app.state.lock().unwrap();
+    let mut reply = state.reply(pairing);
+    for device in &mut reply.devices {
+        device.push_alerts = enrolled.contains(&device.id) && state.push_alerts_enabled(&device.id);
+    }
+    reply
+}
+fn reported_identity(headers: &HeaderMap) -> ClientIdentity {
+    ClientIdentity::new(one(headers, PLATFORM_HEADER), one(headers, VERSION_HEADER))
+}
 fn one<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
     let mut values = headers.get_all(key).iter();
     let first = values.next()?.to_str().ok()?;
@@ -421,6 +443,7 @@ fn enrollment<'a>(
     kind: Option<crate::admin::DeviceClass>,
     class: Option<crate::admin::DeviceClass>,
     source: Option<&'a str>,
+    client: ClientIdentity,
 ) -> Result<state::Enrollment<'a>, ErrCode> {
     use crate::admin::{DeviceClass, Role};
     let class = match role {
@@ -433,7 +456,11 @@ fn enrollment<'a>(
         None if kind.is_some() => return Err(StatusCode::BAD_REQUEST),
         None => class.unwrap_or_default(),
     };
-    Ok(state::Enrollment { class, source })
+    Ok(state::Enrollment {
+        class,
+        source,
+        client,
+    })
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -451,8 +478,18 @@ struct Pair {
     signature: String,
     label: String,
 }
-async fn pair(Extract(app): Extract<App>, Json(p): Json<Pair>) -> Result<Response, ErrCode> {
-    let enrollment = enrollment(p.role, p.kind, p.class, p.source.as_deref())?;
+async fn pair(
+    Extract(app): Extract<App>,
+    headers: HeaderMap,
+    Json(p): Json<Pair>,
+) -> Result<Response, ErrCode> {
+    let enrollment = enrollment(
+        p.role,
+        p.kind,
+        p.class,
+        p.source.as_deref(),
+        reported_identity(&headers),
+    )?;
     let (token, grants, host_name) = {
         let mut state = app.state.lock().unwrap();
         let grants = state.invitation_grants(&p.code);
@@ -491,9 +528,16 @@ struct WindowPair {
 /// window on this host and decides the request, with the role it names.
 async fn pair_window(
     Extract(app): Extract<App>,
+    headers: HeaderMap,
     Json(p): Json<WindowPair>,
 ) -> Result<Response, ErrCode> {
-    let enrollment = enrollment(p.role, p.kind, p.class, p.source.as_deref())?;
+    let enrollment = enrollment(
+        p.role,
+        p.kind,
+        p.class,
+        p.source.as_deref(),
+        reported_identity(&headers),
+    )?;
     let request = app
         .state
         .lock()
@@ -563,7 +607,7 @@ async fn challenge(
         return Err(DENY);
     }
     let nonce = s
-        .challenge(&id, c.purpose)
+        .challenge(&id, c.purpose, Some(reported_identity(&h)))
         .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
     let cookie = format!(
         "{COOKIE}={}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
@@ -830,6 +874,7 @@ mod tests {
                     "Source host",
                     state::Enrollment {
                         class: crate::admin::DeviceClass::Host,
+                        client: Default::default(),
                         source: Some(source),
                     },
                 )
@@ -874,7 +919,7 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .challenge(device, Purpose::Settings)
+                .challenge(device, Purpose::Settings, None)
                 .unwrap();
             let digest = B64.encode(Sha256::digest(request.as_bytes()));
             let signature = sign(&live.key, &format!("{nonce}.{digest}"));
@@ -914,7 +959,7 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .challenge(device, Purpose::Worker)
+                .challenge(device, Purpose::Worker, None)
                 .unwrap();
             let digest = B64.encode(Sha256::digest(request.as_bytes()));
             let signature = sign(&live.key, &format!("{nonce}.{digest}"));
@@ -992,7 +1037,7 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .challenge(&live.id, Purpose::Connect)
+                .challenge(&live.id, Purpose::Connect, None)
                 .unwrap();
             json!({"nonce": nonce, "signature": sign(&live.key, &nonce)}).to_string()
         }
@@ -1242,7 +1287,10 @@ mod tests {
             })
             .unwrap();
         let wrong = client::Invitation::parse(&worker_only.url, "").unwrap();
-        let refused = client::register_phone(wrong, "Phone").await.err().unwrap();
+        let refused = client::register_phone(wrong, "Phone", &ClientIdentity::default())
+            .await
+            .err()
+            .unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
 
         let invite = state
@@ -1257,13 +1305,26 @@ mod tests {
         );
         assert!(client::Invitation::is_qr_payload(&invite.url));
         let invitation = client::Invitation::parse(&invite.url, "").unwrap();
-        let credential = client::register_phone(invitation, "Phone").await.unwrap();
+        let device_identity = ClientIdentity::new(Some("iOS"), Some("1.2.3"));
+        let credential = client::register_phone(invitation, "Phone", &device_identity)
+            .await
+            .unwrap();
+        let registered = state.lock().unwrap().reply(None);
+        let phone = registered
+            .devices
+            .iter()
+            .find(|d| d.label == "Phone")
+            .unwrap();
+        assert_eq!(phone.client, device_identity);
+        let paired_at = phone.paired_at.unwrap();
         assert_eq!(credential.origin(), origin);
         assert_eq!(
             credential.invitation_grants(),
             Some(crate::admin::Grants::DEVICE)
         );
-        let paired = client::PairedClient::new(&origin, &credential).unwrap();
+        let paired = client::PairedClient::new(&origin, &credential)
+            .unwrap()
+            .with_identity(ClientIdentity::new(Some("iOS"), Some("1.2.4")));
 
         let devices = paired
             .settings(serde_json::json!({"action": "devices"}))
@@ -1271,6 +1332,29 @@ mod tests {
             .unwrap();
         let id = devices["self"].as_str().unwrap().to_owned();
         assert_ne!(id, live.id, "a new device, not the harness's");
+        let row = devices["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["platform"], "iOS");
+        assert_eq!(row["app_version"], "1.2.4");
+        assert_eq!(row["paired_at"], paired_at);
+        assert_eq!(
+            paired
+                .settings(json!({"action":"rename_device", "id":id, "label":"  Pocket  "}))
+                .await
+                .unwrap()["status"],
+            "applied"
+        );
+        let reply = state.lock().unwrap().reply(None);
+        assert!(
+            reply
+                .devices
+                .iter()
+                .any(|d| d.id == id && d.label == "Pocket")
+        );
         assert_eq!(devices["origin"], origin.as_str());
         assert_eq!(
             credential.host_name(),
@@ -1587,9 +1671,10 @@ mod tests {
             .invite(crate::admin::Grants::DEVICE)
             .unwrap();
         let invitation = crate::client::Invitation::parse(&invite.url, "").unwrap();
-        let credential = crate::client::register_phone(invitation, "Phone")
-            .await
-            .unwrap();
+        let credential =
+            crate::client::register_phone(invitation, "Phone", &ClientIdentity::default())
+                .await
+                .unwrap();
         let paired = crate::client::PairedClient::new(&origin, &credential).unwrap();
         paired
             .settings(serde_json::json!({"action": "devices"}))
@@ -2098,6 +2183,34 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
             json!({"status": "disabled"})
+        );
+
+        let list = r#"{"action":"devices"}"#;
+        let (code, reply) = status(&live, &other_cookie, &settings_body(&live, &other, list)).await;
+        assert_eq!(code, 200);
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let alerting = reply["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["push_alerts"] == true)
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(alerting, [live.id.as_str()]);
+        assert!(!reply.to_string().contains("routing-token-fixture"));
+
+        let mute = r#"{"action":"push_preferences","change":{"event":"enabled","value":false}}"#;
+        let (code, _) = status(&live, &live.cookie, &settings_body(&live, &live.id, mute)).await;
+        assert_eq!(code, 200);
+        let (code, reply) = status(&live, &other_cookie, &settings_body(&live, &other, list)).await;
+        assert_eq!(code, 200);
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert!(
+            reply["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["push_alerts"].is_null())
         );
 
         for request in [

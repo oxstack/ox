@@ -107,6 +107,13 @@ pub enum Request {
     DenyPending {
         id: String,
     },
+    RenameDevice {
+        id: String,
+        label: String,
+    },
+    DismissLegacyPairing {
+        id: String,
+    },
     Revoke {
         id: String,
     },
@@ -151,62 +158,9 @@ impl Request {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceClass {
-    #[default]
-    Phone,
-    Desktop,
-    Host,
-}
-
 #[cfg(feature = "client")]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerGrant {
-    /// Stable ID of the OX host that redeemed this invitation.
-    pub source: String,
-    pub may_launch: bool,
-    /// Receiver-side grant for `/api/memory/sync`. New links start with it
-    /// on. A link stored without the field reads as `false`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub may_sync_memory: bool,
-    /// Whether this destination accepts session moves from the source. New
-    /// links start with it on. A link stored without the field reads as `false`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub may_accept_moves: bool,
-    pub ceiling: ox_desk_core::modes::Level,
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct Device {
-    #[serde(default)]
-    pub class: DeviceClass,
-    #[cfg(feature = "client")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker: Option<WorkerGrant>,
-    #[serde(default)]
-    pub terminal: bool,
-    pub id: String,
-    pub label: String,
-    /// Which door the device paired through. Every device paired today has
-    /// `iroh_link::LOGIN`; any other value is a pairing made through
-    /// Tailscale, which the host drops when it loads its registry.
-    pub login: String,
-    pub last_used: i64,
-}
-
-/// A device the host dropped because it had paired through Tailscale. Listed
-/// so the operator learns why it stopped working and pairs it again.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LegacyPairing {
-    pub label: String,
-    #[serde(default)]
-    pub class: DeviceClass,
-    /// When the host dropped it. The note is kept as long as an unused
-    /// pairing would have been.
-    #[serde(default)]
-    pub dropped_at: i64,
-}
+pub use crate::devices::WorkerGrant;
+pub use crate::devices::{Device, DeviceClass, LegacyPairing};
 
 #[derive(Serialize, Deserialize)]
 pub struct Pairing {
@@ -431,6 +385,35 @@ mod previous_release_tests {
         assert!(reply(false, Some(&key)).normalized().enabled);
         // Previous release: Tailscale on, key off.
         assert!(!reply(true, None).normalized().enabled);
+    }
+
+    #[test]
+    fn device_details_are_optional_in_both_directions() {
+        #[derive(Deserialize)]
+        struct OldDevice {
+            class: DeviceClass,
+            id: String,
+            label: String,
+            login: String,
+            last_used: i64,
+            terminal: bool,
+        }
+        let old = json!({"class":"phone", "id":"device", "label":"Pocket", "login":KEY_LOGIN, "last_used":123, "terminal":true});
+        let mut read: Device = serde_json::from_value(old).unwrap();
+        assert_eq!(read.paired_at, None);
+        assert_eq!(read.client, crate::devices::ClientIdentity::default());
+        assert!(!read.push_alerts);
+        read.paired_at = Some(100);
+        read.client = crate::devices::ClientIdentity::new(Some("iOS"), Some("1.2.3"));
+        read.push_alerts = true;
+        let wire = serde_json::to_value(&read).unwrap();
+        let previous: OldDevice = serde_json::from_value(wire).unwrap();
+        assert_eq!(previous.class, read.class);
+        assert_eq!(previous.id, read.id);
+        assert_eq!(previous.label, read.label);
+        assert_eq!(previous.login, read.login);
+        assert_eq!(previous.last_used, read.last_used);
+        assert!(previous.terminal);
     }
 
     /// The previous release's administration requests, as far as invitations

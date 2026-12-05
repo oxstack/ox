@@ -51,6 +51,11 @@ impl Default for Preferences {
     }
 }
 impl Preferences {
+    pub(crate) fn alerts_enabled(&self) -> bool {
+        self.enabled
+            && (self.approval || self.question || self.finished || self.failed || self.goal_reached)
+    }
+
     pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
