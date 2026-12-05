@@ -2,6 +2,7 @@
 //! supervised by an OX helper, including workers in their own process groups.
 use crate::{
     engine::{Gateway, Message, Replier},
+    runtime::RuntimeConfig,
     transport::same_user,
     workers::Caller,
 };
@@ -9,11 +10,16 @@ use serde::Deserialize;
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::mpsc::{self, SyncSender},
     thread,
     time::Duration,
@@ -23,6 +29,9 @@ use std::{
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     WorkerPlacement,
+    AntigravityMcp {
+        token: String,
+    },
     Lease {
         id: String,
         parent: Option<String>,
@@ -88,15 +97,17 @@ impl Endpoint {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         Ok(Self { path, listener })
     }
-    pub(crate) fn listen(&self, tx: SyncSender<Message>) -> io::Result<()> {
+    pub(crate) fn listen(&self, tx: SyncSender<Message>, runtime: RuntimeConfig) -> io::Result<()> {
         let listener = self.listener.try_clone()?;
+        let runtime = std::sync::Arc::new(runtime);
         let leases = std::sync::Arc::new(std::sync::Mutex::new(Groups::default()));
         thread::spawn(move || {
             for socket in listener.incoming().flatten() {
                 let tx = tx.clone();
                 let leases = leases.clone();
+                let runtime = runtime.clone();
                 thread::spawn(move || {
-                    let _ = serve(socket, tx, &leases);
+                    let _ = serve(socket, tx, &leases, &runtime);
                 });
             }
         });
@@ -169,16 +180,54 @@ fn answer(
         .unwrap_or_else(|_| Err("The session host did not answer in time.".into()));
     reply(socket, result)
 }
+/// Spawn from the host so provider credentials and OX settings stay outside
+/// the Antigravity process. Once acknowledged, this connection carries MCP.
+fn antigravity_mcp(
+    mut socket: UnixStream,
+    runtime: &RuntimeConfig,
+    token: String,
+) -> io::Result<()> {
+    let scope = ox_desk_core::helper_identity::acp_scope(&token)?;
+    socket.set_read_timeout(None)?;
+    let input: OwnedFd = socket.try_clone()?.into();
+    let output: OwnedFd = socket.try_clone()?.into();
+    let mut child = Command::new(&runtime.ox)
+        .arg("--ox-antigravity-mcp-server-v1")
+        .current_dir(&scope.project)
+        .env("PATH", &runtime.path)
+        .env("OX_HOST_HELPER_TOKEN", token)
+        .env("OX_HOST_WORKER_ROUTE", serde_json::to_string(&scope.route)?)
+        .env_remove("OX_HOST_WORKER_PARENT")
+        .env(
+            "OX_MEMORY_MAX_SENSITIVITY",
+            ox_desk_core::memory::route_sensitivity_ceiling(&scope.route).as_str(),
+        )
+        .stdin(input)
+        .stdout(output)
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let ready = socket.write_all(&[1]);
+    drop(socket);
+    if ready.is_err() {
+        let _ = child.kill();
+    }
+    child.wait()?;
+    ready
+}
+
 fn serve(
     mut socket: UnixStream,
     tx: SyncSender<Message>,
     groups: &std::sync::Mutex<Groups>,
+    runtime: &RuntimeConfig,
 ) -> io::Result<()> {
     same_user(&socket)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     // An 8 KiB peer message can grow up to sixfold when JSON escapes its text.
     match frame(&mut socket, 128 * 1024)? {
         Request::WorkerPlacement => socket.write_all(&[1])?,
+        Request::AntigravityMcp { token } => return antigravity_mcp(socket, runtime, token),
         Request::Lease { id, parent } => {
             groups.lock().unwrap().register(&id, parent, &socket)?;
             let result = (|| {

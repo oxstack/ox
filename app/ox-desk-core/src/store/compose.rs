@@ -217,27 +217,42 @@ impl Store {
     /// Sender context plus the budgeted Tier-1 pinned memory brief, attached once on
     /// the first turn of a new session or worker so subsequent turns stay cache-stable.
     pub(super) fn first_turn_context(&self) -> (Option<String>, Option<crate::memory::Attachment>) {
-        let sender = self.sender_context();
-        if let Some(config) = &self.memory
-            && let Some(brief) =
-                crate::memory::first_turn_brief(config, &self.profile.project, &self.profile.route)
-        {
+        self.first_turn_context_with_tools(self.profile.route.runtime.supports_workers())
+    }
+
+    pub(super) fn first_turn_context_with_tools(
+        &self,
+        has_tools: bool,
+    ) -> (Option<String>, Option<crate::memory::Attachment>) {
+        let mut context = self.sender_context().into_iter().collect::<Vec<_>>();
+        let hosted = std::env::var_os("OX_HOST_LIFETIME_SOCKET").is_some();
+        if has_tools && hosted {
+            context.push("Use list_ox_hosts to discover paired worker hosts and their capabilities when choosing where to run a worker.".into());
+        }
+        let attachment = self.memory.as_ref().and_then(|config| {
+            let brief = crate::memory::first_turn_brief(
+                config,
+                &self.profile.project,
+                &self.profile.route,
+            )?;
             let entries = brief.lines().filter(|line| line.starts_with("- [")).count();
-            let attachment = (entries > 0).then(|| crate::memory::Attachment {
+            context.push(if has_tools {
+                format!("{brief}\n{}", crate::memory::RECALL_HINT)
+            } else {
+                brief
+            });
+            (entries > 0).then(|| crate::memory::Attachment {
                 entries,
                 from_parent_host: config
                     .brief_override
                     .as_deref()
                     .is_some_and(|brief| !brief.trim().is_empty()),
-            });
-            let context = match sender {
-                Some(sender) => format!("{sender}\n\n{brief}"),
-                None => brief,
-            };
-            (Some(context), attachment)
-        } else {
-            (sender, None)
-        }
+            })
+        });
+        (
+            (!context.is_empty()).then(|| context.join("\n\n")),
+            attachment,
+        )
     }
 
     /// Record an acknowledged startup brief or restore its saved metadata without opening a thread.
