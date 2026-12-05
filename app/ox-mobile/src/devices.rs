@@ -369,6 +369,10 @@ fn pairing_window(
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
     let p = Palette::get(cx);
     let busy = app.devices.busy;
+    if let Some(rename) = &app.devices.rename {
+        // Start above the keyboard even when Rename was tapped far down the list.
+        return scroll("rename-paired-device").child(rename_form(rename, busy, cx));
+    }
     let snapshot = app.devices.snapshot.as_ref();
     let content = column()
         .flex_shrink_0()
@@ -455,7 +459,8 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 ))
             })
             .children(reply.devices.iter().enumerate().map(|(index, device)| {
-                device_row(app, index, device, reply.this(device), busy, cx)
+                let this = reply.this(device);
+                device_row(index, device, this, busy, cx)
             }))
         });
     scroll("paired-devices").child(content)
@@ -563,8 +568,50 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
         })
 }
 
+fn rename_form(rename: &Rename, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
+    let input = rename.input.clone();
+    let id = rename.id.clone();
+    arcade::card(Palette::get(cx))
+        .child(section("Rename device", cx))
+        .child(keyboard_on_tap(
+            Input::new(&input)
+                .min_h(px(arcade::TOUCH_TARGET))
+                .disabled(busy),
+            input.read(cx).focus_handle(cx),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    button("save-device-name", "Save name")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let label = input.read(cx).value().to_string();
+                            perform(
+                                app,
+                                window,
+                                cx,
+                                Action::Rename {
+                                    id: id.clone(),
+                                    label,
+                                },
+                            );
+                        })),
+                )
+                .child(
+                    button("cancel-device-name", "Cancel")
+                        .disabled(busy)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.devices.close_rename();
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
 fn device_row(
-    app: &Mobile,
     index: usize,
     device: &Device,
     this: bool,
@@ -602,51 +649,6 @@ fn device_row(
                     }),
             )
         });
-    if let Some(rename) = app
-        .devices
-        .rename
-        .as_ref()
-        .filter(|draft| draft.id == device.id)
-    {
-        let input = rename.input.clone();
-        return card
-            .child(keyboard_on_tap(
-                Input::new(&input)
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .disabled(busy),
-                input.read(cx).focus_handle(cx),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        button(("save-device-name", index), "Save name")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                let label = input.read(cx).value().to_string();
-                                perform(
-                                    app,
-                                    window,
-                                    cx,
-                                    Action::Rename {
-                                        id: id.clone(),
-                                        label,
-                                    },
-                                );
-                            })),
-                    )
-                    .child(
-                        button(("cancel-device-name", index), "Cancel")
-                            .disabled(busy)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.devices.close_rename();
-                                cx.notify();
-                            })),
-                    ),
-            );
-    }
     let revoke = id.clone();
     let default_name = label.clone();
     card.child(
