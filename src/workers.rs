@@ -371,18 +371,10 @@ fn recall_ceiling(local_only: Option<&str>, cap: Option<&str>) -> ox_memory::Sen
         .map_or(assumed, |cap| assumed.min(cap))
 }
 
-/// ACP launches this stdio MCP server with a credential issued by the OX host.
-pub(crate) async fn antigravity_stdio(
-    home: &Path,
-    project: &std::ffi::OsStr,
-) -> Result<u8, RelayError> {
+/// The OX host connects this server's stdio to an ACP gateway connection.
+pub(crate) async fn antigravity_stdio(home: &Path) -> Result<u8, RelayError> {
     if !crate::host_lifetime::hosted() || std::env::var_os("OX_HOST_HELPER_TOKEN").is_none() {
         return Err("Antigravity MCP requires an OX session host.".into());
-    }
-    // ACP may share its group with this child. Give the host lease a private group
-    // to retire, without signalling the ACP agent or its other MCP servers.
-    if unsafe { libc::getpgrp() != libc::getpid() && libc::setpgid(0, 0) == -1 } {
-        return Err(std::io::Error::last_os_error().into());
     }
     crate::host_lifetime::supervise()?;
     let service = Service::new(
@@ -390,7 +382,7 @@ pub(crate) async fn antigravity_stdio(
         crate::random_token()?,
         String::new(),
         home,
-        Path::new(project).canonicalize()?,
+        std::env::current_dir()?.canonicalize()?,
         None,
         None,
         Tools::All,

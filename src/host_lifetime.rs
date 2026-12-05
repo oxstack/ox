@@ -28,6 +28,36 @@ fn request(addr: &std::ffi::OsStr, body: Value) -> io::Result<UnixStream> {
     }
     Ok(socket)
 }
+/// The ACP-launched process only bridges stdio. The trusted host launches
+/// the MCP implementation with its own provider configuration and credentials.
+pub(crate) fn antigravity_mcp_proxy() -> io::Result<u8> {
+    let endpoint = env::var_os(ENDPOINT)
+        .ok_or_else(|| io::Error::other("Missing OX session host endpoint"))?;
+    let token = env::var("OX_HOST_HELPER_TOKEN")
+        .map_err(|_| io::Error::other("Missing OX session credential"))?;
+    let mut socket = request(&endpoint, json!({"type":"antigravity_mcp","token":token}))?;
+    socket.set_read_timeout(None)?;
+    socket.set_write_timeout(None)?;
+    let mut input = socket.try_clone()?;
+    thread::Builder::new()
+        .name("ox-mcp-input".into())
+        .spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut input);
+            let _ = input.shutdown(std::net::Shutdown::Write);
+        })?;
+    let mut output = io::stdout().lock();
+    let mut buffer = [0; 8192];
+    loop {
+        let len = socket.read(&mut buffer)?;
+        if len == 0 {
+            return Ok(0);
+        }
+        output.write_all(&buffer[..len])?;
+        // The peer may wait for this response before sending anything else.
+        output.flush()?;
+    }
+}
+
 pub(crate) fn supervise() -> io::Result<()> {
     let Some(addr) = env::var_os(ENDPOINT) else {
         return Ok(());

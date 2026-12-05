@@ -3,7 +3,8 @@
 Usage: python3 app/tests/host_antigravity_session.py OX_HOST OX [LINUX_AGY]
 The optional official binary exercises the signed-out service in an isolated home.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import base64
 import json
 import os
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 
 from host_fixture import session_host
 from host_stock_session import Client as SessionClient, ask, change
@@ -386,13 +388,56 @@ def text_only(root, host, helper, log):
     print("PASS: a text-only ACP server reports the attachment error before creating a session")
 
 
+class EnvProvider(BaseHTTPRequestHandler):
+    def do_POST(self):
+        assert self.path == "/v1/responses", self.path
+        assert self.headers.get("Authorization") == "Bearer fixture-host-only-key"
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert request["model"] == "fixture-model", request
+        event = {"type": "response.completed", "response": {"output": [
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "The host API key worked."}]}]}}
+        body = f"data: {json.dumps(event)}\n\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+@contextmanager
+def env_provider(root, env):
+    env["ANTIGRAVITY_FIXTURE_API_KEY"] = "fixture-host-only-key"
+    with HTTPServer(("127.0.0.1", 0), EnvProvider) as provider:
+        (root / "codex/codeox.toml").write_text(f"""
+[providers.fixture]
+base_url = "http://127.0.0.1:{provider.server_port}/v1"
+wire_api = "responses"
+env_key = "ANTIGRAVITY_FIXTURE_API_KEY"
+discovery = false
+[[providers.fixture.models]]
+id = "fixture-model"
+""")
+        worker = Thread(target=provider.serve_forever)
+        worker.start()
+        try:
+            yield
+        finally:
+            provider.shutdown()
+            worker.join()
+
+
 def worker_launch(root, host, helper, log):
     env = setup(root, host, helper)
     env["CLAUDE_CONFIG_DIR"] = str(root / "project/native")
     install_claude(root)
     install_fixture(root, "agy", "antigravity-acp.py")
     route = scope(root, "antigravity")
-    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as target:
+    with env_provider(root, env), session_host(root / "bin/ox-host", root, env, log), \
+            closing(Client(env["OX_HOST_SOCKET"])) as target:
         ready(target, route)
         target.act(route, "start-worker", {"send_text": [None, "Start one OX worker"]})
         session = response(target, "start-worker", {"opened"})["thread"]
@@ -405,7 +450,7 @@ def worker_launch(root, host, helper, log):
         assert row["detail"]["worker_notice"]["status"] == "completed", row
         assert texts(state["transcripts"][session], "assistant") == [
             "Started the fixture worker.", "Received the fixture worker result."]
-    print("PASS: Antigravity launches a worker and receives its result in the parent thread")
+    print("PASS: Antigravity uses a host-only API key, starts a worker, and receives its result")
 
 
 def check(test, *paths):
