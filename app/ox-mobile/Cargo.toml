@@ -35,6 +35,11 @@ uuid = { version = "1", features = ["v4"] }
 ox-host-web = { path = "../ox-host-web", features = ["client"] }
 qrcode = { version = "0.14", default-features = false }
 quircs = "0.10.3"
+# The relay gate's App Attest client is iOS-only; its pure parts and its HTTP
+# client are built and tested on the host too.
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
+sha2 = "0.10"
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 gpui.workspace = true
@@ -61,6 +66,10 @@ gpui-mobile.workspace = true
 security-framework = "3"
 core-foundation = "0.10"
 security-framework-sys = "2"
+# App Attest vouching at the OX relay gate (src/relay_vouch.rs).
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
+sha2 = "0.10"
 
 [target.'cfg(target_os = "android")'.dependencies]
 gpui-mobile = { workspace = true, features = ["default"] }
