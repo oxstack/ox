@@ -279,11 +279,9 @@ fn scope_matches(entry: &MemoryEntry, query: &RecallQuery) -> bool {
     if query.include_all_scopes {
         return true;
     }
-    match &entry.scope {
-        Scope::Global => true,
-        Scope::Project(p) => query.project.as_deref() == Some(p.as_str()),
-        Scope::Host(h) => query.host.as_deref() == Some(h.as_str()),
-    }
+    entry
+        .scope
+        .applies_to(query.project.as_deref(), query.host.as_deref())
 }
 
 fn prior_score(entry: &MemoryEntry, query: &RecallQuery, routing_intent: bool) -> f64 {

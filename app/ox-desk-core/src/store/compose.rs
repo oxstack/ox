@@ -236,11 +236,7 @@ impl Store {
                 &self.profile.route,
             )?;
             let entries = brief.lines().filter(|line| line.starts_with("- [")).count();
-            context.push(if has_tools {
-                format!("{brief}\n{}", crate::memory::RECALL_HINT)
-            } else {
-                brief
-            });
+            context.push(brief);
             (entries > 0).then(|| crate::memory::Attachment {
                 entries,
                 from_parent_host: config
@@ -249,6 +245,9 @@ impl Store {
                     .is_some_and(|brief| !brief.trim().is_empty()),
             })
         });
+        if has_tools && self.memory.is_some() {
+            context.push(ox_memory::agent_guidance().into());
+        }
         (
             (!context.is_empty()).then(|| context.join("\n\n")),
             attachment,
@@ -2476,6 +2475,28 @@ mod tests {
             },
         });
         assert!(!t.interrupted(), "a finished turn is done");
+    }
+
+    #[test]
+    fn empty_memory_guides_the_first_turn_without_an_attachment_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ready();
+        store.enable_memory(dir.path().join("memory.json"), "host-a".into());
+        for runtime in [
+            crate::runtime::Runtime::Codex,
+            crate::runtime::Runtime::Claude,
+        ] {
+            store.profile.route = runtime.route(None);
+            let (context, attachment) = store.first_turn_context();
+            assert!(context.unwrap().contains(ox_memory::agent_guidance()));
+            assert!(attachment.is_none());
+            assert!(store.sender_context().is_none());
+        }
+        store.profile.route = crate::runtime::Runtime::Antigravity.route(None);
+        assert_eq!(store.first_turn_context_with_tools(false), (None, None));
+        let (context, receipt) = store.first_turn_context_with_tools(true);
+        assert!(context.unwrap().contains(ox_memory::agent_guidance()));
+        assert!(receipt.is_none());
     }
 
     #[test]

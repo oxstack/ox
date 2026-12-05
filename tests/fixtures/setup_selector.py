@@ -481,6 +481,14 @@ for args, sign_in, expected in (
         for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
             assert overlay["env"][key] == "", (key, overlay)
         del argv[i:i + 2]
+    if expected[0] == "claude":
+        server = json.loads(argv.pop().removeprefix("--mcp-config="))["mcpServers"]["ox_workers"]
+        assert server["url"].startswith("http://127.0.0.1:")
+    else:
+        assert argv[3::2] == ["-c"] * 3
+        assert argv[4].startswith('mcp_servers.ox_workers.url="http://127.0.0.1:')
+        assert argv[6::2] == ['mcp_servers.ox_workers.bearer_token_env_var="OX_WORKER_SESSION"', 'mcp_servers.ox_workers.tool_timeout_sec=120']
+        del argv[3:]
     assert argv == expected and registry is None, (text, argv)
     assert "What would you like to use?" not in text
 print("plain commands: launch signed-in stock clients without reopening setup")
@@ -541,6 +549,9 @@ for main_model, options, config, expected in (
         expected_classifier=expected,
     )
     assert drop_session(argv) is not None, argv
+    mcp, = [arg for arg in argv if arg.startswith("--mcp-config=")]
+    assert "ox_workers" in json.loads(mcp.split("=", 1)[1])["mcpServers"]
+    argv.remove(mcp)
     assert argv[0] == "claude" and argv[3:] == ["--model", main_model], argv
 print("Claude launch: native review default, translated review fallback, and configured Sonnet classifier")
 

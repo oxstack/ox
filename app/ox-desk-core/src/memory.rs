@@ -111,12 +111,9 @@ fn sensitivity_ceiling(
 }
 
 /// Maximum UTF-8 bytes for the rendered Tier-1 brief body so that
-/// `sender_context + brief + recall hint` always fits inside Claude's 2048-byte context limit,
+/// the host can include sender and memory guidance inside Claude's 2048-byte context limit,
 /// even for multibyte CJK/emoji text.
 pub const MAX_BRIEF_BYTES: usize = 1400;
-
-pub(crate) const RECALL_HINT: &str =
-    "(Use recall_ox_memory for additional saved preferences or project facts.)";
 
 fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {

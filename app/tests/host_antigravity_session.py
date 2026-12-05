@@ -340,7 +340,7 @@ def yolo_with_memory(root, host, helper, log):
     assert before[0]["annotations"]["audience"] == ["assistant"], before
     resource = before[0]["resource"]["text"]
     assert "OX Desktop" in resource and PINNED_MEMORY in resource and LOCAL_MEMORY not in resource, resource
-    assert "list_ox_hosts" in resource and "recall_ox_memory" in resource, resource
+    assert all(tool in resource for tool in ("list_ox_hosts", "recall_ox_memory", "save_ox_memory")), resource
     assert before[1:] == [{"type": "text", "text": first}, ACP_IMAGE], before
     assert [part for part in after if part["type"] != "resource"] == [ACP_IMAGE], after
     assert PINNED_MEMORY not in json.dumps(after) and LOCAL_MEMORY not in json.dumps(after), after

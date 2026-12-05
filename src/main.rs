@@ -425,20 +425,14 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     app.client_kind = client_kind;
     // Hosted parents can delegate across hosts on their own billing route.
     let tools = if host_lifetime::hosted() {
-        Some(workers::Tools::Hosted)
-    } else if workers::antigravity_installed() {
-        Some(workers::Tools::Consultation)
+        workers::Tools::Hosted
     } else {
-        None
+        workers::Tools::standalone()
     };
-    let gateway = if let Some(tools) = tools {
-        workers::Relay::load(&codex_home)
-            .await?
-            .map(|relay| relay.attach(&args, &codex_home, client_kind, tools))
-            .transpose()?
-    } else {
-        None
-    };
+    let gateway = workers::Relay::load()
+        .await?
+        .map(|relay| relay.attach(&args, &codex_home, client_kind, tools))
+        .transpose()?;
     let (mcp, gateway) = gateway.map_or((vec![], None), |(mcp, g)| (mcp, Some(g)));
     let (mut command, _claude_settings) = match codex_profile {
         Some(home) => {
@@ -473,7 +467,7 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
                 .filter(|alias| favorites.iter().any(|favorite| favorite == alias))
                 .collect();
             let (command, settings) = clients::claude_command(
-                args,
+                mcp.into_iter().chain(args).collect(),
                 &origin,
                 &token,
                 &app.claude_aliases(),
@@ -485,8 +479,6 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
                 },
                 |model| app.claude_model_info(model),
             )?;
-            let mut command = command;
-            command.args(&mcp);
             (command, Some(settings))
         }
     };

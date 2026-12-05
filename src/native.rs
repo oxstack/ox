@@ -358,7 +358,7 @@ async fn launch_session(
     let args = args.as_slice();
     let relay = match relay {
         Some(relay) => Some(relay),
-        None => crate::workers::Relay::load(home).await?,
+        None => crate::workers::Relay::load().await?,
     };
     match relay {
         Some(relay) => relay.launch(command, args, home, client).await,

@@ -26,7 +26,30 @@ def rpc(method, **params):
         return json.load(response)["result"]
 
 
-assert {t["name"] for t in rpc("tools/list")["tools"]} == {"ask_ox_antigravity", "list_ox_models"}
+names = {t["name"] for t in rpc("tools/list")["tools"]}
+if os.environ.get("FIXTURE_MEMORY_ONLY"):
+    assert names == {"recall_ox_memory", "save_ox_memory"}, names
+    guidance = rpc("initialize")["instructions"]
+    if os.path.basename(sys.argv[0]) == "claude":
+        assert "save_ox_memory" in guidance and "project_dir" in guidance
+        assert rpc("tools/call", name="recall_ox_memory", arguments={})["structuredContent"]["memories"] == []
+        for args in [
+            {"text": "Use nautical miles.", "scope": "global", "kind": "preference"},
+            {"text": "Table name: Tide Ledger.", "scope": "project", "project_dir": "../atlas"},
+        ]:
+            assert rpc("tools/call", name="save_ox_memory", arguments=args)["structuredContent"]["action"] == "created"
+    else:
+        assert "only when the user asks" in guidance
+        def recall(args):
+            rows = rpc("tools/call", name="recall_ox_memory", arguments=args)["structuredContent"]["memories"]
+            return {row["text"] for row in rows}
+        across = rpc("tools/call", name="recall_ox_memory", arguments={"scope":"all"})["structuredContent"]["memories"]
+        assert {m["text"]: m["applies_here"] for m in across} == {"Use nautical miles.": True, "Table name: Tide Ledger.": False}
+        assert recall({}) == {"Use nautical miles."}
+        assert recall({"project_dir": "../atlas"}) == {"Use nautical miles.", "Table name: Tide Ledger."}
+    sys.exit()
+
+assert names == {"ask_ox_antigravity", "list_ox_models", "recall_ox_memory", "save_ox_memory"}
 catalog = rpc("tools/call", name="list_ox_models", arguments={"query": "Neon 4"})
 model, = catalog["structuredContent"]["antigravity_models"]
 assert model["model"] == "gemini-4-neon-high"
