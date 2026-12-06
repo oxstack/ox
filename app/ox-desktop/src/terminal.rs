@@ -127,6 +127,31 @@ const FONT: &str = if cfg!(target_os = "macos") {
     "monospace"
 };
 
+fn terminal_font(display: &display::Display, _cx: &App) -> Font {
+    let font = display.font(FONT);
+    #[cfg(target_os = "linux")]
+    if font.family.eq_ignore_ascii_case("monospace") {
+        use gpui_component::ActiveTheme as _;
+        use std::sync::OnceLock;
+        static SYSTEM_MONOSPACE: OnceLock<Option<SharedString>> = OnceLock::new();
+        // GPUI's Linux shaper loads concrete family names. Giving it the generic
+        // alias selects the UI face and sizes every terminal cell to its wide M.
+        let family = SYSTEM_MONOSPACE.get_or_init(|| {
+            let fonts = font_kit::source::SystemSource::new()
+                .select_family_by_name("monospace")
+                .ok()?;
+            Some(fonts.fonts().first()?.load().ok()?.family_name().into())
+        });
+        return Font {
+            family: family
+                .clone()
+                .unwrap_or_else(|| _cx.theme().mono_font_family.clone()),
+            ..font
+        };
+    }
+    font
+}
+
 fn client_theme(palette: Palette) -> ox_host_web::terminal_protocol::ClientTheme {
     theme::terminal_theme(
         [
@@ -173,7 +198,7 @@ fn terminal_metrics(
     p: Palette,
     cx: &App,
 ) -> (Font, Pixels, Size<Pixels>) {
-    let font = display.font(FONT);
+    let font = terminal_font(display, cx);
     let font_size = display.font_size(p.text(Step::Ui));
     let cells = size(
         display::cell_advance(cx, &font, font_size),
@@ -702,7 +727,7 @@ impl Render for Panel {
                             div()
                                 .bg(rgb(p.panel))
                                 .p_3()
-                                .font_family(FONT)
+                                .font_family(terminal_font(&self.display, cx).family)
                                 .child(self.preview.clone()),
                         )
                         .children(self.status.clone())

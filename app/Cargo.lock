@@ -5861,6 +5861,7 @@ dependencies = [
  "tungstenite",
  "uuid",
  "zbus 5.19.0",
+ "zed-font-kit",
 ]
 
 [[package]]

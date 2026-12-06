@@ -42,6 +42,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+font-kit = { package = "zed-font-kit", version = "0.14.1-zed" }
 zbus = "5.19"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "location"] }
 tokio = { version = "1", features = ["time"] }
