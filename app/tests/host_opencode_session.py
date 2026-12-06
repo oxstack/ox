@@ -251,6 +251,10 @@ def exercise(root, host, ox, stock, provider, network):
             # phone does through the bridge, lists the route and opens it.
             with closing(Client(env["OX_HOST_SOCKET"], 3)) as paired:
                 assert route["route"] in paired.hello["routes"], paired.hello
+                assert "worker_runtime_opencode" in paired.hello["capabilities"], paired.hello
+                paired.send(type="discover", id="phone-projects", projects="list")
+                directory = paired.until(lambda f: f["type"] == "discovered_end")["directory"]
+                assert route["route"] in directory["routes"], directory
                 # The readiness probe stays an answer for OX Desktop on this computer.
                 assert not available(paired, project)
                 paired.open(None)

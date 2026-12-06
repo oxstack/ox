@@ -277,7 +277,8 @@ pub const WORKER_SETTINGS: [&str; 13] = [
     "placement.NAME",
 ];
 
-/// Reads a route as typed: `codex`, `claude`, `antigravity` (or `agy`), or `codex:ALIAS` / `claude:ALIAS` for an ox API model.
+/// Reads a worker route. Codex and Claude take an optional API alias,
+/// Antigravity uses its account, and OpenCode requires an API alias.
 pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
     use crate::runtime::Runtime;
     let (runtime, alias) = match text.trim().split_once(':') {
@@ -288,14 +289,18 @@ pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
         "codex" => Runtime::Codex,
         "claude" => Runtime::Claude,
         "antigravity" | "agy" => Runtime::Antigravity,
+        "opencode" => Runtime::OpenCode,
         _ => {
             return Err(format!(
-                "{text:?} is not a worker route. Use codex, claude, antigravity, codex:ALIAS or claude:ALIAS."
+                "{text:?} is not a worker route. Use codex, claude, antigravity, codex:ALIAS, claude:ALIAS or opencode:ALIAS."
             ));
         }
     };
     if alias.is_some() && !runtime.supports_api() {
         return Err("Antigravity uses its Google account and takes no OX API alias.".into());
+    }
+    if runtime == Runtime::OpenCode && alias.is_none() {
+        return Err("OpenCode runs on OX API models. Use opencode:ALIAS.".into());
     }
     if alias.as_deref().is_some_and(str::is_empty) {
         return Err(format!("{text:?} names no API model alias."));
@@ -515,13 +520,21 @@ mod tests {
 
     #[test]
     fn routes_read_as_typed_and_print_back() {
-        for text in ["codex", "claude", "agy", "codex:gpt-5", "claude:sonnet"] {
+        for text in [
+            "codex",
+            "claude",
+            "agy",
+            "codex:gpt-5",
+            "claude:sonnet",
+            "opencode:provider/model",
+        ] {
             assert_eq!(route_text(&parse_route(text).unwrap()), text);
         }
         assert_eq!(parse_route("antigravity"), parse_route("agy"));
         assert!(parse_route("antigravity:x").is_err());
         assert!(parse_route("opencode").is_err());
         assert!(parse_route("codex:").is_err());
+        assert!(parse_route("opencode:").is_err());
         let mut w = ProjectWorkers {
             allowed_routes: Some(vec![
                 crate::runtime::Runtime::Antigravity.route(None),
