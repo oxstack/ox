@@ -295,6 +295,8 @@ you call it done.
   --retry` does not repeat an HTTP/2 stream error. Fetch a file whose SHA-256
   you know with `app/ci/fetch-verified.sh`: it keeps a verified copy and
   tries each source with `--retry-all-errors`.
+- **macOS provides a BSD `sha256sum`.** It lacks GNU long options. Read the
+  digest from stdin and compare it as `app/ci/fetch-verified.sh` does.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
   resolves features for the packages it is asked for, so the narrower build
   compiles the shared crates and the test again. The package job builds every
