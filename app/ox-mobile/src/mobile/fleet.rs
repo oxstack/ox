@@ -129,6 +129,9 @@ fn failed_runs(routines: &RoutineResponse) -> impl Iterator<Item = (&str, &Routi
 impl Mobile {
     pub(super) fn watch_home_routines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fleet.home_watch = None;
+        if !window.is_window_active() {
+            return;
+        }
         let Some(client) = self
             .client
             .clone()
@@ -241,7 +244,7 @@ impl Mobile {
 
     pub(super) fn watch_fleet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fleet.pause();
-        if self.screen != Screen::Hosts {
+        if self.screen != Screen::Hosts || !window.is_window_active() {
             return;
         }
         self.fleet.hosts.retain(|pairing, _| {

@@ -1236,6 +1236,11 @@ impl Mobile {
                 app.refresh_motion(cx);
                 app.sync_platform_appearance(cx);
                 app.recovery.activated();
+                match app.screen {
+                    Screen::Projects => app.watch_home_routines(window, cx),
+                    Screen::Hosts => app.watch_fleet(window, cx),
+                    _ => {}
+                }
                 if matches!(
                     app.screen,
                     Screen::Projects | Screen::Project | Screen::Catalog
@@ -1247,6 +1252,9 @@ impl Mobile {
                 app.start_live_activity_refresh(window, cx, true);
                 cx.notify();
             } else {
+                app.fleet.pause_home();
+                app.fleet.pause();
+                cx.notify();
                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                 {
                     app.preview_refresh = None;
