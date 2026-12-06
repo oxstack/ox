@@ -25,6 +25,8 @@ mod alert_settings;
 mod approval_routing;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod code_copy;
 #[cfg(any(target_os = "ios", test))]
 mod composer_caret;
 #[cfg(any(target_os = "ios", target_os = "android", test))]

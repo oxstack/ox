@@ -1,10 +1,9 @@
 //! Presentation of stock transcript items. Collapsed rows and expanded previews do bounded work.
-use crate::appearance::Palette;
-use crate::appearance::Step;
+use crate::appearance::{Palette, Step, mix};
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
-    ActiveTheme, WindowExt,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Icon, IconName, Sizable as _, WindowExt,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     text::{TextView, TextViewStyle},
 };
 use ox_desk_core::transcript::{Entry, item::Item};
@@ -15,16 +14,124 @@ const PREVIEW_BYTES: usize = 6 * 1024;
 const PREVIEW_HEAD: usize = 20;
 const PREVIEW_TAIL: usize = 20;
 
-fn copy_key(prefix: &str, text: &str) -> String {
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    format!("{prefix}:{hash:016x}")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeActionStyle {
+    bg: u32,
+    border: u32,
+    fg: u32,
+    hover_bg: u32,
+    hover_border: u32,
+    hover_fg: u32,
+    active_bg: u32,
 }
 
-pub(super) fn markdown(view: TextView, project: Option<std::path::PathBuf>) -> TextView {
+fn code_action_style(p: Palette, copied: bool) -> CodeActionStyle {
+    if copied {
+        let bg = mix(p.panel, p.success, 10);
+        let hover_bg = mix(p.panel, p.success, 12);
+        CodeActionStyle {
+            bg,
+            border: p.success,
+            fg: p.success,
+            hover_bg,
+            hover_border: p.success,
+            hover_fg: p.success,
+            active_bg: hover_bg,
+        }
+    } else {
+        CodeActionStyle {
+            bg: mix(p.panel, p.bg, 45),
+            border: p.line,
+            fg: p.muted,
+            hover_bg: p.raised,
+            hover_border: p.line_strong,
+            hover_fg: p.fg,
+            active_bg: mix(p.panel, p.accent, 18),
+        }
+    }
+}
+
+fn code_block_metrics(text_base: u32) -> (f32, f32, f32) {
+    let scale = text_base as f32 / 16.;
+    let pill_h = (26. * scale).round().max(crate::kit::CHIP_HEIGHT);
+    let icon_px = (12. * scale).round().max(12.);
+    // `code_block_actions` sits 8 px from the top; keep an 8 px breathing gap above line 1.
+    let top_pad = pill_h + 16.;
+    (pill_h, icon_px, top_pad)
+}
+
+fn code_copy_key(scope: &str, span: Option<(usize, usize)>, code: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&(scope.len() as u64).to_le_bytes());
+    feed(scope.as_bytes());
+    match span {
+        Some((start, end)) => {
+            feed(&[1]);
+            feed(&(start as u64).to_le_bytes());
+            feed(&(end as u64).to_le_bytes());
+        }
+        None => feed(&[0]),
+    }
+    feed(&(code.len() as u64).to_le_bytes());
+    feed(code.as_bytes());
+    format!("copy-code:{hash:016x}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_action_button(
+    id: &'static str,
+    p: Palette,
+    style: CodeActionStyle,
+    pill_h: f32,
+    icon_px: f32,
+    icon: IconName,
+    label: &'static str,
+    accessibility_label: &'static str,
+    tooltip: &'static str,
+    cx: &App,
+) -> Button {
+    Button::new(id)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(rgb(style.fg).into())
+                .hover(rgb(style.hover_bg).into())
+                .active(rgb(style.active_bg).into()),
+        )
+        .small()
+        .compact()
+        .h(px(pill_h))
+        .px(px(crate::kit::SPACE_S))
+        .rounded(px(crate::kit::CONTROL_RADIUS))
+        .bg(rgb(style.bg))
+        .border_1()
+        .border_color(rgb(style.border))
+        .text_size(p.text(Step::Meta))
+        .text_color(rgb(style.fg))
+        .hover(move |this| {
+            this.bg(rgb(style.hover_bg))
+                .border_color(rgb(style.hover_border))
+                .text_color(rgb(style.hover_fg))
+        })
+        .icon(Icon::new(icon).size(px(icon_px)))
+        .label(label)
+        .accessibility_label(accessibility_label)
+        .tooltip(tooltip)
+}
+
+pub(super) fn markdown(
+    view: TextView,
+    scope: SharedString,
+    project: Option<std::path::PathBuf>,
+    p: Palette,
+) -> TextView {
+    let (_, _, top_pad) = code_block_metrics(p.text_base);
     let mut card = StyleRefinement::default()
-        .pt(px(42.))
+        .pt(px(top_pad))
         .pb(px(14.))
         .px_4()
         .rounded_lg()
@@ -35,54 +142,92 @@ pub(super) fn markdown(view: TextView, project: Option<std::path::PathBuf>) -> T
     view.style(TextViewStyle::default().code_block(card))
         .code_block_actions(move |block, _, cx| {
             let code = block.code();
-            let shell = match block.lang().as_deref() {
+            let has_code = !code.is_empty();
+            let lang = block.lang().filter(|lang| !lang.trim().is_empty());
+            let shell = match lang.as_deref() {
                 Some("sh" | "shell") => Some("/bin/sh"),
                 Some("bash") => Some("/bin/bash"),
                 Some("zsh") => Some("/bin/zsh"),
                 _ => None,
             };
-            let review = project.clone().zip(shell);
+            let review = has_code.then(|| project.clone().zip(shell)).flatten();
             let script = code.clone();
-            let key = copy_key("copy-code", &code);
-            let copied = crate::kit::copied_recently(&key);
+            let span = block.span.map(|span| (span.start, span.end));
+            let key = code_copy_key(&scope, span, &code);
+            let copied = has_code && crate::kit::copied_recently(&key);
             let p = Palette::get(cx);
+            let (pill_h, icon_px, _) = code_block_metrics(p.text_base);
             let mono = cx.theme().mono_font_family.clone();
+            let idle_style = code_action_style(p, false);
+            let copy_style = code_action_style(p, copied);
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .font_family(mono.clone())
-                        .text_size(p.text(Step::Meta))
-                        .text_color(rgb(p.muted))
-                        .child(block.lang().unwrap_or_else(|| "Code".into())),
-                )
-                .child(
-                    Button::new("copy-code")
-                        .ghost()
-                        .compact()
-                        .h(px(24.))
-                        .label(if copied { "Copied ✓" } else { "Copy" })
-                        .accessibility_label("Copy code block")
-                        .tooltip("Copy code block")
+                .gap(px(6.))
+                .when_some(lang, |bar, lang| {
+                    bar.child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .px(px(crate::kit::SPACE_XS))
+                            .child(lang),
+                    )
+                })
+                .when_some(review, |bar, (dir, shell)| {
+                    bar.child(
+                        code_action_button(
+                            "review-shell-block",
+                            p,
+                            idle_style,
+                            pill_h,
+                            icon_px,
+                            IconName::SquareTerminal,
+                            "Review in terminal",
+                            "Review shell snippet in terminal",
+                            "Review this shell snippet before running it in the session directory",
+                            cx,
+                        )
+                        .on_click(move |_, window, cx| {
+                            let command = crate::terminal::TerminalCommand {
+                                program: shell.into(),
+                                args: vec!["-c".into(), script.as_ref().into()],
+                            };
+                            if let Err(message) =
+                                crate::terminal::open(dir.clone(), Some(command), |_, _| {}, cx)
+                            {
+                                window.push_notification(message, cx);
+                            }
+                        }),
+                    )
+                })
+                .when(has_code, |bar| {
+                    bar.child(
+                        code_action_button(
+                            "copy-code",
+                            p,
+                            copy_style,
+                            pill_h,
+                            icon_px,
+                            if copied {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            },
+                            if copied { "Copied" } else { "Copy" },
+                            if copied {
+                                "Copied code block"
+                            } else {
+                                "Copy code block"
+                            },
+                            "Copy code block",
+                            cx,
+                        )
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
                             crate::kit::mark_copied(key.clone(), cx);
                         }),
-                )
-                .when_some(review, |bar,(dir,shell)| {
-                    bar.child(Button::new("review-shell-block").ghost().compact().h(px(24.))
-                        .label("Review in terminal")
-                        .tooltip("Review this shell snippet before running it in the session directory")
-                        .on_click(move |_, window, cx| {
-                            let command=crate::terminal::TerminalCommand {
-                                program:shell.into(), args:vec!["-c".into(),script.as_ref().into()],
-                            };
-                            if let Err(message)=crate::terminal::open(dir.clone(),Some(command),|_,_|{},cx) {
-                                window.push_notification(message,cx);
-                            }
-                        }))
+                    )
                 })
         })
 }
@@ -682,5 +827,46 @@ mod tests {
             assert!(registry.language(language).is_some(), "{language}");
         }
         assert!(registry.language("unknown-fixture").is_none());
+    }
+
+    #[test]
+    fn code_copy_key_scopes_feedback_by_message_and_block_span() {
+        let same = "cargo test --locked";
+        let first = super::code_copy_key("thread-a/t1/i1", Some((0, 20)), same);
+        let second_in_message = super::code_copy_key("thread-a/t1/i1", Some((40, 60)), same);
+        let other_thread = super::code_copy_key("thread-b/t1/i1", Some((0, 20)), same);
+        let repeat = super::code_copy_key("thread-a/t1/i1", Some((0, 20)), same);
+
+        assert_eq!(first, repeat);
+        assert_ne!(first, second_in_message);
+        assert_ne!(first, other_thread);
+    }
+
+    #[test]
+    fn code_action_pill_passes_wcag_aa_contrast_and_scales_clearance() {
+        for light in [false, true] {
+            let p = crate::appearance::Palette::house(light);
+            for copied in [false, true] {
+                let s = super::code_action_style(p, copied);
+                assert!(
+                    crate::appearance::contrast(s.fg, s.bg) >= 4.5,
+                    "rest contrast failed (light={light}, copied={copied})"
+                );
+                assert!(
+                    crate::appearance::contrast(s.hover_fg, s.hover_bg) >= 4.5,
+                    "hover contrast failed (light={light}, copied={copied})"
+                );
+                assert!(
+                    crate::appearance::contrast(s.fg, s.active_bg) >= 4.5,
+                    "active contrast failed (light={light}, copied={copied})"
+                );
+            }
+        }
+        for base in [14, 16, 18, 20] {
+            let (pill_h, icon_px, top_pad) = super::code_block_metrics(base);
+            assert!(pill_h >= crate::kit::CHIP_HEIGHT);
+            assert!(icon_px >= 12.0);
+            assert!(top_pad >= pill_h + 16.0);
+        }
     }
 }
