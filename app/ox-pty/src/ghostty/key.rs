@@ -19,19 +19,33 @@ pub struct KeyEvent<'a> {
     pub repeat: bool,
 }
 
-#[derive(Default)]
-struct Encoder {
-    encoder: Handle,
-    event: Handle,
+pub(super) struct Encoder(Handle);
+
+impl Encoder {
+    pub(super) fn new() -> io::Result<Self> {
+        let mut encoder = Self(std::ptr::null_mut());
+        // SAFETY: The output pointer belongs to the encoder being constructed.
+        checked("key encoder creation", unsafe {
+            ghostty_key_encoder_new(null(), &mut encoder.0)
+        })?;
+        Ok(encoder)
+    }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // SAFETY: Handles are owned here and may be null on initialization failure.
-        unsafe {
-            ghostty_key_event_free(self.event);
-            ghostty_key_encoder_free(self.encoder);
-        }
+        // SAFETY: This handle is owned here.
+        unsafe { ghostty_key_encoder_free(self.0) };
+    }
+}
+
+#[derive(Default)]
+struct Event(Handle);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: This handle is owned here.
+        unsafe { ghostty_key_event_free(self.0) };
     }
 }
 
@@ -80,58 +94,49 @@ impl Engine {
             0
         };
 
-        let mut native = Encoder::default();
+        let mut event = Event::default();
+        let encoder = self.encoder.0;
         // SAFETY: The terminal and both native handles stay live throughout the call.
         // The event borrows text until it is freed, before the input and stack buffer expire.
         unsafe {
             checked(
-                "key encoder creation",
-                ghostty_key_encoder_new(null(), &mut native.encoder),
-            )?;
-            checked(
                 "key event creation",
-                ghostty_key_event_new(null(), &mut native.event),
+                ghostty_key_event_new(null(), &mut event.0),
             )?;
             checked(
                 "key encoder modes",
-                ghostty_key_encoder_set_from_terminal(native.encoder, self.terminal),
+                ghostty_key_encoder_set_from_terminal(encoder, self.terminal),
             )?;
             // Interpret the portable Alt field consistently on macOS as well.
             checked(
                 "key encoder Alt",
                 ghostty_key_encoder_set(
-                    native.encoder,
+                    encoder,
                     KEY_OPT_MACOS_OPTION_AS_ALT,
                     (&OPTION_AS_ALT_TRUE as *const c_int).cast(),
                 ),
             )?;
-            checked("key code", ghostty_key_event_set_key(native.event, special))?;
+            checked("key code", ghostty_key_event_set_key(event.0, special))?;
             checked(
                 "key action",
                 ghostty_key_event_set_action(
-                    native.event,
+                    event.0,
                     if key.repeat { KEY_REPEAT } else { KEY_PRESS },
                 ),
             )?;
-            checked(
-                "key modifiers",
-                ghostty_key_event_set_mods(native.event, mods),
-            )?;
+            checked("key modifiers", ghostty_key_event_set_mods(event.0, mods))?;
             checked(
                 "key consumed modifiers",
-                ghostty_key_event_set_consumed_mods(native.event, consumed),
+                ghostty_key_event_set_consumed_mods(event.0, consumed),
             )?;
             checked(
                 "key codepoint",
-                ghostty_key_event_set_unshifted_codepoint(
-                    native.event,
-                    unshifted.map_or(0, u32::from),
-                ),
+                ghostty_key_event_set_unshifted_codepoint(event.0, unshifted.map_or(0, u32::from)),
             )?;
             checked(
                 "key text",
                 ghostty_key_event_set_utf8(
-                    native.event,
+                    event.0,
                     Utf8 {
                         ptr: text.as_ptr(),
                         len: text.len(),
@@ -142,8 +147,8 @@ impl Engine {
             let mut bytes = vec![0; 32];
             let mut written = 0;
             let mut result = ghostty_key_encoder_encode(
-                native.encoder,
-                native.event,
+                encoder,
+                event.0,
                 bytes.as_mut_ptr(),
                 bytes.len(),
                 &mut written,
@@ -151,8 +156,8 @@ impl Engine {
             if result == OUT_OF_SPACE {
                 bytes.resize(written, 0);
                 result = ghostty_key_encoder_encode(
-                    native.encoder,
-                    native.event,
+                    encoder,
+                    event.0,
                     bytes.as_mut_ptr(),
                     bytes.len(),
                     &mut written,

@@ -45,6 +45,7 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     OXComposer *_composer;
     void *_gpuiWindow;
     CADisplayLink *_displayLink;
+    BOOL _terminalShortcutsActive;
 }
 
 - (void)viewDidLoad {
@@ -144,8 +145,55 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     _displayLink = nil;
 }
 
+- (BOOL)canBecomeFirstResponder {
+    return ox_mobile_terminal_shortcuts_active() || [super canBecomeFirstResponder];
+}
+
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    if (!ox_mobile_terminal_shortcuts_active()) {
+        return [super keyCommands];
+    }
+
+    UIKeyCommand *copy = [UIKeyCommand keyCommandWithInput:@"c"
+                                           modifierFlags:UIKeyModifierCommand
+                                                  action:@selector(copyTerminalSelection)];
+    copy.discoverabilityTitle = @"Copy terminal selection";
+    copy.wantsPriorityOverSystemBehavior = YES;
+    UIKeyCommand *paste = [UIKeyCommand keyCommandWithInput:@"v"
+                                            modifierFlags:UIKeyModifierCommand
+                                                   action:@selector(pasteIntoTerminal)];
+    paste.discoverabilityTitle = @"Paste into terminal";
+    paste.wantsPriorityOverSystemBehavior = YES;
+    return @[copy, paste];
+}
+
+- (void)copyTerminalSelection {
+    [self sendTerminalShortcut:UIKeyboardHIDUsageKeyboardC];
+}
+
+- (void)pasteIntoTerminal {
+    [self sendTerminalShortcut:UIKeyboardHIDUsageKeyboardV];
+}
+
+- (void)sendTerminalShortcut:(UIKeyboardHIDUsage)key {
+    if (!ox_mobile_terminal_shortcuts_active()) {
+        return;
+    }
+    gpui_ios_handle_key_event(_gpuiWindow, (uint32_t)key, UIKeyModifierCommand, true);
+    gpui_ios_handle_key_event(_gpuiWindow, (uint32_t)key, UIKeyModifierCommand, false);
+}
+
 - (void)drawFrame {
     (void)gpui_ios_request_frame(_gpuiWindow);
+    BOOL active = ox_mobile_terminal_shortcuts_active();
+    if (_terminalShortcutsActive != active) {
+        _terminalShortcutsActive = active;
+        if (active && self.presentedViewController == nil) {
+            [self becomeFirstResponder];
+        } else if (!active && self.isFirstResponder) {
+            [self resignFirstResponder];
+        }
+    }
 }
 @end
 

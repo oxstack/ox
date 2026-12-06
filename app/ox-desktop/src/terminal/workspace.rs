@@ -148,6 +148,7 @@ impl Workspace {
                 scroll_remainder: 0.,
                 status: "Connecting…".into(),
                 size: None,
+                pending_paste: None,
                 split: false,
                 managed: self.persisted(),
             };

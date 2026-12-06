@@ -1,5 +1,5 @@
 //! The same signed PTY review and screen stream used by paired phones.
-use super::{FONT, LINE, dimensions, display};
+use super::{FONT, LINE, display, grid_dimensions, input, paste_confirmation};
 use crate::{
     appearance::{Palette, Step},
     kit::{button, col, danger_button, small},
@@ -8,9 +8,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use ox_host_web::{
     client,
-    terminal_protocol::{
-        Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal, TerminalKey,
-    },
+    terminal_protocol::{Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal},
 };
 use std::io;
 
@@ -65,6 +63,7 @@ struct Panel {
     scroll_remainder: f32,
     status: String,
     size: Option<(u16, u16)>,
+    pending_paste: Option<String>,
 }
 impl Panel {
     fn connect(&mut self, host: Host, request: OpenTerminal, cx: &mut Context<Self>) {
@@ -82,7 +81,12 @@ impl Panel {
                     return;
                 }
             };
-            if this.update(cx, |s, _| s.input = Some(input)).is_err() {
+            if this
+                .update(cx, |s, _| {
+                    s.input = Some(input);
+                })
+                .is_err()
+            {
                 return;
             }
             let mut finished = false;
@@ -133,6 +137,7 @@ impl Panel {
                 s.finished = true;
                 s.preview = None;
                 s.input = None;
+                s.pending_paste = None;
                 cx.notify()
             });
         })
@@ -143,50 +148,55 @@ impl Panel {
             .as_ref()
             .is_some_and(|tx| tx.try_send(frame).is_ok())
     }
+    fn paste(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.send(Input::Paste { text }) {
+            self.scroll_remainder = 0.;
+        } else {
+            self.status = "Terminal input is full.".into();
+        }
+        cx.notify();
+    }
+
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.running {
             return;
         }
-        let k = &e.keystroke;
-        let m = k.modifiers;
-        let frame = if k.key == "v" && (m.platform || m.control && m.shift) {
-            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-                return;
-            };
-            let frame = Input::Paste { text };
-            if !frame.fits_frame() {
-                self.status =
-                    "The clipboard text is too large for this terminal connection.".into();
-                cx.notify();
-                return;
-            }
-            frame
-        } else if m.platform {
-            return;
-        } else {
-            let event = TerminalKey {
-                name: k.key.clone(),
-                text: k.key_char.clone(),
-                shift: m.shift,
-                control: m.control,
-                alt: m.alt,
-                repeat: e.is_held,
-            };
-            if !event.fits_frame() {
+        let behavior = cx.global::<crate::preferences::behavior::Active>().0;
+        let frame = match input::key(e, behavior.terminal_option_as_alt, false, false) {
+            input::Input::Paste => {
+                let Some(text) = input::clipboard(cx) else {
+                    return;
+                };
+                if input::confirm_paste(
+                    behavior.terminal_confirm_multiline_paste,
+                    self.grid
+                        .as_ref()
+                        .is_some_and(|grid| grid.presentation.bracketed_paste),
+                    &text,
+                ) {
+                    self.pending_paste = Some(text);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                self.paste(text, cx);
+                cx.stop_propagation();
                 return;
             }
-            Input::Key { event }
+            input::Input::Key(event) if event.fits_frame() => Input::Key { event },
+            _ => return,
         };
-        if !self.send(frame) {
+        if self.send(frame) {
+            self.scroll_remainder = 0.;
+        } else {
             self.status = "Terminal input is full.".into();
             cx.notify();
         }
-        self.scroll_remainder = 0.;
         cx.stop_propagation();
     }
 }
 impl Render for Panel {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::platform::layout_probe::begin_frame(w, "OX Terminal", || {
             serde_json::json!({
                 "reviewing": self.preview.is_some(),
@@ -202,7 +212,7 @@ impl Render for Panel {
             .p_3()
             .gap_2()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key));
+            .capture_key_down(cx.listener(Self::key));
         if !self.status.is_empty() {
             content = content.child(small(p, self.status.clone()));
         }
@@ -252,36 +262,63 @@ impl Render for Panel {
         let font = font(FONT);
         let font_size = p.text(Step::Ui);
         let width = display::cell_advance(cx, &font, font_size);
-        if self.running {
-            let (rows, cols) = dimensions(w, width);
-            // A split allocates half of the workspace width to each pane.
-            let cols = if self.split {
-                cols.saturating_sub(2) / 2
-            } else {
-                cols
-            };
-            let rows = if self.managed {
-                rows.saturating_sub(4)
-            } else {
-                rows
-            };
-            let sz = (
-                rows.clamp(MIN_ROWS, MAX_ROWS),
-                cols.clamp(MIN_COLS, MAX_COLS),
-            );
-            if self.size != Some(sz)
-                && self.send(Input::Resize {
-                    rows: sz.0,
-                    cols: sz.1,
-                })
-            {
-                self.size = Some(sz);
-            }
+        let view = cx.entity().downgrade();
+        let current_size = self.size;
+        let running = self.running;
+        let measure_grid = canvas(
+            move |bounds, window, cx| {
+                if !running {
+                    return;
+                }
+                let (rows, cols) = grid_dimensions(bounds.size, width, px(0.));
+                let size = (
+                    rows.clamp(MIN_ROWS, MAX_ROWS),
+                    cols.clamp(MIN_COLS, MAX_COLS),
+                );
+                if current_size == Some(size) {
+                    return;
+                }
+                let view = view.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = view.update(cx, |panel, _| {
+                        if panel.running
+                            && panel.size != Some(size)
+                            && panel.send(Input::Resize {
+                                rows: size.0,
+                                cols: size.1,
+                            })
+                        {
+                            panel.size = Some(size);
+                        }
+                    });
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        if self.running && self.pending_paste.is_some() {
+            content = content.child(paste_confirmation(
+                p,
+                cx.listener(|panel, _, _, cx| {
+                    if let Some(text) = panel.pending_paste.take() {
+                        panel.paste(text, cx);
+                    }
+                }),
+                cx.listener(|panel, _, _, cx| {
+                    panel.pending_paste = None;
+                    cx.notify();
+                }),
+            ));
         }
         col().size_full().child(
             content.child(
                 col()
                     .id("remote-terminal-grid")
+                    .relative()
+                    .child(measure_grid)
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()

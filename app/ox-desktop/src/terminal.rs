@@ -2,6 +2,8 @@
 use crate::appearance::Step;
 #[path = "../../common/terminal_view.rs"]
 mod display;
+#[path = "../../common/terminal_input.rs"]
+mod input;
 mod remote;
 use ox_pty as pty;
 pub(crate) use remote::{open as open_remote, open_local as open_host_shell};
@@ -10,7 +12,7 @@ use crate::{
     appearance::Palette,
     kit::{button, col, row, small},
 };
-use gpui::*;
+use gpui::{prelude::FluentBuilder, *};
 use gpui_component::Root;
 use std::{
     path::PathBuf,
@@ -80,6 +82,9 @@ fn open_panel(
                     screen: None,
                     terminal: None,
                     status: None,
+                    pending_paste: None,
+                    scroll_remainder: 0.,
+                    size: None,
                 };
                 if shell {
                     panel.run(window, cx);
@@ -105,6 +110,9 @@ struct Panel {
     screen: Option<Arc<Mutex<pty::Screen>>>,
     terminal: Option<pty::Terminal>,
     status: Option<String>,
+    pending_paste: Option<String>,
+    scroll_remainder: f32,
+    size: Option<pty::Size>,
 }
 
 const LINE: f32 = 18.;
@@ -122,7 +130,43 @@ fn dimensions(window: &Window, width: Pixels) -> pty::Size {
     )
 }
 
+fn grid_dimensions(bounds: Size<Pixels>, cell_width: Pixels, padding: Pixels) -> pty::Size {
+    (
+        (f32::from(bounds.height - padding) / LINE).clamp(2., 100.) as u16,
+        (f32::from(bounds.width - padding) / f32::from(cell_width)).clamp(8., 240.) as u16,
+    )
+}
+
 impl Panel {
+    fn measure_grid(&self, cell_width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let current_size = self.size;
+        canvas(
+            move |bounds, window, cx| {
+                let size = grid_dimensions(bounds.size, cell_width, px(24.));
+                if current_size == Some(size) {
+                    return;
+                }
+                let view = view.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = view.update(cx, |panel, _| {
+                        if panel.size != Some(size)
+                            && let Some(tty) = &panel.terminal
+                        {
+                            tty.resize(size);
+                            panel.size = Some(size);
+                        }
+                    });
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prepare) = self.prepare.take() else {
             return;
@@ -157,6 +201,7 @@ impl Panel {
                             let code = outcome.clone().ok().flatten();
                             let _ = view.update(cx, |s, cx| {
                                 s.terminal = None;
+                                s.pending_paste = None;
                                 s.status = Some(match outcome {
                                     Ok(Some(c)) => format!("Exited with status {c}"),
                                     Ok(None) => "Terminal closed".into(),
@@ -188,44 +233,66 @@ impl Panel {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let behavior = cx.global::<crate::preferences::behavior::Active>().0;
+        let (Some(_), Some(screen)) = (&self.terminal, &self.screen) else {
+            return;
+        };
+        match input::key(event, behavior.terminal_option_as_alt, false, false) {
+            input::Input::Paste => {
+                let Some(text) = input::clipboard(cx) else {
+                    return;
+                };
+                let bracketed = screen.lock().unwrap().input_modes().bracketed_paste;
+                if input::confirm_paste(behavior.terminal_confirm_multiline_paste, bracketed, &text)
+                {
+                    self.pending_paste = Some(text);
+                    cx.notify();
+                } else {
+                    self.paste(&text, cx);
+                }
+            }
+            input::Input::Key(key) => {
+                let bytes = screen.lock().unwrap().encode_key(pty::KeyEvent {
+                    key: &key.name,
+                    utf8: key.text.as_deref(),
+                    shift: key.shift,
+                    control: key.control,
+                    alt: key.alt,
+                    platform: false,
+                    repeat: key.repeat,
+                });
+                match bytes {
+                    Ok(bytes) if !bytes.is_empty() => self.send(bytes, false, cx),
+                    _ => return,
+                }
+            }
+            input::Input::Copy | input::Input::Ignore => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(screen) = &self.screen else { return };
+        let bytes = screen.lock().unwrap().input_modes().encode_paste(text);
+        self.send(bytes, true, cx);
+    }
+
+    fn send(&mut self, bytes: Vec<u8>, paste: bool, cx: &mut Context<Self>) {
         let (Some(tty), Some(screen)) = (&self.terminal, &self.screen) else {
             return;
         };
-        let key = &event.keystroke;
-        let m = key.modifiers;
-        let mut locked = screen.lock().unwrap();
-        let modes = locked.input_modes();
-        let paste = key.key == "v" && (m.platform || (m.control && m.shift));
-        let bytes = if paste {
-            cx.read_from_clipboard()
-                .and_then(|c| c.text())
-                .map(|text| modes.encode_paste(&text))
-        } else if m.platform {
-            None
+        let accepted = if paste {
+            tty.send_paste(bytes)
         } else {
-            locked
-                .encode_key(pty::KeyEvent {
-                    key: &key.key,
-                    utf8: key.key_char.as_deref(),
-                    shift: m.shift,
-                    control: m.control,
-                    alt: m.alt,
-                    platform: m.platform,
-                    repeat: event.is_held,
-                })
-                .ok()
-                .filter(|bytes| !bytes.is_empty())
+            tty.send(bytes)
         };
-        let Some(bytes) = bytes else {
-            return;
-        };
-        let _ = locked.scroll_to_bottom();
-        drop(locked);
-        if !tty.send(bytes) {
+        if accepted {
+            let _ = screen.lock().unwrap().scroll_to_bottom();
+            self.scroll_remainder = 0.;
+        } else {
             self.status = Some("Terminal input is full. Try again.".into());
-            cx.notify();
         }
-        cx.stop_propagation();
+        cx.notify();
     }
 }
 
@@ -252,9 +319,6 @@ impl Render for Panel {
             let font = font(FONT);
             let font_size = p.text(Step::Ui);
             let width = display::cell_advance(cx, &font, font_size);
-            if let Some(tty) = &self.terminal {
-                tty.resize(dimensions(window, width));
-            }
             let grid = screen.lock().unwrap().grid().ok();
             let status = self
                 .status
@@ -273,41 +337,65 @@ impl Render for Panel {
                 window,
                 cx,
             );
-            body = body.child(header).child(
-                col()
-                    .id("terminal-grid")
-                    .track_focus(&self.focus)
-                    .p(px(12.))
-                    .flex_1()
-                    .overflow_hidden()
-                    .font_family(FONT)
-                    .text_size(p.text(Step::Ui))
-                    .line_height(px(LINE))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
-                    )
-                    .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
-                        if let Some(screen) = &s.screen {
-                            let mut guard = screen.lock().unwrap();
-                            let delta = f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE;
-                            if delta.abs() > 0.01 {
-                                let _ = guard.scroll_viewport(-(delta.round() as isize));
+            body = body
+                .child(header)
+                .when(
+                    self.pending_paste.is_some() && self.terminal.is_some(),
+                    |body| {
+                        body.child(paste_confirmation(
+                            p,
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(text) = s.pending_paste.take() {
+                                    s.paste(&text, cx);
+                                }
+                            }),
+                            cx.listener(|s, _, _, cx| {
+                                s.pending_paste = None;
                                 cx.notify();
-                            }
-                        }
-                    }))
-                    .capture_key_down(cx.listener(Self::key))
-                    .children(grid.as_ref().map(|grid| {
-                        display::view(
-                            grid,
-                            [p.fg, p.bg, p.accent],
-                            font,
-                            font_size,
-                            size(width, px(LINE)),
+                            }),
+                        ))
+                    },
+                )
+                .child(
+                    col()
+                        .id("terminal-grid")
+                        .relative()
+                        .child(self.measure_grid(width, cx))
+                        .track_focus(&self.focus)
+                        .p(px(12.))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .font_family(FONT)
+                        .text_size(p.text(Step::Ui))
+                        .line_height(px(LINE))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
                         )
-                    })),
-            );
+                        .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
+                            if let Some(screen) = &s.screen {
+                                let mut guard = screen.lock().unwrap();
+                                s.scroll_remainder -=
+                                    f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE;
+                                let rows = s.scroll_remainder.trunc() as isize;
+                                if rows != 0 && guard.scroll_viewport(rows).is_ok() {
+                                    s.scroll_remainder -= rows as f32;
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .capture_key_down(cx.listener(Self::key))
+                        .children(grid.as_ref().map(|grid| {
+                            display::view(
+                                grid,
+                                [p.fg, p.bg, p.accent],
+                                font,
+                                font_size,
+                                size(width, px(LINE)),
+                            )
+                        })),
+                );
         } else if self.prepare.is_some() {
             let preview = self.preview.clone();
             body = body
@@ -390,4 +478,32 @@ impl Render for Panel {
         }
         body
     }
+}
+
+fn paste_confirmation(
+    p: Palette,
+    confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    row()
+        .px_3()
+        .py_1()
+        .gap_2()
+        .child(small(p, "Pasting multiple lines may run commands."))
+        .child(button(
+            p,
+            "terminal-confirm-paste",
+            "Paste",
+            true,
+            true,
+            confirm,
+        ))
+        .child(button(
+            p,
+            "terminal-cancel-paste",
+            "Cancel",
+            false,
+            true,
+            cancel,
+        ))
 }

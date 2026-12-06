@@ -33,6 +33,10 @@ pub enum WorkerApprovals {
 #[serde(default)]
 pub struct Behavior {
     pub enter_sends: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_option_as_alt: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_confirm_multiline_paste: bool,
     pub theme: ThemeSource,
     pub font_size: u8,
     pub reduce_motion: bool,
@@ -64,6 +68,8 @@ impl Default for Behavior {
     fn default() -> Self {
         Self {
             enter_sends: true,
+            terminal_option_as_alt: false,
+            terminal_confirm_multiline_paste: false,
             theme: ThemeSource::System,
             font_size: 16,
             reduce_motion: false,
@@ -185,6 +191,12 @@ fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> 
         unreachable!()
     };
     object.extend(fields);
+    if !next.terminal_option_as_alt {
+        object.remove("terminal_option_as_alt");
+    }
+    if !next.terminal_confirm_multiline_paste {
+        object.remove("terminal_confirm_multiline_paste");
+    }
     if next.antigravity_start.is_none() {
         object.remove("antigravity_start");
     }
@@ -201,6 +213,36 @@ fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_input_preferences_are_opt_in_and_can_be_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("preferences.json");
+        let defaults = snapshot(document(&path).unwrap()).unwrap();
+        assert!(!defaults.behavior.terminal_option_as_alt);
+        assert!(!defaults.behavior.terminal_confirm_multiline_paste);
+        let enabled = Behavior {
+            terminal_option_as_alt: true,
+            terminal_confirm_multiline_paste: true,
+            ..defaults.behavior
+        };
+        assert!(matches!(
+            write_at(&path, &defaults.revision, enabled).unwrap(),
+            Outcome::Applied
+        ));
+        assert_eq!(
+            snapshot(document(&path).unwrap()).unwrap().behavior,
+            enabled
+        );
+        assert!(matches!(
+            write_at(&path, &revision(enabled), defaults.behavior).unwrap(),
+            Outcome::Applied
+        ));
+        assert_eq!(
+            snapshot(document(&path).unwrap()).unwrap().revision,
+            defaults.revision
+        );
+    }
+
     #[test]
     fn revision_checked_edits_preserve_extension_fields() {
         let tmp = tempfile::tempdir().unwrap();

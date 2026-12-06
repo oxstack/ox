@@ -547,3 +547,62 @@ fn ghostty_viewport_updates_use_dirty_rows_and_reset_after_resize_or_resync() {
     assert!(matches!(update, ViewportUpdate::Full(_)));
     assert_eq!(client.apply(7, update), Some(&engine.grid().unwrap()));
 }
+
+#[test]
+fn cached_encoder_uses_fresh_text_and_terminal_modes() {
+    use super::{KeyEvent, ghostty::Engine};
+
+    let mut engine = Engine::new((24, 80)).unwrap();
+    for (name, symbol) in [("7", "|"), ("2", "@")] {
+        let event = KeyEvent {
+            key: name,
+            utf8: Some(symbol),
+            ..Default::default()
+        };
+        assert_eq!(engine.encode_key(event).unwrap(), symbol.as_bytes());
+        let meta = KeyEvent {
+            utf8: None,
+            alt: true,
+            ..event
+        };
+        assert_eq!(
+            engine.encode_key(meta).unwrap(),
+            format!("\x1b{name}").as_bytes()
+        );
+    }
+    engine.process(b"\x1b[?1h");
+    let up = KeyEvent {
+        key: "up",
+        ..Default::default()
+    };
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1bOA");
+    engine.process(b"\x1b[?1l");
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1b[A");
+}
+
+#[test]
+fn paste_stream_wraps_once_and_normalizes_across_chunks() {
+    use super::{InputModes, Paste};
+
+    for bracketed_paste in [true, false] {
+        let modes = InputModes {
+            bracketed_paste,
+            ..Default::default()
+        };
+        let mut paste = Paste::new(modes);
+        let mut output = paste.chunk("first\r", true, false);
+        output.extend(paste.chunk("\nsecond\x1b[201~", false, false));
+        output.extend(paste.chunk("\nfinal", false, true));
+        assert_eq!(
+            output,
+            modes.encode_paste("first\r\nsecond\x1b[201~\nfinal")
+        );
+        if bracketed_paste {
+            assert_eq!(output, b"\x1b[200~first\r\nsecond[201~\nfinal\x1b[201~");
+            assert_eq!(paste.end(), b"\x1b[201~");
+        } else {
+            assert_eq!(output, b"first\rsecond[201~\rfinal");
+            assert!(paste.end().is_empty());
+        }
+    }
+}

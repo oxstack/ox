@@ -132,15 +132,16 @@ impl Operator {
         self.input.try_send(Input::Close).map_err(queue_error)
     }
 
-    /// Keys for the running process. The host closes the socket on a frame
-    /// over 8 KiB of text or over the socket's 32 KiB frame, so an oversized
-    /// paste is refused here instead.
+    /// Send a single bounded frame of committed keyboard text.
     pub fn keys(&self, text: &str) -> io::Result<()> {
-        self.send_text(text, false)
+        self.send_keys(text)
     }
 
     pub fn paste(&self, text: &str) -> io::Result<()> {
-        self.send_text(text, true)
+        self.gate.lock().unwrap().started()?;
+        self.input
+            .try_send(Input::Paste { text: text.into() })
+            .map_err(queue_error)
     }
 
     pub fn key(&self, event: TerminalKey) -> io::Result<()> {
@@ -155,19 +156,14 @@ impl Operator {
             .map_err(queue_error)
     }
 
-    fn send_text(&self, text: &str, paste: bool) -> io::Result<()> {
+    fn send_keys(&self, text: &str) -> io::Result<()> {
         self.gate.lock().unwrap().started()?;
         if text.len() > MAX_KEY_BYTES {
             return Err(refused(format!(
                 "Terminal input is limited to {MAX_KEY_BYTES} bytes per frame."
             )));
         }
-        let text = text.into();
-        let frame = if paste {
-            Input::Paste { text }
-        } else {
-            Input::Keys { text }
-        };
+        let frame = Input::Keys { text: text.into() };
         // Escaped control bytes can make the JSON larger than the text; the
         // host's WebSocket would drop such a frame and the terminal with it.
         if serde_json::to_string(&frame)
@@ -341,6 +337,16 @@ mod tests {
         assert!(operator.run().is_err());
         operator.keys("é").unwrap();
         assert!(matches!(frames.try_recv(), Ok(Input::Keys { text }) if text == "é"));
+    }
+
+    #[test]
+    fn oversized_paste_is_one_queue_item() {
+        let (operator, host, frames) = fixture();
+        running(&operator, &host, &frames);
+        let text = "ø".repeat(MAX_KEY_BYTES);
+        operator.paste(&text).unwrap();
+        assert!(matches!(frames.try_recv(), Ok(Input::Paste { text: sent }) if sent == text));
+        assert!(frames.is_empty());
     }
 
     fn review() -> Event {

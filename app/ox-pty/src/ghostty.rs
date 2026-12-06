@@ -30,17 +30,58 @@ pub struct InputModes {
 
 impl InputModes {
     pub fn encode_paste(self, text: &str) -> Vec<u8> {
-        let clean = text.replace('\x1b', "");
-        if self.bracketed_paste {
-            format!("\x1b[200~{clean}\x1b[201~").into_bytes()
-        } else {
-            clean.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+        let mut paste = Paste::new(self);
+        paste.chunk(text, true, true)
+    }
+}
+
+/// The bracket mode is sampled when the first chunk arrives and held until
+/// the closing marker. Carry CR across chunks to normalize split CRLF pairs.
+pub struct Paste {
+    bracketed: bool,
+    previous_cr: bool,
+}
+
+impl Paste {
+    pub fn new(modes: InputModes) -> Self {
+        Self {
+            bracketed: modes.bracketed_paste,
+            previous_cr: false,
         }
+    }
+
+    pub fn chunk(&mut self, text: &str, first: bool, last: bool) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        let clean = text.bytes().filter(|&byte| byte != 0x1b);
+        if self.bracketed {
+            if first {
+                bytes.extend(b"\x1b[200~");
+            }
+            bytes.extend(clean);
+            if last {
+                bytes.extend(self.end());
+            }
+        } else {
+            for byte in clean {
+                match byte {
+                    b'\n' if self.previous_cr => {}
+                    b'\n' => bytes.push(b'\r'),
+                    byte => bytes.push(byte),
+                }
+                self.previous_cr = byte == b'\r';
+            }
+        }
+        bytes
+    }
+
+    pub fn end(&self) -> &'static [u8] {
+        if self.bracketed { b"\x1b[201~" } else { b"" }
     }
 }
 
 pub(crate) struct Engine {
     terminal: Handle,
+    encoder: key::Encoder,
     render: Handle,
     rows: Handle,
     cells: Handle,
@@ -131,6 +172,7 @@ impl Engine {
         let mut engine = Self {
             viewport_reset: true,
             terminal: null_mut(),
+            encoder: key::Encoder::new()?,
             render: null_mut(),
             rows: null_mut(),
             cells: null_mut(),

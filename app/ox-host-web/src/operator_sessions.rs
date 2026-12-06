@@ -14,7 +14,8 @@ pub(crate) struct Registry(Arc<Mutex<BTreeMap<String, Arc<Session>>>>);
 
 pub(super) struct Session {
     pub(super) info: Option<TerminalSession>,
-    pub(super) pty: Mutex<Option<Terminal>>,
+    pub(super) pty: Mutex<Option<Arc<Terminal>>>,
+    pub(super) input: Arc<tokio::sync::Mutex<()>>,
     pub(super) screen: Arc<Mutex<Screen>>,
     pub(super) changed: watch::Sender<()>,
     viewport: Mutex<Viewport>,
@@ -28,7 +29,8 @@ impl Session {
     ) -> Self {
         Self {
             info,
-            pty: Mutex::new(Some(pty)),
+            pty: Mutex::new(Some(Arc::new(pty))),
+            input: Arc::default(),
             screen,
             changed: watch::channel(()).0,
             viewport: Mutex::default(),

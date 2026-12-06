@@ -308,24 +308,61 @@ pub(crate) struct VersionedOpenTerminal {
 pub enum Input {
     Run,
     Close,
-    Keys { text: String },
-    Key { event: TerminalKey },
-    Paste { text: String },
-    Resize { rows: u16, cols: u16 },
-    Scroll { rows: i16 },
+    Keys {
+        text: String,
+    },
+    Key {
+        event: TerminalKey,
+    },
+    Paste {
+        text: String,
+    },
+    PasteChunk {
+        text: String,
+        first: bool,
+        last: bool,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    Scroll {
+        rows: i16,
+    },
     Resync,
     Cancel,
 }
 
 impl Input {
     pub fn fits_frame(&self) -> bool {
-        if let Self::Paste { text } | Self::Keys { text } = self
+        if let Self::Paste { text } | Self::PasteChunk { text, .. } | Self::Keys { text } = self
             && text.len() > MAX_KEY_BYTES
         {
             return false;
         }
         serde_json::to_vec(self).is_ok_and(|encoded| encoded.len() <= MAX_FRAME_BYTES)
     }
+}
+
+/// Split only at UTF-8 boundaries and budget for worst-case JSON escaping.
+#[cfg(any(feature = "client", test))]
+pub(crate) fn paste_chunks(mut text: &str) -> impl Iterator<Item = Input> {
+    const CHUNK_BYTES: usize = (MAX_FRAME_BYTES - 128) / 6;
+    let mut first = true;
+    std::iter::from_fn(move || {
+        if text.is_empty() && !first {
+            return None;
+        }
+        let (chunk, rest) = text.split_at(text.floor_char_boundary(CHUNK_BYTES.min(MAX_KEY_BYTES)));
+        text = rest;
+        let frame = Input::PasteChunk {
+            text: chunk.into(),
+            first,
+            last: rest.is_empty(),
+        };
+        first = false;
+        Some(frame)
+    })
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -436,6 +473,25 @@ pub enum Event {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn oversized_paste_frames_preserve_utf8_and_bound_json() {
+        let text = "\0".repeat(5408) + &"🙂ø".repeat(5000);
+        let frames: Vec<_> = paste_chunks(&text).collect();
+        let len = frames.len();
+        assert!(len > 2);
+        let mut joined = String::new();
+        for (index, frame) in frames.into_iter().enumerate() {
+            assert!(frame.fits_frame());
+            let Input::PasteChunk { text, first, last } = frame else {
+                panic!("paste chunk expected")
+            };
+            assert_eq!(first, index == 0);
+            assert_eq!(last, index + 1 == len);
+            joined.push_str(&text);
+        }
+        assert_eq!(joined, text);
+    }
 
     #[test]
     fn terminal_events_require_tags_and_ignore_unknown_tags() {

@@ -9644,11 +9644,29 @@ impl Mobile {
             advanced
         };
 
+        let confirm_paste = preferences::confirm_multiline_terminal_paste();
         let app_card = arcade::card(palette)
             .child(self.text_size_button(cx).w_full())
             .child(self.appearance_button(cx).w_full())
             .child(self.reduce_motion_setting("settings-reduce-motion", cx))
             .child(self.enter_key_button(cx).w_full())
+            .child(
+                button(
+                    "terminal-multiline-paste-setting",
+                    if confirm_paste {
+                        "Unbracketed multiline paste · Confirm"
+                    } else {
+                        "Unbracketed multiline paste · Paste immediately"
+                    },
+                )
+                .w_full()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.error = preferences::save_confirm_multiline_terminal_paste(!confirm_paste)
+                        .err()
+                        .map(|_| "Could not save the terminal paste setting.".into());
+                    cx.notify();
+                })),
+            )
             .when(cfg!(debug_assertions), |card| {
                 card.child(
                     button("settings-input-test", "Input test")

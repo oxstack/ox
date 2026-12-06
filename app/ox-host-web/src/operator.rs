@@ -469,20 +469,62 @@ async fn attach(
     let mut announced_running = false;
     let mut viewport_changed = true;
     let mut scrolled = false;
+    let mut paste: Option<(
+        ox_pty::Paste,
+        tokio::time::Instant,
+        tokio::sync::OwnedMutexGuard<()>,
+    )> = None;
+    const PASTE_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
     loop {
         if !allowed(app, grant) {
             break;
         }
+        let paste_deadline = paste.as_ref().map(|(_, deadline, _)| *deadline);
         tokio::select! {biased;
             _=revoked.changed()=>continue,
+            _=async {
+                if let Some(deadline) = paste_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }=>{
+                if let Some((state, _, _guard)) = paste.take() {
+                    let pty = session.pty.lock().unwrap().clone();
+                    if let Some(pty) = pty
+                        && !state.end().is_empty()
+                        && !matches!(timeout(PASTE_IDLE, pty.send_input_async(state.end().to_vec())).await, Ok(true))
+                    {
+                        break;
+                    }
+                }
+            },
             msg=ws.recv()=>{
                 let Some(msg)=msg else{break};
                 if !allowed(app,grant){break;}
                 match msg {
                     Message::Text(s) => {
-                        let mut pty = session.pty.lock().unwrap();
-                        let Some(pty_ref) = pty.as_ref() else { continue; };
-                        let bytes = match serde_json::from_str::<Input>(&s) {
+                        let frame = serde_json::from_str::<Input>(&s);
+                        let Some(pty) = session.pty.lock().unwrap().clone() else { continue; };
+                        if !matches!(frame, Ok(Input::PasteChunk { first: false, .. }))
+                            && let Some((state, _, _guard)) = paste.take()
+                            && !state.end().is_empty()
+                            && !matches!(timeout(PASTE_IDLE, pty.send_input_async(state.end().to_vec())).await, Ok(true))
+                        {
+                            break;
+                        }
+                        let mut input_guard = if paste.is_none() {
+                            let guard = tokio::select! {
+                                biased;
+                                _ = revoked.changed() => continue,
+                                guard = session.input.clone().lock_owned() => guard,
+                            };
+                            Some(guard)
+                        } else {
+                            None
+                        };
+                        let finishing_paste = matches!(frame, Ok(Input::PasteChunk { last: true, .. }));
+                        let bytes = match frame {
                             Ok(Input::Keys { text }) if text.len() <= MAX_KEY_BYTES => text.into_bytes(),
                             Ok(Input::Key { event }) if event.fits_frame() => {
                                 let Ok(bytes) = screen.lock().unwrap().encode_key(ox_pty::KeyEvent {
@@ -498,8 +540,20 @@ async fn attach(
                             }
                             Ok(Input::Paste { text }) if text.len() <= MAX_KEY_BYTES =>
                                 screen.lock().unwrap().input_modes().encode_paste(&text),
+                            Ok(Input::PasteChunk { text, first, last }) if text.len() <= MAX_KEY_BYTES => {
+                                if first {
+                                    paste = Some((
+                                        ox_pty::Paste::new(screen.lock().unwrap().input_modes()),
+                                        tokio::time::Instant::now() + PASTE_IDLE,
+                                        input_guard.take().expect("first paste chunk owns session input"),
+                                    ));
+                                }
+                                let Some((state, deadline, _)) = paste.as_mut() else { continue };
+                                *deadline = tokio::time::Instant::now() + PASTE_IDLE;
+                                state.chunk(&text, first, last)
+                            }
                             Ok(Input::Resize { rows, cols }) if size_allowed(rows, cols) => {
-                                pty_ref.resize((rows, cols));
+                                pty.resize((rows, cols));
                                 continue;
                             }
                             Ok(Input::Resync) => {
@@ -515,19 +569,37 @@ async fn attach(
                                 continue;
                             }
                             Ok(Input::Close) => {
-                                pty.take();
+                                session.close();
                                 continue;
                             }
                             _ => break,
                         };
-                        if bytes.is_empty() { continue; }
+                        if bytes.is_empty() {
+                            if finishing_paste { paste = None; }
+                            continue;
+                        }
                         if scrolled {
                             if screen.lock().unwrap().scroll_to_bottom().is_err() { break; }
                             scrolled = false;
                             session.refresh();
                             viewport_changed = true;
                         }
-                        if !allowed(app, grant) || !pty_ref.send(bytes) { break; }
+                        if !allowed(app, grant) { break; }
+                        let revoked_access = async {
+                            while allowed(app, grant) && revoked.changed().await.is_ok() {}
+                        };
+                        let sent = tokio::select! {
+                            biased;
+                            _ = revoked_access => false,
+                            sent = timeout(PASTE_IDLE, pty.send_input_async(bytes)) => matches!(sent, Ok(true)),
+                        };
+                        if !sent { break; }
+                        if finishing_paste {
+                            paste = None;
+                        }
+                        if let Some((_, deadline, _)) = &mut paste {
+                            *deadline = tokio::time::Instant::now() + PASTE_IDLE;
+                        }
                     }
                     Message::Ping(_) | Message::Pong(_)=>(),
                     _=>break
@@ -571,6 +643,14 @@ async fn attach(
                     break;
                 }
             }
+        }
+    }
+    if let Some((state, _, _guard)) = paste.take() {
+        let pty = session.pty.lock().unwrap().clone();
+        if let Some(pty) = pty
+            && !state.end().is_empty()
+        {
+            let _ = timeout(PASTE_IDLE, pty.send_input_async(state.end().to_vec())).await;
         }
     }
 }
@@ -752,6 +832,8 @@ mod tests {
     async fn persistent_terminal_keeps_pty_and_snapshot_until_close_or_exit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().canonicalize().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let app = App {
             state: Arc::new(Mutex::new(crate::state::State::load(&path).unwrap())),
             host: Arc::new(path.join("unused.sock")),

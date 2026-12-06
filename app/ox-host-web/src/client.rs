@@ -1290,6 +1290,16 @@ where
                         frame
                     }
                 };
+                if let Input::Paste { text } = &frame
+                    && !frame.fits_frame()
+                {
+                    for chunk in crate::terminal_protocol::paste_chunks(text) {
+                        out.send(Message::text(serde_json::to_string(&chunk)?))
+                            .await
+                            .map_err(io::Error::other)?;
+                    }
+                    continue;
+                }
                 out.send(Message::text(serde_json::to_string(&frame)?))
                     .await
                     .map_err(io::Error::other)?;

@@ -17,8 +17,8 @@ mod ghostty;
 
 pub use ghostty::{
     ClipboardReadAuthorizer, ClipboardWriter, EffectHandler, InputModes, KeyEvent, MouseAction,
-    MouseButton, MouseEvent, MouseModifiers, MousePosition, Rgb, ScrollOutcome, TerminalHooks,
-    TerminalTheme,
+    MouseButton, MouseEvent, MouseModifiers, MousePosition, Paste, Rgb, ScrollOutcome,
+    TerminalHooks, TerminalTheme,
 };
 pub use ox_terminal_grid::{
     AuthorizedClipboardRead, Cell, CellWidth, ClipboardContent, ClipboardLocation, ClipboardRead,
@@ -330,12 +330,30 @@ impl Terminal {
     }
 
     pub fn send(&self, data: Vec<u8>) -> bool {
-        if data.len() > 32 * 1024 || self.input.try_send(data).is_err() {
+        data.len() <= 32 * 1024 && self.queue_input(data)
+    }
+
+    /// Queue the encoded paste as one write batch so keystrokes cannot split it.
+    pub fn send_paste(&self, data: Vec<u8>) -> bool {
+        self.queue_input(data)
+    }
+
+    fn queue_input(&self, data: Vec<u8>) -> bool {
+        if self.input.try_send(data).is_err() {
             return false;
         }
         self.notify();
         true
     }
+    /// Wait for space in the PTY input queue without blocking the caller's executor.
+    pub async fn send_input_async(&self, data: Vec<u8>) -> bool {
+        if self.input.send_async(data).await.is_err() {
+            return false;
+        }
+        self.notify();
+        true
+    }
+
     pub fn resize(&self, size: Size) {
         let mut desired = self.display.lock().unwrap();
         if desired.size != size {

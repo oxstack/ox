@@ -319,6 +319,16 @@ pub(crate) fn save_arcade_best_scores(
     store::save_arcade_best_scores(&scores.encode())
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn confirm_multiline_terminal_paste() -> bool {
+    store::load_confirm_multiline_terminal_paste().unwrap_or(false)
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_confirm_multiline_terminal_paste(enabled: bool) -> std::io::Result<()> {
+    store::save_confirm_multiline_terminal_paste(enabled)
+}
+
 #[cfg(target_os = "ios")]
 mod store {
     use super::{Appearance, ConfirmHostRemoval, EnterKey, ReduceMotion, TextSize};
@@ -389,6 +399,17 @@ mod store {
 
     pub(super) fn save_enter_key(key: EnterKey) -> io::Result<()> {
         write(ENTER_KEY, key.key())
+    }
+
+    pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {
+        Ok(read("OXPhoneConfirmMultilineTerminalPaste")? == "true")
+    }
+
+    pub(super) fn save_confirm_multiline_terminal_paste(enabled: bool) -> io::Result<()> {
+        write(
+            "OXPhoneConfirmMultilineTerminalPaste",
+            if enabled { "true" } else { "false" },
+        )
     }
 
     pub(super) fn load_confirm_host_removal() -> io::Result<String> {
@@ -479,6 +500,17 @@ mod store {
 
     pub(super) fn save_enter_key(key: EnterKey) -> io::Result<()> {
         ox_desk_core::state_file::write_json(&path(ENTER_KEY_FILE)?, &key.key())
+    }
+
+    pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {
+        Ok(read("phone-confirm-terminal-paste.json")? == "true")
+    }
+
+    pub(super) fn save_confirm_multiline_terminal_paste(enabled: bool) -> io::Result<()> {
+        ox_desk_core::state_file::write_json(
+            &path("phone-confirm-terminal-paste.json")?,
+            &enabled.to_string(),
+        )
     }
 
     pub(super) fn load_confirm_host_removal() -> io::Result<String> {
