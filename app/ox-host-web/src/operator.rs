@@ -333,7 +333,12 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
                 if update.is_err() || !allowed(&app,&id,generation){break;}
                 let (frame, outcome) = {
                     let mut view = screen.lock().unwrap();
-                    let mut frame = json!({"screen":view.parser.screen().contents(),"echo":view.echo});
+                    let terminal = view.parser.screen();
+                    let mut frame = json!({
+                        "screen": terminal.contents(),
+                        "echo": view.echo,
+                        "application_cursor": terminal.application_cursor(),
+                    });
                     if let Some(url) = view.take_captured_line() {
                         frame["login_url"] = url.into();
                     }

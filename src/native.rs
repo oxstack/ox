@@ -210,7 +210,10 @@ async fn check_claude_subscription(home: &Path) -> Result<(), RelayError> {
     {
         return Ok(());
     }
-    Err(CLAUDE_SIGN_IN.into())
+    if account["loggedIn"] == false {
+        return Err(CLAUDE_SIGN_IN.into());
+    }
+    Err("Claude Code did not confirm a Claude subscription for this route".into())
 }
 
 pub(crate) async fn launch_claude_subscription(
