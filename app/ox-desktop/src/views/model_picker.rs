@@ -383,7 +383,7 @@ pub(super) struct ModelPicker {
     /// The runtime API rows run with; none hides the control.
     runtime: Option<Runtime>,
     source_runtime: Option<Runtime>,
-    local_opencode: Option<bool>,
+    host_opencode: Option<bool>,
     route_catalog: Option<Entity<Vec<String>>>,
     /// Whether any API provider is configured; assumed until settings load.
     providers: bool,
@@ -451,7 +451,7 @@ impl ModelPicker {
             pending_stars: 0,
             runtime: None,
             source_runtime: None,
-            local_opencode: None,
+            host_opencode: None,
             route_catalog: None,
             providers: true,
             handoff: false,
@@ -473,31 +473,23 @@ impl ModelPicker {
     /// Show the "Run with" control, starting on `runtime`.
     pub(super) fn with_runtime(mut self, runtime: Runtime) -> Self {
         self.source_runtime = Some(runtime);
-        self.runtime = Some(
-            if runtime.supports_api()
-                && (runtime != Runtime::OpenCode || self.link.remote().is_none())
-            {
-                runtime
-            } else {
-                Runtime::Codex
-            },
-        );
+        self.runtime = Some(if runtime.supports_api() {
+            runtime
+        } else {
+            Runtime::Codex
+        });
         self
     }
 
-    pub(super) fn with_local_opencode(self, project: PathBuf, cx: &mut Context<Self>) -> Self {
-        if self.link.remote().is_some() {
-            return self;
-        }
+    /// Ask the host, local or paired, whether it can run OpenCode for `project`.
+    pub(super) fn with_host_opencode(self, project: PathBuf, cx: &mut Context<Self>) -> Self {
         let link = self.link.clone();
         let task =
-            cx.background_spawn(
-                async move { link.local_opencode_available(&project).unwrap_or(false) },
-            );
+            cx.background_spawn(async move { link.opencode_available(&project).unwrap_or(false) });
         cx.spawn(async move |picker, cx| {
             let available = task.await;
             let _ = picker.update(cx, |picker, cx| {
-                picker.local_opencode = Some(available);
+                picker.host_opencode = Some(available);
                 cx.notify();
             });
         })
@@ -568,7 +560,7 @@ impl ModelPicker {
             let Some(catalog) = &self.route_catalog else {
                 return vec![];
             };
-            if self.local_opencode != Some(true) {
+            if self.host_opencode != Some(true) {
                 return vec![];
             }
             Some(catalog.read(cx).iter().map(String::as_str).collect())
@@ -742,8 +734,7 @@ impl ModelPicker {
                 let opencode = self.runtime == Some(Runtime::OpenCode);
                 let current = entry.current && (!opencode || self.runtime == self.source_runtime);
                 let new_session = !current && (entry.new_session || opencode);
-                let handoff =
-                    self.handoff && !opencode && self.source_runtime != Some(Runtime::OpenCode);
+                let handoff = self.handoff;
                 let probe_id: gpui::ElementId = ("model-row", ix).into();
                 let probe_label: SharedString = format!("{} · {}", entry.label, id).into();
                 let row = kit::row()
@@ -983,7 +974,7 @@ impl Render for ModelPicker {
                 ("model-run-opencode", Runtime::OpenCode),
             ] {
                 let opencode = choice == Runtime::OpenCode;
-                let available = self.local_opencode == Some(true);
+                let available = self.host_opencode == Some(true);
                 if opencode && !available && runtime != Runtime::OpenCode {
                     continue;
                 }
@@ -1006,10 +997,10 @@ impl Render for ModelPicker {
             view = view.child(control).child(small(
                 p,
                 if runtime == Runtime::OpenCode {
-                    match self.local_opencode {
-                        None => "Checking OpenCode on this computer…",
-                        Some(true) => "OpenCode runs on this computer with OX API models.",
-                        Some(false) => "OpenCode is unavailable on this computer.",
+                    match self.host_opencode {
+                        None => "Checking OpenCode on the host…",
+                        Some(true) => "OpenCode runs on the host with OX API models.",
+                        Some(false) => "OpenCode is not installed on the host.",
                     }
                 } else {
                     "API models run with this runtime; subscription rows use their own."

@@ -12,7 +12,7 @@ use crate::bridge;
 use ox_desk_core::{
     asks::YOLO_REQUEST_PREFIX,
     host_protocol::{Client, Scope, VERSION},
-    runtime::{RequestId, Route, Runtime},
+    runtime::{RequestId, Route},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -119,7 +119,7 @@ async fn lookup_snapshot(app: &App, reference: &str) -> io::Result<Value> {
             }
         }
     };
-    // Reuse the phone bridge's reachability rule, including its OpenCode denial.
+    // Reuse the phone bridge's reachability rule.
     let access = bridge::Access::for_phone(
         hello.projects.into_iter().collect(),
         hello.routes.into_iter().collect(),
@@ -141,9 +141,8 @@ fn address<'a>(
 ) -> Option<(&'a Scope, Option<String>)> {
     let mut asks = 0;
     for state in scopes.iter().take(MAX_SCOPES) {
-        // A subscription route that the host did not list must not become an
-        // address. OpenCode is desktop-only even when it appears there.
-        if state.scope.route.runtime == Runtime::OpenCode || !reachable(&state.scope) {
+        // A subscription route that the host did not list must not become an address.
+        if !reachable(&state.scope) {
             continue;
         }
         for ask in &state.asks {
@@ -190,7 +189,7 @@ mod tests {
     use ox_desk_core::host_protocol::{
         AskView, Cursor, ScopeState, Server, SessionView, Timeline, TimelineItem,
     };
-    use ox_desk_core::runtime::{Billing, Route};
+    use ox_desk_core::runtime::{Billing, Runtime};
     use std::{
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
@@ -452,7 +451,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unsupported_route_or_opencode_scope_is_never_an_address() {
+    async fn an_unlisted_subscription_route_is_never_an_address() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -466,11 +465,9 @@ mod tests {
         };
         for (index, (routes, route)) in [
             (vec![], unlisted.clone()),
+            // OpenCode has no subscription route, so a host never lists one.
             (
-                vec![Route {
-                    runtime: Runtime::OpenCode,
-                    billing: Billing::Subscription,
-                }],
+                vec![],
                 Route {
                     runtime: Runtime::OpenCode,
                     billing: Billing::Subscription,

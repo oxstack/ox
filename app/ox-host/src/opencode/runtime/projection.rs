@@ -1,5 +1,6 @@
 use super::{Live, Phase, Record, Snapshot, Turn};
 use crate::opencode::{HistoryEntry, HistoryPage, asks::NativeAsk};
+use ox_desk_core::runtime::Access;
 use ox_desk_core::{
     asks::{CommandApproval, Question},
     host_protocol::{AskView, SessionResult, SessionView, Timeline, TimelineItem},
@@ -132,7 +133,11 @@ pub(super) fn session_view(
         status: status.into(),
         updated_at: record.updated_at,
         capabilities: Vec::new(),
-        detail: json!({"owned": true, "last_result": result}),
+        detail: json!({
+            "owned": true,
+            "last_result": result,
+            "access": record.access.unwrap_or(Access::Default),
+        }),
     }
 }
 

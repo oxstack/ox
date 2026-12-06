@@ -48,12 +48,20 @@ impl Level {
             (Runtime::Claude | Runtime::Antigravity, Access::Auto) => Self::Classifier,
             (Runtime::Claude, Access::BypassPermissions) => Self::Yolo,
             (Runtime::Antigravity, Access::Yolo) => Self::Yolo,
+            // OpenCode's `Default` is whatever the operator configured, which OX
+            // does not read, so it verifies nothing.
+            (Runtime::OpenCode, Access::ReadOnly) => Self::Read,
+            (Runtime::OpenCode, Access::Workspace) => Self::Write,
+            (Runtime::OpenCode, Access::Yolo) => Self::Yolo,
             _ => return None,
         })
     }
     /// Map a level to the closest supported preset at or below it.
-    pub fn for_runtime(self, _runtime: Runtime) -> Self {
-        self
+    pub fn for_runtime(self, runtime: Runtime) -> Self {
+        match (runtime, self) {
+            (Runtime::OpenCode, Self::Classifier) => Self::Write,
+            _ => self,
+        }
     }
     /// The preset a child of this level starts in on `runtime`.
     pub fn preset(self, runtime: Runtime) -> Access {
@@ -70,7 +78,9 @@ impl Level {
             (Runtime::Antigravity, Self::Write) => Access::AcceptEdits,
             (Runtime::Antigravity, Self::Classifier) => Access::Auto,
             (Runtime::Antigravity, Self::Yolo) => Access::Yolo,
-            (Runtime::OpenCode, _) => Access::Configured,
+            (Runtime::OpenCode, Self::Read) => Access::ReadOnly,
+            (Runtime::OpenCode, Self::Yolo) => Access::Yolo,
+            (Runtime::OpenCode, _) => Access::Workspace,
         }
     }
     /// Whether a native preset stays within this level. Unverified presets never do.
@@ -213,6 +223,10 @@ impl Resolved {
     }
 }
 
+/// A session that runs on its agent's own permission rules, such as OpenCode's
+/// project configuration, has no mode OX can verify or pass on.
+pub const UNVERIFIED_SOURCE: &str = "The source session's permission mode is not verified, so it grants nothing. Choose a permission mode for that session, or save one for new sessions of its agent in Settings › Accounts › Agents, and try again.";
+
 /// Resolve an agent's request against the source's level. Refuses an
 /// unverified source and any request above it before anything starts.
 pub fn resolve(
@@ -220,8 +234,7 @@ pub fn resolve(
     request: ModeRequest,
     target: Runtime,
 ) -> Result<Resolved, String> {
-    let ceiling = ceiling
-        .ok_or("The source session's permission mode is not verified, so it grants nothing.")?;
+    let ceiling = ceiling.ok_or(UNVERIFIED_SOURCE)?;
     let (level, decision) = match request {
         ModeRequest::Inherit => (ceiling, Decision::Inherited),
         ModeRequest::Level(l) if l > ceiling => {

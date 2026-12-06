@@ -103,7 +103,13 @@ pub(super) enum Runtime {
     Codex,
     Claude,
     Antigravity,
+    /// Runs only as a session the OX session host owns, on an OX API model.
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
+
+const OPENCODE_NEEDS_HOST: &str =
+    "An OpenCode worker runs on the OX session host. Start OX Desktop or run ox host install.";
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -209,7 +215,7 @@ impl Models {
                 (true, Runtime::Claude) => "Claude subscription".to_owned(),
                 (true, Runtime::Codex) => "ChatGPT subscription".to_owned(),
                 (true, Runtime::Antigravity) => "Google Antigravity".to_owned(),
-                (false, _) => format!("OX API · {}", self.requested.as_deref().unwrap_or("")),
+                (false, _) | (true, Runtime::OpenCode) => format!("OX API · {}", self.requested.as_deref().unwrap_or("")),
             },
             "requested_model": self.requested,
             "pinned_model": pinned,
@@ -357,6 +363,7 @@ impl Jobs {
                     Runtime::Claude => "Claude subscription".into(),
                     Runtime::Codex => "ChatGPT subscription".into(),
                     Runtime::Antigravity => "Google Antigravity".into(),
+                    Runtime::OpenCode => "OX API".into(),
                 }),
             native_session: None,
             progress: request
@@ -398,6 +405,8 @@ impl Jobs {
                         Runtime::Antigravity => {
                             run_antigravity(command, &request, &state, &secrets, instructions).await
                         }
+                        // `command` refused it before this task was spawned.
+                        Runtime::OpenCode => Err(OPENCODE_NEEDS_HOST.into()),
                     }
                 };
                 let result = match max_minutes {
@@ -548,6 +557,12 @@ impl Start {
         if self.task.trim().is_empty() || self.task.len() > 32 * 1024 {
             return Err("Provide a task of up to 32 KiB.".into());
         }
+        if self.runtime == Runtime::OpenCode && self.model.is_none() {
+            return Err(
+                "OpenCode runs on OX API models and has no subscription route. Provide a model alias."
+                    .into(),
+            );
+        }
         if self.mode == Mode::Goal
             && (!matches!(self.runtime, Runtime::Codex | Runtime::Antigravity)
                 || self.task.chars().count() > 4000)
@@ -600,6 +615,9 @@ impl Start {
         // A no-host subscription worker carries its sandbox settings inside the
         // checked account overlay, so the contract's own --settings is dropped.
         let mut overlay = false;
+        if self.runtime == Runtime::OpenCode {
+            return Err(OPENCODE_NEEDS_HOST.into());
+        }
         let mut command = if self.runtime == Runtime::Antigravity {
             let program = super::antigravity::executable().ok_or(
                 "Install the official Antigravity CLI (agy) on this host and run agy acp --login.",
@@ -611,7 +629,7 @@ impl Start {
         } else if let Some(model) = &self.model {
             let mut command = Command::new(std::env::current_exe()?);
             let client = match self.runtime {
-                Runtime::Codex => "codex",
+                Runtime::Codex | Runtime::OpenCode => "codex",
                 Runtime::Claude => "claude",
                 Runtime::Antigravity => unreachable!("validated above"),
             };
@@ -662,6 +680,7 @@ impl Start {
         #[cfg(unix)]
         command.process_group(0);
         match (self.runtime, self.mode) {
+            (Runtime::OpenCode, _) => return Err(OPENCODE_NEEDS_HOST.into()),
             (Runtime::Codex, mode) => {
                 if mode == Mode::Goal {
                     command.args(["--enable", "goals"]);

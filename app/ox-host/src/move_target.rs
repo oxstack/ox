@@ -285,12 +285,44 @@ impl VerifiedTarget {
                 "Claude context requires the verified Claude route.",
             ));
         }
+        self.context_request(ledger, scope, native, request)
+    }
+
+    /// The first turn of a moved OpenCode session: the conversation it
+    /// continues, then the request.
+    pub(crate) fn opencode_request(
+        &self,
+        ledger: &Ledger,
+        scope: &Scope,
+        native: &str,
+        request: &str,
+    ) -> io::Result<String> {
+        if scope.route.runtime != Runtime::OpenCode {
+            return Err(invalid(
+                "OpenCode context requires the verified OpenCode route.",
+            ));
+        }
+        self.context_request(ledger, scope, native, request)
+    }
+
+    fn context_request(
+        &self,
+        ledger: &Ledger,
+        scope: &Scope,
+        native: &str,
+        request: &str,
+    ) -> io::Result<String> {
         let items = self
             .history_for(ledger, scope, native)?
             .continuation_items()?;
         let selection = handoff::select(&items, request, None).map_err(io::Error::other)?;
         let source = self.history_source(selection.refs.clone());
         Ok(handoff::claude_turn(&source, &selection, request))
+    }
+
+    /// The moved session's title, shown before its destination writer has one.
+    pub(crate) fn title(&self) -> &str {
+        &self.saved.bundle.presentation.title
     }
 
     fn history_source(&self, selection: SelectionRefs) -> HandoffSource {

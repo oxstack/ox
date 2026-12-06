@@ -71,6 +71,75 @@ pub fn toggle_choice(value: &str, label: &str, multi_select: bool) -> String {
     choices.join(", ")
 }
 
+/// One OpenCode answer, as its list of choices, read from a field that holds what
+/// `toggle_choice` and the keyboard wrote. Empty text is a skipped question. A single
+/// answer stays exactly as typed. Among several, an option's label is kept whole even
+/// where it contains the separator.
+pub fn structured_answer(value: &str, question: &Question) -> Vec<String> {
+    if value.trim().is_empty() {
+        return Vec::new();
+    }
+    if !question.multi_select {
+        return vec![value.to_owned()];
+    }
+    let labels = question.options.as_deref().unwrap_or_default();
+    let mut answers: Vec<String> = Vec::new();
+    let mut rest = value;
+    while !rest.is_empty() {
+        let label = labels
+            .iter()
+            .map(|choice| choice.label.as_str())
+            .filter(|label| {
+                rest.strip_prefix(label)
+                    .is_some_and(|after| after.is_empty() || after.starts_with(", "))
+            })
+            .max_by_key(|label| label.len());
+        let taken = label.unwrap_or_else(|| rest.split(", ").next().unwrap_or(rest));
+        rest = rest[taken.len()..]
+            .strip_prefix(", ")
+            .unwrap_or(&rest[taken.len()..]);
+        if !taken.trim().is_empty() && !answers.iter().any(|answer| answer == taken) {
+            answers.push(taken.to_owned());
+        }
+    }
+    answers
+}
+
+#[cfg(test)]
+#[test]
+fn a_structured_answer_keeps_whole_labels_and_typed_text() {
+    let question = |multi_select| Question {
+        id: "q".into(),
+        question: "Where?".into(),
+        header: String::new(),
+        is_other: true,
+        is_secret: false,
+        multi_select,
+        options: Some(
+            ["North", "North, East", "South"]
+                .map(|label| Choice {
+                    label: label.into(),
+                    description: String::new(),
+                })
+                .into(),
+        ),
+    };
+    let multi = question(true);
+    assert_eq!(
+        structured_answer("North, East, South, from here", &multi),
+        ["North, East", "South", "from here"]
+    );
+    assert_eq!(
+        structured_answer("North, South, North", &multi),
+        ["North", "South"]
+    );
+    assert!(structured_answer(" ", &multi).is_empty());
+    assert_eq!(
+        structured_answer(" From here, continue ", &question(false)),
+        [" From here, continue "]
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn multi_select_adds_and_removes_choices_in_the_existing_answer_format() {

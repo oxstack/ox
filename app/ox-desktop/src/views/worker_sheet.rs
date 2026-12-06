@@ -517,6 +517,7 @@ impl Workbench {
             ("launch-runtime-codex", Runtime::Codex),
             ("launch-runtime-claude", Runtime::Claude),
             ("launch-runtime-antigravity", Runtime::Antigravity),
+            ("launch-runtime-opencode", Runtime::OpenCode),
         ] {
             if !runtime.supports_workers() && !matches!(&self.launch, Some(Launch::Handoff(_))) {
                 continue;
@@ -555,14 +556,18 @@ impl Workbench {
                 let id = caps.default_model()?.to_owned();
                 Some(caps.model_display(&id))
             });
-        let mut chips = row().gap_2().flex_wrap().child(choice_button(
-            p,
-            "launch-subscription",
-            subscription_label(choice.runtime, default),
-            choice.model.is_none(),
-            subscription_ok,
-            cx.listener(|s, _, _, cx| s.choose_launch_model(None, cx)),
-        ));
+        let mut chips = row().gap_2().flex_wrap();
+        // OpenCode runs on OX API models only and has no subscription to offer.
+        if choice.runtime != Runtime::OpenCode {
+            chips = chips.child(choice_button(
+                p,
+                "launch-subscription",
+                subscription_label(choice.runtime, default),
+                choice.model.is_none(),
+                subscription_ok,
+                cx.listener(|s, _, _, cx| s.choose_launch_model(None, cx)),
+            ));
+        }
         if choice.runtime.supports_api() {
             chips = chips.child(choice_button(
                 p,

@@ -14,6 +14,7 @@ mod sse;
 use asks::NativeAsk;
 pub use bootstrap::Hosted;
 pub use events::{Event, Events};
+use ox_desk_core::runtime::Access;
 pub use profile::{Owner, Profile};
 
 use reqwest::{
@@ -37,6 +38,8 @@ pub(super) const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PAGE: usize = 100;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 // Stock sends a heartbeat every ten seconds.
+/// OpenCode names the tools of the OX MCP server `ox_workers_<tool>`.
+const OX_TOOLS: &str = "ox_workers_*";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug)]
@@ -264,19 +267,97 @@ impl Adapter {
         Ok(adapter)
     }
 
-    pub fn create(&self, owner: &Owner, title: &str) -> Result<Session> {
+    /// `access` adds the session rules of an OX preset. Without one the session
+    /// follows the operator, project and agent rules alone.
+    pub fn create(&self, owner: &Owner, title: &str, access: Option<Access>) -> Result<Session> {
         self.check_owner(owner)?;
+        let rules = access.map(|access| self.rules(access)).transpose()?;
         if self.contract == Contract::Api {
-            return self.session(self.api_create(title)?);
+            return self.session(self.api_create(title, rules)?);
+        }
+        let mut body = json!({ "title": title });
+        if let Some(rules) = rules {
+            body["permission"] = rules;
         }
         let native: NativeSession = self.json(
             "create a session",
             Method::POST,
             &["session"],
             &[],
-            Some(json!({ "title": title })),
+            Some(body),
         )?;
         self.session(native)
+    }
+
+    /// Replace the session's own rules with those of an OX preset. They apply from
+    /// the next tool call.
+    pub fn set_access(&self, owner: &Owner, session: &Session, access: Access) -> Result<()> {
+        self.check_owner(owner)?;
+        let rules = self.rules(access)?;
+        // OpenCode 2 answers the update with no content, OpenCode 1 with the session.
+        let (path, body, status): (&[&str], _, _) = if self.contract == Contract::Api {
+            (
+                &["api", "session", session.id()],
+                json!({ "permissions": rules }),
+                StatusCode::NO_CONTENT,
+            )
+        } else {
+            (
+                &["session", session.id()],
+                json!({ "permission": rules }),
+                StatusCode::OK,
+            )
+        };
+        self.request(
+            "change the session's permissions",
+            Method::PATCH,
+            path,
+            &[],
+            Some(body),
+            (status, Some(IO_TIMEOUT)),
+        )?;
+        Ok(())
+    }
+
+    /// The session rules of a preset, in the installed server's vocabulary. Stock
+    /// reads them after the agent's and the project's, and the last match decides.
+    /// The wildcard keeps a tool OX does not know from running unasked.
+    fn rules(&self, access: Access) -> Result<Value> {
+        let read = [
+            ("*", "*", "ask"),
+            // The OX tools hold the session to its own mode themselves.
+            (OX_TOOLS, "*", "allow"),
+            ("read", "*", "allow"),
+            ("read", "*.env", "ask"),
+            ("read", "*.env.*", "ask"),
+            ("read", "*.env.example", "allow"),
+            ("grep", "*", "allow"),
+            ("glob", "*", "allow"),
+            ("list", "*", "allow"),
+            ("question", "*", "allow"),
+        ];
+        let rules: Vec<(&str, &str, &str)> = match access {
+            Access::Default => Vec::new(),
+            Access::ReadOnly => read.into(),
+            Access::Workspace => read.into_iter().chain([("edit", "*", "allow")]).collect(),
+            Access::Yolo => vec![("*", "*", "allow")],
+            _ => {
+                return Err(Error::InvalidInput(
+                    "OpenCode has no such permission preset",
+                ));
+            }
+        };
+        let api = self.contract == Contract::Api;
+        Ok(rules
+            .into_iter()
+            .map(|(action, resource, effect)| {
+                if api {
+                    json!({ "action": action, "resource": resource, "effect": effect })
+                } else {
+                    json!({ "permission": action, "pattern": resource, "action": effect })
+                }
+            })
+            .collect())
     }
 
     /// Recover a session ID from the host's trusted durable registry.
@@ -309,18 +390,35 @@ impl Adapter {
         Ok(native)
     }
 
+    /// Give the agent text it reads before the next prompt and the transcript
+    /// does not show. OpenCode 2 holds a synthetic message until the session
+    /// runs; OpenCode 1 carries it as a synthetic part of the prompt itself.
+    pub fn push_context(&self, owner: &Owner, session: &Session, context: &str) -> Result<()> {
+        let id = self.mutable_session(owner, session)?;
+        if self.contract != Contract::Api {
+            return Ok(());
+        }
+        self.api_synthetic(id, context)
+    }
+
     pub fn push_text(
         &self,
         owner: &Owner,
         session: &Session,
         message_id: &str,
         text: &str,
+        context: Option<&str>,
     ) -> Result<()> {
         let id = self.mutable_session(owner, session)?;
         check_id(message_id, "msg_")?;
         if self.contract == Contract::Api {
             return self.api_prompt(id, message_id, text);
         }
+        let mut parts = Vec::new();
+        if let Some(context) = context {
+            parts.push(json!({ "type": "text", "text": context, "synthetic": true }));
+        }
+        parts.push(json!({ "type": "text", "text": text }));
         self.request(
             "send a prompt",
             Method::POST,
@@ -329,7 +427,7 @@ impl Adapter {
             Some(json!({
                 "messageID": message_id,
                 "model": { "providerID": "ox", "modelID": self.profile.owner().billing_alias() },
-                "parts": [{ "type": "text", "text": text }]
+                "parts": parts
             })),
             (StatusCode::NO_CONTENT, Some(IO_TIMEOUT)),
         )?;

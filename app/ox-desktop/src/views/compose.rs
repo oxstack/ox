@@ -391,29 +391,7 @@ impl Workbench {
             }
             menu
         });
-        let access = if self.route.runtime == Runtime::OpenCode {
-            let id = ElementId::from("opencode-permissions");
-            let label = SharedString::from("OpenCode permissions");
-            let status = div()
-                .id(id.clone())
-                .h(px(crate::kit::CHIP_HEIGHT))
-                .px_1()
-                .flex()
-                .items_center()
-                .text_size(p.text(Step::Label))
-                .text_color(rgb(p.muted))
-                .tooltip(|window, cx| {
-                    gpui_component::tooltip::Tooltip::new(
-                        "Uses your OpenCode permission configuration",
-                    )
-                    .build(window, cx)
-                })
-                .child(label.clone());
-            crate::platform::layout_probe::mark_element(status, &id, &label, false)
-                .into_any_element()
-        } else {
-            access.into_any_element()
-        };
+        let access = access.into_any_element();
         let handoff_notice = key
             .and_then(|id| ox_desk_core::handoff::HandoffStart::parse_command(id, draft))
             .and_then(Result::ok)
@@ -629,14 +607,14 @@ fn default_permission(
         Runtime::Claude => behavior.claude_start,
         Runtime::Codex => behavior.codex_start,
         Runtime::Antigravity => behavior.antigravity_start,
-        Runtime::OpenCode => None,
+        Runtime::OpenCode => behavior.opencode_start,
     };
     match (runtime, start) {
         (_, Some(mode)) => permission_value(mode),
         (Runtime::Claude, None) => "Claude Code default".to_owned(),
         (Runtime::Codex, None) => "Configured in Codex".to_owned(),
         (Runtime::Antigravity, None) => "Antigravity default".to_owned(),
-        (Runtime::OpenCode, None) => "OpenCode permission prompts".to_owned(),
+        (Runtime::OpenCode, None) => "OpenCode default".to_owned(),
     }
 }
 

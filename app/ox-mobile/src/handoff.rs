@@ -36,25 +36,20 @@ impl Binding {
     }
 }
 
-/// Handoff has no OpenCode target, so the form does not offer its routes.
+/// OpenCode runs only on an API model, so a route without one is not offered.
 pub(crate) fn supported_routes(routes: &[Route]) -> impl Iterator<Item = &Route> {
     routes
         .iter()
-        .filter(|route| route.runtime != Runtime::OpenCode)
+        .filter(|route| route.runtime != Runtime::OpenCode || route.is_api())
 }
 
 /// The route the form starts on: the source's own exact route when the host
 /// still configures it, then another route of the same runtime, then the first
 /// supported route.
 pub(crate) fn default_route(scope: &Scope, routes: &[Route]) -> Option<Route> {
-    routes
-        .iter()
-        .find(|route| **route == scope.route && route.runtime != Runtime::OpenCode)
-        .or_else(|| {
-            routes.iter().find(|route| {
-                route.runtime == scope.route.runtime && route.runtime != Runtime::OpenCode
-            })
-        })
+    supported_routes(routes)
+        .find(|route| **route == scope.route)
+        .or_else(|| supported_routes(routes).find(|route| route.runtime == scope.route.runtime))
         .or_else(|| supported_routes(routes).next())
         .cloned()
 }
@@ -156,6 +151,7 @@ mod tests {
             Runtime::Claude.route(None),
             Runtime::Codex.route(Some("openai/gpt-5".into())),
             Runtime::OpenCode.route(None),
+            Runtime::OpenCode.route(Some("openai/gpt-5".into())),
         ]
     }
 
@@ -211,11 +207,16 @@ mod tests {
     }
 
     #[test]
-    fn a_route_that_cannot_hand_off_is_refused() {
+    fn opencode_is_a_target_on_an_api_model_only() {
         let source = scope(Runtime::Codex, None);
         let opencode = Runtime::OpenCode.route(None);
-        let error = start(&binding(source), &opencode, &routes(), "continue").unwrap_err();
-        assert!(error.contains("OpenCode"), "{error}");
+        let error = start(&binding(source.clone()), &opencode, &routes(), "continue").unwrap_err();
+        assert!(error.contains("opencode:ALIAS"), "{error}");
+        let api = Runtime::OpenCode.route(Some("openai/gpt-5".into()));
+        let start = start(&binding(source), &api, &routes(), "continue").unwrap();
+        assert_eq!(start.runtime, Runtime::OpenCode);
+        assert_eq!(start.model.as_deref(), Some("openai/gpt-5"));
+        assert!(supported_routes(&routes()).all(|route| route != &opencode));
     }
 
     #[test]
@@ -235,7 +236,12 @@ mod tests {
         assert_eq!(
             default_route(&unconfigured, &routes()),
             Some(Runtime::Codex.route(None)),
-            "OpenCode routes are skipped"
+            "an OpenCode route without a model is skipped"
+        );
+        let hosted = scope(Runtime::OpenCode, Some("openai/gpt-5"));
+        assert_eq!(
+            default_route(&hosted, &routes()),
+            Some(hosted.route.clone())
         );
         assert_eq!(default_route(&source, &[]), None);
     }

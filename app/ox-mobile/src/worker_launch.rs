@@ -728,13 +728,9 @@ mod tests {
             initial_placement(routes, Some(&source), false),
             Some(Placement::Local(route)) if route == &source
         ));
-        let non_worker = Runtime::OpenCode.route(Some("m".into()));
-        assert!(
-            initial_placement(std::slice::from_ref(&non_worker), Some(&non_worker), false)
-                .is_none()
-        );
+        assert!(initial_placement(&[], Some(&source), false).is_none());
         assert!(matches!(
-            initial_placement(std::slice::from_ref(&non_worker), Some(&non_worker), true),
+            initial_placement(&[], Some(&source), true),
             Some(Placement::Linked)
         ));
 
@@ -761,9 +757,9 @@ mod tests {
         let first = Route::CODEX_SUBSCRIPTION;
         let preferred = Runtime::Claude.route(None);
         let configured = [
-            Runtime::OpenCode.route(Some("m".into())),
             first.clone(),
             preferred.clone(),
+            Runtime::OpenCode.route(Some("m".into())),
         ];
         assert!(matches!(
             initial_placement(&configured, Some(&preferred), true),

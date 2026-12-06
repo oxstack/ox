@@ -28,11 +28,14 @@ impl Runtime {
     pub fn supports_api(self) -> bool {
         self != Self::Antigravity
     }
-    /// Codex, Claude Code, and Antigravity all run background workers through their
-    /// official local interfaces (Google Antigravity Terms §6 permits calling the
-    /// unmodified harness as a subagent or tool via ACP / headless CLI).
+    /// Whether a worker can run on this runtime, and its sessions can start and
+    /// manage workers with the OX tools. Codex, Claude Code, Antigravity (Terms §6),
+    /// and hosted OpenCode all support OX workers.
     pub fn supports_workers(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude | Self::Antigravity)
+        matches!(
+            self,
+            Self::Codex | Self::Claude | Self::Antigravity | Self::OpenCode
+        )
     }
     pub fn route(self, alias: Option<String>) -> Route {
         Route {
@@ -41,7 +44,7 @@ impl Runtime {
         }
     }
     pub fn supports_session_moves(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::OpenCode)
     }
     pub fn executable(self) -> &'static str {
         match self {
@@ -179,7 +182,8 @@ impl Access {
                 Self::Plan,
                 Self::Yolo,
             ],
-            Runtime::OpenCode => &[],
+            // `Default` leaves the session to the operator's own OpenCode rules.
+            Runtime::OpenCode => &[Self::Default, Self::ReadOnly, Self::Workspace, Self::Yolo],
         }
     }
     pub fn bypasses_permissions(self) -> bool {

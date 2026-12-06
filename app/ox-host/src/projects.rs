@@ -682,8 +682,8 @@ const USAGE: &str = "Usage: ox host project [list [--long|--json]]
                                     placement rule
   new-thread-route [show]           the route a new thread starts on, from any phone
                                     or desktop paired with this host
-  new-thread-route set ROUTE        set it: codex, claude, antigravity, codex:ALIAS
-                                    or claude:ALIAS
+  new-thread-route set ROUTE        set it: codex, claude, antigravity, codex:ALIAS,
+                                    claude:ALIAS or opencode:ALIAS
   new-thread-route unset            no default: a new thread uses the route last
                                     used on that device, or asks
 Worker rule keys: placement.default HOST, placement.os OS, placement.NAME HOST,
@@ -1902,32 +1902,34 @@ mod tests {
         fs::write(
             state.join(FILE),
             serde_json::to_vec(&json!({"version": 2, "projects": [],
-                "new_thread_route": {"runtime": "opencode", "billing": {"api": "sonnet"}}}))
+                "new_thread_route": {"runtime": "opencode", "billing": "subscription"}}))
             .unwrap(),
         )
         .unwrap();
         let message = load(&state).unwrap_err().to_string();
         assert!(
-            message.contains(
-                "the default route for new threads: OpenCode threads are started from OX Desktop"
-            ),
+            message.contains("the default route for new threads: OpenCode runs on OX API models"),
             "{message}"
         );
         assert!(message.ends_with(REPAIR), "{message}");
     }
 
     #[test]
-    fn opencode_is_never_saved_as_the_new_thread_route_even_when_installed() {
+    fn opencode_is_saved_as_the_new_thread_route_only_with_an_api_model_and_when_installed() {
         let (_root, root) = dir();
         let state = mkdir(&root, "state");
-        // OpenCode is installed here, and still no client but OX Desktop on this
-        // computer can open it, so the host never lists it among its routes.
         let everything = |_: Runtime| Ok(true);
-        let opencode = Runtime::OpenCode.route(Some("sonnet".into()));
+        let nothing = |_: Runtime| Ok(false);
+        let set = ["new-thread-route", "set", "opencode:sonnet"].map(String::from);
+        let message = cli_with(&state, &set, &nothing).unwrap_err().to_string();
+        assert!(
+            message.starts_with("OpenCode is not installed on this host"),
+            "{message}"
+        );
         let message = edit_at(
             &state,
             ProjectEdit::NewThreadRoute {
-                route: Some(opencode),
+                route: Some(Runtime::OpenCode.route(None)),
             },
             None,
             &everything,
@@ -1935,22 +1937,16 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            message.starts_with("OpenCode threads are started from OX Desktop"),
-            "{message}"
-        );
-        let message = cli_with(
-            &state,
-            &["new-thread-route", "set", "opencode:sonnet"].map(String::from),
-            &everything,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            message.starts_with("OpenCode threads are started from OX Desktop"),
+            message.starts_with("OpenCode runs on OX API models"),
             "{message}"
         );
         assert!(!state.join(FILE).exists(), "nothing was saved");
-        assert!(!USAGE.contains("opencode"), "the help does not offer it");
+        cli_with(&state, &set, &everything).unwrap();
+        assert_eq!(
+            load(&state).unwrap().new_thread_route,
+            Some(Runtime::OpenCode.route(Some("sonnet".into())))
+        );
+        assert!(USAGE.contains("opencode:ALIAS"));
     }
 
     #[test]

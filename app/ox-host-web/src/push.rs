@@ -777,9 +777,7 @@ async fn notifications(
     .await?;
     loop {
         let bytes = bridge::line(&mut r, &mut buf).await?;
-        let (advanced, native_asks) = notices_native(&bytes, cursor.as_ref(), asks, |scope| {
-            scope.route.runtime != ox_desk_core::runtime::Runtime::OpenCode
-        })?;
+        let (advanced, native_asks) = notices_native(&bytes, cursor.as_ref(), asks, |_| true)?;
         // A full queue drops the alert so the cursor can keep advancing.
         for ask in native_asks {
             let _ = native.try_send(ask);
