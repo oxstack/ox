@@ -1148,6 +1148,59 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "properties": {
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RoutineRequest"
+            },
+            "type": {
+              "const": "routine",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Forwarded by the local gateway after authenticating the paired device.",
+          "properties": {
+            "device": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RoutineRequest"
+            },
+            "type": {
+              "const": "routine_device",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "request",
+            "device"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Read a phase from an already-running scope. No subscription or launch.",
           "properties": {
             "scope": {
@@ -2493,6 +2546,30 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "Discover or manage routines with the caller's verified project and mode.",
+          "properties": {
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "routine",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RoutineRequest"
+            }
+          },
+          "required": [
+            "op",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "op": {
               "const": "list_hosts",
@@ -3384,6 +3461,625 @@
       ],
       "type": "object"
     },
+    "RoutineAttempt": {
+      "properties": {
+        "actual_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dispatch": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "$ref": "#/$defs/RoutineRoute"
+        },
+        "started_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "submitted_at": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "thread": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dispatch",
+        "route",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "RoutineDefinition": {
+      "properties": {
+        "archived": {
+          "default": false,
+          "type": "boolean"
+        },
+        "backup": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoutineRoute"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "continuing": {
+          "default": false,
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "event": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoutineSubscription"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "folder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "default": "",
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "owner": {
+          "default": "",
+          "type": "string"
+        },
+        "primary": {
+          "$ref": "#/$defs/RoutineRoute"
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schedule": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoutineSchedule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "updated_by": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "instructions",
+        "primary"
+      ],
+      "type": "object"
+    },
+    "RoutineEvent": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "payload": {
+          "default": null
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "name",
+        "id"
+      ],
+      "type": "object"
+    },
+    "RoutineRequest": {
+      "oneOf": [
+        {
+          "properties": {
+            "op": {
+              "const": "list",
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "get",
+              "type": "string"
+            },
+            "routine": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "routine"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "definition": {
+              "$ref": "#/$defs/RoutineDefinition"
+            },
+            "op": {
+              "const": "save",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "definition"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "run",
+              "type": "string"
+            },
+            "routine": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "routine"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "cancel",
+              "type": "string"
+            },
+            "run": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "run"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "recover",
+              "type": "string"
+            },
+            "run": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "run"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "preview",
+              "type": "string"
+            },
+            "schedule": {
+              "$ref": "#/$defs/RoutineSchedule"
+            }
+          },
+          "required": [
+            "op",
+            "schedule"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "$ref": "#/$defs/RoutineEvent"
+            },
+            "op": {
+              "const": "emit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "event"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RoutineResponse": {
+      "properties": {
+        "definitions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RoutineDefinition"
+          },
+          "type": "array"
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next": {
+          "default": [],
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "next_by_routine": {
+          "additionalProperties": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "owner": {
+          "default": "",
+          "type": "string"
+        },
+        "refreshed_at": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "runs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RoutineRun"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RoutineRoute": {
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/Access"
+        },
+        "model": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        }
+      },
+      "required": [
+        "route",
+        "access"
+      ],
+      "type": "object"
+    },
+    "RoutineRun": {
+      "properties": {
+        "attempts": {
+          "items": {
+            "$ref": "#/$defs/RoutineAttempt"
+          },
+          "type": "array"
+        },
+        "can_recover": {
+          "default": false,
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoutineEvent"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "folder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "occurrence": {
+          "type": "string"
+        },
+        "output": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_thread": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recovered_from": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "routine": {
+          "type": "string"
+        },
+        "scheduled_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/RoutineStatus"
+        },
+        "thread": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "routine",
+        "revision",
+        "occurrence",
+        "scheduled_at",
+        "status",
+        "attempts"
+      ],
+      "type": "object"
+    },
+    "RoutineSchedule": {
+      "properties": {
+        "skip_missed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "time": {
+          "$ref": "#/$defs/RoutineTime"
+        },
+        "timezone": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "timezone",
+        "time"
+      ],
+      "type": "object"
+    },
+    "RoutineStatus": {
+      "enum": [
+        "queued",
+        "starting",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ],
+      "type": "string"
+    },
+    "RoutineSubscription": {
+      "properties": {
+        "matches": {
+          "additionalProperties": true,
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "name"
+      ],
+      "type": "object"
+    },
+    "RoutineTime": {
+      "oneOf": [
+        {
+          "properties": {
+            "date": {
+              "type": "string"
+            },
+            "hour": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "once",
+              "type": "string"
+            },
+            "minute": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "date",
+            "hour",
+            "minute"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hour": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "daily",
+              "type": "string"
+            },
+            "minute": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "hour",
+            "minute"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hour": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "weekly",
+              "type": "string"
+            },
+            "minute": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "weekdays": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "weekdays",
+            "hour",
+            "minute"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Runtime": {
       "enum": [
         "codex",
@@ -3539,6 +4235,26 @@
     },
     "Server": {
       "oneOf": [
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "response": {
+              "$ref": "#/$defs/RoutineResponse"
+            },
+            "type": {
+              "const": "routines",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "response"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "status": {
