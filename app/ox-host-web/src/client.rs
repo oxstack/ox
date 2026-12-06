@@ -1267,7 +1267,21 @@ pub async fn local_terminal_with_theme(
         protocols: Offers::with_theme(theme),
         request,
     })?;
-    let mut conn = tokio::net::UnixStream::connect(crate::admin::socket_path(state_dir)).await?;
+    let path = crate::admin::socket_path(state_dir);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut conn = loop {
+        match tokio::net::UnixStream::connect(&path).await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => break result?,
+        }
+    };
     if conn.peer_cred()?.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

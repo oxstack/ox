@@ -39,26 +39,7 @@ impl Host {
             Self::Local => {
                 let paths = ox_host_service::Paths::discover()?;
                 ox_host_service::ensure_running(&paths)?;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                loop {
-                    match client::local_terminal_with_theme(
-                        &paths.state_dir,
-                        request.clone(),
-                        theme,
-                    )
-                    .await
-                    {
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                            ) && std::time::Instant::now() < deadline =>
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
-                        result => return result,
-                    }
-                }
+                client::local_terminal_with_theme(&paths.state_dir, request, theme).await
             }
         }
     }
