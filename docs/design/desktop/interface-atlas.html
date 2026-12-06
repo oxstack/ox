@@ -1,0 +1,2426 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OX · Desktop and phone design atlas</title>
+<style>
+*{box-sizing:border-box}body{--bg:#191a29;--nav:#12131f;--panel:#222538;--raised:#2d3149;--ink:#f0eff8;--muted:#b4b7ce;--line:#3d415a;--accent:#a6b9ff;--on:#16192d;--mint:#92d9bc;--amber:#f3bc80;margin:0;background:#101119;color:var(--ink);font:15px/1.45 system-ui,sans-serif}body.light{--bg:#f5f5fa;--nav:#fff;--panel:#eceef8;--raised:#e3e6f4;--ink:#191d32;--muted:#47516d;--line:#a9b0c7;--accent:#465d9c;--on:white;--mint:#216747;--amber:#935119;background:#e4e4ef}button,select,input{font:inherit;color:inherit}button,select{cursor:pointer}button{background:none;border:0;text-align:left}button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button:hover{background:var(--raised)}header,.legend,.stage,.note{max-width:1650px;margin:auto}header{padding:24px 24px 14px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}header h1{font-size:21px;letter-spacing:-.04em;margin:0 auto 0 0}header label{font-size:12px;color:var(--muted)}select{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:5px;padding:7px;margin-left:5px;max-width:100%}.legend{display:flex;gap:20px;padding:0 24px 12px;color:var(--muted);font-size:13px}.stage{display:grid;grid-template-columns:minmax(500px,1fr) 364px;gap:20px;padding:0 24px;align-items:start}.device{background:var(--bg);border:1px solid var(--line);border-radius:10px;overflow:hidden;min-width:0}.caption{color:var(--muted);font-size:12px;margin:0 0 6px}.shell{display:flex;height:626px}.rail{width:clamp(188px,17vw,252px);flex-shrink:0;background:var(--nav);border-right:1px solid var(--line);overflow:auto;padding:12px}.bar,.tabs,.phonehead{display:flex;align-items:center;gap:8px;flex-shrink:0;background:var(--nav);border-bottom:1px solid var(--line);padding:8px 12px}.bar{height:48px}.logo{width:52px;height:28px;flex-shrink:0;background:var(--panel);border:1px solid var(--line);border-radius:3px;padding:4px;color:var(--accent)}.bar button,.tabs button,.phonehead button{font-size:13px;color:var(--muted);padding:6px 9px;border-radius:4px}.bar .sel,.tabs .sel{color:var(--accent);background:var(--raised);font-weight:650}.bar .end{margin-left:auto}.main{flex:1;min-width:0;overflow:auto;padding:24px clamp(14px,3vw,48px)}.column{max-width:740px;margin:auto}.crumb{color:var(--muted);font-size:12px;margin-bottom:4px}h2{font-size:24px;margin:0 0 18px;line-height:1.2;letter-spacing:-.035em}h3{font-size:12px;margin:17px 0 6px;color:var(--muted);font-weight:650;display:flex;align-items:center;gap:9px}h3:after{content:"";height:1px;background:var(--line);flex:1}.row,.field,.context{display:flex;align-items:center;width:100%;gap:10px;min-height:44px;border-bottom:1px solid var(--line);padding:7px 2px}.row .stack,.field .stack{min-width:0;flex:1}.row strong,.field strong{display:block;font-size:14px;font-weight:550}.row small,.field small,.context small,.sub{display:block;color:var(--muted);font-size:12px;overflow-wrap:anywhere}.row em{font-style:normal;font-size:11px;color:var(--mint);white-space:nowrap}.row em.wait{color:var(--amber)}.arr{color:var(--muted);font-size:17px}.context{display:block;padding:9px 12px;background:var(--panel);border:0;border-left:2px solid var(--accent);margin:6px 0 12px}.context strong{font-size:14px}.button,.copy,.example{display:inline-flex;align-items:center;background:var(--raised);border:1px solid var(--line);border-radius:4px;padding:5px 10px;margin:5px 5px 2px 0;font-size:13px;min-height:30px}.primary{background:var(--accent);color:var(--on);font-weight:650;box-shadow:inset 0 -2px #0003}.primary:hover{background:var(--accent)}.choice{margin:9px 0}.choice small,.code small,.turn b{color:var(--muted);font-size:12px;display:block;margin:0 0 4px}.chip{display:inline-block;padding:3px 8px;border:1px solid var(--line);margin:2px;border-radius:4px;font-size:13px}.chip:first-of-type{background:var(--raised)}.code{margin:8px 0;background:var(--nav);border:1px solid var(--line);border-radius:5px;padding:12px}.code pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace}.tty{min-height:155px}.tty pre{color:var(--mint)}.turn{margin:16px 0}.turn p{margin:3px 0;font-size:16px}.turn.agent b{color:var(--accent)}.composer{border:1px solid var(--accent);border-radius:6px;padding:12px;margin-top:15px;background:var(--panel)}.composer p{margin:0 0 10px}.composer footer{display:flex;align-items:center;gap:8px}.composer footer .send{margin-left:auto}.rail .row strong{font-size:13px}.rail .context{display:none}.rail h2{font-size:17px;margin:2px 0 8px}.rail .button{font-size:12px}.rail .row{min-height:39px}.rail .row small{font-size:11px}.phone{border-radius:20px}.phonehead{min-height:48px}.phonehead span{margin-left:auto;font-size:12px;color:var(--muted)}.phonebody{padding:16px;overflow:auto;height:570px}.phone .tabs{justify-content:space-evenly;border-top:1px solid var(--line);border-bottom:0}.phone .tabs button,.phone .row,.phonehead button,.phone .button,.phone .copy,.phone .example{min-height:44px}.phone .primary,.phone .decision{min-height:48px}.phone h2{font-size:22px}.phone .turn p{font-size:15px}.note{padding:16px 24px 35px}.note p{max-width:92ch;margin:4px 0;color:var(--muted)}.note strong{color:var(--ink)}.mini{font-size:12px;color:var(--muted)}.gameboard{display:grid;grid-template-columns:repeat(8,1fr);gap:5px;background:var(--nav);padding:15px 15px 55px;border-bottom:4px solid var(--accent)}.gameboard i{height:10px;background:var(--accent)}.gameboard i:nth-child(3n){background:var(--amber)}.actions{margin-top:5px}.tools{display:flex;align-items:center;justify-content:space-between;gap:8px}.tools h2{margin:0}.tools button{flex-shrink:0}.spacer{height:10px}.preview{padding:25px;background:var(--panel);border:1px solid var(--line)}a{color:var(--accent)}@media(max-width:1000px){.stage{grid-template-columns:minmax(0,1fr)}.phonecol{max-width:390px;width:100%}.legend{flex-wrap:wrap}}@media(max-width:600px){header,.legend,.note{padding-left:12px;padding-right:12px}.stage{padding:0 10px}.rail{display:none}.bar{gap:0;padding:4px}.bar button{padding:5px}.main{padding:16px}.shell{height:520px}.stage .phonecol{max-width:100%}header label:first-of-type{width:100%}select{max-width:88vw}}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:6px}.split.single{grid-template-columns:1fr}.single .tty{min-height:200px}body{color-scheme:dark}body.light{color-scheme:light}.railfoot{display:flex;gap:5px;border-top:1px solid var(--line);margin-top:16px;padding-top:5px}.phone .crumb{margin-bottom:8px}.section-rule{color:var(--accent)}.phonehead h2{margin:0;font-size:18px}@media print{header{display:none}.stage{grid-template-columns:2fr 1fr}.shell,.phonebody{height:auto;min-height:560px}.main,.rail,.phonebody{overflow:visible}.note{padding-bottom:0}body{print-color-adjust:exact}}
+</style><header><h1>OX interface atlas</h1><label>Screen <select id="picker"></select></label><label>Phone <select id="os"><option>iOS</option><option>Android</option></select></label><label>Theme <select id="theme"><option>Dark</option><option>Light</option></select></label></header>
+<div class="legend"><span>Design reference · paired views</span><span id="count"></span></div><main class="stage"><section><p class="caption">Desktop · Yoga</p><div class="device" id="desk"></div></section><section class="phonecol"><p class="caption" id="phlabel">Phone</p><div class="device phone" id="phone"></div></section></main><section class="note"><strong id="name"></strong><p id="entry"></p><p id="reason"></p><p class="mini">Select a screen or follow a row in either view. Actions with no destination illustrate native controls. All records, commands and credentials shown are samples.</p></section><script>
+const scenes=[
+ {
+  "id": "home",
+  "title": "Home",
+  "group": "Projects & activity",
+  "desktop": "Host tab → Home",
+  "phone": "Home tab → oscar-mini",
+  "note": "Host-scoped activity includes every project and unassigned work. Keep existing pagination and disclose the full catalog. Selecting Home clears any project filter.",
+  "lines": [
+   [
+    "primary",
+    "New thread",
+    "scratch"
+   ],
+   [
+    "action",
+    "New project",
+    "newproject"
+   ],
+   [
+    "section",
+    "Projects"
+   ],
+   [
+    "row",
+    "ox",
+    "github.com/oxstack/ox",
+    "project",
+    "Live"
+   ],
+   [
+    "row",
+    "ox-drive",
+    "github.com/oxstack/ox-drive",
+    "drive"
+   ],
+   [
+    "section",
+    "Activity"
+   ],
+   [
+    "row",
+    "Restore the remote session",
+    "ox · Codex",
+    "chat",
+    "Needs you"
+   ],
+   [
+    "row",
+    "Verify the mount",
+    "ox-drive · Claude Code",
+    "drivechat",
+    "Live"
+   ],
+   [
+    "row",
+    "Sketch a helper",
+    "Unassigned · OpenCode",
+    "scratchchat"
+   ],
+   [
+    "action",
+    "Browse all activity",
+    "activity"
+   ]
+  ]
+ },
+ {
+  "id": "project",
+  "title": "ox",
+  "group": "Projects & activity",
+  "desktop": "Home → ox",
+  "phone": "Home → ox",
+  "note": "Opening the row enters the project hub. New thread uses the primary folder on the selected host and its normal route. Preserve folders, pins and session tree.",
+  "lines": [
+   [
+    "context",
+    "github.com/oxstack/ox",
+    "oscar-mini · ~/Work/ox"
+   ],
+   [
+    "primary",
+    "New thread in ox",
+    "draft"
+   ],
+   [
+    "section",
+    "Needs you"
+   ],
+   [
+    "row",
+    "Restore the remote session",
+    "Codex · ~/Work/ox",
+    "chat",
+    "Needs you"
+   ],
+   [
+    "section",
+    "Live & recent"
+   ],
+   [
+    "row",
+    "Check host pairing",
+    "Claude Code · ~/Work/ox",
+    "chat",
+    "Live"
+   ],
+   [
+    "row",
+    "Review terminal input",
+    "Codex · ../ox-ghostty",
+    "chat"
+   ],
+   [
+    "action",
+    "Folders & project settings",
+    "editproject"
+   ],
+   [
+    "action",
+    "Memory",
+    "memory"
+   ],
+   [
+    "action",
+    "Routines",
+    "routines"
+   ]
+  ]
+ },
+ {
+  "id": "drive",
+  "title": "ox-drive",
+  "group": "Projects & activity",
+  "desktop": "Home → ox-drive",
+  "phone": "Home → ox-drive",
+  "note": "A second repo demonstrates that the hub and draft follow the chosen project.",
+  "lines": [
+   [
+    "context",
+    "github.com/oxstack/ox-drive",
+    "oscar-mini · ~/Work/ox-drive"
+   ],
+   [
+    "primary",
+    "New thread in ox-drive",
+    "drivedraft"
+   ],
+   [
+    "section",
+    "Activity"
+   ],
+   [
+    "row",
+    "Verify the mount",
+    "Claude Code · ~/Work/ox-drive",
+    "drivechat",
+    "Live"
+   ]
+  ]
+ },
+ {
+  "id": "newproject",
+  "title": "New project",
+  "group": "Projects & activity",
+  "desktop": "Home → New project",
+  "phone": "Home → New project",
+  "note": "Start with a name, optional repo and at least one actual host folder. The form distinguishes a repository label from a local checkout. Save on the selected host, then open its hub.",
+  "lines": [
+   [
+    "field",
+    "Name",
+    "ox"
+   ],
+   [
+    "field",
+    "Repository (optional)",
+    "github.com/oxstack/ox"
+   ],
+   [
+    "row",
+    "Primary folder",
+    "~/Work/ox on oscar-mini",
+    "folders"
+   ],
+   [
+    "action",
+    "Add another folder",
+    "folders"
+   ],
+   [
+    "primary",
+    "Save and open ox",
+    "project"
+   ]
+  ]
+ },
+ {
+  "id": "editproject",
+  "title": "Project settings",
+  "group": "Projects & activity",
+  "desktop": "Project → settings",
+  "phone": "Project → settings",
+  "note": "Create or rename a definition, pin it, attach unassigned folders and edit rules. Delete removes the definition while preserving the files and sessions.",
+  "lines": [
+   [
+    "field",
+    "Project name",
+    "ox"
+   ],
+   [
+    "field",
+    "Repository",
+    "github.com/oxstack/ox"
+   ],
+   [
+    "row",
+    "Primary folder",
+    "~/Work/ox on oscar-mini",
+    "folders"
+   ],
+   [
+    "row",
+    "Additional worktree",
+    "~/Work/ox-ghostty",
+    "folders"
+   ],
+   [
+    "row",
+    "Worker rules",
+    "Placement, result retention and permissions",
+    "rules"
+   ],
+   [
+    "choice",
+    "Pin project",
+    "Pinned"
+   ],
+   [
+    "actions",
+    "Save changes · Remove project"
+   ]
+  ]
+ },
+ {
+  "id": "folders",
+  "title": "Choose a host folder",
+  "group": "Projects & activity",
+  "desktop": "Project settings → Add folder",
+  "phone": "Project settings → Add folder",
+  "note": "Paths refer to the selected host. Offer the existing one-off browse flow and add an unassigned folder to a project.",
+  "lines": [
+   [
+    "context",
+    "oscar-mini",
+    "~/Work"
+   ],
+   [
+    "row",
+    "ox",
+    "Git repository",
+    "project"
+   ],
+   [
+    "row",
+    "ox-ghostty",
+    "Linked worktree",
+    "editproject"
+   ],
+   [
+    "row",
+    "ox-drive",
+    "Git repository",
+    "drive"
+   ],
+   [
+    "actions",
+    "Use folder · Make project here · Add to project"
+   ]
+  ]
+ },
+ {
+  "id": "activity",
+  "title": "Activity",
+  "group": "Projects & activity",
+  "desktop": "Sidebar → Browse all activity",
+  "phone": "Home → Browse all activity",
+  "note": "Search saved and live sessions, including unassigned work. Open a row using host + folder + route + thread identity. Fleet browsing is a separate explicit scope.",
+  "lines": [
+   [
+    "field",
+    "Search",
+    "host:oscar-mini"
+   ],
+   [
+    "choice",
+    "View",
+    "Recent · Folders"
+   ],
+   [
+    "choice",
+    "Filter",
+    "All · Live · Needs you · Pinned"
+   ],
+   [
+    "row",
+    "Restore the remote session",
+    "ox · Codex",
+    "chat",
+    "Needs you"
+   ],
+   [
+    "row",
+    "  ↳ Linux package check",
+    "Worker on Yoga",
+    "worker"
+   ],
+   [
+    "row",
+    "Verify the mount",
+    "ox-drive · Claude Code",
+    "drivechat",
+    "Live"
+   ],
+   [
+    "row",
+    "Sketch a helper",
+    "Unassigned · OpenCode",
+    "scratchchat"
+   ],
+   [
+    "action",
+    "Add folder to project",
+    "folders"
+   ]
+  ]
+ },
+ {
+  "id": "draft",
+  "title": "New thread in ox",
+  "group": "Conversations",
+  "desktop": "ox → New thread",
+  "phone": "ox → New thread",
+  "note": "Carry the project ID and resolved primary host folder into the draft. If a folder is missing, offer the project folder picker before sending. Preserve the text when switching route.",
+  "lines": [
+   [
+    "context",
+    "ox · oscar-mini",
+    "~/Work/ox"
+   ],
+   [
+    "row",
+    "Codex",
+    "Host default · subscription",
+    "route"
+   ],
+   [
+    "compose",
+    "Inspect the reconnect path in this checkout.",
+    "chat"
+   ]
+  ]
+ },
+ {
+  "id": "drivedraft",
+  "title": "New thread in ox-drive",
+  "group": "Conversations",
+  "desktop": "ox-drive → New thread",
+  "phone": "ox-drive → New thread",
+  "note": "The same gesture must open a different repository without carrying the previous project's cwd.",
+  "lines": [
+   [
+    "context",
+    "ox-drive · oscar-mini",
+    "~/Work/ox-drive"
+   ],
+   [
+    "row",
+    "Claude Code",
+    "Subscription",
+    "route"
+   ],
+   [
+    "compose",
+    "Check the mount helper in this repository.",
+    "drivechat"
+   ]
+  ]
+ },
+ {
+  "id": "scratch",
+  "title": "New unassigned thread",
+  "group": "Conversations",
+  "desktop": "Home → New thread",
+  "phone": "Home → New thread",
+  "note": "Scratch is explicit. New thread with… uses the route picker. Preserve drafts through account sign-in and reconnect.",
+  "lines": [
+   [
+    "context",
+    "Unassigned · oscar-mini",
+    "Host scratch folder"
+   ],
+   [
+    "row",
+    "Choose route",
+    "Current default",
+    "route"
+   ],
+   [
+    "compose",
+    "Sketch a helper for today's build.",
+    "scratchchat"
+   ]
+  ]
+ },
+ {
+  "id": "scratchchat",
+  "title": "Sketch a helper",
+  "group": "Conversations",
+  "desktop": "Home → Unassigned",
+  "phone": "Activity → Unassigned",
+  "note": "An unassigned thread stays in Home activity and can join a project via its folder.",
+  "lines": [
+   [
+    "turn",
+    "You",
+    "Sketch a helper for today's build."
+   ],
+   [
+    "turn",
+    "OpenCode",
+    "Which build step should it automate?"
+   ],
+   [
+    "action",
+    "Add folder to project",
+    "folders"
+   ],
+   [
+    "compose",
+    "Message OpenCode…",
+    "scratchchat"
+   ]
+  ]
+ },
+ {
+  "id": "drivechat",
+  "title": "Verify the mount",
+  "group": "Conversations",
+  "desktop": "ox-drive → Activity",
+  "phone": "ox-drive → Activity",
+  "note": "Preserve the owning repo and harness when entering from Home or the scoped hub.",
+  "lines": [
+   [
+    "context",
+    "ox-drive · oscar-mini",
+    "~/Work/ox-drive"
+   ],
+   [
+    "turn",
+    "You",
+    "Check whether the mount returns after wake."
+   ],
+   [
+    "turn",
+    "Claude Code",
+    "The mount helper reconnected. I’m checking the file listing."
+   ],
+   [
+    "compose",
+    "Message Claude Code…",
+    "drivechat"
+   ]
+  ]
+ },
+ {
+  "id": "chat",
+  "title": "Restore the remote session",
+  "group": "Conversations",
+  "desktop": "Recent → thread",
+  "phone": "Home → Activity → thread",
+  "note": "Restore local scroll and draft. Share host-owned transcript and requests. Attach images, mention files, use slash commands, queue/steer, stop and copy scoped messages.",
+  "lines": [
+   [
+    "context",
+    "ox · oscar-mini",
+    "~/Work/ox"
+   ],
+   [
+    "turn",
+    "You",
+    "Can I pick this up on my phone?"
+   ],
+   [
+    "turn",
+    "Codex",
+    "Open this thread on oscar-mini. The agent keeps running on the host."
+   ],
+   [
+    "row",
+    "Read 3 files",
+    "Show tool output and changes",
+    "review"
+   ],
+   [
+    "row",
+    "Read the handoff notes",
+    "docs/handoff.md · line 18",
+    "file"
+   ],
+   [
+    "action",
+    "Review request",
+    "approval"
+   ],
+   [
+    "action",
+    "Session tools",
+    "tools"
+   ],
+   [
+    "compose",
+    "Message Codex…",
+    "chat"
+   ]
+  ]
+ },
+ {
+  "id": "tools",
+  "title": "Session tools",
+  "group": "Conversations",
+  "desktop": "Thread → •••",
+  "phone": "Conversation → Tools",
+  "note": "Show capability-aware actions for the current runtime. Keyboard palette and touch use the same targets. Archiving, ending a process and moving a session have separate effects.",
+  "lines": [
+   [
+    "row",
+    "Session details & usage",
+    "Rename · archive · fork · limits",
+    "usage"
+   ],
+   [
+    "row",
+    "Find in transcript",
+    "Prose, tools, commands and diffs",
+    "find"
+   ],
+   [
+    "row",
+    "Files, plan & changes",
+    "Current turn",
+    "review"
+   ],
+   [
+    "row",
+    "Permissions & model",
+    "Current conversation",
+    "access"
+   ],
+   [
+    "row",
+    "Workers",
+    "Lead and linked sessions",
+    "worker"
+   ],
+   [
+    "row",
+    "Continue in…",
+    "Change runtime or billing route",
+    "handoff"
+   ],
+   [
+    "row",
+    "Move to host…",
+    "Relocate this conversation",
+    "move"
+   ],
+   [
+    "row",
+    "Open on phone",
+    "Share this host-scoped thread",
+    "devices"
+   ],
+   [
+    "row",
+    "Terminal",
+    "Host-owned shell",
+    "shells"
+   ],
+   [
+    "row",
+    "Browser preview",
+    "Project web app",
+    "browser"
+   ]
+  ]
+ },
+ {
+  "id": "route",
+  "title": "Harness and route",
+  "group": "Conversations",
+  "desktop": "Composer → route",
+  "phone": "Draft header → route",
+  "note": "Use the existing offered routes and starred models. Distinguish change model, change an unsent draft’s route, and hand off a started thread.",
+  "lines": [
+   [
+    "field",
+    "Find a model",
+    "Search offered routes"
+   ],
+   [
+    "row",
+    "Codex",
+    "ChatGPT subscription",
+    "draft",
+    "Selected"
+   ],
+   [
+    "row",
+    "Claude Code",
+    "Claude subscription",
+    "draft"
+   ],
+   [
+    "row",
+    "Antigravity",
+    "Google account",
+    "draft"
+   ],
+   [
+    "row",
+    "OpenCode",
+    "Configured API provider",
+    "draft"
+   ],
+   [
+    "action",
+    "Starred models & providers",
+    "providers"
+   ]
+  ]
+ },
+ {
+  "id": "access",
+  "title": "Session permissions",
+  "group": "Conversations",
+  "desktop": "Composer → permissions",
+  "phone": "Tools → Permissions",
+  "note": "Merged #516 applies supported changes to the current conversation across harnesses. Present only choices offered by that runtime.",
+  "lines": [
+   [
+    "context",
+    "Current conversation",
+    "Restore the remote session · oscar-mini"
+   ],
+   [
+    "choice",
+    "Mode",
+    "Read only · Workspace · Auto-review"
+   ],
+   [
+    "row",
+    "Worker decisions",
+    "Who answers delegated approvals",
+    "rules"
+   ],
+   [
+    "row",
+    "New-thread defaults",
+    "Future conversations",
+    "defaults"
+   ]
+  ]
+ },
+ {
+  "id": "approval",
+  "title": "Review request",
+  "group": "Conversations",
+  "desktop": "Inbox → request",
+  "phone": "Home waiting badge → request",
+  "note": "The host owns the decision. Keep exact options, requester and destination visible. Handle a decision answered from another device without a second submission.",
+  "lines": [
+   [
+    "context",
+    "Needs you · 1 of 2",
+    "Codex · oscar-mini · ~/Work/ox"
+   ],
+   [
+    "code",
+    "Command",
+    "cargo test reconnect"
+   ],
+   [
+    "decision",
+    "Allow once",
+    "Deny"
+   ],
+   [
+    "action",
+    "Next waiting · question",
+    "questions"
+   ]
+  ]
+ },
+ {
+  "id": "questions",
+  "title": "Answer a question",
+  "group": "Conversations",
+  "desktop": "Thread → request",
+  "phone": "Conversation → request",
+  "note": "Show options, free text and multi-question progress. Distinguish a pausing request from a question that can steer an active turn.",
+  "lines": [
+   [
+    "turn",
+    "Codex",
+    "Which reconnect path should the test exercise?"
+   ],
+   [
+    "choice",
+    "Answer",
+    "Wake from sleep · Network loss"
+   ],
+   [
+    "field",
+    "Custom answer",
+    "Both, starting with sleep"
+   ],
+   [
+    "actions",
+    "Submit answers · Dismiss"
+   ]
+  ]
+ },
+ {
+  "id": "find",
+  "title": "Find in transcript",
+  "group": "Conversations",
+  "desktop": "Ctrl or Cmd+F",
+  "phone": "Tools → Find",
+  "note": "Search commands, diff hunks, tool output and prose with highlighted matches and stable Previous/Next.",
+  "lines": [
+   [
+    "field",
+    "Find",
+    "reconnect"
+   ],
+   [
+    "context",
+    "2 of 5 matches",
+    "Tool output · current turn"
+   ],
+   [
+    "code",
+    "cargo test",
+    "test reconnect_after_wake … ok"
+   ],
+   [
+    "actions",
+    "Previous · Next · Close"
+   ]
+  ]
+ },
+ {
+  "id": "review",
+  "title": "Review turn",
+  "group": "Conversations",
+  "desktop": "Thread → changes & plan",
+  "phone": "Tools → Turn review",
+  "note": "Preserve paths, patch counts, line anchors, tool details, web searches, reasoning and the plan when available.",
+  "lines": [
+   [
+    "row",
+    "Reconnect after wake",
+    "Plan · 2 of 3 complete",
+    "chat"
+   ],
+   [
+    "code",
+    "src/host.rs   +1 −1",
+    "− resume(old)\n+ resume(active)"
+   ],
+   [
+    "row",
+    "docs/handoff.md",
+    "Open the linked file",
+    "file"
+   ],
+   [
+    "actions",
+    "Copy patch · Copy full diff · Fold tool details"
+   ],
+   [
+    "action",
+    "Markdown & code copy",
+    "markdown"
+   ]
+  ]
+ },
+ {
+  "id": "markdown",
+  "title": "Markdown & code copy",
+  "group": "Conversations",
+  "desktop": "Transcript → fenced block",
+  "phone": "Conversation → fenced block",
+  "note": "Merged #512. Copy the exact code block, preserving line breaks. Scope Copied feedback to the thread, turn, item and block. Whole-file copy is a separate action in file preview.",
+  "lines": [
+   [
+    "turn",
+    "Codex",
+    "Run the check from your worktree."
+   ],
+   [
+    "code",
+    "Shell",
+    "cargo test reconnect\ncargo fmt --check"
+   ],
+   [
+    "action",
+    "Copy whole message",
+    "source"
+   ],
+   [
+    "copy",
+    "Copy code",
+    "cargo test reconnect\ncargo fmt --check"
+   ],
+   [
+    "row",
+    "Handoff notes",
+    "docs/handoff.md#L18-L20",
+    "file"
+   ]
+  ]
+ },
+ {
+  "id": "file",
+  "title": "Remote file preview",
+  "group": "Conversations",
+  "desktop": "Transcript → workspace link",
+  "phone": "Tap a workspace link",
+  "note": "PR #521. Resolve against the thread cwd and owning host. Local desktop primary click opens an existing file in the OS; modifier preview provides Open and Reveal. Remote desktop and phone read the bounded host preview.",
+  "lines": [
+   [
+    "context",
+    "docs/handoff.md",
+    "oscar-mini · ox-ghostty · lines 18–20"
+   ],
+   [
+    "code",
+    "Markdown source",
+    "18  ## Reconnect\n19  Resume the existing shell.\n20  Keep the draft local."
+   ],
+   [
+    "copy",
+    "Copy path",
+    "docs/handoff.md"
+   ],
+   [
+    "copy",
+    "Copy contents",
+    "## Reconnect\nResume the existing shell.\nKeep the draft local."
+   ],
+   [
+    "action",
+    "Browse linked directory",
+    "directory"
+   ],
+   [
+    "action",
+    "Local file behavior",
+    "localfile"
+   ],
+   [
+    "action",
+    "Older host / unavailable file",
+    "fileerror"
+   ],
+   [
+    "actions",
+    "Close"
+   ]
+  ]
+ },
+ {
+  "id": "fileerror",
+  "title": "Preview unavailable",
+  "group": "Conversations",
+  "desktop": "File preview → status",
+  "phone": "File sheet → status",
+  "note": "Show the owning host and reason for missing, binary, unsupported or out-of-project files. Mark truncated previews. Preserve external URL opening including Android.",
+  "lines": [
+   [
+    "context",
+    "Preview unavailable",
+    "This host does not advertise workspace_files."
+   ],
+   [
+    "field",
+    "Requested path",
+    "docs/handoff.md"
+   ],
+   [
+    "copy",
+    "Copy path",
+    "docs/handoff.md"
+   ],
+   [
+    "actions",
+    "Close"
+   ]
+  ]
+ },
+ {
+  "id": "browser",
+  "title": "Browser preview",
+  "group": "Conversations",
+  "desktop": "Thread → Preview",
+  "phone": "Tools → Preview (parity target)",
+  "note": "Desktop has an embedded preview. Phone frame proposes an equivalent preview/open action when host support is available. Validate transport and native URL handling before exposing it.",
+  "lines": [
+   [
+    "context",
+    "Local development server",
+    "oscar-mini · project ox"
+   ],
+   [
+    "field",
+    "Address",
+    "http://localhost:3000"
+   ],
+   [
+    "preview",
+    "Build report",
+    "Reconnect checks passed"
+   ],
+   [
+    "actions",
+    "Refresh · Open externally · Close"
+   ]
+  ]
+ },
+ {
+  "id": "usage",
+  "title": "Session details",
+  "group": "Conversations",
+  "desktop": "Thread → details",
+  "phone": "Tools → Session details",
+  "note": "Inspect usage, context, route and process state. Hide unavailable figures. Keep rename, fork, archive and end-session distinct.",
+  "lines": [
+   [
+    "field",
+    "Title",
+    "Restore the remote session"
+   ],
+   [
+    "field",
+    "Runtime",
+    "Codex · subscription"
+   ],
+   [
+    "field",
+    "Usage",
+    "101k tokens · 10% context"
+   ],
+   [
+    "actions",
+    "Rename · Generate title · Fork · Archive"
+   ],
+   [
+    "action",
+    "View running process",
+    "process"
+   ]
+  ]
+ },
+ {
+  "id": "shells",
+  "title": "Terminals",
+  "group": "Terminals & delegation",
+  "desktop": "Thread → Terminal",
+  "phone": "Tools → Terminal",
+  "note": "Existing reviewed terminal access remains. Integrated Ghostty tabs, host PTYs and resume depend on draft #523 and compatible ends. Authenticate and review the destination before attaching.",
+  "lines": [
+   [
+    "context",
+    "oscar-mini",
+    "~/Work/ox"
+   ],
+   [
+    "row",
+    "ox · shell 1",
+    "Running · attached on Yoga",
+    "terminal"
+   ],
+   [
+    "primary",
+    "New terminal here",
+    "terminal"
+   ],
+   [
+    "action",
+    "Review terminal access",
+    "grant"
+   ]
+  ]
+ },
+ {
+  "id": "terminal",
+  "title": "Terminal",
+  "group": "Terminals & delegation",
+  "desktop": "Terminal tab or explicit split",
+  "phone": "Host shell → Resume",
+  "note": "Draft #523. Desktop tabs/splits and fixed cells; phone sticky modifiers, arrows, pinch zoom and keyboard. Preserve selection, scrollback, OSC cwd, hyperlinks, mouse reporting, paste, detach and explicit end.",
+  "lines": [
+   [
+    "terminal",
+    "ox · shell 1",
+    "~/Work/ox $ cargo test reconnect\n\nrunning 1 test\ntest reconnect_after_wake … ok\n\n~/Work/ox $ ▋"
+   ],
+   [
+    "dactions",
+    "Find · Copy selection · Split · Detach"
+   ],
+   [
+    "mactions",
+    "Ctrl · Alt · Esc · ← · → · Keyboard"
+   ],
+   [
+    "action",
+    "Shell tabs and split",
+    "split"
+   ],
+   [
+    "action",
+    "Paste & clipboard review",
+    "clipboard"
+   ],
+   [
+    "action",
+    "Back to conversation",
+    "chat"
+   ]
+  ]
+ },
+ {
+  "id": "clipboard",
+  "title": "Terminal clipboard",
+  "group": "Terminals & delegation",
+  "desktop": "Terminal → clipboard request",
+  "phone": "Terminal → clipboard request",
+  "note": "Draft #523. Gate clipboard reads on operator consent. Retain the phone's unbracketed multiline paste review and desktop native key routing. Background tabs cannot take over clipboard.",
+  "lines": [
+   [
+    "context",
+    "Clipboard request",
+    "ox · shell 1 on oscar-mini"
+   ],
+   [
+    "turn",
+    "Shell",
+    "Read the clipboard on this device?"
+   ],
+   [
+    "actions",
+    "Allow once · Deny"
+   ],
+   [
+    "code",
+    "Multiline paste review",
+    "cargo fmt\ncargo test"
+   ]
+  ]
+ },
+ {
+  "id": "worker",
+  "title": "Workers",
+  "group": "Terminals & delegation",
+  "desktop": "Thread tools → Workers",
+  "phone": "Tools → Workers",
+  "note": "Linked workers stay under their lead across hosts. Return to lead, inspect results, stop, launch and resolve delegated approvals. Share host placement rules.",
+  "lines": [
+   [
+    "row",
+    "Restore the remote session",
+    "Lead · oscar-mini",
+    "chat"
+   ],
+   [
+    "row",
+    "↳ Linux package check",
+    "Yoga · reviewing tests",
+    "approval",
+    "Needs you"
+   ],
+   [
+    "row",
+    "↳ Review documentation",
+    "oscar-mini · completed",
+    "review"
+   ],
+   [
+    "action",
+    "Start worker",
+    "launch"
+   ]
+  ]
+ },
+ {
+  "id": "launch",
+  "title": "Start worker",
+  "group": "Terminals & delegation",
+  "desktop": "Session actions → Start worker",
+  "phone": "Tools → Start worker",
+  "note": "Offer available runtime/subscription/API placements, checkout, permissions and inherited project policies. Keep the selected destination visible.",
+  "lines": [
+   [
+    "field",
+    "Task",
+    "Review the reconnect tests"
+   ],
+   [
+    "choice",
+    "Host",
+    "Yoga · oscar-mini"
+   ],
+   [
+    "choice",
+    "Runtime",
+    "Codex · Claude · Antigravity · OpenCode"
+   ],
+   [
+    "field",
+    "Checkout",
+    "Separate worktree"
+   ],
+   [
+    "row",
+    "Placement policy",
+    "Use project defaults",
+    "rules"
+   ],
+   [
+    "primary",
+    "Start worker on Yoga",
+    "worker"
+   ]
+  ]
+ },
+ {
+  "id": "rules",
+  "title": "Project worker rules",
+  "group": "Terminals & delegation",
+  "desktop": "Project settings → Worker rules",
+  "phone": "Project settings → Worker rules",
+  "note": "Keep placement, time limit, result retention, permitted routes/modes, approval ownership, worker count and opt-in YOLO grants scoped to this project.",
+  "lines": [
+   [
+    "field",
+    "Project",
+    "ox on oscar-mini"
+   ],
+   [
+    "field",
+    "Placement",
+    "Linked host · Yoga"
+   ],
+   [
+    "field",
+    "Results",
+    "Return to lead"
+   ],
+   [
+    "field",
+    "Time and retention",
+    "Host defaults"
+   ],
+   [
+    "choice",
+    "Permission ceiling",
+    "Use host setting"
+   ],
+   [
+    "choice",
+    "Approval owner",
+    "Lead · Operator"
+   ],
+   [
+    "actions",
+    "Save rules"
+   ]
+  ]
+ },
+ {
+  "id": "handoff",
+  "title": "Continue in…",
+  "group": "Terminals & delegation",
+  "desktop": "Session actions → Continue in…",
+  "phone": "Tools → Continue in…",
+  "note": "Review carried context and create a new session on the chosen runtime. Keep the original accessible.",
+  "lines": [
+   [
+    "field",
+    "Source",
+    "Codex · oscar-mini"
+   ],
+   [
+    "row",
+    "Destination route",
+    "Claude Code · subscription",
+    "route"
+   ],
+   [
+    "field",
+    "Carry forward",
+    "Summary and selected context"
+   ],
+   [
+    "primary",
+    "Continue in new session",
+    "chat"
+   ]
+  ]
+ },
+ {
+  "id": "move",
+  "title": "Move session",
+  "group": "Terminals & delegation",
+  "desktop": "Session actions → Move to host",
+  "phone": "Tools → Move destinations",
+  "note": "Show source/destination and phase. Preserve check, cancel and retry for an unreachable target (#509). Independently selecting a host tab never moves work.",
+  "lines": [
+   [
+    "context",
+    "From oscar-mini to Yoga",
+    "ox · ~/Work/ox"
+   ],
+   [
+    "field",
+    "Destination folder",
+    "~/Work/ox"
+   ],
+   [
+    "choice",
+    "State",
+    "Waiting for Yoga"
+   ],
+   [
+    "actions",
+    "Check again · Retry move · Cancel move"
+   ]
+  ]
+ },
+ {
+  "id": "hosts",
+  "title": "Hosts",
+  "group": "Fleet & host",
+  "desktop": "Host strip → host details",
+  "phone": "Hosts tab",
+  "note": "Switch hosts during startup sync. Use real path and round-trip when available. Connection detail consolidates relay selection in #524; concurrent relay admission and retry in #525.",
+  "lines": [
+   [
+    "row",
+    "oscar-mini",
+    "Direct · 4 ms",
+    "connection",
+    "Connected"
+   ],
+   [
+    "row",
+    "Yoga",
+    "Relay · OX relay in Helsinki",
+    "connection"
+   ],
+   [
+    "row",
+    "n0rpan",
+    "Last seen 8 minutes ago",
+    "reconnect",
+    "Offline"
+   ],
+   [
+    "action",
+    "Pair host",
+    "pair"
+   ],
+   [
+    "action",
+    "Manage oscar-mini",
+    "hostdetail"
+   ]
+  ]
+ },
+ {
+  "id": "pair",
+  "title": "Pair a host",
+  "group": "Fleet & host",
+  "desktop": "Manage hosts → Pair host",
+  "phone": "Hosts → Pair host",
+  "note": "Offer the existing pairing link and supported device scan or paste flows. Show expiry, malformed invitation, storage trouble and retry at the field. Keep device identity visible.",
+  "lines": [
+   [
+    "field",
+    "Invitation",
+    "Paste the host invitation"
+   ],
+   [
+    "mactions",
+    "Scan QR code · Paste link"
+   ],
+   [
+    "dactions",
+    "Paste invitation · Open local host"
+   ],
+   [
+    "context",
+    "Device",
+    "Review the host name before pairing"
+   ],
+   [
+    "primary",
+    "Pair host",
+    "hosts"
+   ]
+  ]
+ },
+ {
+  "id": "connection",
+  "title": "Host connection",
+  "group": "Fleet & host",
+  "desktop": "Host disclosure → Connection",
+  "phone": "Hosts → oscar-mini → Connection",
+  "note": "PR #524. Show actual path independently from relay fallback choice. An own-relay token is configured on the host. Check again refreshes path and relay together.",
+  "lines": [
+   [
+    "context",
+    "oscar-mini",
+    "Online · Direct · 4 ms"
+   ],
+   [
+    "field",
+    "Protocol and workers",
+    "Compatible · workers available"
+   ],
+   [
+    "section",
+    "Host relay"
+   ],
+   [
+    "choice",
+    "Fallback",
+    "OX relay in Helsinki · Public relays"
+   ],
+   [
+    "field",
+    "Own relay",
+    "Configured on host"
+   ],
+   [
+    "actions",
+    "Check again"
+   ]
+  ]
+ },
+ {
+  "id": "reconnect",
+  "title": "Reconnecting",
+  "group": "Fleet & host",
+  "desktop": "Host tab → connection status",
+  "phone": "Hosts → offline host",
+  "note": "Merged #525 changes discovery/admission and retry underneath this state. Keep cached work readable, explicit ownership, retry and diagnostics. Never redirect a pending request to another host.",
+  "lines": [
+   [
+    "context",
+    "Connecting to n0rpan",
+    "Last known route · relay"
+   ],
+   [
+    "turn",
+    "Connection",
+    "Waiting for the remote host. Your draft stays on this device."
+   ],
+   [
+    "actions",
+    "Retry · Troubleshoot"
+   ],
+   [
+    "action",
+    "Inspect connection",
+    "connection"
+   ]
+  ]
+ },
+ {
+  "id": "hostdetail",
+  "title": "Host details",
+  "group": "Fleet & host",
+  "desktop": "Host disclosure → Manage host",
+  "phone": "Settings → Host details",
+  "note": "Merged #518: disabling an active login service stops it. Distinguish current process, launch-at-login and on-demand startup. Re-read acknowledged state; reconnect if the service stops.",
+  "lines": [
+   [
+    "field",
+    "Host name",
+    "oscar-mini"
+   ],
+   [
+    "choice",
+    "Background host at login",
+    "On · Off"
+   ],
+   [
+    "row",
+    "Running processes",
+    "2 conversations · 1 shell",
+    "process"
+   ],
+   [
+    "row",
+    "Worker links",
+    "Yoga",
+    "links"
+   ],
+   [
+    "row",
+    "Updates",
+    "Check host version",
+    "updates"
+   ],
+   [
+    "row",
+    "Remote access & relay",
+    "Direct",
+    "connection"
+   ],
+   [
+    "row",
+    "Paired devices",
+    "2 devices",
+    "devices"
+   ]
+  ]
+ },
+ {
+  "id": "devices",
+  "title": "Paired devices",
+  "group": "Fleet & host",
+  "desktop": "Host settings → Devices",
+  "phone": "Settings → Paired devices",
+  "note": "Invite/revoke a specific paired device, share/open a thread link and review identity. Revoking a pairing has explicit consequences. Preserve iOS and Android native share handlers.",
+  "lines": [
+   [
+    "row",
+    "Yoga",
+    "Desktop · connected",
+    "connection"
+   ],
+   [
+    "row",
+    "Oscar’s phone",
+    "Mobile · connected",
+    "connection"
+   ],
+   [
+    "field",
+    "Invite device",
+    "Generate an expiring invitation"
+   ],
+   [
+    "actions",
+    "Copy link · Review access · Revoke device"
+   ]
+  ]
+ },
+ {
+  "id": "links",
+  "title": "Worker links",
+  "group": "Fleet & host",
+  "desktop": "Host settings → Worker links",
+  "phone": "Settings → Worker links",
+  "note": "A worker grant differs from terminal access. Display direction, destination, effective grant and policy. Preserve the host-owned pairing flow.",
+  "lines": [
+   [
+    "row",
+    "Yoga",
+    "Can run workers for oscar-mini",
+    "rules"
+   ],
+   [
+    "field",
+    "Link host",
+    "Paste worker invitation"
+   ],
+   [
+    "choice",
+    "Worker access",
+    "Use host setting"
+   ],
+   [
+    "actions",
+    "Add link · Review grant · Remove link"
+   ]
+  ]
+ },
+ {
+  "id": "process",
+  "title": "Running processes",
+  "group": "Fleet & host",
+  "desktop": "Host disclosure → Running",
+  "phone": "Settings → Running processes",
+  "note": "Jump back to owning session or terminal. Stop a turn, end a process and force end have different effects. Show idle lifecycle and environment overrides.",
+  "lines": [
+   [
+    "row",
+    "Restore the remote session",
+    "Codex · active",
+    "chat"
+   ],
+   [
+    "row",
+    "ox · shell 1",
+    "Terminal · running",
+    "terminal"
+   ],
+   [
+    "row",
+    "Worker on Yoga",
+    "Package check",
+    "worker"
+   ],
+   [
+    "field",
+    "Idle timeout",
+    "Host policy"
+   ],
+   [
+    "actions",
+    "End selected process"
+   ]
+  ]
+ },
+ {
+  "id": "updates",
+  "title": "Updates & About",
+  "group": "Fleet & host",
+  "desktop": "Settings → About / Host updates",
+  "phone": "Settings → Host updates",
+  "note": "Separate host update from device app update. Show current channel/version, checking, download, pending and failure. Platform packaging controls which update action is available.",
+  "lines": [
+   [
+    "context",
+    "oscar-mini",
+    "Host · dev channel"
+   ],
+   [
+    "field",
+    "Status",
+    "Ready to check"
+   ],
+   [
+    "actions",
+    "Check for updates"
+   ],
+   [
+    "dactions",
+    "About OX Desktop · Update when idle"
+   ],
+   [
+    "mactions",
+    "Device app version · Host update"
+   ]
+  ]
+ },
+ {
+  "id": "settings",
+  "title": "Settings",
+  "group": "Settings & automation",
+  "desktop": "Sidebar → Settings",
+  "phone": "Settings tab",
+  "note": "One set of four groups. Preserve form on save, show saved/failed inline and return to the previous session. Device-local preferences and active-host settings name their owner.",
+  "lines": [
+   [
+    "section",
+    "Host & fleet"
+   ],
+   [
+    "row",
+    "Host details",
+    "oscar-mini · direct connection",
+    "hostdetail"
+   ],
+   [
+    "section",
+    "Accounts & models"
+   ],
+   [
+    "row",
+    "Accounts and providers",
+    "Codex, Claude, Antigravity and API routes",
+    "accounts"
+   ],
+   [
+    "section",
+    "Workspace"
+   ],
+   [
+    "row",
+    "Appearance & input",
+    "System · default text size",
+    "appearance"
+   ],
+   [
+    "row",
+    "New threads",
+    "Codex subscription",
+    "defaults"
+   ],
+   [
+    "row",
+    "Notifications",
+    "Approvals and questions",
+    "alerts"
+   ],
+   [
+    "row",
+    "OX Memory",
+    "Project, host and global",
+    "memory"
+   ],
+   [
+    "section",
+    "Advanced"
+   ],
+   [
+    "row",
+    "Advanced configuration",
+    "Raw host configuration",
+    "advanced"
+   ]
+  ]
+ },
+ {
+  "id": "accounts",
+  "title": "Accounts & models",
+  "group": "Settings & automation",
+  "desktop": "Settings → Accounts & models",
+  "phone": "Settings → Accounts & models",
+  "note": "Subscriptions use host accounts. Distinguish route discovery from supported sign-in actions. Hosted OpenCode is available through configured routes (#517).",
+  "lines": [
+   [
+    "row",
+    "ChatGPT",
+    "Host sign-in",
+    "signin"
+   ],
+   [
+    "row",
+    "Claude Code",
+    "Host sign-in",
+    "signin"
+   ],
+   [
+    "row",
+    "Antigravity",
+    "Google account on host",
+    "signin"
+   ],
+   [
+    "row",
+    "Providers & starred models",
+    "OpenCode and API routes",
+    "providers"
+   ],
+   [
+    "row",
+    "API keys",
+    "Host key store",
+    "keys"
+   ],
+   [
+    "row",
+    "Web search",
+    "Provider and credential",
+    "searchprovider"
+   ]
+  ]
+ },
+ {
+  "id": "signin",
+  "title": "Sign in on host",
+  "group": "Settings & automation",
+  "desktop": "Accounts → account",
+  "phone": "Accounts → account",
+  "note": "Use the offered provider-specific login flow and system browser. Copy a device code when provided; refresh status. Older hosts may require account setup on the host.",
+  "lines": [
+   [
+    "context",
+    "Sign in to ChatGPT",
+    "Account will be stored on oscar-mini"
+   ],
+   [
+    "code",
+    "Example device code",
+    "OX-DEMO"
+   ],
+   [
+    "actions",
+    "Open sign-in page · Copy code · Refresh"
+   ]
+  ]
+ },
+ {
+  "id": "providers",
+  "title": "Providers & models",
+  "group": "Settings & automation",
+  "desktop": "Settings → Providers & models",
+  "phone": "Settings → Providers",
+  "note": "Preserve add/edit/remove, discovery, manual/custom endpoint, model list and starred ordering. Validate before replacing saved settings.",
+  "lines": [
+   [
+    "field",
+    "Provider",
+    "Team gateway"
+   ],
+   [
+    "field",
+    "Endpoint",
+    "https://gateway.example/v1"
+   ],
+   [
+    "row",
+    "API credential",
+    "Set on oscar-mini",
+    "keys"
+   ],
+   [
+    "section",
+    "Starred models"
+   ],
+   [
+    "row",
+    "Team default",
+    "Gateway · starred",
+    "route"
+   ],
+   [
+    "actions",
+    "Discover models · Edit · Reorder · Save"
+   ]
+  ]
+ },
+ {
+  "id": "keys",
+  "title": "API keys",
+  "group": "Settings & automation",
+  "desktop": "Settings → API keys",
+  "phone": "Settings → API keys",
+  "note": "Use native secure entry and existing key storage. Status is sufficient after save. Explicitly review each supported selected-key transfer.",
+  "lines": [
+   [
+    "field",
+    "Key name",
+    "Team gateway"
+   ],
+   [
+    "field",
+    "Value",
+    "••••••••••••"
+   ],
+   [
+    "row",
+    "Transfer selected keys",
+    "Review destination and names",
+    "transfer"
+   ],
+   [
+    "actions",
+    "Save key · Remove key"
+   ]
+  ]
+ },
+ {
+  "id": "transfer",
+  "title": "Review key transfer",
+  "group": "Settings & automation",
+  "desktop": "Host credential tools → transfer",
+  "phone": "Settings → Review key transfer",
+  "note": "Availability follows the signed host/device capability. Proposed desktop entry shares the mobile review contract. Never display secret values.",
+  "lines": [
+   [
+    "context",
+    "From oscar-mini to Yoga",
+    "Paired worker host"
+   ],
+   [
+    "choice",
+    "Key selection",
+    "Team gateway"
+   ],
+   [
+    "actions",
+    "Send selected key · Cancel"
+   ]
+  ]
+ },
+ {
+  "id": "searchprovider",
+  "title": "Web search",
+  "group": "Settings & automation",
+  "desktop": "Settings → Web search",
+  "phone": "Settings → Brave Search",
+  "note": "Host-setting capability controls editing; preserve desktop search provider options. Phone sets or rotates the Brave key on the selected host.",
+  "lines": [
+   [
+    "field",
+    "Provider",
+    "Brave Search"
+   ],
+   [
+    "row",
+    "Credential",
+    "Stored on oscar-mini",
+    "keys"
+   ],
+   [
+    "actions",
+    "Save changes"
+   ]
+  ]
+ },
+ {
+  "id": "defaults",
+  "title": "New threads",
+  "group": "Settings & automation",
+  "desktop": "Settings → Workspace → New threads",
+  "phone": "Settings → New threads",
+  "note": "Change host defaults for future drafts. Preserve no-default fallback, per-harness access and worker request ownership. A running conversation has a separate permission action.",
+  "lines": [
+   [
+    "row",
+    "Default route",
+    "Codex · ChatGPT subscription",
+    "route"
+   ],
+   [
+    "field",
+    "No default",
+    "Ask or use last offered route"
+   ],
+   [
+    "field",
+    "Codex access",
+    "Same as terminal"
+   ],
+   [
+    "field",
+    "Worker requests",
+    "Use host setting"
+   ],
+   [
+    "actions",
+    "Save defaults"
+   ]
+  ]
+ },
+ {
+  "id": "appearance",
+  "title": "Appearance & input",
+  "group": "Settings & automation",
+  "desktop": "Settings → Workspace → Appearance",
+  "phone": "Settings → Appearance / Text size",
+  "note": "House dark/light; live Omarchy palette and weather/location on supported desktops. OS appearance, text size, hardware Enter key, native keyboard dismissal and Reduce Motion on phones.",
+  "lines": [
+   [
+    "choice",
+    "Theme",
+    "System · Arcade dark · Arcade light"
+   ],
+   [
+    "choice",
+    "Text size",
+    "System · Larger"
+   ],
+   [
+    "choice",
+    "Reduce motion",
+    "Follow device"
+   ],
+   [
+    "choice",
+    "Send message",
+    "Enter · Modified Enter"
+   ],
+   [
+    "dactions",
+    "Marquee weather · Location or coordinates"
+   ],
+   [
+    "mactions",
+    "Hardware Enter key · Dismiss keyboard"
+   ]
+  ]
+ },
+ {
+  "id": "alerts",
+  "title": "Notifications & device privacy",
+  "group": "Settings & automation",
+  "desktop": "Settings → Notifications",
+  "phone": "Settings → Notifications",
+  "note": "Desktop local alerts and host relay configuration have separate owners. iOS APNs actions and opt-in Live Activity; Android alert permissions and optional FCM pilot depend on build. Face ID is iOS-local; Android uses supported device-lock authentication.",
+  "lines": [
+   [
+    "choice",
+    "Notify for",
+    "Approvals · Questions · Finished"
+   ],
+   [
+    "choice",
+    "Host push relay",
+    "Enabled on oscar-mini"
+   ],
+   [
+    "dactions",
+    "Desktop alerts · Host relay settings"
+   ],
+   [
+    "iactions",
+    "Approval actions · Live Activity (opt-in) · Face ID"
+   ],
+   [
+    "aactions",
+    "Android notification permission · FCM pilot enrollment"
+   ]
+  ]
+ },
+ {
+  "id": "memory",
+  "title": "OX Memory",
+  "group": "Settings & automation",
+  "desktop": "Project tools / Settings → Memory",
+  "phone": "Project / Settings → Memory",
+  "note": "Read, add, edit, pin, remove and recall with explicit project, host or global scope. Preserve provenance when supported.",
+  "lines": [
+   [
+    "choice",
+    "Scope",
+    "Project ox · Host · Global"
+   ],
+   [
+    "row",
+    "Prefer the existing host tab",
+    "Pinned · project ox",
+    "memoryedit"
+   ],
+   [
+    "action",
+    "New memory",
+    "memoryedit"
+   ]
+  ]
+ },
+ {
+  "id": "memoryedit",
+  "title": "Edit memory",
+  "group": "Settings & automation",
+  "desktop": "Memory → entry",
+  "phone": "Memory → entry",
+  "note": "Host and project identity remain visible while saving. Sync only eligible notes.",
+  "lines": [
+   [
+    "field",
+    "Scope",
+    "Project ox · oscar-mini"
+   ],
+   [
+    "field",
+    "Memory",
+    "Keep host selection one click away."
+   ],
+   [
+    "choice",
+    "Pinned",
+    "On"
+   ],
+   [
+    "actions",
+    "Save memory · Remove"
+   ]
+  ]
+ },
+ {
+  "id": "routines",
+  "title": "Routines",
+  "group": "Settings & automation",
+  "desktop": "Sidebar footer / project → Routines",
+  "phone": "Home / project → Routines",
+  "note": "Host-owned schedule and run history. Pair individual runs with their resulting session and display failures.",
+  "lines": [
+   [
+    "row",
+    "Morning build check",
+    "ox · weekdays",
+    "routineedit",
+    "Enabled"
+   ],
+   [
+    "row",
+    "Review incoming changes",
+    "ox · GitHub event",
+    "routineedit"
+   ],
+   [
+    "section",
+    "Latest run"
+   ],
+   [
+    "row",
+    "Build check passed",
+    "oscar-mini · 08:00",
+    "chat"
+   ],
+   [
+    "action",
+    "New routine",
+    "routineedit"
+   ]
+  ]
+ },
+ {
+  "id": "routineedit",
+  "title": "Edit routine",
+  "group": "Settings & automation",
+  "desktop": "Routines → Edit",
+  "phone": "Routines → Edit",
+  "note": "Manual, scheduled, interval and supported GitHub webhook triggers (#513/#514). Show project/host, instruction, route, enabled state and run result. Preserve workspace-scoped webhook trust.",
+  "lines": [
+   [
+    "field",
+    "Project",
+    "ox · oscar-mini"
+   ],
+   [
+    "field",
+    "Instruction",
+    "Review the latest build and summarize failures."
+   ],
+   [
+    "choice",
+    "Trigger",
+    "Manual · Schedule · Interval · GitHub"
+   ],
+   [
+    "row",
+    "Execution route",
+    "Host default",
+    "route"
+   ],
+   [
+    "actions",
+    "Save routine · Run now · Disable"
+   ]
+  ]
+ },
+ {
+  "id": "advanced",
+  "title": "Advanced configuration",
+  "group": "Settings & automation",
+  "desktop": "Settings → Advanced",
+  "phone": "Settings → Advanced configuration",
+  "note": "Retain raw configuration, supported legacy Codex provider settings, error diagnostics and pairing removal. Keep unsupported fields intact.",
+  "lines": [
+   [
+    "field",
+    "Target",
+    "oscar-mini"
+   ],
+   [
+    "code",
+    "Configuration",
+    "# Host configuration\n# Edit current values"
+   ],
+   [
+    "actions",
+    "Validate · Apply changes"
+   ],
+   [
+    "row",
+    "Troubleshoot a failure",
+    "Open a scoped session",
+    "chat"
+   ]
+  ]
+ },
+ {
+  "id": "play",
+  "title": "Hidden cabinet",
+  "group": "Settings & automation",
+  "desktop": "Tap sequence on marquee / activity sprite",
+  "phone": "Existing marquee or activity sprite gesture",
+  "note": "An atlas-only inspection entry. Retain Breakout, Pong, Ox Jump, Snake and Invaders with active-only timers, paused fallback and return to the calling session. Never list games in product navigation.",
+  "lines": [
+   [
+    "game",
+    "Breakout",
+    "Paused"
+   ],
+   [
+    "actions",
+    "Resume · Return to session"
+   ]
+  ]
+ },
+ {
+  "id": "welcome",
+  "title": "Connect your first host",
+  "group": "Entry & recovery",
+  "desktop": "First launch / host setup",
+  "phone": "First launch → Pair",
+  "note": "Desktop can open a local project or pair a host. A phone-only user pairs directly with a headless host. Resume the requested project or draft after sign-in.",
+  "lines": [
+   [
+    "daction",
+    "Open local project",
+    "folders"
+   ],
+   [
+    "action",
+    "Connect to host",
+    "pair"
+   ],
+   [
+    "row",
+    "Choose an account",
+    "Sign in on the selected host",
+    "accounts"
+   ]
+  ]
+ },
+ {
+  "id": "palette",
+  "title": "Find an action",
+  "group": "Entry & recovery",
+  "desktop": "Ctrl/Cmd+K",
+  "phone": "Tools & search",
+  "note": "Desktop palette and native shortcuts. On touch, expose the same applicable actions in their owning pages; a global phone command palette is a proposal.",
+  "lines": [
+   [
+    "field",
+    "Search actions",
+    "terminal"
+   ],
+   [
+    "row",
+    "Open terminal",
+    "Current project · oscar-mini",
+    "shells"
+   ],
+   [
+    "row",
+    "Find a session",
+    "All projects on this host",
+    "activity"
+   ],
+   [
+    "row",
+    "Open settings",
+    "Host and device preferences",
+    "settings"
+   ]
+  ]
+ },
+ {
+  "id": "attach",
+  "title": "Files, mentions & commands",
+  "group": "Entry & recovery",
+  "desktop": "Composer → + / @ / slash",
+  "phone": "Composer → + / @ / slash",
+  "note": "Use the native picker or paste to attach images. Preserve staged input when switching route. Prevent resending an already accepted image after reconnect (#481).",
+  "lines": [
+   [
+    "field",
+    "Message",
+    "@src/host.rs review this change"
+   ],
+   [
+    "row",
+    "src/host.rs",
+    "Mention from the current worktree",
+    "draft"
+   ],
+   [
+    "actions",
+    "Attach image · Paste · Browse commands"
+   ]
+  ]
+ },
+ {
+  "id": "projecterror",
+  "title": "Project needs attention",
+  "group": "Entry & recovery",
+  "desktop": "Project hub → folder unavailable",
+  "phone": "Home / project → repair",
+  "note": "Missing folder mapping and damaged project definitions have distinct recoveries. Show the host's repair report, backup location and recovered definitions when supported.",
+  "lines": [
+   [
+    "context",
+    "Folder unavailable on oscar-mini",
+    "~/Work/ox-ghostty"
+   ],
+   [
+    "row",
+    "Choose another folder",
+    "Folders on this host",
+    "folders"
+   ],
+   [
+    "field",
+    "Projects file damaged",
+    "Use host repair only when offered"
+   ],
+   [
+    "actions",
+    "Review repair · Retry"
+   ]
+  ]
+ },
+ {
+  "id": "directory",
+  "title": "Remote directory",
+  "group": "Files & shell detail",
+  "desktop": "Linked folder → preview",
+  "phone": "Tap linked folder",
+  "note": "PR #521 covers bounded directory listings as well as files. Follow a child entry on the owning host. An older host always offers Copy path.",
+  "lines": [
+   [
+    "context",
+    "docs/",
+    "oscar-mini · linked worktree"
+   ],
+   [
+    "row",
+    "handoff.md",
+    "Markdown document",
+    "file"
+   ],
+   [
+    "row",
+    "setup.md",
+    "Workspace file",
+    "file"
+   ],
+   [
+    "field",
+    "Listing",
+    "First 200 entries when truncated"
+   ],
+   [
+    "actions",
+    "Copy path · Close"
+   ]
+  ]
+ },
+ {
+  "id": "localfile",
+  "title": "Local file link",
+  "group": "Files & shell detail",
+  "desktop": "Local desktop thread → linked file",
+  "phone": "Phone thread → linked file",
+  "note": "PR #521. Desktop opens existing local files with the system app; Alt or middle click previews. Phone uses a host preview even when it is on the same network. A web URL goes to the native URL handler.",
+  "lines": [
+   [
+    "context",
+    "docs/handoff.md",
+    "Thread’s working directory"
+   ],
+   [
+    "code",
+    "Preview",
+    "## Handoff\nUse the paired host."
+   ],
+   [
+    "dactions",
+    "Open · Reveal · Copy path · Copy contents"
+   ],
+   [
+    "mactions",
+    "Copy path · Copy contents · Close"
+   ]
+  ]
+ },
+ {
+  "id": "source",
+  "title": "Copy message Markdown",
+  "group": "Files & shell detail",
+  "desktop": "Message context menu → Copy",
+  "phone": "Message actions → Copy",
+  "note": "Preserve the exact source separately from fenced-block content and file preview bytes. Verify per-host mobile affordances against main during migration.",
+  "lines": [
+   [
+    "turn",
+    "Codex",
+    "The reconnect test passed. See the handoff notes."
+   ],
+   [
+    "copy",
+    "Copy Markdown source",
+    "The **reconnect** test passed. See [handoff](docs/handoff.md)."
+   ],
+   [
+    "action",
+    "Open the linked document",
+    "file"
+   ]
+  ]
+ },
+ {
+  "id": "split",
+  "title": "Shell tabs and split",
+  "group": "Files & shell detail",
+  "desktop": "Terminal → Split",
+  "phone": "Terminal → choose shell",
+  "note": "Draft #523. Desktop shows two host PTYs with a focus indicator. On phone switch between the same named shells. The sample commands are inert.",
+  "lines": [
+   [
+    "context",
+    "oscar-mini",
+    "Two host-owned PTYs · project ox"
+   ],
+   [
+    "split",
+    "shell 1 · ~/Work/ox",
+    "$ cargo test\ntest result: ok",
+    "shell 2 · ~/Work/ox/docs",
+    "$ pwd\n~/Work/ox/docs"
+   ],
+   [
+    "row",
+    "Select shell",
+    "shell 1 · shell 2",
+    "shells"
+   ],
+   [
+    "actions",
+    "Detach selected · End process"
+   ]
+  ]
+ },
+ {
+  "id": "grant",
+  "title": "Terminal access",
+  "group": "Files & shell detail",
+  "desktop": "New terminal → destination review",
+  "phone": "Tools → terminal access",
+  "note": "Use existing terminal grants. Show the operator, project and destination before access. Older clients retain the existing reviewed flow. Copy/paste consent is separate.",
+  "lines": [
+   [
+    "context",
+    "Terminal on oscar-mini",
+    "Project ox · ~/Work/ox"
+   ],
+   [
+    "field",
+    "Operator device",
+    "Paired device"
+   ],
+   [
+    "actions",
+    "Review host access"
+   ],
+   [
+    "action",
+    "Open granted shell",
+    "terminal"
+   ]
+  ]
+ }
+];
+let answered='';
+const byId=Object.fromEntries(scenes.map(s=>[s.id,s]));
+const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ui=id=>document.getElementById(id);
+const btn=(label,id,cls='button')=>'<button class="'+cls+'" data-to="'+esc(id)+'">'+esc(label)+'</button>';
+function logo(){const bits=['.####..##...##','##..##.##...##','##..##..##.##.','##..##...###..','##..##..##.##.','##..##.##...##','.####..##...##'];return '<svg class="logo" aria-label="OX" viewBox="0 0 14 7" shape-rendering="crispEdges">'+bits.flatMap((r,y)=>[...r].map((v,x)=>v==='#'?'<rect x="'+x+'" y="'+y+'" width="1" height="1" fill="currentColor"/>':'')).join('')+'</svg>'}
+function body(s,mob){
+return s.lines.map(([type,a,b,c,d])=>{
+ if((type.startsWith('daction')&&mob)||(type.startsWith('maction')&&!mob)||(type==='iactions'&&(!mob||ui('os').value!=='iOS'))||(type==='aactions'&&(!mob||ui('os').value!=='Android')))return '';
+ const A=esc(a),B=esc(b);
+ switch(type){
+ case 'section':return '<h3>'+A+'</h3>';
+ case 'row':return '<button class="row" data-to="'+esc(c)+'"><span class="stack"><strong>'+A+'</strong><small>'+B+'</small></span>'+(d?'<em class="'+(d==='Needs you'?'wait':'')+'">'+esc(d)+'</em>':'')+'<span class="arr">›</span></button>';
+ case 'field':return '<div class="field"><span class="stack"><small>'+A+'</small><strong>'+B+'</strong></span></div>';
+ case 'context':return '<div class="context"><strong>'+A+'</strong><small>'+B+'</small></div>';
+ case 'turn':return '<div class="turn '+(a==='You'?'':'agent')+'"><b>'+A+'</b><p>'+B+'</p></div>';
+ case 'action':case 'daction':case 'maction':case 'primary':return btn(a,b,'button '+(type==='primary'?'primary':''));
+ case 'copy':return '<button class="copy" data-copy="'+B+'">'+A+'</button>';
+ case 'choice':return '<div class="choice"><small>'+A+'</small>'+b.split(' · ').map(x=>'<span class="chip">'+esc(x)+'</span>').join('')+'</div>';
+ case 'decision':return answered?'<div class="context"><strong>'+esc(answered)+'</strong><small>Resolved on the paired host</small></div>':'<div>'+[a,b].map(x=>'<button class="button decision" data-answer="'+esc(x)+'">'+esc(x)+'</button>').join('')+'</div>';
+ case 'split':return '<div class="split '+(mob?'single':'')+'"><div class="code tty"><small>'+A+'</small><pre>'+B+'</pre></div>'+(mob?'':'<div class="code tty"><small>'+esc(c)+'</small><pre>'+esc(d)+'</pre></div>')+'</div>';
+ case 'terminal':case 'code':return '<div class="code '+(type==='terminal'?'tty':'')+'"><small>'+A+'</small><pre>'+B+'</pre></div>';
+ case 'compose':return '<div class="composer"><p>'+A+'</p><footer>'+btn('+','attach')+btn('Route','route')+btn('Send',b,'button send')+'</footer></div>';
+ case 'game':return '<div class="code"><small>'+A+' · '+B+'</small><div class="gameboard">'+('<i></i>'.repeat(24))+'</div></div>';
+ case 'preview':return '<section class="preview"><h2>'+A+'</h2>'+B+'</section>';
+ default:return '<div class="actions">'+a.split(' · ').map(x=>'<span class="example '+(s.id==='approval'?'decision':'')+'">'+esc(x)+'</span>').join('')+'</div>';
+ }}).join('')}
+function setup(){let group;for(const s of scenes){if(!group||group.label!==s.group){group=document.createElement('optgroup');group.label=s.group;ui('picker').append(group)}group.append(new Option(s.title,s.id))}}
+function heading(s,mob){if(mob&&['hosts','home','settings'].includes(s.id))return '<div class="crumb">Host · oscar-mini</div>';const who= ['appearance','alerts'].includes(s.id)?(mob?'This phone':'This desktop'):'oscar-mini';return '<div class="crumb">'+who+' / '+esc(['chat','draft','project','terminal','file'].includes(s.id)?'ox':s.group)+'</div><div class="tools"><h2>'+esc(s.title)+'</h2>'+(['chat','drivechat','scratchchat'].includes(s.id)?btn('Terminal','shells'):'')+'</div><div class="spacer"></div>'}
+function render(){const s=byId[decodeURIComponent(location.hash.slice(1))]||byId.home;
+ui('picker').value=s.id;ui('count').textContent=scenes.length+' paired screens';ui('phlabel').textContent=ui('os').value+' · paired to oscar-mini';
+const navHome=['home','project','drive'].includes(s.id), settingsGroup=s.group==='Settings & automation'&&!['routines','routineedit','play'].includes(s.id);
+const nav=navHome?s:settingsGroup?byId.settings:['draft','chat','tools','terminal','shells','approval','file','markdown'].includes(s.id)?byId.project:['drivechat','drivedraft'].includes(s.id)?byId.drive:byId.home;
+const rail='<aside class="rail">'+(nav.id==='home'?'':btn('‹ Home','home'))+'<h2>'+esc(nav.title)+'</h2>'+(nav.id===s.id&&s.id==='settings'?'<p class="sub">Host & fleet<br>Accounts & models<br>Workspace<br>Advanced</p>':body(nav,false))+'<div class="railfoot">'+btn('Settings','settings')+btn('Routines','routines')+'</div></aside>';
+const central=navHome?(s.id==='drive'?byId.drivechat:byId.chat):s;
+ui('desk').innerHTML='<div class="bar">'+logo()+btn('This computer','hosts','')+btn('n0rpan','hosts','')+btn('oscar-mini','hosts','sel')+btn(answered?'Inbox':'Inbox · 1','approval','end')+'</div><div class="shell">'+rail+'<div class="main"><div class="column">'+heading(central,false)+body(central,false)+'</div></div></div>';
+const homeTab=['Hosts','Settings','Home'][s.group==='Fleet & host'?0:settingsGroup?1:2];
+ui('phone').innerHTML='<div class="phonehead">'+logo()+(['home','hosts','settings'].includes(s.id)?'<h2>'+esc(s.title)+'</h2>':btn('‹ Back',backTarget(s),''))+'<span>'+esc(ui('os').value)+' · oscar-mini</span></div><div class="phonebody">'+heading(s,true)+body(s,true)+'</div><div class="tabs">'+[['Home','home'],['Hosts','hosts'],['Settings','settings']].map(([n,id])=>btn(n,id,n===homeTab?'sel':'')).join('')+'</div>';
+ui('name').textContent=s.title;ui('entry').textContent='Desktop · '+s.desktop+'     /     Phone · '+s.phone;ui('reason').textContent=s.note;document.body.dataset.scene=s.id}
+function backTarget(s){if(['draft','editproject','rules'].includes(s.id))return 'project';if(s.group==='Fleet & host')return 'hosts';if(s.group==='Settings & automation')return 'settings';if(s.group==='Conversations'||s.group==='Terminals & delegation')return 'chat';return 'home'}
+const historyIds=[];function go(id){if(byId[id]&&id!==ui('picker').value){historyIds.push(ui('picker').value);location.hash=id}else if(byId[id]&&location.hash!=='#'+id){location.hash=id}}
+document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.answer){answered=b.dataset.answer==='Deny'?'Denied':'Allowed once';render();return}if(b.hasAttribute('data-copy')){try{await navigator.clipboard.writeText(b.dataset.copy);const old=b.textContent;b.textContent='Copied ✓';setTimeout(()=>b.textContent=old,1200)}catch{b.textContent='Select text to copy'}return}if(b.textContent==='‹ Back'&&historyIds.length){location.hash=historyIds.pop();return}go(b.dataset.to)});
+ui('picker').onchange=()=>{location.hash=ui('picker').value};ui('os').onchange=render;ui('theme').onchange=()=>document.body.classList.toggle('light',ui('theme').value==='Light');addEventListener('hashchange',render);setup();render();
+</script></html>

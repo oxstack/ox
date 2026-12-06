@@ -116,3 +116,13 @@ Before opening a UI PR on Desktop or Mobile, verify every item:
 - [ ] **No UX traps:** Desktop overlays/Settings exit on `Esc` + click-outside/`← Back`; Mobile sheets have explicit `≥ 44pt` `Close`; `Deny` never clips; `Stop` stays visible while drafting.
 - [ ] **Diff & status parity:** `+` = `success`, `−` = `error`, `@@` = `muted`, `+N −M` file counts, consistent status pills (`LIVE`, `NEEDS YOU`, `CONNECTING`, `IDLE`, `ENDED`).
 - [ ] **Reduce Motion honored** and zero new compiler/Clippy warnings on Linux, iOS, and Android (`debug` + `release`).
+
+## 7. Shared workbench and project navigation
+
+Home presents **projects first, then activity across the selected host**, including threads in every project and unassigned folders. Preserve urgent items, pinned projects, full history and search. Desktop renders this navigator beside the active conversation. Mobile uses its existing Home tab. Fleet-wide browsing explicitly identifies its wider scope.
+
+A project row opens a hub with its repository identity, host, mapped folders, sessions and **New thread**. Use the selected host’s primary project folder for the ordinary start. A folder-specific start preserves that checkout. Home’s New thread uses scratch when supported. Resolve the command destination from stable host and project identities. The heading and draft show the actual host and cwd. Returning Home restores its unfiltered scope and previous scroll anchor.
+
+Use one native proportional family for headings, labels, timestamps and conversation prose, with mono for code and paths. Titles, rows, tool summaries, decisions and the composer share a reading edge. Use the same edges for Settings headings, filter, live disclosure summaries, fields, errors and save feedback. Keep the desktop reading column bounded; on phones allow native wrapping, large type, safe areas, 44 pt targets and 48 pt decisions. Pin decision controls outside long command details. Keep host-owned and device-owned preferences visibly scoped.
+
+The marquee, host selection and small activity sprites carry the cabinet finish through shared semantic tokens. Games remain Easter eggs. Honor house Dark/Light, live Omarchy System colors and native phone appearance/motion. Keep platform code in charge of clipboard, IME, accessibility and real window/phone navigation. [Paired workbench plan and mockups](design/desktop/arcade-redesign.md)
