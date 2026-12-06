@@ -39,8 +39,9 @@ const ADMISSION_DELAY: Duration = Duration::from_secs(1);
 /// iroh 1.6 decodes TXT attributes by splitting at every '='. Keep the
 /// published user-data value free of a second delimiter.
 pub(crate) const GATE_PREFIX: &str = "ox-gate:";
-/// A device admits itself at a host's gate at most this often per host.
+/// Reuse a successful admission across hosts using the same gate.
 const SELF_ADMIT_EVERY: Duration = Duration::from_secs(10 * 60);
+const ADMISSION_RETRY: Duration = Duration::from_secs(30);
 const GATE_TIMEOUT: Duration = Duration::from_secs(8);
 /// iroh keeps an idle connection alive with a packet every 5 seconds, each of
 /// which the host acknowledges. A connection that has heard nothing for longer
@@ -456,16 +457,6 @@ pub(crate) fn pairing_request(key: &iroh::SecretKey, issued_at: i64) -> serde_js
 /// whether the gate admitted it.
 async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
     use futures_util::StreamExt as _;
-    static RECENT: Mutex<Option<HashMap<EndpointId, Instant>>> = Mutex::new(None);
-    if RECENT
-        .lock()
-        .unwrap()
-        .get_or_insert_default()
-        .get(&host)
-        .is_some_and(|at| at.elapsed() < SELF_ADMIT_EVERY)
-    {
-        return false;
-    }
     let Ok(lookup) = endpoint.address_lookup() else {
         return false;
     };
@@ -493,11 +484,48 @@ async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
     let Some(gate) = gate else {
         return false;
     };
-    RECENT
+    // Admission is for our endpoint at this gate. Several remote hosts can
+    // discover the same gate simultaneously when a laptop wakes.
+    type Gate = std::sync::Arc<tokio::sync::Mutex<Admission>>;
+    static GATES: std::sync::LazyLock<Mutex<HashMap<String, Gate>>> =
+        std::sync::LazyLock::new(Default::default);
+    let slot = GATES
         .lock()
         .unwrap()
-        .get_or_insert_default()
-        .insert(host, Instant::now());
+        .entry(gate.clone())
+        .or_default()
+        .clone();
+    let started = Instant::now();
+    let mut admission = slot.lock().await;
+    if let Some(retry_dial) = admission.cached(started) {
+        return retry_dial;
+    }
+    let admitted = request_admission(endpoint, &gate).await;
+    admission.last = Some((Instant::now(), admitted));
+    admitted
+}
+
+#[derive(Default)]
+struct Admission {
+    last: Option<(Instant, bool)>,
+}
+
+impl Admission {
+    /// Callers already dialing when another host obtained admission should
+    /// retry that dial. A later dial already started with admission in place.
+    fn cached(&self, started: Instant) -> Option<bool> {
+        let (finished, admitted) = self.last?;
+        let lifetime = if admitted {
+            SELF_ADMIT_EVERY
+        } else {
+            ADMISSION_RETRY
+        };
+        (started.saturating_duration_since(finished) < lifetime)
+            .then_some(admitted && started <= finished)
+    }
+}
+
+async fn request_admission(endpoint: &Endpoint, gate: &str) -> bool {
     let issued_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1151,6 +1179,23 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&path, b"{\"key\":\"short\"}").unwrap();
         assert!(load_or_create_key(&path).is_err());
+    }
+
+    #[test]
+    fn admission_retries_transient_errors_and_shares_success_with_waiting_dials() {
+        let finished = Instant::now() + Duration::from_secs(1);
+        let mut admission = Admission {
+            last: Some((finished, false)),
+        };
+        assert_eq!(admission.cached(finished), Some(false));
+        assert_eq!(admission.cached(finished + ADMISSION_RETRY), None);
+        admission.last = Some((finished, true));
+        assert_eq!(
+            admission.cached(finished - Duration::from_millis(1)),
+            Some(true)
+        );
+        assert_eq!(admission.cached(finished + ADMISSION_RETRY), Some(false));
+        assert_eq!(admission.cached(finished + SELF_ADMIT_EVERY), None);
     }
 
     #[test]

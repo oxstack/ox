@@ -325,6 +325,18 @@ fn a_relay_home_has_the_public_relays_as_its_fallback() {
 }
 
 #[test]
+fn a_custom_gate_must_fit_the_published_address_record() {
+    let label = "a".repeat(60);
+    let prefix = format!("https://{label}.{label}.{label}.");
+    let available = iroh::address_lookup::UserData::MAX_LENGTH
+        - crate::iroh_link::GATE_PREFIX.len()
+        - prefix.len();
+    let gate = format!("{prefix}{}", "b".repeat(available));
+    assert!(Config::new(OX_RELAY, Some(&gate), TOKEN).is_ok());
+    assert!(Config::new(OX_RELAY, Some(&(gate + "b")), TOKEN).is_err());
+}
+
+#[test]
 fn the_address_record_names_the_gate_for_devices_that_pair() {
     // The OX relay's gate is named also before the host is admitted, so a
     // device that pairs admits itself and can follow the host there.
