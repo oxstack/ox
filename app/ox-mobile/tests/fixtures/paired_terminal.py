@@ -117,7 +117,7 @@ class Simulator:
     def screenshot(self, name):
         png = self.artifacts / f"{name}.png"
         if self.ios:
-            subprocess.run([*self.simctl, "io", self.args.device, "screenshot", png],
+            subprocess.run([*self.simctl, "io", self.args.device, "screenshot", "--display=1", png],
                            check=True, timeout=20)
         else:
             with png.open("wb") as screenshot:

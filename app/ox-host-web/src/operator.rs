@@ -1100,15 +1100,27 @@ mod tests {
     #[tokio::test]
     async fn large_terminal_paste_has_one_bracket_pair_over_the_operator_socket() {
         let (_directory, project, app) = app();
-        let (mut socket, _task) = connect(&app, OpenTerminal::Shell { project }).await;
+        let (mut socket, _task) = connect(
+            &app,
+            OpenTerminal::Shell {
+                project: project.clone(),
+            },
+        )
+        .await;
         session(&mut socket).await;
+        let paste = ["a".repeat(3500), "b".repeat(3500), "c".repeat(3500)].join("\n");
+        let wrapped = format!("\x1b[200~{paste}\x1b[201~");
+        // A line-oriented reader exercises the OS's canonical input buffer,
+        // whose limits differ across platforms. Read the application bytes.
         keys(
             &mut socket,
-            concat!(
-                r"stty -echo; printf '\033[?2004hPASTE_READY\n'; ",
-                "IFS= read -r first; IFS= read -r second; IFS= read -r third; ",
-                r"printf 'RESULT:%s:%s:%s\n' ${#first} ${#second} ${#third}",
-                "\r"
+            &format!(
+                concat!(
+                    r"stty -icanon -echo min 1 time 0; printf '\033[?2004hPASTE_READY\n'; ",
+                    r"dd bs=1 count={} of=.paste-capture 2>/dev/null && printf 'PASTE_DONE\n'",
+                    "\r"
+                ),
+                wrapped.len()
             ),
         )
         .await;
@@ -1126,13 +1138,14 @@ mod tests {
         }
         socket
             .0
-            .send_async(Input::Paste {
-                text: ["a".repeat(3500), "b".repeat(3500), "c".repeat(3500)].join("\n"),
-            })
+            .send_async(Input::Paste { text: paste })
             .await
             .unwrap();
-        keys(&mut socket, "\r").await;
-        wait_for_line(&mut socket, "RESULT:3506:3500:3506").await;
+        wait_for_line(&mut socket, "PASTE_DONE").await;
+        assert_eq!(
+            std::fs::read(project.join(".paste-capture")).unwrap(),
+            wrapped.as_bytes(),
+        );
     }
 
     #[tokio::test]
