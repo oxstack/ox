@@ -124,6 +124,16 @@ install code that is not ours.
   the networks allow, otherwise through a relay that cannot read it. The host
   stores the key in `iroh-key.json` in its state directory with mode 0600.
   `ox host iroh off` closes this route until the user turns it on again.
+- The host key is an address, and it is published so devices can find the
+  host. Anyone who has it can connect and send requests to the host API; what
+  a request may do rests on the device credential and signature it carries,
+  and without them only the pairing requests are answered. Connections are
+  budgeted so that this cannot keep paired devices out: the endpoint keys of
+  paired devices and linked hosts have 64 connections of their own. Every
+  other key shares 16, with 8 streams each, for at most two minutes, and one
+  more arrival closes the oldest. A device that pairs on such a connection
+  keeps it. An unpaired peer can still delay another device's first pairing
+  by arriving faster than it.
 - The relay and gateway bind their TCP listeners to loopback. The host's
   operator socket is a Unix socket in an owner-private directory.
 - The relay uses a random token for each launch. The shared gateway uses one

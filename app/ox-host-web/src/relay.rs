@@ -7,8 +7,8 @@
 //!   uses, and an admitted host vouches for its own peers. While it is
 //!   admitted, the key listener makes the OX relay its home and vouches with
 //!   its own key for the keys of its paired devices, the key it dials linked
-//!   hosts with and the worker hosts it links to. Until then, and whenever the
-//!   relay cannot be reached, it uses iroh's public relays.
+//!   hosts with and the worker hosts it links to. Until then, and once the
+//!   relay has been out of reach for a minute, it uses iroh's public relays.
 //! - **iroh's public relays**. No traffic to any gate.
 //! - **Your own relay** (`ox host relay set`). The host vouches with the
 //!   relay operator's token for its own keys and the keys of everything paired

@@ -1760,6 +1760,89 @@ mod tests {
         listener.stop().await;
     }
 
+    /// The host key is public, so a key that has not paired gets a small
+    /// room it cannot stay in, and a device that pairs leaves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_has_not_paired_cannot_hold_the_hosts_connections() {
+        use crate::iroh_link;
+        let live = live::start().await;
+        let limits = iroh_serve::Limits {
+            unpaired: 2,
+            unpaired_time: Duration::from_millis(700),
+            recheck: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let (_, listener) = iroh_serve::start_with(live.app.clone(), limits)
+            .await
+            .unwrap();
+        let addr = listener.addr();
+        let connect = || async {
+            let endpoint = iroh_link::builder().bind().await.unwrap();
+            let connection = endpoint
+                .connect(addr.clone(), iroh_link::ALPN)
+                .await
+                .unwrap();
+            (endpoint, connection)
+        };
+        let closed = |connection: iroh::endpoint::Connection| async move {
+            tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                .await
+                .is_ok()
+        };
+
+        // A third arrival takes the place of the oldest.
+        let (first, second, third) = (connect().await, connect().await, connect().await);
+        assert!(closed(first.1.clone()).await, "the oldest gives way");
+        assert!(second.1.close_reason().is_none());
+        // And none of them may stay.
+        assert!(closed(second.1.clone()).await && closed(third.1.clone()).await);
+
+        // A device that shows its credential on the connection is paired:
+        // it stays past the time, with everything it has open.
+        let device = connect().await;
+        let (mut send, mut recv) = device.1.open_bi().await.unwrap();
+        let body = r#"{"purpose":"connect"}"#;
+        let request = format!(
+            "POST /api/challenge HTTP/1.1\r\nhost: x\r\ncookie: __Host-ox-device={}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            live.cookie,
+            body.len()
+        );
+        send.write_all(request.as_bytes()).await.unwrap();
+        let reply = recv.read_to_end(64 * 1024).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(device.1.close_reason().is_none());
+        // An unpaired key has 8 streams from the handshake on; the ninth
+        // waits. The device that paired has room for more.
+        let many = |connection: iroh::endpoint::Connection, count: usize| async move {
+            let mut open = Vec::new();
+            for _ in 0..count {
+                match tokio::time::timeout(Duration::from_millis(300), connection.open_bi()).await {
+                    Ok(Ok(stream)) => open.push(stream),
+                    _ => break,
+                }
+            }
+            open.len()
+        };
+        let crowd = connect().await;
+        assert_eq!(many(crowd.1.clone(), 12).await, 8);
+        assert_eq!(many(device.1.clone(), 12).await, 12);
+        // A device whose key the host knows is not among the unpaired at all.
+        let stranger = connect().await;
+        let again = device
+            .0
+            .connect(addr.clone(), iroh_link::ALPN)
+            .await
+            .unwrap();
+        let (_a, _b) = (connect().await, connect().await);
+        assert!(closed(stranger.1.clone()).await);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(again.close_reason().is_none());
+        listener.stop().await;
+        // Stopping closes every connection.
+        assert!(closed(again).await && closed(device.1.clone()).await);
+    }
+
     /// A session socket is opened while its proof is fetched, and the host
     /// waits 5 seconds for a socket's first message. A proof that took
     /// longer still opens a session: it goes on a socket opened for it.
