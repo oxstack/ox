@@ -56,6 +56,11 @@ pub struct ProjectEditReply {
     pub new_thread_route: Option<ox_desk_core::runtime::Route>,
 }
 
+/// How long after the upgrade a socket's first message may still be sent on
+/// it. The host closes a socket whose first message has not come in 5
+/// seconds (`bridge::session`); the margin is for the message's own journey.
+const FIRST_MESSAGE: Duration = Duration::from_secs(3);
+
 pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
@@ -860,7 +865,7 @@ impl PairedClient {
     /// Open a socket while its first message is still being made. The host
     /// reads that message after the upgrade, so a message that needs a round
     /// trip of its own, like a signed proof, costs the connection no extra one.
-    async fn websocket_with(
+    pub(crate) async fn websocket_with(
         &self,
         path: &str,
         first: impl Future<Output = io::Result<Value>>,
@@ -891,20 +896,36 @@ impl PairedClient {
         #[cfg(any(test, feature = "fixture-transport"))]
         fixture_transport::register(&self.origin);
         let used = std::sync::atomic::AtomicUsize::new(0);
-        let connect = async {
-            let stream = crate::iroh_link::open(&self.origin).await?;
-            used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
-            tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await
+        let connect = || async {
+            let connect = async {
+                let stream = crate::iroh_link::open(&self.origin).await?;
+                used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
+                let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
+                    req.clone(),
+                    stream,
+                    config,
+                    None,
+                )
+                .await?;
+                Ok::<_, WebSocketError>((socket, std::time::Instant::now()))
+            };
+            let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
+            if !matches!(connected, Ok(Ok(_))) {
+                crate::iroh_link::forget(
+                    &self.origin,
+                    used.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
+            connected?.map_err(websocket_error)
         };
-        let (connected, first) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(12), connect),
-            first
-        );
-        if !matches!(connected, Ok(Ok(_))) {
-            crate::iroh_link::forget(&self.origin, used.into_inner());
-        }
+        let (connected, first) = tokio::join!(connect(), first);
         let first = first?;
-        let (mut socket, _) = connected?.map_err(websocket_error)?;
+        let (mut socket, since) = connected?;
+        // The host waits for the first message only so long. A message that
+        // took longer to make goes on a socket opened for it now.
+        if since.elapsed() > FIRST_MESSAGE {
+            socket = connect().await?.0;
+        }
         socket
             .send(Message::text(first.to_string()))
             .await

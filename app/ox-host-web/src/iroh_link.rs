@@ -277,6 +277,12 @@ fn load_addresses(path: &Path, into: &iroh::address_lookup::MemoryLookup) {
 
 fn save_addresses(path: &Path, id: EndpointId, at: Vec<String>) -> io::Result<()> {
     use std::io::Write as _;
+    // One save at a time: two that read the file together would each write
+    // it back without the other's host.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut saved = read_addresses(path);
     let seen = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
