@@ -1,0 +1,29 @@
+name: Prepare libghostty-vt
+description: Build or restore the static terminal engine before Cargo builds OX.
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      run: |
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        target="${CARGO_BUILD_TARGET:-$host}"
+        directory="$RUNNER_TEMP/ox-ghostty-vt/$target"
+        echo "host=$host" >> "$GITHUB_OUTPUT"
+        echo "target=$target" >> "$GITHUB_OUTPUT"
+        echo "directory=$directory" >> "$GITHUB_OUTPUT"
+        echo "OX_GHOSTTY_VT_LIB_DIR=$directory" >> "$GITHUB_ENV"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.directory }}/libghostty-vt.a
+        key: ox-ghostty-vt-v1-${{ steps.plan.outputs.target }}-${{ hashFiles('app/ci/ghostty-vt.sh', 'app/ci/fetch-verified.sh') }}
+    - shell: bash
+      env:
+        BUILD_HOST: ${{ steps.plan.outputs.host }}
+        BUILD_TARGET: ${{ steps.plan.outputs.target }}
+        BUILD_DIRECTORY: ${{ steps.plan.outputs.directory }}
+        OX_DOWNLOAD_CACHE: ""
+      run: |
+        if [[ ! -s "$BUILD_DIRECTORY/libghostty-vt.a" ]]; then
+          sh app/ci/ghostty-vt.sh "$BUILD_HOST" "$BUILD_TARGET" "$BUILD_DIRECTORY"
+        fi

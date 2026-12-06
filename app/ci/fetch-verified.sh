@@ -63,7 +63,6 @@ if [ -n "$cache" ]; then
         echo "Using the kept copy of ${sha256}"
         exit 0
     fi
-    rm -f "$cache/$sha256"
 fi
 partial="$output.partial"
 for url in "$@"; do
@@ -72,7 +71,11 @@ for url in "$@"; do
         --retry 3 --retry-all-errors --output "$partial" "$url" && matches "$partial"; then
         mv "$partial" "$output"
         if [ -n "$cache" ]; then
-            cp "$output" "$cache/$sha256.partial" && mv "$cache/$sha256.partial" "$cache/$sha256"
+            cached=$(mktemp "$cache/.$sha256.XXXXXX")
+            if ! cp "$output" "$cached" || ! mv "$cached" "$cache/$sha256"; then
+                rm -f "$cached"
+                exit 1
+            fi
             : > "$cache/changed"
         fi
         echo "Downloaded ${sha256} from ${url}"

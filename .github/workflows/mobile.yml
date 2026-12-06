@@ -150,6 +150,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             'ndk;29.0.14206865' 'platforms;android-36' 'build-tools;36.0.0' \
             'emulator' 'system-images;android-35;default;x86_64'
+      - uses: ./.github/actions/ghostty-vt
       - name: Run host-side mobile Rust tests
         run: cargo test --locked --manifest-path app/Cargo.toml -p ox-mobile
       - name: Build the debug APK

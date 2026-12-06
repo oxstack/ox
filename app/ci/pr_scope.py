@@ -31,7 +31,8 @@ def lanes(paths, full_ci):
         "app/tests/host_service.py", ".github/workflows/desktop.yml",
         # Every package runner installs stock clients through these.
         "app/ci/npm.sh", ".github/actions/stock-client-downloads/*",
-        ".github/actions/upload-artifact/*",
+        ".github/actions/upload-artifact/*", ".github/actions/ghostty-vt/*",
+        "app/ci/ghostty-vt.sh",
     )
     window_tests = (
         "app/gate.toml", "app/ci/linux-deps.sh", "app/ci/apt-update.sh",
@@ -49,6 +50,7 @@ def lanes(paths, full_ci):
     )
     # ox-desktop and the browser's real server share these local build inputs.
     shared = (*build_inputs, "app/ox-desk-core/src/*", "app/ox-pty/src/*", "app/ox-memory/src/*",
+              "app/ox-terminal-grid/src/*",
               "src/claude_models.rs", "src/claude_worker_contract.rs", "src/settings_protocol*",
               "src/worker_checkout.rs", "src/managed_install.rs", "src/desktop_state.rs", "src/update_preferences.rs",
               "app/ox-host-service/src/*",

@@ -481,6 +481,7 @@ jobs:
           path: ${{ steps.downloads.outputs.path }}
           key: ${{ steps.downloads.outputs.key }}
 
+      - uses: ./.github/actions/ghostty-vt
       - name: Build the hosted OpenCode fixture's session host
         timeout-minutes: 10
         run: cargo build --locked --manifest-path app/Cargo.toml -p ox-host --bin ox-host
@@ -914,6 +915,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup default 1.100.0
+      - uses: ./.github/actions/ghostty-vt
       - name: Compile and exercise the native desktop on macOS
         if: runner.os == 'macOS'
         run: |
