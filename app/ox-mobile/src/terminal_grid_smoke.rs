@@ -2,7 +2,8 @@ use crate::{
     arcade::{self, Palette},
     terminal_grid_view,
 };
-use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, canvas, div, px};
+use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, canvas, font, px, size};
+use gpui_component::ActiveTheme as _;
 use ox_host_web::terminal_protocol::Grid;
 
 #[cfg(target_os = "ios")]
@@ -48,10 +49,10 @@ impl TerminalGridSmoke {
         let grid = serde_json::from_str(
             r#"{
             "size":[3,6],
-            "cursor":[2,2],
+            "cursor":[1,4],
             "rows":[
                 {"cells":[{"t":"R","f":[255,0,0],"b":[0,0,255]},{"t":"E"},{"t":"D"},{},{},{}]},
-                {"cells":[{"t":"界","w":"d"},{"w":"c"},{"t":"é"},{},{},{}]},
+                {"cells":[{"t":"界","w":"d"},{"w":"c"},{"t":"é"},{"t":"→","b":[0,0,255]},{"t":"X"},{}]},
                 {"cells":[{"t":">"},{},{},{},{},{}]}
             ]
         }"#,
@@ -64,12 +65,19 @@ impl TerminalGridSmoke {
 impl Render for TerminalGridSmoke {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let rows = terminal_grid_view::rows(&self.0, palette.fg, palette.nav, palette.accent);
-        assert_eq!(rows.len(), 3);
+        let font = font(cx.theme().mono_font_family.clone());
+        let font_size = cx.theme().mono_font_size;
+        let width = terminal_grid_view::cell_advance(cx, &font, font_size);
         arcade::mono_well(palette, cx)
             .w_full()
             .gap_0()
-            .children(rows.into_iter().map(|row| div().h(px(20.)).child(row)))
+            .child(terminal_grid_view::view(
+                &self.0,
+                [palette.fg, palette.nav, palette.accent],
+                font,
+                font_size,
+                size(width, font_size * 1.35),
+            ))
             .child(
                 canvas(
                     |_, _, _| {},

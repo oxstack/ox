@@ -114,19 +114,11 @@ const FONT: &str = if cfg!(target_os = "macos") {
     "monospace"
 };
 
-fn dimensions(window: &Window, cx: &App) -> pty::Size {
-    let width = cx
-        .text_system()
-        .advance(
-            cx.text_system().resolve_font(&font(FONT)),
-            Palette::get(cx).text(Step::Ui),
-            'M',
-        )
-        .map_or(8., |s| f32::from(s.width).max(1.));
+fn dimensions(window: &Window, width: Pixels) -> pty::Size {
     let viewport = window.viewport_size();
     (
         ((f32::from(viewport.height) - 69.) / LINE).clamp(2., 100.) as u16,
-        ((f32::from(viewport.width) - 24.) / width).clamp(8., 240.) as u16,
+        ((f32::from(viewport.width) - 24.) / f32::from(width)).clamp(8., 240.) as u16,
     )
 }
 
@@ -144,7 +136,10 @@ impl Panel {
             self.project.clone(),
             self.command.clone(),
             prepare,
-            dimensions(window, cx),
+            dimensions(
+                window,
+                display::cell_advance(cx, &font(FONT), Palette::get(cx).text(Step::Ui)),
+            ),
         ) {
             Ok((terminal, screen, updates)) => {
                 if crate::platform::layout_probe::active() {
@@ -254,14 +249,13 @@ impl Render for Panel {
             .text_color(rgb(p.fg))
             .overflow_hidden();
         if let Some(screen) = &self.screen {
+            let font = font(FONT);
+            let font_size = p.text(Step::Ui);
+            let width = display::cell_advance(cx, &font, font_size);
             if let Some(tty) = &self.terminal {
-                tty.resize(dimensions(window, cx));
+                tty.resize(dimensions(window, width));
             }
-            let grid = screen.lock().unwrap().grid();
-            let lines = grid.map_or_else(
-                |_| Vec::new(),
-                |grid| display::rows(&grid, p.fg, p.bg, p.accent),
-            );
+            let grid = screen.lock().unwrap().grid().ok();
             let status = self
                 .status
                 .clone()
@@ -304,12 +298,14 @@ impl Render for Panel {
                         }
                     }))
                     .capture_key_down(cx.listener(Self::key))
-                    .children(lines.into_iter().map(|line| {
-                        div()
-                            .flex_shrink_0()
-                            .h(px(LINE))
-                            .whitespace_nowrap()
-                            .child(line)
+                    .children(grid.as_ref().map(|grid| {
+                        display::view(
+                            grid,
+                            [p.fg, p.bg, p.accent],
+                            font,
+                            font_size,
+                            size(width, px(LINE)),
+                        )
                     })),
             );
         } else if self.prepare.is_some() {

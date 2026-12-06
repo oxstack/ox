@@ -8,7 +8,7 @@ use gpui::{
     IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextInputAction,
     TextInputConfiguration, UTF16Selection, Window, canvas, div, font, prelude::FluentBuilder, px,
-    relative, rgb,
+    relative, rgb, size,
 };
 use gpui_component::{
     ActiveTheme as _,
@@ -348,14 +348,11 @@ impl Terminal {
     fn screen(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let font_size = theme.mono_font_size;
-        let family = theme.mono_font_family.clone();
+        let font = font(theme.mono_font_family.clone());
         let line = font_size * 1.35;
-        let width = cx
-            .text_system()
-            .advance(cx.text_system().resolve_font(&font(family)), font_size, 'M')
-            .map_or(font_size * 0.6, |value| value.width);
+        let width = display::cell_advance(cx, &font, font_size);
         let this = cx.entity().downgrade();
-        let size = self.size;
+        let current_size = self.size;
         let running = self.phase == Phase::Running;
 
         arcade::mono_well(palette, cx)
@@ -406,7 +403,7 @@ impl Terminal {
                             rows.clamp(MIN_ROWS, MAX_ROWS),
                             cols.clamp(MIN_COLS, MAX_COLS),
                         );
-                        if size == Some(desired) {
+                        if current_size == Some(desired) {
                             return;
                         }
                         let this = this.clone();
@@ -430,10 +427,14 @@ impl Terminal {
                 .left_0()
                 .size_full(),
             )
-            .children(self.grid.as_ref().into_iter().flat_map(|grid| {
-                display::rows(grid, palette.fg, palette.nav, palette.accent)
-                    .into_iter()
-                    .map(|row| div().flex_shrink_0().h(line).whitespace_nowrap().child(row))
+            .children(self.grid.as_ref().map(|grid| {
+                display::view(
+                    grid,
+                    [palette.fg, palette.nav, palette.accent],
+                    font,
+                    font_size,
+                    size(width, line),
+                )
             }))
     }
 

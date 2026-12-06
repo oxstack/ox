@@ -203,8 +203,11 @@ impl Render for Panel {
                 }),
             ));
         }
+        let font = font(FONT);
+        let font_size = p.text(Step::Ui);
+        let width = display::cell_advance(cx, &font, font_size);
         if self.running {
-            let (rows, cols) = dimensions(w, cx);
+            let (rows, cols) = dimensions(w, width);
             let sz = (rows.clamp(8, 60), cols.clamp(20, 180));
             if self.size != Some(sz)
                 && self.send(Input::Resize {
@@ -252,16 +255,14 @@ impl Render for Panel {
                                 s.scroll_remainder = s.scroll_remainder.fract();
                             }
                         }))
-                        .children(self.grid.as_ref().into_iter().flat_map(|grid| {
-                            display::rows(grid, p.fg, p.bg, p.accent)
-                                .into_iter()
-                                .map(|line| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .h(px(LINE))
-                                        .whitespace_nowrap()
-                                        .child(line)
-                                })
+                        .children(self.grid.as_ref().map(|grid| {
+                            display::view(
+                                grid,
+                                [p.fg, p.bg, p.accent],
+                                font,
+                                font_size,
+                                size(width, px(LINE)),
+                            )
                         })),
                 ),
             )
