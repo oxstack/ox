@@ -2174,6 +2174,53 @@ mod tests {
     }
 
     #[test]
+    fn a_routine_resume_uses_its_configured_mode_and_keeps_the_operator_choice() {
+        use crate::{
+            codex::{
+                access::Permissions,
+                history::{ResumedThread, TurnPage},
+            },
+            modes::Level,
+            runtime::Access,
+        };
+
+        let mut store = ready();
+        let id = "routine-lead";
+        store.restore_ended(id, "Routine", 0, Some(Access::ReadOnly));
+        store.set_access(id, Access::Yolo).unwrap();
+        store.choose_resume_access(id, Access::ReadOnly);
+        store
+            .dispatch_as(
+                crate::actions::Action::SendText(Some(id.into()), "Scheduled turn".into()),
+                crate::surface::Sender::Routine,
+            )
+            .unwrap();
+        store.checked_resume(
+            id,
+            ResumedThread {
+                permissions: Permissions {
+                    access: Access::ReadOnly,
+                    ceiling: Some(Level::Read),
+                },
+                thread: store.catalog.get(id).unwrap().clone(),
+                model_provider: "openai".into(),
+                model: "test".into(),
+                service_tier: None,
+                reasoning_effort: None,
+                initial_turns_page: Some(TurnPage {
+                    data: vec![],
+                    next_cursor: None,
+                }),
+            },
+        );
+        store.drain(vec![], std::time::Instant::now());
+
+        assert_eq!(store.applied_access(Some(id)), Some(Access::ReadOnly));
+        assert_eq!(store.requested_resume_access.get(id), Some(&Access::Yolo));
+        assert!(submitted_context(&store, Some(id)).is_some());
+    }
+
+    #[test]
     fn a_deferred_resume_send_keeps_its_own_stamp() {
         let mut store = ready();
         let id = "thread-ended".to_owned();

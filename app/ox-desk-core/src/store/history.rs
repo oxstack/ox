@@ -260,12 +260,14 @@ impl Store {
         }
     }
 
+    fn opening_codex_session(&self, id: &str) -> bool {
+        !self.child_threads.contains_key(id) && self.transcript(id).is_none_or(|t| !t.ready)
+    }
+
     fn request_resume(&mut self, id: &str, full_history: bool) -> io::Result<()> {
         self.request(
             Call::Resume {
-                preset: if self.child_threads.contains_key(id)
-                    || self.transcripts.get(id).is_some_and(|t| t.ready)
-                {
+                preset: if !self.opening_codex_session(id) {
                     None
                 } else if let Some(access) = self.routine_resume_access(id) {
                     self.starting_access(self.host_start_access(id), Some(access))
@@ -346,15 +348,17 @@ impl Store {
     pub(super) fn checked_resume(&mut self, id: &str, reply: ResumedThread) {
         let result = (|| -> io::Result<()> {
             self.verify_opened(id, &reply)?;
-            if self
-                .routine_resume_access(id)
-                .is_some_and(|access| access != reply.permissions.access)
-            {
+            let routine_access = self.routine_resume_access(id);
+            if routine_access.is_some_and(|access| access != reply.permissions.access) {
                 return Err(io::Error::other(
                     "Codex did not resume with the routine's configured access mode.",
                 ));
             }
-            let requested_access = self.requested_resume_access.get(id).copied();
+            let requested_access = self
+                .requested_resume_access
+                .get(id)
+                .copied()
+                .filter(|_| routine_access.is_none() && self.opening_codex_session(id));
             if requested_access.is_some_and(|access| access != reply.permissions.access) {
                 return Err(io::Error::other(
                     "Codex did not resume in the requested mode. Your message will stay in the composer.",
@@ -392,7 +396,9 @@ impl Store {
             } else {
                 self.request_history(id, None)?;
             }
-            self.requested_resume_access.remove(id);
+            if requested_access.is_some() {
+                self.requested_resume_access.remove(id);
+            }
             Ok(())
         })();
         if let Err(err) = result {

@@ -1585,7 +1585,9 @@ impl Store {
         }
         self.antigravity_publish_options(&id);
         self.changed.transcript(&id);
-        self.requested_resume_access.remove(&id);
+        if self.routine_resume_access(&id).is_none() {
+            self.requested_resume_access.remove(&id);
+        }
         if self.resume_sends.contains(&id) {
             self.flush_resume_sends();
         }
