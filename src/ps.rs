@@ -20,7 +20,7 @@ use unicode_width::UnicodeWidthStr;
 /// The protocol version this client speaks; the host's `hello` must match it.
 const PROTOCOL_VERSION: u64 = 1;
 /// The host's own frame limit.
-const MAX_FRAME: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_FRAME: u64 = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const NOT_RUNNING: &str = "OX host is not running.";
 const SHORT_ID: usize = 8;
@@ -448,15 +448,16 @@ pub(crate) fn socket_path() -> Option<PathBuf> {
 }
 
 /// A connected, greeted host session.
-struct Host {
+pub(crate) struct Host {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     requests: u64,
+    supports_routines: bool,
 }
 
 impl Host {
     /// `Ok(None)` when no host answers on the socket. Never starts one.
-    fn connect() -> Result<Option<Self>, RelayError> {
+    pub(crate) fn connect() -> Result<Option<Self>, RelayError> {
         let Some(path) = socket_path() else {
             return Ok(None);
         };
@@ -481,11 +482,16 @@ impl Host {
             reader: BufReader::new(stream),
             writer,
             requests: 0,
+            supports_routines: false,
         };
         host.send(&json!({"type": "hello", "version": PROTOCOL_VERSION}))?;
         let frame = host.read_frame()?;
         match frame["type"].as_str() {
-            Some("hello") if frame["version"].as_u64() == Some(PROTOCOL_VERSION) => Ok(Some(host)),
+            Some("hello") if frame["version"].as_u64() == Some(PROTOCOL_VERSION) => {
+                host.supports_routines = frame["capabilities"].as_array()
+                    .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == "routines"));
+                Ok(Some(host))
+            }
             Some("hello") => Err(format!(
                 "the OX host speaks protocol {}, and this ox speaks {PROTOCOL_VERSION}. Run `ox host restart`.",
                 frame["version"]
@@ -493,6 +499,33 @@ impl Host {
             .into()),
             Some("error") => Err(error_message(&frame).into()),
             _ => Err("the OX host sent an unexpected hello.".into()),
+        }
+    }
+
+    pub(crate) fn routine(
+        &mut self,
+        host: Option<&str>,
+        request: Value,
+    ) -> Result<Value, RelayError> {
+        if !self.supports_routines {
+            return Err("Update the OX session host to manage routines.".into());
+        }
+        if host.is_some() {
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(85)))?;
+        }
+        let id = self.next_id();
+        self.send(&json!({"type":"routine","id":id,"host":host,"request":request}))?;
+        loop {
+            let frame = self.read_frame()?;
+            if answers(&frame, &id) {
+                match frame["type"].as_str() {
+                    Some("routines") => return Ok(frame["response"].clone()),
+                    Some("error") => return Err(error_message(&frame).into()),
+                    _ => {}
+                }
+            }
         }
     }
 

@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
 ox-desk-core = { path = "../ox-desk-core" }
 ox-memory = { path = "../ox-memory" }
 ox-host-service = { path = "../ox-host-service" }

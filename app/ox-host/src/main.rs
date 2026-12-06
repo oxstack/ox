@@ -21,6 +21,7 @@ mod projects;
 mod receipts;
 mod replay;
 mod resources;
+mod routines;
 mod runtime;
 mod scratch;
 mod transport;
@@ -202,6 +203,8 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   rename <device> <name>    change the label shown for a paired device
   dismiss-pairing <id>      remove an entry for a dropped Tailscale pairing
   terminal <device> on|off  change a paired device’s terminal grant
+  routine-access <device> on|off
+                            grant or revoke routine access for a linked host
   memory-sync [<device> on|off]
                             sync non-local memories with workers, or change a worker link’s memory-sync grant
   moves <device> on|off     change whether a worker link may move sessions to this host
@@ -364,6 +367,9 @@ fn entry() -> io::Result<()> {
         }
         (Some("memory-sync"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
             pairing::memory_sync(&paths, id, setting == "on").map_err(io::Error::other)
+        }
+        (Some("routine-access"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
+            pairing::routine_access(&paths, id, setting == "on").map_err(io::Error::other)
         }
         (Some("moves"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
             pairing::session_moves(&paths, id, setting == "on").map_err(io::Error::other)

@@ -17,6 +17,8 @@ struct Inventory {
     incoming: Vec<Incoming>,
     #[serde(default)]
     supports_session_moves: bool,
+    #[serde(default)]
+    supports_routine_access: bool,
     mode_policy: Option<ox_desk_core::host_policy::HostPolicy>,
 }
 
@@ -121,23 +123,33 @@ struct Grant {
     may_sync_memory: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     may_accept_moves: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    may_manage_routines: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrantKind {
+    Memory,
+    Routines,
 }
 
 /// Exact incoming registration and the full receiver-side grant the user saw.
 #[derive(Clone, PartialEq, Eq)]
-struct MemoryEdit {
+struct GrantEdit {
     id: String,
     before: Grant,
+    kind: GrantKind,
 }
 
 impl Incoming {
-    fn memory_edit(&self) -> Option<MemoryEdit> {
+    fn grant_edit(&self, kind: GrantKind) -> Option<GrantEdit> {
         let id = self.id.as_ref().filter(|id| !id.trim().is_empty())?;
         let source = self.worker.source.as_ref()?;
         uuid::Uuid::parse_str(source).ok()?;
-        Some(MemoryEdit {
+        Some(GrantEdit {
             id: id.clone(),
             before: self.worker.clone(),
+            kind,
         })
     }
 }
@@ -152,22 +164,37 @@ impl Inventory {
         }) && matches.next().is_none()
     }
 
-    fn matches(&self, binding: &MemoryEdit) -> bool {
+    fn matches(&self, binding: &GrantEdit) -> bool {
         let mut registered = self
             .incoming
             .iter()
             .filter(|row| row.id.as_deref() == Some(binding.id.as_str()));
-        registered.next().and_then(Incoming::memory_edit).as_ref() == Some(binding)
+        registered
+            .next()
+            .and_then(|incoming| incoming.grant_edit(binding.kind))
+            .as_ref()
+            == Some(binding)
             && registered.next().is_none()
     }
 }
 
-impl MemoryEdit {
+impl GrantEdit {
     fn enabled(&self) -> bool {
-        !self.before.may_sync_memory
+        match self.kind {
+            GrantKind::Memory => !self.before.may_sync_memory,
+            GrantKind::Routines => !self.before.may_manage_routines,
+        }
     }
 
     fn request(&self) -> Value {
+        if self.kind == GrantKind::Routines {
+            return json!({
+                "action":"routine_access",
+                "id":self.id,
+                "before":self.before,
+                "enabled":self.enabled()
+            });
+        }
         // Required by the existing edit action. Copy both from the value the
         // host will compare, and omit the optional session-move change.
         json!({
@@ -182,7 +209,10 @@ impl MemoryEdit {
 
     fn verified(&self, inventory: &Inventory) -> bool {
         let mut applied = self.clone();
-        applied.before.may_sync_memory = self.enabled();
+        match self.kind {
+            GrantKind::Memory => applied.before.may_sync_memory = self.enabled(),
+            GrantKind::Routines => applied.before.may_manage_routines = self.enabled(),
+        }
         inventory.matches(&applied)
     }
 }
@@ -307,12 +337,33 @@ mod tests {
     }
 
     #[test]
+    fn routine_grant_is_negotiated_separately_from_memory_access() {
+        let view: Inventory = serde_json::from_value(json!({
+            "hosts": [], "incoming": [row()], "supports_routine_access": true
+        }))
+        .unwrap();
+        assert!(view.supports_routine_access);
+        let edit = view.incoming[0].grant_edit(GrantKind::Routines).unwrap();
+        assert_eq!(
+            edit.request(),
+            json!({
+                "action": "routine_access", "id": "registered-device",
+                "before": edit.before, "enabled": true
+            })
+        );
+        let mut updated = row();
+        updated["worker"]["may_manage_routines"] = json!(true);
+        assert!(edit.verified(&inventory(vec![updated])));
+        assert!(!edit.verified(&view));
+    }
+
+    #[test]
     fn the_signed_edit_changes_only_memory_sync_at_the_reviewed_registration() {
         for enabled in [true, false] {
             let mut projected = row();
             projected["worker"]["may_sync_memory"] = json!(!enabled);
             let view = inventory(vec![projected]);
-            let edit = view.incoming[0].memory_edit().unwrap();
+            let edit = view.incoming[0].grant_edit(GrantKind::Memory).unwrap();
             assert!(view.matches(&edit));
             let request = edit.request();
             assert_eq!(
@@ -343,7 +394,7 @@ mod tests {
     fn reload_requires_the_same_unique_registration_and_every_reviewed_grant() {
         let row = row();
         let edit = inventory(vec![row.clone()]).incoming[0]
-            .memory_edit()
+            .grant_edit(GrantKind::Memory)
             .unwrap();
         assert!(!inventory(vec![]).matches(&edit));
         assert!(!inventory(vec![row.clone(), row.clone()]).matches(&edit));
@@ -381,7 +432,11 @@ mod tests {
         assert!(!inventory.supports_session_moves);
         assert!(!inventory.incoming[0].worker.may_sync_memory);
         assert!(!inventory.incoming[0].worker.may_accept_moves);
-        assert!(inventory.incoming[0].memory_edit().is_none());
+        assert!(
+            inventory.incoming[0]
+                .grant_edit(GrantKind::Memory)
+                .is_none()
+        );
         assert!(serde_json::from_value::<Inventory>(json!({"hosts": []})).is_err());
     }
 }

@@ -27,6 +27,12 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    Routine {
+        repository: Option<String>,
+        level: Level,
+        agent: String,
+        request: ox_desk_core::routines::RoutineRequest,
+    },
     Start {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         results: Option<crate::worker_result::Policy>,
@@ -120,13 +126,14 @@ pub(crate) async fn handle(
             &body.proof.nonce,
             &body.proof.signature,
             &body.request,
-        ) || !state
-            .worker_grant(&device)
-            .is_some_and(|g| g.source == request.source)
-            || state
-                .host_id()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                != request.target
+        ) || !state.worker_grant(&device).is_some_and(|g| {
+            g.source == request.source
+                && (!matches!(&request.operation, Operation::Routine { .. })
+                    || g.may_manage_routines)
+        }) || state
+            .host_id()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            != request.target
         {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -142,8 +149,11 @@ pub(crate) async fn handle(
     Ok(Json(
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let (directory, project) =
-                receiver::job_checkout(&root, &request, &device).map_err(|e| e.to_string())?;
+            let (directory, project) = if matches!(request.operation, Operation::Routine { .. }) {
+                (PathBuf::new(), PathBuf::new())
+            } else {
+                receiver::job_checkout(&root, &request, &device).map_err(|e| e.to_string())?
+            };
             dispatch(VerifiedJob {
                 request,
                 device,

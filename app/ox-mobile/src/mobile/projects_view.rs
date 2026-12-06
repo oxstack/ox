@@ -55,13 +55,18 @@ impl Recent {
 }
 
 /// One text field and the subscription that shows the phone keyboard for it.
-struct Field {
+pub(super) struct Field {
     input: Entity<InputState>,
     _keyboard: Subscription,
 }
 
 impl Field {
-    fn new(placeholder: &str, value: &str, window: &mut Window, cx: &mut Context<Mobile>) -> Self {
+    pub(super) fn new(
+        placeholder: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Mobile>,
+    ) -> Self {
         let (placeholder, value) = (placeholder.to_owned(), value.to_owned());
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -78,16 +83,16 @@ impl Field {
         }
     }
 
-    fn text(&self, cx: &App) -> String {
+    pub(super) fn text(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
 
-    fn set(&self, text: String, window: &mut Window, cx: &mut Context<Mobile>) {
+    pub(super) fn set(&self, text: String, window: &mut Window, cx: &mut Context<Mobile>) {
         self.input
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    fn view(&self, cx: &App) -> impl IntoElement + use<> {
+    pub(super) fn view(&self, cx: &App) -> impl IntoElement + use<> {
         keyboard_on_tap(
             Input::new(&self.input),
             self.input.read(cx).focus_handle(cx),
@@ -323,11 +328,11 @@ fn row() -> gpui::Div {
 }
 
 impl Mobile {
-    fn defined(&self) -> &[Project] {
+    pub(super) fn defined(&self) -> &[Project] {
         self.directory.defined.as_deref().unwrap_or_default()
     }
 
-    fn find_project(&self, id: &str) -> Option<&Project> {
+    pub(super) fn find_project(&self, id: &str) -> Option<&Project> {
         self.defined().iter().find(|p| p.id == id)
     }
 
@@ -1258,23 +1263,41 @@ impl Mobile {
                         app.open_new_project(window, cx)
                     })),
             );
-        // Choosing the harness and provider first never depends on a long press.
-        let choose = support.scratch.then(|| {
-            row().child(
-                button("new-thread-with", "New thread with…")
-                    .flex_1()
-                    .disabled(busy)
-                    .accessibility_label("Choose the harness and provider, then start a new thread")
-                    .on_click(window.listener_for(entity, |app, _, window, cx| {
-                        app.start_new_thread(true, window, cx)
-                    })),
-            )
+        // Keep the secondary actions together so the empty Home can show recent work.
+        let actions = (support.scratch || self.directory.routines).then(|| {
+            row()
+                .flex_wrap()
+                .when(support.scratch, |row| {
+                    row.child(
+                        button("new-thread-with", "New thread with…")
+                            .flex_1()
+                            .min_w(px(148.))
+                            .disabled(busy)
+                            .accessibility_label(
+                                "Choose the harness and provider, then start a new thread",
+                            )
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.start_new_thread(true, window, cx)
+                            })),
+                    )
+                })
+                .when(self.directory.routines, |row| {
+                    row.child(
+                        button("home-routines", "Routines")
+                            .flex_1()
+                            .min_w(px(120.))
+                            .disabled(busy)
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_routines(None, window, cx);
+                            })),
+                    )
+                })
         });
         let mut view = column()
             .pb_2()
             .child(self.host_bar(entity, window, cx))
             .child(start)
-            .children(choose)
+            .children(actions)
             .children(self.needs_you_action(entity, window))
             .children(self.catalog_reconnect_action(entity, window))
             .child(self.file_health(entity, window, cx));
@@ -2167,6 +2190,16 @@ impl Mobile {
                     ),
             ),
         );
+        if self.directory.routines {
+            let routines_project = project.id.clone();
+            view = view.child(
+                button("project-routines", "Routines")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_routines(Some(routines_project.clone()), window, cx);
+                    })),
+            );
+        }
         if several {
             let mut chips = row().flex_wrap().gap_2();
             for (index, folder) in project.folders.iter().enumerate() {

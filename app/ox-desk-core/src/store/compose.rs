@@ -103,6 +103,7 @@ pub(super) struct Submit {
     owner: Option<String>,
     expected_turn: Option<String>,
     selection: u64,
+    routine: bool,
     command: Option<ThreadCommand>,
     /// Handoff items injected after thread/start and before the first turn.
     inject: Vec<serde_json::Value>,
@@ -208,6 +209,10 @@ impl Store {
             cfg.brief_override = brief;
         }
     }
+    pub(super) fn routine_input(&self) -> bool {
+        matches!(self.sender, Some(crate::surface::Sender::Routine))
+    }
+
     /// The statement for a message submitted now, from the host's current stamp.
     pub(super) fn sender_context(&self) -> Option<String> {
         self.sender
@@ -229,12 +234,22 @@ impl Store {
         if has_tools && hosted {
             context.push("Use list_ox_hosts to discover paired worker hosts and their capabilities when choosing where to run a worker.".into());
         }
+        if has_tools && self.memory.is_some() {
+            context.push(ox_memory::agent_guidance().into());
+            context.push(ox_memory::ROUTINE_DISCOVERY_HINT.into());
+        }
         let attachment = self.memory.as_ref().and_then(|config| {
+            let budget = crate::links::claude::context::CONTEXT_LIMIT
+                .saturating_sub(context.iter().map(|part| part.len() + 2).sum());
+            if budget < 8 {
+                return None;
+            }
             let brief = crate::memory::first_turn_brief(
                 config,
                 &self.profile.project,
                 &self.profile.route,
             )?;
+            let brief = crate::memory::fit_utf8_bytes(&brief, budget);
             let entries = brief.lines().filter(|line| line.starts_with("- [")).count();
             context.push(brief);
             (entries > 0).then(|| crate::memory::Attachment {
@@ -245,9 +260,6 @@ impl Store {
                     .is_some_and(|brief| !brief.trim().is_empty()),
             })
         });
-        if has_tools && self.memory.is_some() {
-            context.push(ox_memory::agent_guidance().into());
-        }
         (
             (!context.is_empty()).then(|| context.join("\n\n")),
             attachment,
@@ -453,8 +465,10 @@ impl Store {
             self.open_catalog_id(id)
         } else {
             // The runtime is still connecting; `connected` reopens what is listed here.
-            self.selection += 1;
-            self.selected = Some(id.into());
+            if !self.routine_input() {
+                self.selection += 1;
+                self.selected = Some(id.into());
+            }
             self.reopen.push(id.into());
             self.mark_loading(id);
             Ok(())
@@ -482,6 +496,21 @@ impl Store {
             }
             self.resume_sends.remove(&id);
             if self.can_send(Some(&id)) {
+                if self
+                    .routine_resume_access(&id)
+                    .is_some_and(|access| Some(access) != self.applied_access(Some(&id)))
+                {
+                    self.resume_senders.remove(&id);
+                    self.resume_commands.remove(&id);
+                    if let Some(t) = self.transcripts.get_mut(&id) {
+                        t.error = Some(
+                            "The thread did not resume with the routine's configured access mode."
+                                .into(),
+                        );
+                    }
+                    self.changed.transcript(&id);
+                    continue;
+                }
                 // The message goes out with the stamp it was accepted with, not with
                 // whatever the host is dispatching when the thread becomes ready.
                 let previous = std::mem::replace(&mut self.sender, self.resume_senders.remove(&id));
@@ -529,9 +558,13 @@ impl Store {
             .insert(owner.clone(), Draft::with_input(text, images));
         match self.submit(owner.as_deref()) {
             Ok(()) => {
-                // A peer message may wake a session while its user is writing.
-                if matches!(self.sender, Some(crate::surface::Sender::PeerNotice { .. }))
-                    && let Some(previous) = previous
+                // A background send must preserve the person's unsent draft.
+                if matches!(
+                    self.sender,
+                    Some(
+                        crate::surface::Sender::PeerNotice { .. } | crate::surface::Sender::Routine
+                    )
+                ) && let Some(previous) = previous
                     && let Some(current) = self.drafts.get_mut(&owner)
                 {
                     previous.restore_before(current);
@@ -670,6 +703,7 @@ impl Store {
             owner,
             expected_turn: id.and_then(|id| self.transcripts[id].active_turn.clone()),
             selection: self.selection,
+            routine: self.routine_input(),
             command,
             inject: if id.is_none() {
                 self.handoff_items.take().unwrap_or_default()
@@ -1035,6 +1069,7 @@ impl Store {
 
     pub(super) fn compose_failed(&mut self, op: Operation, reason: String) {
         if let Operation::New(s) = &op
+            && !s.routine
             && s.selection == self.selection
             && self.next_preset.is_none()
         {
@@ -1061,6 +1096,7 @@ impl Store {
                         }
                     } else if let SentInput::Draft(mut sent, mut images) = sent
                         && s.worker_notice.is_none()
+                        && !s.routine
                     {
                         if matches!(d.delivery, InputDelivery::Waiting) {
                             // The replica keeps its submitted draft and receives the
@@ -1248,7 +1284,7 @@ impl Store {
         }
         self.host_opened = Some(id.clone());
         let mut draft = self.drafts.remove(&None).unwrap_or_default();
-        if self.selection == s.selection && self.selected.is_none() {
+        if !s.routine && self.selection == s.selection && self.selected.is_none() {
             self.selected = Some(id.clone());
             self.next_options = None;
         } else {
@@ -1454,6 +1490,15 @@ mod tests {
 
     #[test]
     fn new_chat_images_stay_with_its_text_when_the_thread_opens_elsewhere() {
+        assert_draft_stays_in_composer(false);
+    }
+
+    #[test]
+    fn opening_a_routine_does_not_select_it_or_move_the_new_chat_draft() {
+        assert_draft_stays_in_composer(true);
+    }
+
+    fn assert_draft_stays_in_composer(routine: bool) {
         let mut store = ready();
         let project = store.profile.project.clone();
         let submit = Submit {
@@ -1462,6 +1507,7 @@ mod tests {
             owner: None,
             expected_turn: None,
             selection: store.selection,
+            routine,
             command: None,
             inject: vec![],
             context: None,
@@ -1472,7 +1518,9 @@ mod tests {
         // then selects another thread, so the opened thread must not take either.
         store.edit(None, "typed while pending".into());
         store.attach_image(None, ImageInput::File("/tmp/next.png".into()));
-        store.selection += 1;
+        if !routine {
+            store.selection += 1;
+        }
         let reply: ResumedThread = serde_json::from_value(serde_json::json!({
             "thread": {"id":"new-thread","cwd":project,"modelProvider":"openai"},
             "modelProvider":"openai",
@@ -1483,6 +1531,7 @@ mod tests {
         }))
         .unwrap();
         store.first_send(submit, reply).unwrap();
+        assert!(store.selected().is_none());
         assert_eq!(store.draft(None), "typed while pending");
         assert_eq!(
             store
@@ -2488,7 +2537,9 @@ mod tests {
         ] {
             store.profile.route = runtime.route(None);
             let (context, attachment) = store.first_turn_context();
-            assert!(context.unwrap().contains(ox_memory::agent_guidance()));
+            let context = context.unwrap();
+            assert!(context.contains(ox_memory::agent_guidance()));
+            assert!(context.contains(ox_memory::ROUTINE_DISCOVERY_HINT));
             assert!(attachment.is_none());
             assert!(store.sender_context().is_none());
         }
@@ -2497,6 +2548,36 @@ mod tests {
         let (context, receipt) = store.first_turn_context_with_tools(true);
         assert!(context.unwrap().contains(ox_memory::agent_guidance()));
         assert!(receipt.is_none());
+    }
+
+    #[test]
+    fn first_turn_keeps_routine_discovery_and_memory_within_the_claude_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.json");
+        ox_memory::MemoryStore::open(&path)
+            .upsert(ox_memory::NewMemory {
+                id: None,
+                scope: ox_memory::Scope::Global,
+                kind: ox_memory::Kind::Fact,
+                sensitivity: ox_memory::Sensitivity::Private,
+                text: "文".repeat(500),
+                tags: Vec::new(),
+                pin: true,
+                source_host: "host-a".into(),
+            })
+            .unwrap();
+
+        let mut store = ready();
+        store.profile.route =
+            crate::runtime::Runtime::Claude.route(Some(format!("fixture/{}", "a".repeat(350))));
+        store.enable_memory(path, "host-a".into());
+        store.sender = Some(crate::surface::Sender::Unknown);
+        let (context, receipt) = store.first_turn_context();
+        let context = context.unwrap();
+        assert!(context.contains(ox_memory::ROUTINE_DISCOVERY_HINT));
+        assert!(context.contains('文'));
+        assert!(context.len() <= crate::links::claude::context::CONTEXT_LIMIT);
+        assert_eq!(receipt.unwrap().entries, 1);
     }
 
     #[test]

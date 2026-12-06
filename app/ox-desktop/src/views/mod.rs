@@ -17,3 +17,4 @@ mod mention_menu;
 
 pub(crate) mod project_editor;
 pub(crate) mod remote_project;
+pub(crate) mod routines;

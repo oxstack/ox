@@ -34,7 +34,7 @@ const TIMEOUT_SECONDS: u64 = 30;
 /// ever sends those.
 const PENDING_LIMIT: usize = 64;
 /// Caller-supplied context is a short descriptive label, never a document.
-const CONTEXT_LIMIT: usize = 2048;
+pub(crate) const CONTEXT_LIMIT: usize = 2048;
 pub const UNKNOWN_SENDER: &str = "OX could not determine which interface sent this message.";
 
 /// The stable facts appended to the system prompt for this process.

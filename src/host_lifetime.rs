@@ -235,10 +235,19 @@ impl HostLink {
         call: Option<Value>,
     ) -> Result<Value, String> {
         let hint = env::var("OX_HOST_WORKER_PARENT").ok().or(thread);
-        let needs_host_lookup = call
+        let needs_host_lookup = call.as_ref().is_some_and(|c| {
+            matches!(
+                c["op"].as_str(),
+                Some("read_thread" | "list_hosts" | "routine")
+            )
+        });
+        let linked_routine = call
             .as_ref()
-            .is_some_and(|c| matches!(c["op"].as_str(), Some("read_thread" | "list_hosts")));
-        let wait = Duration::from_secs(if start.is_some() {
+            .is_some_and(|c| c["op"] == "routine" && !c["host"].is_null());
+        let routine = call.as_ref().is_some_and(|c| c["op"] == "routine");
+        let wait = Duration::from_secs(if linked_routine {
+            85
+        } else if start.is_some() {
             80
         } else if needs_host_lookup {
             50
@@ -323,7 +332,7 @@ impl HostLink {
                     .map_err(|e| e.to_string())?;
                 let mut reader = io::BufReader::new(stream);
                 let mut frame = frame;
-                if placement || explicit_parent {
+                if placement || explicit_parent || routine {
                     let mut hello = String::new();
                     io::BufRead::read_line(&mut reader, &mut hello).map_err(|e| e.to_string())?;
                     let hello: Value = serde_json::from_str(&hello).map_err(|e| e.to_string())?;
@@ -333,10 +342,13 @@ impl HostLink {
                             .unwrap_or("The session host did not return a hello.")
                             .to_owned());
                     }
-                    if !hello["capabilities"]
+                    let supports = |capability| hello["capabilities"]
                         .as_array()
-                        .is_some_and(|caps| caps.iter().any(|c| c == "worker_placement"))
-                    {
+                        .is_some_and(|caps| caps.iter().any(|c| c == capability));
+                    if routine && !supports("routines") {
+                        return Err("Update the OX session host to manage routines.".into());
+                    }
+                    if (placement || explicit_parent) && !supports("worker_placement") {
                         if placement {
                             return Err(update.into());
                         }

@@ -157,7 +157,7 @@ class Fixture(BaseHTTPRequestHandler):
                 assert not json.loads(body).get("tools")
                 item["content"][0]["text"] = "Fixture conversation"
             elif self.server.mode == "host-cut":
-                self.server.on_turn(json.loads(body))
+                item = self.server.on_turn(json.loads(body)) or item
             elif self.server.mode in ("ox-workers", "worker-cwd", "worker-inherit"):
                 payload = json.loads(body)
                 result = next(

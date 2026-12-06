@@ -1,4 +1,4 @@
-use super::{Incoming, Inventory, Link, LinkEdit, MemoryEdit};
+use super::{GrantEdit, GrantKind, Incoming, Inventory, Link, LinkEdit};
 use crate::{
     arcade::{self, Palette, Tone},
     mobile::{Mobile, button, scroll},
@@ -16,7 +16,7 @@ use std::io::ErrorKind;
 pub(crate) struct WorkerLinks {
     client: PairedClient,
     inventory: Option<Inventory>,
-    pending: Option<MemoryEdit>,
+    pending: Option<GrantEdit>,
     busy: bool,
     error: Option<&'static str>,
     notice: Option<&'static str>,
@@ -65,7 +65,7 @@ impl WorkerLinks {
         cx.notify();
     }
 
-    fn has_grant(&self, edit: &MemoryEdit) -> bool {
+    fn has_grant(&self, edit: &GrantEdit) -> bool {
         self.inventory
             .as_ref()
             .is_some_and(|inventory| inventory.matches(edit))
@@ -141,7 +141,7 @@ impl WorkerLinks {
         cx.notify();
     }
 
-    fn save_memory(&mut self, edit: &MemoryEdit, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_grant(&mut self, edit: &GrantEdit, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.has_grant(edit) {
             return;
         }
@@ -178,10 +178,11 @@ impl WorkerLinks {
                 match result {
                     Ok(inventory) => {
                         if applied && reviewed.verified(&inventory) {
-                            view.notice = Some(if reviewed.enabled() {
-                                "Memory sync is allowed for this link."
-                            } else {
-                                "Memory sync is disabled for this link."
+                            view.notice = Some(match (reviewed.kind, reviewed.enabled()) {
+                                (GrantKind::Memory, true) => "Memory sync is allowed for this link.",
+                                (GrantKind::Memory, false) => "Memory sync is disabled for this link.",
+                                (GrantKind::Routines, true) => "Routine access is allowed for this link.",
+                                (GrantKind::Routines, false) => "Routine access is disabled for this link.",
                             });
                         } else {
                             view.error = Some(
@@ -245,7 +246,7 @@ fn incoming(
         Level::Classifier => ("AUTO-REVIEW", Tone::Success),
         Level::Yolo => ("YOLO", Tone::Warning),
     };
-    let card = arcade::card(palette)
+    let mut card = arcade::card(palette)
         .child(
             div()
                 .flex()
@@ -306,7 +307,7 @@ fn incoming(
                     ))
                 }),
         );
-    let card = if grant.may_launch
+    card = if grant.may_launch
         && grant.ceiling == Level::Yolo
         && let Some(policy) = inventory.mode_policy
     {
@@ -323,41 +324,56 @@ fn incoming(
     } else {
         card
     };
-    let Some(edit) = link.memory_edit().filter(|edit| inventory.matches(edit)) else {
-        return card;
-    };
-    let enabling = edit.enabled();
-    let (action, detail) = if enabling {
-        (
-            "Allow memory sync",
-            "Allow this linked host to exchange public and private OX Memory entries. Local-only entries stay on their own host.",
-        )
-    } else {
-        (
-            "Disable memory sync",
-            "This link will stop authorizing new memory sync requests. Copies already exchanged stay on their hosts.",
-        )
-    };
-    let pending = view.pending.as_ref() == Some(&edit);
-    card.child(div().text_xs().text_color(rgb(palette.muted)).child(detail))
-        .child(
-            button(
-                ("save-memory-sync", index),
-                if pending { "Saving…" } else { action },
-            )
-            .w_full()
-            .h(px(arcade::PRIMARY_HEIGHT))
-            .accessibility_label(format!("{action} for {}", link.label))
-            .disabled(view.busy)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                arcade::haptics::trigger(if enabling {
-                    arcade::haptics::Haptic::Success
-                } else {
-                    arcade::haptics::Haptic::Warning
-                });
-                view.save_memory(&edit, window, cx);
-            })),
-        )
+    for kind in [GrantKind::Memory, GrantKind::Routines] {
+        if kind == GrantKind::Routines && !inventory.supports_routine_access {
+            continue;
+        }
+        let Some(edit) = link.grant_edit(kind).filter(|edit| inventory.matches(edit)) else {
+            continue;
+        };
+        let enabling = edit.enabled();
+        let (id, action, detail) = match (kind, enabling) {
+            (GrantKind::Memory, true) => (
+                "save-memory-sync",
+                "Allow memory sync",
+                "Allow this linked host to exchange public and private OX Memory entries. Local-only entries stay on their own host.",
+            ),
+            (GrantKind::Memory, false) => (
+                "save-memory-sync",
+                "Disable memory sync",
+                "This link will stop authorizing new memory sync requests. Copies already exchanged stay on their hosts.",
+            ),
+            (GrantKind::Routines, true) => (
+                "save-routine-access",
+                "Allow routine access",
+                "Let this linked host read and manage routines here within its access ceiling.",
+            ),
+            (GrantKind::Routines, false) => (
+                "save-routine-access",
+                "Disable routine access",
+                "This link will stop authorizing new routine requests.",
+            ),
+        };
+        let pending = view.pending.as_ref() == Some(&edit);
+        card = card
+            .child(div().text_xs().text_color(rgb(palette.muted)).child(detail))
+            .child(
+                button((id, index), if pending { "Saving…" } else { action })
+                    .w_full()
+                    .h(px(arcade::PRIMARY_HEIGHT))
+                    .accessibility_label(format!("{action} for {}", link.label))
+                    .disabled(view.busy)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        arcade::haptics::trigger(if enabling {
+                            arcade::haptics::Haptic::Success
+                        } else {
+                            arcade::haptics::Haptic::Warning
+                        });
+                        view.save_grant(&edit, window, cx);
+                    })),
+            );
+    }
+    card
 }
 
 impl Render for WorkerLinks {

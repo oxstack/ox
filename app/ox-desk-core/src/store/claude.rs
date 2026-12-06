@@ -1064,8 +1064,10 @@ impl Store {
         let t = self.transcripts.entry(id.into()).or_default();
         t.loading = true;
         t.error = None;
-        self.selected = Some(id.into());
-        self.selection += 1;
+        if !self.routine_input() {
+            self.selected = Some(id.into());
+            self.selection += 1;
+        }
         if command.is_none() {
             self.edit(Some(id), String::new());
         }
@@ -1138,8 +1140,10 @@ impl Store {
             );
             self.remember_claude(new);
         }
-        self.selected = Some(owner.clone());
-        self.selection += 1;
+        if !self.routine_input() {
+            self.selected = Some(owner.clone());
+            self.selection += 1;
+        }
         let is_command = command.is_some() || self.is_slash_input(Some(&owner), &text);
         let brief_pending = id.is_none()
             || self

@@ -25,6 +25,7 @@ If something is off
   ox end <id>        End a session (or --idle, --all); ox ps shows the ids
   ox weather [--json]  Weather for your timezone's city (MET Norway; OX_WEATHER=0 turns it off)
   ox memory <cmd>    Inspect, search, pin, or edit persistent OX memories
+  ox routine <cmd>   Schedule, run, and inspect OX routines
 
 More
   ox codex --model provider/model-id   Skip the picker (same for ox claude)
@@ -33,7 +34,7 @@ More
   ox login chatgpt|claude              Sign in with a ChatGPT or Claude plan
   ox serve [--port PORT]               Share one gateway with desktop apps and devices
   ox update [--check]                  Install or check for the newest ox release
-  ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode]
+  ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode|routine]
   ox --version
 
 Guides, source locations and verification commands: https://github.com/oxstack/ox/blob/main/docs/README.md
@@ -304,6 +305,7 @@ const HELP_TOPICS: &[&str] = &[
     "t3",
     "subscriptions",
     "opencode",
+    "routine",
 ];
 const PS_USAGE: &str = "\
 Usage: ox ps [--json]
@@ -324,8 +326,7 @@ End sessions on the OX host. A thread stays resumable after it ends.
   --all               end every session. Asks y/N unless --yes is given.
 A running session loses its current turn when it ends. ox ps lists the ids.";
 
-const TOPICS: &str =
-    "Usage: ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode]";
+const TOPICS: &str = "Usage: ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode|routine]";
 
 pub(crate) fn overview() {
     println!("{OVERVIEW}");
@@ -350,6 +351,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<Result<u8, RelayError>> {
             Some("t3") => println!("{T3}"),
             Some("subscriptions") => println!("{SUBSCRIPTIONS}"),
             Some("opencode") => println!("{OPENCODE}"),
+            Some("routine") => crate::routine_cli::print_usage(),
             _ => {
                 let topic = topic.to_string_lossy();
                 let fix = crate::ui::closest(&topic, HELP_TOPICS.iter().copied())
@@ -373,6 +375,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<Result<u8, RelayError>> {
             Some("send") => println!("Usage: ox send <thread-id-or-prefix> \"message\""),
             Some("end") => println!("{END_USAGE}"),
             Some("opencode") => println!("{OPENCODE}"),
+            Some("routine") => crate::routine_cli::print_usage(),
             Some(client @ ("codex" | "claude")) => {
                 println!(
                     "Usage: ox {client} [client arguments]\n\

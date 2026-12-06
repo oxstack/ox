@@ -145,13 +145,15 @@ impl Store {
         if self.moving_threads.contains(id) {
             return Err(io::Error::other("This session is moving to another host."));
         }
-        self.selection += 1;
-        self.selected = Some(id.into());
-        let entry = self.transcripts.entry(id.into()).or_default();
-        entry.unread = false;
-        if let Some(row) = self.catalog.get_mut(id) {
-            row.unread = false;
+        if self.routine_resume_access(id).is_none() {
+            self.selection += 1;
+            self.selected = Some(id.into());
+            self.transcripts.entry(id.into()).or_default().unread = false;
+            if let Some(row) = self.catalog.get_mut(id) {
+                row.unread = false;
+            }
         }
+        let entry = self.transcripts.entry(id.into()).or_default();
         if ((entry.ready || entry.loading) && !confirm_alias) || self.terminal_threads.contains(id)
         {
             return Ok(());
@@ -265,6 +267,8 @@ impl Store {
                     || self.transcripts.get(id).is_some_and(|t| t.ready)
                 {
                     None
+                } else if let Some(access) = self.routine_resume_access(id) {
+                    self.starting_access(self.host_start_access(id), Some(access))
                 } else {
                     self.host_start_access(id).and_then(|fixed| {
                         self.starting_access(Some(fixed), self.resume_access.get(id).copied())
@@ -340,6 +344,14 @@ impl Store {
     pub(super) fn checked_resume(&mut self, id: &str, reply: ResumedThread) {
         let result = (|| -> io::Result<()> {
             self.verify_opened(id, &reply)?;
+            if self
+                .routine_resume_access(id)
+                .is_some_and(|access| access != reply.permissions.access)
+            {
+                return Err(io::Error::other(
+                    "Codex did not resume with the routine's configured access mode.",
+                ));
+            }
             self.sync_title(&reply.thread);
             if self.profile.route.is_api() {
                 self.authorized_models

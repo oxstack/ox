@@ -131,3 +131,88 @@ async fn forward(
     }
     Err(std::io::Error::other("The host did not answer the edit"))
 }
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RoutineRequest {
+    Routine {
+        request: ox_desk_core::routines::RoutineRequest,
+    },
+}
+
+pub(super) async fn routine(
+    app: &App,
+    device: &str,
+    request: ox_desk_core::routines::RoutineRequest,
+) -> Result<Json<Value>, ErrCode> {
+    {
+        let state = app.state.lock().unwrap();
+        if !state.alive(device)
+            || !matches!(
+                state.device_class(device),
+                Some(crate::admin::DeviceClass::Phone | crate::admin::DeviceClass::Desktop)
+            )
+        {
+            return Err(DENY);
+        }
+    }
+    let id = format!(
+        "settings-routine-{:016x}",
+        getrandom::u64().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    );
+    let reply = match timeout(EDIT_TIMEOUT, forward_routine(app, &id, device, request)).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(_)) | Err(_) => json!({"error": OFFLINE}),
+    };
+    if !app.state.lock().unwrap().alive(device) {
+        return Err(DENY);
+    }
+    Ok(Json(reply))
+}
+
+async fn forward_routine(
+    app: &App,
+    id: &str,
+    device: &str,
+    request: ox_desk_core::routines::RoutineRequest,
+) -> std::io::Result<Value> {
+    let conn = bridge::connect(&app.host).await?;
+    let (reader, mut writer) = conn.into_split();
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    bridge::write(&mut writer, &Client::Hello { version: VERSION }).await?;
+    match serde_json::from_slice::<Server>(&bridge::line(&mut reader, &mut buf).await?)? {
+        Server::Hello { capabilities, .. }
+            if capabilities
+                .iter()
+                .any(|value| value == ox_desk_core::routines::CAPABILITY) => {}
+        Server::Hello { .. } => {
+            return Ok(json!({"error": "Update OX on this host to use routines."}));
+        }
+        _ => return Err(std::io::Error::other("Incompatible session host")),
+    }
+    bridge::write(
+        &mut writer,
+        &Client::RoutineDevice {
+            id: id.into(),
+            request,
+            device: device.into(),
+        },
+    )
+    .await?;
+    for _ in 0..MAX_FRAMES {
+        let bytes = bridge::line(&mut reader, &mut buf).await?;
+        match serde_json::from_slice::<Server>(&bytes) {
+            Ok(Server::Routines { id: got, response }) if got == id => {
+                return Ok(serde_json::to_value(response)?);
+            }
+            Ok(Server::Error { id: got, message })
+                if got.as_deref().is_none_or(|got| got == id) =>
+            {
+                return Ok(json!({"error": message}));
+            }
+            _ => {}
+        }
+    }
+    Err(std::io::Error::other("The session host did not answer"))
+}

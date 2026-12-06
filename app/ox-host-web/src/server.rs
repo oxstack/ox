@@ -241,6 +241,16 @@ async fn administer(
             may_sync_memory,
             may_accept_moves,
         )?,
+        Request::RoutineAccess {
+            id,
+            before,
+            enabled,
+        } => {
+            app.state
+                .lock()
+                .unwrap()
+                .routine_access(&id, &before, enabled)?;
+        }
         Request::Update { .. } | Request::WorkerLinks { .. } => {
             unreachable!("handled before remote access administration")
         }
@@ -830,6 +840,13 @@ mod tests {
         pub(super) async fn start_with_moves(
             moves: Option<crate::move_transport::Receiver>,
         ) -> Live {
+            start_with_dispatch(moves, None).await
+        }
+
+        pub(super) async fn start_with_dispatch(
+            moves: Option<crate::move_transport::Receiver>,
+            jobs: Option<crate::linked_jobs::Dispatch>,
+        ) -> Live {
             let dir = tempfile::tempdir().unwrap();
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let mut state = State::load(dir.path()).unwrap();
@@ -857,7 +874,7 @@ mod tests {
                 }
             });
             let app = App {
-                jobs: None,
+                jobs,
                 moves,
                 state: Arc::new(Mutex::new(state)),
                 host: Arc::new(socket),
@@ -1080,6 +1097,108 @@ mod tests {
             out.extend(payload.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
             out
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signed_linked_routine_requests_require_the_owners_grant() {
+        use crate::{
+            client,
+            linked_jobs::{JobRequest, Operation},
+        };
+        use ox_desk_core::{modes::Level, routines::RoutineRequest};
+        const SOURCE: &str = "11111111-1111-4111-8111-111111111111";
+        const TARGET: &str = "22222222-2222-4222-8222-222222222222";
+        let live = live::start_with_dispatch(
+            None,
+            Some(Arc::new(|job| {
+                assert!(job.grant()?.may_manage_routines);
+                assert!(job.project.as_os_str().is_empty());
+                match &job.request.operation {
+                    Operation::Routine {
+                        request: RoutineRequest::List { project },
+                        repository,
+                        ..
+                    } => {
+                        assert_eq!(project.as_deref(), Some("project-a"));
+                        assert_eq!(repository.as_deref(), Some("repository-a"));
+                    }
+                    op => panic!("unexpected operation: {op:?}"),
+                }
+                Ok(json!({"owner": TARGET}))
+            })),
+        )
+        .await;
+        fs::write(live.state_dir().join("host-id"), TARGET).unwrap();
+        let (origin, listener) = key_listener(&live).await;
+        let invite = live
+            .app
+            .state
+            .lock()
+            .unwrap()
+            .invite(crate::access::WORKER_HOST)
+            .unwrap();
+        let invitation = client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = client::register_as(invitation, "Source host", Some(SOURCE))
+            .await
+            .unwrap();
+        let link = client::PairedClient::new(&origin, &credential).unwrap();
+        let device = live.app.state.lock().unwrap().reply(None).worker_hosts[0]
+            .id
+            .clone();
+        let mut request = JobRequest {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            job: 1,
+            acknowledged: 0,
+            request_id: "ddcba183-5073-4e9a-9825-e8730784ce5e".into(),
+            operation: Operation::Routine {
+                request: RoutineRequest::List {
+                    project: Some("project-a".into()),
+                },
+                repository: Some("repository-a".into()),
+                agent: "agent:fixture".into(),
+                level: Level::Read,
+            },
+        };
+        let call = |body| {
+            link.post(
+                "worker-job",
+                body,
+                "Routine access is denied.",
+                std::time::Duration::from_secs(10),
+            )
+        };
+        async fn sign(link: &client::PairedClient, job: &JobRequest) -> serde_json::Value {
+            let request = serde_json::to_string(job).unwrap();
+            let proof = link.proof("worker", Some(&request)).await.unwrap();
+            json!({"request":request,"proof":proof})
+        }
+        let denied = sign(&link, &request).await;
+        assert_eq!(
+            call(denied).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        {
+            let mut state = live.app.state.lock().unwrap();
+            let before = state.worker_grant(&device).unwrap().clone();
+            state.routine_access(&device, &before, true).unwrap();
+        }
+        let approved = sign(&link, &request).await;
+        let result: crate::linked_jobs::JobResult =
+            serde_json::from_value(call(approved.clone()).await.unwrap()).unwrap();
+        assert_eq!(result.unwrap()["owner"], TARGET);
+        assert_eq!(
+            call(approved).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "the proof is single use"
+        );
+        request.source = "33333333-3333-4333-8333-333333333333".into();
+        let wrong_source = sign(&link, &request).await;
+        assert_eq!(
+            call(wrong_source).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        listener.stop().await;
     }
 
     #[tokio::test]

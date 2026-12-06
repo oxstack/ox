@@ -341,6 +341,7 @@ pub(crate) struct Directory {
     pub host_name: Option<String>,
     /// What the host offers for defined projects, from its Hello.
     pub support: defined_projects::Support,
+    pub routines: bool,
     /// The projects defined on the host, once a project listing has been read
     /// from a host that stores them. `None` until then, and always on a host
     /// without `projects`, where the phone lists folders as before.
@@ -495,6 +496,7 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                         routes: directory.routes,
                         host_name: link.directory.host_name.clone(),
                         support: link.directory.support,
+                        routines: link.directory.routines,
                         defined: link
                             .directory
                             .support
@@ -863,6 +865,9 @@ impl Link {
                 );
                 let host_id = host.as_ref().and_then(|host| host.id.clone());
                 let support = defined_projects::support(&capabilities);
+                let routines = capabilities
+                    .iter()
+                    .any(|cap| cap == ox_desk_core::routines::CAPABILITY);
                 Ok(Self {
                     socket,
                     input,
@@ -870,6 +875,7 @@ impl Link {
                     version,
                     directory: Directory {
                         support,
+                        routines,
                         projects,
                         routes,
                         host_name: host.as_ref().and_then(|host| host.name.clone()),

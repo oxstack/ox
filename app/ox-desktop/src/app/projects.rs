@@ -336,6 +336,56 @@ impl Workspace {
         .err();
         cx.notify();
     }
+    pub(super) fn open_routines(
+        &mut self,
+        host: Option<String>,
+        project: Option<ox_desk_core::host_protocol::Project>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inventory.get(&host) else {
+            return;
+        };
+        let inv = entry.read(cx);
+        let routes = inv
+            .defined
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.routes.clone());
+        let current_route = inv
+            .defined
+            .as_ref()
+            .and_then(|d| d.new_thread_route.clone())
+            .or_else(|| routes.first().cloned())
+            .unwrap_or(Route::CODEX_SUBSCRIPTION);
+        let target = crate::views::routines::Target {
+            link: inv.link.clone(),
+            name: self.host_name(&host, cx),
+            project,
+            projects: inv
+                .defined
+                .as_ref()
+                .map_or_else(Vec::new, |d| d.projects.clone()),
+            routes,
+            current_route,
+        };
+        let owner = cx.weak_entity();
+        let handle = w.window_handle();
+        self.error = crate::views::routines::open(
+            target,
+            move |scope, thread, cx| {
+                let _ = handle.update(cx, |_, w, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        s.open_confirmed_result(host.clone(), scope, Some(thread), true, w, cx)
+                    });
+                    w.activate_window();
+                });
+            },
+            cx,
+        )
+        .err();
+        cx.notify();
+    }
+
     /// Start a thread outside every project on `host`: the host makes its folder, which
     /// then opens as a chosen checkout does, on the route last used there.
     fn new_thread(
@@ -1013,6 +1063,21 @@ impl Workspace {
                 } else {
                     "Edit".to_owned()
                 };
+                let (routine_host, routine_project) = (host.clone(), project.clone());
+                line = line.child(kit::button(
+                    p,
+                    SharedString::from(format!("project-routines-{index}-{member}")),
+                    if several {
+                        format!("Routines on {}", self.host_name(host, cx))
+                    } else {
+                        "Routines".to_owned()
+                    },
+                    false,
+                    true,
+                    cx.listener(move |s, _, w, cx| {
+                        s.open_routines(routine_host.clone(), Some(routine_project.clone()), w, cx)
+                    }),
+                ));
                 let (host, project) = (host.clone(), project.clone());
                 line = line.child(kit::button(
                     p,

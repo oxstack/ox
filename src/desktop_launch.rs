@@ -105,6 +105,7 @@ const HOST_COMMANDS: &[&str] = &[
     "update",
     "revoke",
     "terminal",
+    "routine-access",
     "restart",
     "stop",
     "uninstall",
@@ -135,6 +136,7 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
   dismiss-pairing <id>      remove an entry for a dropped Tailscale pairing
   terminal <device> on|off  change a paired device’s terminal grant
   revoke <device-id>        disconnect a paired device
+  routine-access DEV on|off  grant or revoke a worker link’s access to routines
   doctor [--errors N]       check the host, remote access by its key, paired devices and stock clients
   restart [--timeout SECS]  let running turns finish, then start the installed host (after an update)
   stop                      stop the host now; running turns are interrupted

@@ -4,6 +4,7 @@
 mod antigravity;
 mod jobs;
 mod picker;
+mod routines;
 
 use std::ffi::OsString;
 use std::net::Ipv4Addr;
@@ -181,7 +182,7 @@ impl Tools {
     }
 
     fn allows(self, name: &str) -> bool {
-        if matches!(name, "recall_ox_memory" | "save_ox_memory") {
+        if matches!(name, "recall_ox_memory" | "save_ox_memory") || routines::has_tool(name) {
             return true;
         }
         match self {
@@ -782,6 +783,7 @@ impl Service {
             "tools/list" => {
                 let mut all = tools();
                 if let Some(list) = all["tools"].as_array_mut() {
+                    list.extend(routines::tools());
                     list.retain(|tool| {
                         self.tools.allows(tool["name"].as_str().unwrap_or_default())
                     });
@@ -796,6 +798,17 @@ impl Service {
                 return rpc_error(id.clone(), -32602, "Unknown worker tool");
             }
             "tools/call" => match params["name"].as_str() {
+                Some(name) if routines::has_tool(name) => {
+                    let reply = self
+                        .routine_call(name, params.get("arguments"), thread)
+                        .await;
+                    let mut outcome = tool_result(reply);
+                    // Preserve the current definition on revision conflicts.
+                    if outcome["structuredContent"]["error"].is_string() {
+                        outcome["isError"] = json!(true);
+                    }
+                    outcome
+                }
                 Some("list_ox_sessions") => tool_result(
                     self.session_call(json!({"op":"list_sessions"}), thread)
                         .await,
@@ -1172,9 +1185,24 @@ impl Service {
     }
 
     async fn host_call(&self, call: Value, thread: Option<&str>) -> Result<Value, String> {
+        self.host_call_with_policy(
+            call,
+            thread,
+            self.host_policy,
+            "Unknown worker job in this ox launch.",
+        )
+        .await
+    }
+
+    async fn host_call_with_policy(
+        &self,
+        call: Value,
+        thread: Option<&str>,
+        policy: crate::provider::WorkersHost,
+        unavailable: &str,
+    ) -> Result<Value, String> {
         let secrets = self.worker_secrets().await?;
-        let host = crate::host_lifetime::HostLink::find(&self.cwd, self.host_policy)?
-            .ok_or("Unknown worker job in this ox launch.")?;
+        let host = crate::host_lifetime::HostLink::find(&self.cwd, policy)?.ok_or(unavailable)?;
         let reply = host
             .send(
                 self.launch.clone(),
@@ -1434,7 +1462,7 @@ fn initialize(params: &Value, tools: Tools) -> Value {
         "protocolVersion": version,
         "serverInfo": {"name": SERVER, "version": crate::VERSION},
         "capabilities": {"tools": {}},
-        "instructions": instructions,
+        "instructions": format!("{instructions} {}", ox_memory::ROUTINE_DISCOVERY_HINT),
     })
 }
 
