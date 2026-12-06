@@ -465,8 +465,10 @@ impl Store {
             self.open_catalog_id(id)
         } else {
             // The runtime is still connecting; `connected` reopens what is listed here.
-            self.selection += 1;
-            self.selected = Some(id.into());
+            if !self.routine_input() {
+                self.selection += 1;
+                self.selected = Some(id.into());
+            }
             self.reopen.push(id.into());
             self.mark_loading(id);
             Ok(())
@@ -494,6 +496,21 @@ impl Store {
             }
             self.resume_sends.remove(&id);
             if self.can_send(Some(&id)) {
+                if self
+                    .routine_resume_access(&id)
+                    .is_some_and(|access| Some(access) != self.applied_access(Some(&id)))
+                {
+                    self.resume_senders.remove(&id);
+                    self.resume_commands.remove(&id);
+                    if let Some(t) = self.transcripts.get_mut(&id) {
+                        t.error = Some(
+                            "The thread did not resume with the routine's configured access mode."
+                                .into(),
+                        );
+                    }
+                    self.changed.transcript(&id);
+                    continue;
+                }
                 // The message goes out with the stamp it was accepted with, not with
                 // whatever the host is dispatching when the thread becomes ready.
                 let previous = std::mem::replace(&mut self.sender, self.resume_senders.remove(&id));

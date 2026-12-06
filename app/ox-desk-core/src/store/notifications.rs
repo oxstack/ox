@@ -81,6 +81,14 @@ impl Store {
             .and_then(|remote| remote.resume_access.get(id).copied())
             .or_else(|| self.resume_access.get(id).copied())
     }
+    pub(super) fn routine_resume_access(&self, id: &str) -> Option<crate::runtime::Access> {
+        matches!(
+            self.resume_senders.get(id),
+            Some(crate::surface::Sender::Routine)
+        )
+        .then(|| self.resume_access.get(id).copied())
+        .flatten()
+    }
     pub fn choose_resume_access(&mut self, id: &str, mode: crate::runtime::Access) {
         self.resume_access.insert(id.into(), mode);
     }

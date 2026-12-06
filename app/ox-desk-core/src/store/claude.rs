@@ -1064,8 +1064,10 @@ impl Store {
         let t = self.transcripts.entry(id.into()).or_default();
         t.loading = true;
         t.error = None;
-        self.selected = Some(id.into());
-        self.selection += 1;
+        if !self.routine_input() {
+            self.selected = Some(id.into());
+            self.selection += 1;
+        }
         if command.is_none() {
             self.edit(Some(id), String::new());
         }

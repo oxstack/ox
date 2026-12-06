@@ -413,7 +413,11 @@ impl Store {
         let saved = saved.filter(|_| native_id(id).is_some()).ok_or_else(|| {
             io::Error::other("This Antigravity session was not saved for this project.")
         })?;
-        self.antigravity_spawn(Some(saved), None, self.host_start_access(id), false)?;
+        let fixed = self.host_start_access(id);
+        let mode = self
+            .routine_resume_access(id)
+            .map_or(fixed, |access| self.starting_access(fixed, Some(access)));
+        self.antigravity_spawn(Some(saved), None, mode, false)?;
         self.mark_loading(id);
         Ok(())
     }

@@ -211,6 +211,7 @@ def run(root, binary, helper, codex):
                 state = owner.until(lambda frame: frame["type"] == "snapshot")["scopes"][0]
                 if state["connection"] != "ready":
                     owner.until(lambda f: (state := change(f, "state")) and state["connection"] == "ready")
+                assert next(row for row in state["sessions"] if row["id"] == lead["thread"])["detail"]["access"] == "read_only"
                 archive = uuid.uuid4().hex
                 owner.act(scope, archive, {"archive_thread": lead["thread"]})
                 owner.until(lambda frame: frame["type"] == "ack" and frame["id"] == archive)
