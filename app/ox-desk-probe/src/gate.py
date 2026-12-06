@@ -364,6 +364,9 @@ class Fixture:
         an API alias is "@api:<alias>" and a subscription plan "@plan:<name>", and a runtime's own
         model can share a bare id with an API alias, so an API query prefers the "@api:" row and
         a plan query the "@plan:" row; a runtime-model row matches only when neither exists."""
+        if control == "billing-route" and not self.control(control):
+            self.press("navigator-tools-button")
+            self.wait_for("the project and session route controls", lambda: self.control(control))
         self.press(control)
         needle = query.casefold()
         preferred = (f"@api:{needle}", f"@plan:{needle}")
@@ -442,7 +445,7 @@ class Fixture:
             elif argv[0] == "key":
                 if argv[1] in ("ctrl+a", "ctrl+l", "ctrl+Return"):
                     subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", argv[1].split("+")[1], "-m", "ctrl"], check=True)
-                elif argv[1] in ("Up", "Down", "Home", "End", "Return"):
+                elif argv[1] in ("Up", "Down", "Home", "End", "Return", "BackSpace"):
                     subprocess.run(["wtype", "-s", "120", "-k", argv[1]], check=True)
                 else:
                     raise ValueError(argv)

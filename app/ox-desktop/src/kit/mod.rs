@@ -1042,14 +1042,14 @@ impl ListRow {
                 |_, _, _| {},
             )
             .size(px(20.))
-            .opacity(0.)
-            .group_hover(action_group.clone(), |s| s.opacity(1.))
-            .in_focus(|s| s.opacity(1.))
             .dropdown_menu(move |menu, window, cx| build(menu, window, cx));
             gpui::div()
                 .absolute()
                 .right(px(4.))
                 .top(px((ROW_HEIGHT - 20.) / 2.))
+                .opacity(0.)
+                .group_hover(action_group.clone(), |s| s.opacity(1.))
+                .in_focus(|s| s.opacity(1.))
                 .child(menu_btn)
                 .into_any_element()
         });
