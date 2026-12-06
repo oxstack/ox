@@ -474,6 +474,7 @@ pub enum PointerButton {
 pub enum TerminalNotice {
     Bell,
     CopyUnavailable,
+    CommandOutput { text: String },
     Title { title: String },
     ClipboardWrite { text: String },
     ClipboardRead { id: u64 },

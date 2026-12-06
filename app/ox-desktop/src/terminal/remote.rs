@@ -178,6 +178,9 @@ impl Panel {
                 self.status = "The command output could not be copied from this selection.".into()
             }
             TerminalNotice::Title { title } => self.title = (!title.is_empty()).then_some(title),
+            TerminalNotice::CommandOutput { text } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text))
+            }
             TerminalNotice::ClipboardWrite { text } if focused => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
             }

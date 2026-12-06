@@ -788,7 +788,7 @@ async fn attach(
                                     None
                                 };
                                 let notice = text.filter(|text| text.len() <= (MAX_OUTPUT_BYTES - 1024) / 6)
-                                    .map_or(TerminalNotice::CopyUnavailable, |text| TerminalNotice::ClipboardWrite { text });
+                                    .map_or(TerminalNotice::CopyUnavailable, |text| TerminalNotice::CommandOutput { text });
                                 if !ws.send(Control::Notice { notice }).await { break; }
                                 continue;
                             }

@@ -466,7 +466,7 @@ impl Terminal {
             TerminalNotice::Title { title } => {
                 self.program_title = (!title.is_empty()).then_some(title)
             }
-            TerminalNotice::ClipboardWrite { text } => {
+            TerminalNotice::CommandOutput { text } | TerminalNotice::ClipboardWrite { text } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
             }
             TerminalNotice::ClipboardRead { id } => self.clipboard_request = Some(id),
