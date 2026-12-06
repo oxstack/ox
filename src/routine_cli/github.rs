@@ -1,217 +1,108 @@
-//! Translate signed GitHub webhook deliveries into local routine events.
+//! A sandboxed HTTP listener talks to a workspace-specific broker over stdio.
+
+mod listener;
+mod sandbox;
 
 use crate::provider::RelayError;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{
-    Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
-    server::conn::http1,
-    service::service_fn,
-};
-use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
-use std::{convert::Infallible, sync::Arc, time::Duration};
-use tokio::net::TcpListener;
+use std::{io::Read, process::Stdio, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const EVENTS: &[&str] = &[
-    "pull_request",
-    "pull_request_review",
-    "pull_request_review_thread",
-    "issue_comment",
-    "check_run",
-    "workflow_run",
-    "merge_group",
-];
+const MAX_BODY: usize = 1024 * 1024;
+const MAX_FRAME: u64 = (MAX_BODY * 6 + 4096) as u64;
 
-struct Receiver {
-    project: String,
-    repository: String,
-    key: ring::hmac::Key,
+pub(super) async fn run(command: &[&str]) -> Result<u8, RelayError> {
+    match command {
+        ["configure", project, repository] => {
+            let mut secret = String::new();
+            std::io::stdin().take(1025).read_to_string(&mut secret)?;
+            host(json!({
+                "action": "configure", "project": project, "repository": repository,
+                "secret": secret.trim_end_matches(['\r', '\n'])
+            }))?;
+            println!("Configured GitHub webhook for {repository}.");
+        }
+        ["disable", project] => {
+            host(json!({"action": "disable", "project": project}))?;
+            println!("Disabled the workspace's GitHub webhook.");
+        }
+        ["serve", project, port] => return serve(project, port.parse()?).await,
+        // The private child has no workspace, host address or signing key.
+        ["__listener", port] => return listener::run(port.parse()?).await,
+        _ => return Err(
+            "Usage: ox routine github-webhook configure PROJECT OWNER/REPO | disable PROJECT | serve PROJECT PORT".into(),
+        ),
+    }
+    Ok(0)
 }
 
-pub(super) async fn serve(command: &[&str]) -> Result<u8, RelayError> {
-    let [_, project, repository, port] = command else {
-        return Err("Usage: ox routine github-webhook PROJECT OWNER/REPO PORT".into());
-    };
-    let secret_file = std::env::var_os("OX_GITHUB_WEBHOOK_SECRET_FILE")
-        .ok_or("Set OX_GITHUB_WEBHOOK_SECRET_FILE to a file holding the GitHub webhook secret.")?;
-    let secret = std::fs::read_to_string(secret_file)?;
-    let secret = secret.trim_end_matches(['\r', '\n']);
-    if secret.is_empty() {
-        return Err("The webhook secret is empty.".into());
+fn host(request: Value) -> Result<(), RelayError> {
+    let mut connection =
+        crate::ps::Host::connect_for_routines()?.ok_or("OX host is not running.")?;
+    if !connection.supports_github_webhooks() {
+        return Err("Update the OX host to configure and verify GitHub webhooks.".into());
     }
-    let port: u16 = port.parse()?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let receiver = Arc::new(Receiver {
-        project: (*project).to_owned(),
-        repository: (*repository).to_owned(),
-        key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes()),
-    });
-    eprintln!(
-        "GitHub webhook listening at http://{}/github",
-        listener.local_addr()?
-    );
+    let response = connection.routine(None, json!({"op": "github_webhook", "request": request}))?;
+    if let Some(error) = response["error"].as_str() {
+        return Err(error.to_owned().into());
+    }
+    Ok(())
+}
+
+async fn serve(project: &str, port: u16) -> Result<u8, RelayError> {
+    if crate::ps::Host::connect_for_routines()?.is_none_or(|host| !host.supports_github_webhooks())
+    {
+        return Err("Update and start the OX host before starting the webhook receiver.".into());
+    }
+    let mut child = sandbox::command(port)?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("Could not start the webhook sandbox: {error}"))?;
+    let mut response = child.stdin.take().expect("piped stdin");
+    let mut incoming = BufReader::new(child.stdout.take().expect("piped stdout"));
     loop {
-        let (stream, _) = listener.accept().await?;
-        let receiver = Arc::clone(&receiver);
-        tokio::spawn(async move {
-            let service = service_fn(move |request| {
-                let receiver = Arc::clone(&receiver);
-                async move {
-                    let status = receive(request, &receiver).await;
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(status)
-                            .body(Full::new(Bytes::new()))
-                            .expect("valid HTTP status"),
-                    )
+        use tokio::io::AsyncReadExt;
+        let mut line = Vec::new();
+        let len = (&mut incoming)
+            .take(MAX_FRAME)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if len == 0 {
+            let status = child.wait().await?;
+            return Err(format!("The webhook listener exited ({status}).").into());
+        }
+        if len as u64 == MAX_FRAME {
+            return Err("The webhook sandbox exceeded its message size.".into());
+        }
+        let delivery: Value = serde_json::from_slice(&line)?;
+        let project = project.to_owned();
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::task::spawn_blocking(move || {
+                host(json!({"action": "delivery", "project": project, "delivery": delivery}))
+            }),
+        )
+        .await;
+        let status = match result {
+            Ok(Ok(Ok(()))) => 202,
+            Ok(Ok(Err(error))) => match error.to_string().as_str() {
+                "Invalid GitHub signature." => 401,
+                "The GitHub delivery is for another repository."
+                | "GitHub webhooks are disabled for this workspace."
+                | "The webhook's workspace is no longer registered."
+                | "The webhook repository does not match the registered workspace repository." => {
+                    403
                 }
-            });
-            let _ = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
-                .keep_alive(false)
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
-        });
-    }
-}
-
-async fn receive(request: Request<Incoming>, receiver: &Receiver) -> StatusCode {
-    if request.uri().path() != "/github" {
-        return StatusCode::NOT_FOUND;
-    }
-    if request.method() != Method::POST {
-        return StatusCode::METHOD_NOT_ALLOWED;
-    }
-    let (parts, body) = request.into_parts();
-    let header = |name| {
-        parts
-            .headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-    };
-    let Some(signature) = header("x-hub-signature-256") else {
-        return StatusCode::UNAUTHORIZED;
-    };
-    let Ok(Ok(body)) = tokio::time::timeout(
-        Duration::from_secs(10),
-        Limited::new(body, 1024 * 1024).collect(),
-    )
-    .await
-    else {
-        return StatusCode::BAD_REQUEST;
-    };
-    let event = match receiver.event(
-        signature,
-        header("x-github-event").unwrap_or_default(),
-        header("x-github-delivery").unwrap_or_default(),
-        &body.to_bytes(),
-    ) {
-        Ok(Some(event)) => event,
-        Ok(None) => return StatusCode::NO_CONTENT,
-        Err(status) => return status,
-    };
-    let result = tokio::task::spawn_blocking(move || -> Result<_, RelayError> {
-        let mut connection = crate::ps::Host::connect()?.ok_or("OX host is not running.")?;
-        connection.routine(None, json!({"op": "emit", "event": event}))
-    })
-    .await;
-    match result {
-        Ok(Ok(response)) if response["error"].is_null() => StatusCode::ACCEPTED,
-        Ok(Ok(response)) => {
-            eprintln!("OX rejected GitHub delivery: {}", response["error"]);
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        Ok(Err(error)) => {
-            eprintln!("Could not publish GitHub delivery: {error}");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        Err(error) => {
-            eprintln!("GitHub delivery task failed: {error}");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-    }
-}
-
-impl Receiver {
-    fn event(
-        &self,
-        signature: &str,
-        name: &str,
-        delivery: &str,
-        body: &[u8],
-    ) -> Result<Option<Value>, StatusCode> {
-        let mut tag = [0; 32];
-        signature
-            .strip_prefix("sha256=")
-            .and_then(|value| hex::decode_to_slice(value, &mut tag).ok())
-            .ok_or(StatusCode::UNAUTHORIZED)?;
-        ring::hmac::verify(&self.key, body, &tag).map_err(|_| StatusCode::UNAUTHORIZED)?;
-
-        let payload: Value = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        if !payload["repository"]["full_name"]
-            .as_str()
-            .is_some_and(|repo| repo.eq_ignore_ascii_case(&self.repository))
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        if !EVENTS.contains(&name)
-            || (name == "issue_comment" && payload["issue"]["pull_request"].is_null())
-        {
-            return Ok(None);
-        }
-        if delivery.is_empty() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        Ok(Some(json!({
-            "source": "github",
-            "name": name,
-            "id": format!("{}:{delivery}", self.repository.to_ascii_lowercase()),
-            "project": self.project,
-            "payload": payload
-        })))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verifies_and_routes_only_deliveries_for_the_configured_repository() {
-        let receiver = Receiver {
-            project: "project-id".into(),
-            repository: "oxstack/ox".into(),
-            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"fixture"),
+                "Invalid GitHub delivery JSON." | "Invalid GitHub delivery ID." => 400,
+                _ => {
+                    eprintln!("Could not publish a GitHub webhook: {error}");
+                    503
+                }
+            },
+            _ => 503,
         };
-        let body = br#"{"repository":{"full_name":"oxstack/ox"},"issue":{"pull_request":{}}}"#;
-        let signature = |body| {
-            format!(
-                "sha256={}",
-                hex::encode(ring::hmac::sign(&receiver.key, body))
-            )
-        };
-        let signed = signature(body);
-        let event = receiver
-            .event(&signed, "issue_comment", "delivery-id", body)
-            .unwrap()
-            .unwrap();
-        assert_eq!(event["project"], "project-id");
-        assert_eq!(event["id"], "oxstack/ox:delivery-id");
-        assert_eq!(event["name"], "issue_comment");
-        assert_eq!(
-            receiver.event(&signed, "ping", "delivery-id", body),
-            Ok(None)
-        );
-        assert_eq!(
-            receiver.event(&signed, "issue_comment", "delivery-id", b"{}"),
-            Err(StatusCode::UNAUTHORIZED)
-        );
-        let other = br#"{"repository":{"full_name":"other/repo"}}"#;
-        assert_eq!(
-            receiver.event(&signature(other), "pull_request", "other", other),
-            Err(StatusCode::FORBIDDEN)
-        );
+        response.write_all(format!("{status}\n").as_bytes()).await?;
     }
 }

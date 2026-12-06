@@ -22,8 +22,12 @@ const USAGE: &str = "Usage: ox routine [--host HOST] [--json] COMMAND
   recover RUN                 Continue from a checkpoint on the backup route
   preview                     Preview a calendar schedule from JSON on stdin
   emit                        Publish a structured event from JSON on stdin
-  github-webhook PROJECT OWNER/REPO PORT
-                              Receive signed GitHub events on loopback
+  github-webhook configure PROJECT OWNER/REPO
+                              Bind a repository and read its secret from stdin
+  github-webhook serve PROJECT PORT
+                              Receive workspace webhook events in an OS sandbox
+  github-webhook disable PROJECT
+                              Revoke the workspace's GitHub webhook
 
 Reuse the definition returned by inspect for an edit. Keep its current revision
 so the host can detect concurrent changes. Review any outstanding actions
@@ -72,7 +76,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
         if host.is_some() {
             return Err("Run the GitHub webhook receiver on the routine owner.".into());
         }
-        return github::serve(&command).await;
+        return github::run(&command[1..]).await;
     }
     let json_input = matches!(command.as_slice(), ["create" | "edit" | "emit" | "preview"]);
     let input = if json_input {

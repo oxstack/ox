@@ -1,4 +1,5 @@
 mod calendar;
+pub(crate) mod github;
 
 use ox_desk_core::routines::*;
 use serde::{Deserialize, Serialize};
