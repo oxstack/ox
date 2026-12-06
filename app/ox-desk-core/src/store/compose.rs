@@ -824,6 +824,9 @@ impl Store {
         if self.is_antigravity() {
             return self.antigravity_stop(id);
         }
+        if self.is_opencode() {
+            return self.opencode_dispatch(crate::actions::Action::Stop(id.into()));
+        }
         if self.is_session_scoped() {
             return self.claude_stop(id);
         }
@@ -857,6 +860,9 @@ impl Store {
         }
         if self.is_antigravity() {
             return self.antigravity_end(id);
+        }
+        if self.is_opencode() {
+            return self.opencode_end(id);
         }
         if self.is_session_scoped() {
             self.claude_end(id)?;
@@ -944,8 +950,11 @@ impl Store {
     /// Threads with a live process or subscription in this local store. A
     /// Claude process is one session; the blank draft process is not listed.
     pub fn live_threads(&self) -> Vec<String> {
-        if self.is_opencode() || self.remote().is_some() {
+        if self.remote().is_some() {
             return vec![];
+        }
+        if self.is_opencode() {
+            return self.opencode_live();
         }
         if self.is_antigravity() {
             return self.antigravity_live();
@@ -1046,8 +1055,11 @@ impl Store {
     }
     /// This thread has a live process or subscription to end.
     pub fn has_live_session(&self, id: &str) -> bool {
-        if self.is_opencode() || self.remote().is_some() {
+        if self.remote().is_some() {
             return false;
+        }
+        if self.is_opencode() {
+            return self.opencode_has_live(id);
         }
         if self.is_antigravity() {
             return self.antigravity_has_live(id);

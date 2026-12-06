@@ -281,11 +281,19 @@ impl Engine {
             }
             access => access,
         };
-        live.store.prepare_codex_move_writer(
-            id.to_string(),
-            access,
-            target.codex_checkpoint(None)?,
-        )?;
+        if runtime == ox_desk_core::runtime::Runtime::OpenCode {
+            live.store.prepare_opencode_move_writer(
+                id.to_string(),
+                target.title().to_owned(),
+                access,
+            )?;
+        } else {
+            live.store.prepare_codex_move_writer(
+                id.to_string(),
+                access,
+                target.codex_checkpoint(None)?,
+            )?;
+        }
         self.target_moves.pending.insert(
             id,
             Pending {
@@ -424,7 +432,8 @@ impl Engine {
         scope: &Scope,
         action: &Action,
     ) -> io::Result<Option<(Uuid, String, String)>> {
-        if scope.route.runtime != ox_desk_core::runtime::Runtime::Claude {
+        let opencode = scope.route.runtime == ox_desk_core::runtime::Runtime::OpenCode;
+        if !opencode && scope.route.runtime != ox_desk_core::runtime::Runtime::Claude {
             return Ok(None);
         }
         let live = &self.running[scope];
@@ -440,7 +449,11 @@ impl Engine {
             ),
             _ => return Ok(None),
         };
-        if live.store.has_live_session(thread) {
+        if opencode {
+            if !live.store.opencode_is_blank(thread) {
+                return Ok(None);
+            }
+        } else if live.store.has_live_session(thread) {
             return Ok(None);
         }
         let Some(prepared) = self
@@ -453,6 +466,14 @@ impl Engine {
             return Ok(None);
         };
         let plan = &prepared.plan;
+        if opencode {
+            if text.trim().is_empty() {
+                return Err(io::Error::other("Enter a message"));
+            }
+            let target = VerifiedTarget::load(&self.state_dir, plan)?;
+            let text = target.opencode_request(&self.source_moves.ledger, scope, thread, text)?;
+            return Ok(Some((plan.id, thread.clone(), text)));
+        }
         match live.store.prepare_claude_move_writer(&plan.id.to_string()) {
             Ok(native) if native == *thread => {}
             Ok(_) => return Err(io::Error::other("The reserved Claude writer changed.")),

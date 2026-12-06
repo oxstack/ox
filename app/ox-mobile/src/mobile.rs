@@ -11970,9 +11970,13 @@ impl Mobile {
             .filter(|(form_review, _)| Some(form_review) == review.as_ref())
         {
             let form_review = form_review.clone();
-            let ready = fields
-                .iter()
-                .all(|field| !field.read(cx).value().trim().is_empty());
+            // OpenCode takes each answer as a list and lets a question be skipped.
+            let structured = self.store().is_some_and(|store| {
+                store.profile().route.runtime == ox_desk_core::runtime::Runtime::OpenCode
+            });
+            let answered = |field: &Entity<InputState>| !field.read(cx).value().trim().is_empty();
+            let ready = structured || fields.iter().all(answered);
+            let skip = structured && !fields.iter().any(answered);
             content = content.children(ask.questions.iter().zip(fields).enumerate().map(
                 |(index, (question, field))| {
                     let choices = question.options.as_deref().unwrap_or_default();
@@ -12005,12 +12009,15 @@ impl Mobile {
                         })
                 },
             ));
+            let questions = ask.questions.clone();
             // Pinned below the scrolling detail so the keyboard never hides it.
             answers_footer = Some(
                 arcade::primary_keycap(
                     button(
                         "answer-questions",
-                        if fields.len() == 1 {
+                        if skip {
+                            "Skip questions"
+                        } else if fields.len() == 1 {
                             "Send answer"
                         } else {
                             "Send answers"
@@ -12029,16 +12036,25 @@ impl Mobile {
                         .as_ref()
                         .filter(|(review, _)| review == &form_review)
                     {
-                        let values = fields
-                            .iter()
-                            .map(|field| field.read(cx).value().to_string())
-                            .collect();
+                        let values = fields.iter().map(|field| field.read(cx).value());
+                        let action = if structured {
+                            Action::AnswerOpenCodeQuestions(
+                                form_review.id.clone(),
+                                values
+                                    .zip(&questions)
+                                    .map(|(value, question)| {
+                                        ox_desk_core::asks::structured_answer(&value, question)
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            Action::AnswerQuestions(
+                                form_review.id.clone(),
+                                values.map(|value| value.to_string()).collect(),
+                            )
+                        };
                         arcade::haptics::trigger(arcade::haptics::Haptic::Success);
-                        app.action(
-                            Action::AnswerQuestions(form_review.id.clone(), values),
-                            window,
-                            cx,
-                        );
+                        app.action(action, window, cx);
                     }
                 }))
                 .into_any_element(),

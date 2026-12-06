@@ -253,8 +253,6 @@ impl ClientState {
     fn supports_scope(&self, scope: &Scope) -> bool {
         self.version
             .is_some_and(|version| wire::supports_route(version, &scope.route))
-            && (scope.route.runtime != Runtime::OpenCode
-                || self.subscription.as_ref().and_then(Option::as_ref) == Some(scope))
     }
 }
 struct Live {
@@ -1097,7 +1095,6 @@ impl Engine {
                     .values()
                     .map(|live| &live.state)
                     .chain(self.cold.values())
-                    .filter(|state| state.scope.route.runtime != Runtime::OpenCode)
                     .map(catalog_snapshot)
                     .collect();
                 self.reply(
@@ -1123,16 +1120,6 @@ impl Engine {
                 after,
                 terminal,
             } => {
-                if scope
-                    .as_ref()
-                    .is_some_and(|scope| scope.route.runtime == Runtime::OpenCode)
-                    && (!terminal
-                        || client.surface != Some(ox_desk_core::surface::Surface::Desktop))
-                {
-                    return Err(io::Error::other(
-                        "OpenCode is available only in local OX Desktop",
-                    ));
-                }
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.terminal = terminal;
                 }
@@ -1263,8 +1250,7 @@ impl Engine {
                 };
                 let subscribed = self.clients[&id].subscription.as_ref();
                 if !matches!(subscribed,Some(Some(s)) if s==&scope)
-                    && (scope.route.runtime == Runtime::OpenCode
-                        || !matches!(subscribed, Some(None)))
+                    && !matches!(subscribed, Some(None))
                 {
                     return self.reply(
                         id,
@@ -1302,8 +1288,7 @@ impl Engine {
                 // there is running, so reopening one only to tell it so would start a runtime
                 // the user just asked to be rid of. The workers and requests under it are
                 // still ended or withdrawn.
-                if scope.route.runtime != Runtime::OpenCode
-                    && !self.running.contains_key(&scope)
+                if !self.running.contains_key(&scope)
                     && self.cold.contains_key(&scope)
                     && let Action::EndSession(thread) | Action::ForceEndSession(thread) = &action
                 {
@@ -1322,8 +1307,7 @@ impl Engine {
                 // A scope the host dropped while idle reopens for a client still subscribed to it.
                 if !self.running.contains_key(&scope)
                     && self.cold.contains_key(&scope)
-                    && let Err(e) =
-                        self.ensure_for_client(&scope, self.config.prepare().ok(), Some(id))
+                    && let Err(e) = self.ensure(&scope, self.config.prepare().ok())
                 {
                     return self.reply(id, fail(e.to_string()));
                 }
@@ -1420,6 +1404,10 @@ impl Engine {
                     Ok(()) => Server::Ack { id: key.clone() },
                     Err(e) => fail(e.to_string()),
                 };
+                // An action the host answered without the store leaves its key unused.
+                if let Some(live) = self.running.get_mut(&scope) {
+                    live.store.opencode_forget_key();
+                }
                 let accepted = matches!(result, Server::Ack { .. });
                 // Only accepted actions are receipts. A refusal is often transient, so a corrected
                 // retry with the same key must run again rather than replay the refusal.
@@ -1633,7 +1621,7 @@ impl Engine {
         let same_subscription = old.as_ref().is_none_or(|previous| previous == &scope);
         let prepared = client.prepared.take();
         let fresh = if let Some(scope) = &scope {
-            match self.ensure_for_client(scope, prepared, Some(id)) {
+            match self.ensure(scope, prepared) {
                 Ok(fresh) => fresh,
                 Err(e) => {
                     self.clients
@@ -1676,7 +1664,7 @@ impl Engine {
             .chain(self.cold.iter())
             .filter(|(s, _)| match scope.as_ref() {
                 Some(wanted) => wanted == *s,
-                None => s.route.runtime != Runtime::OpenCode,
+                None => true,
             })
             .map(|(_, s)| s.clone())
             .collect();
@@ -1715,27 +1703,6 @@ impl Engine {
         scope: &Scope,
         prepared: Option<crate::runtime::Prepared>,
     ) -> io::Result<bool> {
-        self.ensure_for_client(scope, prepared, None)
-    }
-
-    fn ensure_for_client(
-        &mut self,
-        scope: &Scope,
-        prepared: Option<crate::runtime::Prepared>,
-        client: Option<u64>,
-    ) -> io::Result<bool> {
-        if scope.route.runtime == Runtime::OpenCode
-            && !client
-                .and_then(|id| self.clients.get(&id))
-                .is_some_and(|client| {
-                    client.terminal
-                        && client.surface == Some(ox_desk_core::surface::Surface::Desktop)
-                })
-        {
-            return Err(io::Error::other(
-                "OpenCode is available only in local OX Desktop",
-            ));
-        }
         if self.running.get(scope).is_some_and(|live| {
             !matches!(
                 live.store.state(),
@@ -1775,15 +1742,11 @@ impl Engine {
         };
         // Opening the route also subscribes it for stop, approval and recovery.
         // Actual launches read the policy again and report an unreadable file.
-        if !opencode {
-            store.use_host_policy(
-                HostPolicy::read(&self.state_dir).unwrap_or(HostPolicy::AlwaysRead),
-            );
-            store.enable_memory(
-                ox_desk_core::memory::store_path_for(&self.state_dir),
-                self.host_id.to_string(),
-            );
-        }
+        store.use_host_policy(HostPolicy::read(&self.state_dir).unwrap_or(HostPolicy::AlwaysRead));
+        store.enable_memory(
+            ox_desk_core::memory::store_path_for(&self.state_dir),
+            self.host_id.to_string(),
+        );
         let previous = self.running.get_mut(scope);
         let prior = previous
             .as_ref()
@@ -1941,7 +1904,8 @@ impl Engine {
             ));
         }
         if scope.route.runtime == Runtime::OpenCode {
-            return live.store.dispatch_opencode(key, action);
+            // Its route worker answers later, under the key of the client's action.
+            live.store.opencode_key(key);
         }
         if let Action::AnswerAsk(ask, choice) = &action
             && let Some(job) = crate::yolo::job_of(ask)
@@ -2191,6 +2155,11 @@ impl Engine {
                     }
                 } else if level == Some(ox_desk_core::modes::Level::Yolo) {
                     let action = match action {
+                        // OpenCode takes text only. Its store sends the draft and
+                        // clears it once stock accepts the turn.
+                        Action::Submit(owner) if scope.route.runtime == Runtime::OpenCode => {
+                            Action::Submit(owner)
+                        }
                         Action::Submit(owner) => Action::SendImages(
                             owner.clone(),
                             live.store.draft(owner.as_deref()).to_owned(),
@@ -2222,10 +2191,23 @@ impl Engine {
         let antigravity_images = scope.route.runtime == Runtime::Antigravity
             && matches!(&action, Action::SendImages(_, _, images) if images.iter().any(|image| matches!(image, ox_desk_core::mentions::ImageInput::Clipboard(..))));
         let sent = if let Some((move_id, native, request)) = first_moved_input {
-            let access = live.store.claude_resume_access(&native);
-            live.store
-                .start_claude_move_turn(&move_id.to_string(), &native, request, access)?;
-            live.store.edit(Some(&native), String::new());
+            if scope.route.runtime == Runtime::OpenCode {
+                // The session exists already. Its first turn carries the context.
+                // The draft is cleared once stock accepts the turn.
+                let draft = live.store.draft(Some(&native)).to_owned();
+                live.store.opencode_submitted(draft);
+                live.store
+                    .dispatch_as(Action::SendText(Some(native.clone()), request), sender)?;
+            } else {
+                let access = live.store.claude_resume_access(&native);
+                live.store.start_claude_move_turn(
+                    &move_id.to_string(),
+                    &native,
+                    request,
+                    access,
+                )?;
+                live.store.edit(Some(&native), String::new());
+            }
             Ok(ox_desk_core::actions::Effect::Applied)
         } else {
             live.store.dispatch_as(action, sender)
@@ -2646,6 +2628,25 @@ impl Engine {
         if scope.route.runtime == Runtime::OpenCode {
             for (key, result) in live.store.take_opencode_completions() {
                 let Some(input) = live.awaiting_input.remove(&key) else {
+                    // A host dispatch, such as a routine's, waits for the
+                    // session its launch opened.
+                    if live
+                        .opening
+                        .as_ref()
+                        .is_some_and(|(_, opening)| *opening == key)
+                        && let Some((client, key)) = live.opening.take()
+                        && let Ok(Some(thread)) = result
+                    {
+                        self.receipts.opened(scope, &key, &thread);
+                        created.push((
+                            client,
+                            Server::Opened {
+                                id: key,
+                                scope: scope.clone(),
+                                thread,
+                            },
+                        ));
+                    }
                     continue;
                 };
                 let (thread, frame) = match result {
@@ -5100,7 +5101,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_host_flows_cannot_open_an_opencode_scope() {
+    fn a_host_without_opencode_refuses_its_scope() {
         let root = tempfile::tempdir().unwrap();
         let scope = Scope {
             project: root.path().canonicalize().unwrap(),
@@ -5108,13 +5109,14 @@ mod tests {
         };
         let config = RuntimeConfig {
             ox: "/usr/bin/false".into(),
-            path: "/bin".into(),
+            // An empty directory: this computer may have OpenCode in /bin.
+            path: root.path().into(),
             desktop: root.path().into(),
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
         let error = engine.ensure(&scope, None).unwrap_err();
-        assert!(error.to_string().contains("only in local OX Desktop"));
+        assert!(error.to_string().contains("Install OpenCode on this host"));
         assert!(!engine.running.contains_key(&scope));
     }
 
@@ -5205,7 +5207,10 @@ mod tests {
         engine.request(2, act("different")).unwrap();
         let (key, cmd) = commands.try_recv().unwrap();
         assert_eq!(key, "send");
-        assert!(matches!(cmd, Command::Send(None, text) if text == "original"));
+        assert!(matches!(
+            cmd,
+            Command::Send { id: None, text, access: None, .. } if text == "original"
+        ));
         assert!(commands.try_recv().is_err());
         engine
             .process(
@@ -9936,6 +9941,369 @@ mod tests {
                     .is_err()
             );
         }
+        /// A hosted OpenCode route whose stock server the test plays: it reads the
+        /// route's commands and answers with the route worker's events.
+        fn opencode_route(
+            root: &Path,
+            scope: &Scope,
+        ) -> (
+            Engine,
+            std::sync::mpsc::Receiver<(String, ox_desk_core::store::opencode::Command)>,
+            std::sync::mpsc::Receiver<Message>,
+        ) {
+            use ox_desk_core::store::opencode::Event;
+            let (tx, mailbox) = std::sync::mpsc::sync_channel(32);
+            let mut engine = Engine::open(config(root), root, tx).unwrap();
+            let (send, commands) = std::sync::mpsc::sync_channel(8);
+            let mut store = Store::open_opencode(
+                Profile {
+                    project: scope.project.clone(),
+                    route: scope.route.clone(),
+                    provider: "opencode".into(),
+                },
+                send,
+            );
+            store.apply(LinkEvent::OpenCode(Event::Ready(vec![])));
+            engine.running.insert(
+                scope.clone(),
+                Live {
+                    state: store.host_snapshot(scope),
+                    store,
+                    launching: None,
+                    fork_origin: None,
+                    confirming: None,
+                    opening: None,
+                    awaiting_input: Default::default(),
+                    terminal: None,
+                    schema_started: true,
+                    recovered: vec![],
+                    inbox: Inbox::new(|| {}),
+                    generation: 1,
+                    tokens: HashMap::new(),
+                    tracker: Tracker::new(),
+                    held_handoff: None,
+                },
+            );
+            (engine, commands, mailbox)
+        }
+
+        fn opencode_snapshot(
+            id: &str,
+            items: &[(&str, &str)],
+        ) -> ox_desk_core::store::opencode::Event {
+            use ox_desk_core::transcript::item::{Content, Item};
+            ox_desk_core::store::opencode::Event::Snapshot {
+                session: Box::new(wire::SessionView {
+                    id: id.into(),
+                    title: "Lead".into(),
+                    parent: None,
+                    status: "idle".into(),
+                    updated_at: 1,
+                    capabilities: Vec::new(),
+                    detail: json!({"owned": true, "access": "default"}),
+                }),
+                transcript: Timeline {
+                    detail: json!({"active": null, "ready": true}),
+                    items: items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (role, text))| wire::TimelineItem {
+                            turn: format!("turn-{}", index / 2),
+                            id: format!("part-{index}"),
+                            role: (*role).into(),
+                            text: (*text).into(),
+                            revision: 0,
+                            detail: if *role == "user" {
+                                json!(Item::UserMessage {
+                                    content: vec![Content {
+                                        text: Some((*text).into()),
+                                        path: None,
+                                    }],
+                                })
+                            } else {
+                                Value::Null
+                            },
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                asks: Vec::new(),
+                sequence: None,
+            }
+        }
+
+        /// Deliver the route worker's events for one command, then let the host act.
+        fn opencode_answer(
+            engine: &mut Engine,
+            scope: &Scope,
+            events: Vec<ox_desk_core::store::opencode::Event>,
+        ) {
+            let events = events.into_iter().map(LinkEvent::OpenCode).collect();
+            engine.process(scope, events, false).unwrap();
+        }
+
+        #[test]
+        fn an_opencode_session_moves_to_another_host_and_continues_there() {
+            use crate::{
+                move_bundle::{Bundle, Presentation, plan_digest},
+                move_ledger::{ArchivePin, Ledger, Status},
+                move_target::{Files, VerifiedTarget},
+            };
+            use ox_desk_core::store::opencode::{Command, Event};
+            use std::os::unix::process::CommandExt;
+            let root = tempfile::tempdir().unwrap();
+            let project = move_checkout(root.path());
+            let studio = tempfile::tempdir().unwrap();
+            let scope = Scope {
+                project,
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let lead = "lead".to_owned();
+            // The stock server's process group, which the move records as the writer.
+            let mut server = std::process::Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
+            let history = [("user", "lead first turn"), ("assistant", "lead answer")];
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![
+                    Event::Writer(server.id()),
+                    opencode_snapshot(&lead, &history),
+                ],
+            );
+            engine
+                .act(0, "open", &scope, Action::SelectThread(lead.clone()), None)
+                .unwrap();
+            let (key, command) = commands.try_recv().unwrap();
+            assert!(matches!(command, Command::Select(id) if id == lead));
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(None),
+                }],
+            );
+            let row = engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .find(|row| row.id == lead)
+                .unwrap()
+                .clone();
+            assert!(
+                row.capabilities.iter().any(|c| c == "move_session"),
+                "{row:?}"
+            );
+
+            let mut plan = move_plan(&engine, &scope, &lead);
+            plan.target_host = crate::identity::load(studio.path()).unwrap();
+            plan.target_scope.project = studio
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(plan.id.to_string())
+                .join("checkout/project");
+            assert_eq!(
+                engine.prepare_source_move(&plan, false).unwrap(),
+                Status::Preparing
+            );
+            let bundle = Bundle::capture(
+                root.path(),
+                &plan,
+                Presentation::from(&row),
+                engine.move_source_timeline(&plan).unwrap(),
+            )
+            .unwrap();
+            let archive = ArchivePin {
+                manifest: bundle.manifest.sha256().unwrap(),
+                transcript: bundle.manifest.transcript.sha256,
+            };
+            engine.bind_move_manifest(&plan, archive).unwrap();
+            let ledger = Ledger::open(studio.path(), plan.target_host).unwrap();
+            let target = VerifiedTarget::install(
+                studio.path(),
+                &ledger,
+                plan.source.host,
+                Files {
+                    directory: bundle.directory(),
+                    manifest: &bundle.manifest,
+                    manifest_sha256: archive.manifest,
+                    expected_plan: Some(plan_digest(&plan).unwrap()),
+                },
+            )
+            .unwrap();
+            drop(ledger);
+
+            // The destination creates a session and starts no turn in it.
+            let (mut receiver, studio_commands, _studio_mailbox) =
+                opencode_route(studio.path(), &plan.target_scope);
+            let (reply, prepared) = std::sync::mpsc::channel();
+            receiver
+                .prepare_move_target(plan.source.host, target, reply)
+                .unwrap();
+            assert!(prepared.try_recv().is_err());
+            let (key, command) = studio_commands.try_recv().unwrap();
+            assert!(matches!(command, Command::Reserve(title, _) if title == "Lead"));
+            let native = "reserved".to_owned();
+            opencode_answer(
+                &mut receiver,
+                &plan.target_scope,
+                vec![
+                    opencode_snapshot(&native, &[]),
+                    Event::Finished {
+                        key,
+                        result: Ok(Some(native.clone())),
+                    },
+                ],
+            );
+            let prepared = prepared.try_recv().unwrap().unwrap();
+            assert_eq!(prepared.stage.native, native);
+            assert!(
+                receiver.running[&plan.target_scope]
+                    .state
+                    .sessions
+                    .iter()
+                    .all(|row| row.id != native),
+                "the reserved session is not shown before the move commits"
+            );
+
+            // The source lets go of the session before it commits.
+            assert_eq!(
+                engine
+                    .stage_source_move(plan.target_host, &prepared)
+                    .unwrap(),
+                Status::Fenced
+            );
+            let (key, command) = commands.try_recv().unwrap();
+            assert!(matches!(command, Command::End(id) if id == lead));
+            assert!(engine.committed_move(&plan).is_err());
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(None),
+                }],
+            );
+            assert_eq!(
+                engine.source_move_status(plan.id).unwrap(),
+                Some(Status::Committed)
+            );
+            let commit = engine.committed_move(&plan).unwrap();
+            let activated = receiver
+                .activate_move_target(plan.source.host, &commit)
+                .unwrap();
+            engine.confirm_move(plan.target_host, &activated).unwrap();
+            assert_eq!(
+                engine.source_move_status(plan.id).unwrap(),
+                Some(Status::Confirmed)
+            );
+            assert!(
+                engine
+                    .check_source_move_action(&scope, &Action::SelectThread(lead.clone()))
+                    .is_err(),
+                "the source no longer owns the session"
+            );
+            assert_eq!(
+                std::fs::read_to_string(plan.target_scope.project.join("notes")).unwrap(),
+                "laptop draft"
+            );
+
+            // The destination shows the moved history, and its first turn carries it.
+            receiver.process(&plan.target_scope, vec![], false).unwrap();
+            receiver
+                .act(
+                    0,
+                    "open",
+                    &plan.target_scope,
+                    Action::SelectThread(native.clone()),
+                    None,
+                )
+                .unwrap();
+            let (key, command) = studio_commands.try_recv().unwrap();
+            assert!(matches!(command, Command::Select(id) if id == native));
+            opencode_answer(
+                &mut receiver,
+                &plan.target_scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(None),
+                }],
+            );
+            let shown = &receiver.running[&plan.target_scope].state.transcripts[&native];
+            assert!(
+                shown
+                    .items
+                    .iter()
+                    .any(|item| item.text.contains("lead first turn")),
+                "{shown:?}"
+            );
+            receiver
+                .act(
+                    0,
+                    "first-on-destination",
+                    &plan.target_scope,
+                    Action::SendText(Some(native.clone()), "Continue on Studio".into()),
+                    None,
+                )
+                .unwrap();
+            let (key, command) = studio_commands.try_recv().unwrap();
+            let Command::Send {
+                id: Some(session),
+                text: turn,
+                access: None,
+                ..
+            } = command
+            else {
+                panic!("the first turn was not sent");
+            };
+            assert_eq!(session, native);
+            assert!(turn.starts_with("<ox-handoff>\n"), "{turn}");
+            assert!(turn.contains("lead first turn") && turn.contains("lead answer"));
+            assert!(turn.ends_with("</ox-handoff>\n\nContinue on Studio"));
+            assert!(turn.contains("read_ox_thread"));
+            // Once the session has that turn, the next one is sent as written.
+            opencode_answer(
+                &mut receiver,
+                &plan.target_scope,
+                vec![
+                    opencode_snapshot(&native, &[("user", &turn), ("assistant", "continued")]),
+                    Event::Finished {
+                        key,
+                        result: Ok(None),
+                    },
+                ],
+            );
+            let shown = &receiver.running[&plan.target_scope].state.transcripts[&native];
+            assert!(
+                shown
+                    .items
+                    .iter()
+                    .any(|item| item.role == "user" && item.text == "Continue on Studio"),
+                "the carried block is not shown again: {shown:?}"
+            );
+            receiver
+                .act(
+                    0,
+                    "second-on-destination",
+                    &plan.target_scope,
+                    Action::SendText(Some(native.clone()), "And again".into()),
+                    None,
+                )
+                .unwrap();
+            let (_, command) = studio_commands.try_recv().unwrap();
+            assert!(
+                matches!(command, Command::Send { id: Some(_), text, .. } if text == "And again")
+            );
+            server.kill().unwrap();
+            server.wait().unwrap();
+        }
+
         /// Start one session worker from `lead` on the lead's own warm route and drive the
         /// host until its launch answers.
         fn launch_on_warm_claude(

@@ -46,7 +46,7 @@ impl Replay {
             *i > seq
                 && match scope {
                     Some(wanted) => wanted == s,
-                    None => s.route.runtime != ox_desk_core::runtime::Runtime::OpenCode,
+                    None => true,
                 }
                 && supports_route(version, &s.route)
         };

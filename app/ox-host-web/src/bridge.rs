@@ -6,7 +6,7 @@ use axum::extract::ws::{Message, WebSocket};
 use ox_desk_core::{
     actions::Action,
     host_protocol::{Client, Scope, Server, history_stream::BLOCK_BYTES},
-    runtime::{Route, Runtime},
+    runtime::Route,
 };
 use serde::Serialize;
 use std::{
@@ -204,10 +204,6 @@ impl Access {
     }
     /// Whether a scope may be subscribed: listed in the hello, or discovered on this host.
     pub(crate) fn reachable(&self, app: &App, scope: &Scope) -> bool {
-        // OpenCode routes are available only to desktop on the execution host.
-        if scope.route.runtime == Runtime::OpenCode {
-            return false;
-        }
         // The Hello can predate API model discovery. The host validates the provider and
         // alias for a new API scope at launch. Subscription routes still have to be listed.
         (self.projects.contains(&scope.project)
@@ -783,8 +779,9 @@ mod tests {
             after: None,
             terminal: false,
         };
-        assert!(!a.permit(&app, &opencode));
-        assert!(a.invalid(&app, &opencode).is_some());
+        // OpenCode runs on an API route, which the host validates at launch like any other.
+        assert!(a.permit(&app, &opencode));
+        assert!(a.invalid(&app, &opencode).is_none());
         assert!(!a.permit(
             &app,
             &Client::Subscribe {

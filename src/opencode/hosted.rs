@@ -90,6 +90,7 @@ pub(crate) async fn run(home: &Path) -> Result<u8, RelayError> {
         &BTreeSet::from([model]),
         model,
         Some(&token),
+        launch.tools.as_ref(),
     )
     .await?;
     let password = crate::random_token()?;

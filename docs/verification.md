@@ -193,7 +193,7 @@ that matter to the launcher:
   OpenCode 1, and the stock read tool names its path `filePath` in OpenCode 1
   and `path` in OpenCode 2. These are stock arguments that OX passes through.
 
-The Local Desktop route works with both generations through the session
+The hosted route works with both generations through the session
 contract the installed server offers.
 [Hosted route verification](design/desktop/opencode-host-runtime.md#verification)
 
