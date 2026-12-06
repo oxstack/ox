@@ -1438,9 +1438,12 @@ mod tests {
             ("placement.heavy", "build"),
             ("results", "ref"),
             ("result_max_age_days", "7"),
-            ("default_route", "claude"),
+            ("default_route", "opencode:fixture/fast"),
             ("default_max_minutes", "90"),
-            ("allowed_routes", "codex,claude:fixture"),
+            (
+                "allowed_routes",
+                "codex,claude:fixture,opencode:fixture/fast",
+            ),
             ("max_permission", "write"),
             ("max_per_parent", "3"),
             ("approvals", "operator"),
@@ -1455,11 +1458,12 @@ mod tests {
                 "placement": {"default": "label:big", "os": "linux", "named": {"heavy": "build"}},
                 "results": "ref",
                 "result_max_age_days": 7,
-                "default_route": {"runtime": "claude", "billing": "subscription"},
+                "default_route": {"runtime": "opencode", "billing": {"api": "fixture/fast"}},
                 "default_max_minutes": 90,
                 "allowed_routes": [
                     {"runtime": "codex", "billing": "subscription"},
-                    {"runtime": "claude", "billing": {"api": "fixture"}}
+                    {"runtime": "claude", "billing": {"api": "fixture"}},
+                    {"runtime": "opencode", "billing": {"api": "fixture/fast"}}
                 ],
                 "max_permission": "write",
                 "max_per_parent": 3,
@@ -1469,7 +1473,7 @@ mod tests {
         );
         assert_eq!(
             crate::project_workers::show(Some(&w)),
-            "placement.default = label:big\nplacement.os = linux\nplacement.heavy = build\nresults = ref\nresult_max_age_days = 7\ndefault_route = claude\ndefault_max_minutes = 90\nallowed_routes = codex,claude:fixture\nmax_permission = write\nmax_per_parent = 3\napprovals = operator\nyolo_grant = true\n"
+            "placement.default = label:big\nplacement.os = linux\nplacement.heavy = build\nresults = ref\nresult_max_age_days = 7\ndefault_route = opencode:fixture/fast\ndefault_max_minutes = 90\nallowed_routes = codex,claude:fixture,opencode:fixture/fast\nmax_permission = write\nmax_per_parent = 3\napprovals = operator\nyolo_grant = true\n"
         );
         let fail = |args: &[&str]| run(args).unwrap_err().to_string();
         assert_eq!(
@@ -1500,9 +1504,9 @@ mod tests {
             fail(&["workers", "OX", "set", "placement.os", &"x".repeat(129)]),
             "The placement os needs a host name or selector of 1 to 128 characters."
         );
-        assert!(
-            fail(&["workers", "OX", "set", "default_route", "opencode"])
-                .contains("not a worker route")
+        assert_eq!(
+            fail(&["workers", "OX", "set", "default_route", "opencode"]),
+            "OpenCode runs on OX API models. Use opencode:ALIAS."
         );
         assert_eq!(
             fail(&["workers", "OX", "set", "max_permission", "root"]),
