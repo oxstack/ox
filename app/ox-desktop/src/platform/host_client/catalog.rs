@@ -198,7 +198,7 @@ impl HostLink {
                         }
                     }
                 };
-                let mut pause = Duration::from_millis(300);
+                let mut pause = FIRST_PAUSE;
                 loop {
                     let started = std::time::Instant::now();
                     if let Err(error) = read()
@@ -207,20 +207,57 @@ impl HostLink {
                         break;
                     }
                     connection.lock().unwrap().take();
-                    if cancelled.recv_timeout(pause) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    let (wait, next) =
+                        watch_pause(pause, started.elapsed(), link.remote().is_some());
+                    if cancelled.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
                         break;
                     }
-                    pause = if started.elapsed() > Duration::from_secs(15) {
-                        Duration::from_millis(300)
-                    } else {
-                        (pause * 2).min(Duration::from_secs(if link.remote().is_some() {
-                            30
-                        } else {
-                            5
-                        }))
-                    };
+                    pause = next;
                 }
             })?;
         Ok((CatalogWatch { socket, cancel }, rx))
+    }
+}
+
+const FIRST_PAUSE: Duration = Duration::from_millis(300);
+
+/// How long to wait before watching a host again, and the wait after that
+/// one. A watch that `held` was a working connection, so its end is a new
+/// interruption: it is retried after the first, short pause, whatever the
+/// pause had grown to while the host was away.
+fn watch_pause(pause: Duration, held: Duration, remote: bool) -> (Duration, Duration) {
+    let wait = if held > Duration::from_secs(15) {
+        FIRST_PAUSE
+    } else {
+        pause
+    };
+    let most = Duration::from_secs(if remote { 30 } else { 5 });
+    (wait, (wait * 2).min(most))
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+
+    #[test]
+    fn a_watch_that_held_is_retried_at_once_and_one_that_did_not_backs_off() {
+        let failed = Duration::from_secs(1);
+        let (mut wait, mut next) = watch_pause(FIRST_PAUSE, failed, true);
+        assert_eq!(wait, FIRST_PAUSE);
+        for _ in 0..12 {
+            (wait, next) = watch_pause(next, failed, true);
+        }
+        assert_eq!(
+            (wait, next),
+            (Duration::from_secs(30), Duration::from_secs(30))
+        );
+        // The host came back, the watch ran for an hour, and then it dropped.
+        let (wait, next) = watch_pause(next, Duration::from_secs(3600), true);
+        assert_eq!((wait, next), (FIRST_PAUSE, FIRST_PAUSE * 2));
+        // A host on this machine is never waited for longer than 5 seconds.
+        assert_eq!(
+            watch_pause(Duration::from_secs(4), failed, false),
+            (Duration::from_secs(4), Duration::from_secs(5))
+        );
     }
 }
