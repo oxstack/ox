@@ -98,10 +98,14 @@ pub(super) fn hooks(effects: &Effects) -> (TerminalHooks, flume::Receiver<Effect
                         .iter()
                         .all(|mime| mime.starts_with("text/plain"))
                     && let Some(recipient) = read_owner.recipient()
+                    && tx
+                        .try_send(Effect::ClipboardRead(recipient, request.location))
+                        .is_ok()
                 {
-                    let _ = tx.try_send(Effect::ClipboardRead(recipient, request.location));
+                    ox_pty::ClipboardReadDecision::DeferOsc52
+                } else {
+                    ox_pty::ClipboardReadDecision::Deny
                 }
-                None
             })),
         },
         queue,
@@ -277,9 +281,9 @@ impl Effects {
             ClipboardLocation::Primary => 'p',
         };
         *pending = None;
-        let Some(text) = text.filter(|text| text.len() <= MAX_CLIPBOARD_BYTES) else {
-            return Vec::new();
-        };
+        let text = text
+            .filter(|text| text.len() <= MAX_CLIPBOARD_BYTES)
+            .unwrap_or_default();
         format!("\x1b]52;{location};{}\x1b\\", STANDARD.encode(text)).into_bytes()
     }
 }
@@ -341,7 +345,10 @@ mod tests {
             mimes: vec!["text/plain".into()],
             list_available: false,
         });
-        assert!(response.is_none());
+        assert!(matches!(
+            response,
+            ox_pty::ClipboardReadDecision::DeferOsc52
+        ));
         assert!(matches!(
             queue.try_recv(),
             Ok(Effect::ClipboardRead(recipient, ClipboardLocation::Standard))

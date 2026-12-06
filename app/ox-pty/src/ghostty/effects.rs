@@ -21,8 +21,14 @@ const OPT_SEMANTIC_PROMPT: c_int = 43;
 
 pub type EffectHandler = Box<dyn FnMut(TerminalEffect) + Send>;
 pub type ClipboardWriter = Box<dyn FnMut(ClipboardWrite) -> bool + Send>;
-pub type ClipboardReadAuthorizer =
-    Box<dyn FnMut(ClipboardRead) -> Option<AuthorizedClipboardRead> + Send>;
+pub type ClipboardReadAuthorizer = Box<dyn FnMut(ClipboardRead) -> ClipboardReadDecision + Send>;
+
+pub enum ClipboardReadDecision {
+    Allow(AuthorizedClipboardRead),
+    Deny,
+    /// The embedder will send the OSC 52 response after obtaining consent.
+    DeferOsc52,
+}
 
 /// Callbacks run synchronously during VT processing, while the Screen is locked.
 /// Dispatch UI work without waiting for the UI thread or calling back into the terminal.
@@ -31,7 +37,7 @@ pub struct TerminalHooks {
     pub effect: Option<EffectHandler>,
     /// Return true only after successfully applying the requested write.
     pub clipboard_write: Option<ClipboardWriter>,
-    /// Authorize each request explicitly and return its data, or return None to deny.
+    /// Decide each request explicitly. Only OSC 52 replies can be deferred.
     /// A session grant from the terminal never substitutes for this callback.
     pub clipboard_read: Option<ClipboardReadAuthorizer>,
 }
@@ -236,15 +242,25 @@ unsafe extern "C" fn clipboard_read(_: Handle, userdata: *mut c_void, request: *
         } else {
             unsafe { slice::from_raw_parts(request.mimes, request.mimes_len) }
         };
-        authorize(ClipboardRead {
+        Some(authorize(ClipboardRead {
             location,
             program: unsafe { request.name.text() },
             mimes: mimes.iter().map(|mime| unsafe { mime.text() }).collect(),
             list_available: request.list,
-        })
+        }))
     }))
     .ok()
-    .flatten();
+    .flatten()
+    .unwrap_or(ClipboardReadDecision::Deny);
+    // Complete Ghostty's synchronous callback without sending its empty OSC 52
+    // response to the PTY. The callback's borrowed reply state cannot outlive it.
+    let deferred = matches!(authorized, ClipboardReadDecision::DeferOsc52)
+        && !request.list
+        && unsafe { request.name.text() }.is_empty();
+    let authorized = match authorized {
+        ClipboardReadDecision::Allow(value) => Some(value),
+        _ => None,
+    };
     let mut contents = Vec::new();
     let mut available = Vec::new();
     if let Some(authorized) = &authorized {
@@ -260,6 +276,8 @@ unsafe extern "C" fn clipboard_read(_: Handle, userdata: *mut c_void, request: *
         );
     }
     unsafe {
+        let effects = userdata.cast::<Effects>();
+        (*effects).suppress_pty_reply = deferred;
         (request.reply)(
             request,
             &ReadReply {
@@ -272,6 +290,7 @@ unsafe extern "C" fn clipboard_read(_: Handle, userdata: *mut c_void, request: *
                 remember: false,
             },
         );
+        (*effects).suppress_pty_reply = false;
     }
 }
 

@@ -189,6 +189,19 @@ fn emits_owned_effects_and_tracks_links_and_prompt_rows() {
 }
 
 #[test]
+fn deferred_clipboard_read_does_not_send_an_empty_reply() {
+    let mut engine = Engine::new((3, 10)).unwrap();
+    engine.set_hooks(TerminalHooks {
+        clipboard_read: Some(Box::new(|_| ClipboardReadDecision::DeferOsc52)),
+        ..TerminalHooks::default()
+    });
+    engine.process(b"\x1b]52;c;?\x07");
+    assert_eq!(engine.drain_replies().next(), None);
+    engine.process(b"\x1b[6n");
+    assert_eq!(engine.drain_replies().collect::<Vec<_>>(), b"\x1b[1;1R");
+}
+
+#[test]
 fn clipboard_reads_require_authorization_for_each_request() {
     let mut engine = Engine::new((3, 10)).unwrap();
     engine.process(b"\x1b]52;c;?\x07");
@@ -202,13 +215,17 @@ fn clipboard_reads_require_authorization_for_each_request() {
         clipboard_read: Some(Box::new(move |read| {
             assert_eq!(read.location, ClipboardLocation::Standard);
             assert_eq!(read.mimes, ["text/plain"]);
-            std::mem::take(&mut allowed).then(|| AuthorizedClipboardRead {
-                contents: vec![ClipboardContent {
-                    mime: "text/plain".into(),
-                    data: b"private".to_vec(),
-                }],
-                available: vec![],
-            })
+            if std::mem::take(&mut allowed) {
+                ClipboardReadDecision::Allow(AuthorizedClipboardRead {
+                    contents: vec![ClipboardContent {
+                        mime: "text/plain".into(),
+                        data: b"private".to_vec(),
+                    }],
+                    available: vec![],
+                })
+            } else {
+                ClipboardReadDecision::Deny
+            }
         })),
         ..TerminalHooks::default()
     });

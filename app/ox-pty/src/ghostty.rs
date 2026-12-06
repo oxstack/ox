@@ -5,7 +5,9 @@ mod key;
 mod mouse;
 mod presentation;
 
-pub use effects::{ClipboardReadAuthorizer, ClipboardWriter, EffectHandler, TerminalHooks};
+pub use effects::{
+    ClipboardReadAuthorizer, ClipboardReadDecision, ClipboardWriter, EffectHandler, TerminalHooks,
+};
 pub use key::KeyEvent;
 pub use mouse::{
     MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, ScrollOutcome,
@@ -93,6 +95,7 @@ pub(crate) struct Engine {
 
 struct Effects {
     replies: Vec<u8>,
+    suppress_pty_reply: bool,
     hooks: TerminalHooks,
     size: Size,
 }
@@ -142,9 +145,10 @@ unsafe extern "C" fn write_pty(_: Handle, userdata: *mut c_void, data: *const u8
     if len != 0 {
         // SAFETY: Ghostty calls with the registered state and a readable reply buffer.
         let effects = unsafe { &mut *userdata.cast::<Effects>() };
-        effects
-            .replies
-            .extend_from_slice(unsafe { slice::from_raw_parts(data, len) });
+        let bytes = unsafe { slice::from_raw_parts(data, len) };
+        if !effects.suppress_pty_reply || !bytes.starts_with(b"\x1b]52;") {
+            effects.replies.extend_from_slice(bytes);
+        }
     }
 }
 
@@ -180,6 +184,7 @@ impl Engine {
             mouse: None,
             effects: NonNull::from(Box::leak(Box::new(Effects {
                 replies: Vec::new(),
+                suppress_pty_reply: false,
                 hooks: TerminalHooks::default(),
                 size,
             }))),

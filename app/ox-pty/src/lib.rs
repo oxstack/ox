@@ -16,9 +16,9 @@ use std::{
 mod ghostty;
 
 pub use ghostty::{
-    ClipboardReadAuthorizer, ClipboardWriter, EffectHandler, InputModes, KeyEvent, MouseAction,
-    MouseButton, MouseEvent, MouseModifiers, MousePosition, Paste, Rgb, ScrollOutcome,
-    TerminalHooks, TerminalTheme,
+    ClipboardReadAuthorizer, ClipboardReadDecision, ClipboardWriter, EffectHandler, InputModes,
+    KeyEvent, MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, Paste, Rgb,
+    ScrollOutcome, TerminalHooks, TerminalTheme,
 };
 pub use ox_terminal_grid::{
     AuthorizedClipboardRead, Cell, CellWidth, ClipboardContent, ClipboardLocation, ClipboardRead,
