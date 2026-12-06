@@ -20,6 +20,10 @@ pub struct Status {
     /// Extra detail when the service definition is user-managed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// True when disabling removed the login service definition and the native
+    /// service manager is stopping the active login service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
 }
 
 impl Status {
@@ -37,10 +41,13 @@ impl Status {
         };
         if self.installed {
             format!(
-                "Starts automatically at login{via}. Remote access and workers stay available even when OX Desktop is closed."
+                "Starts automatically at login{via}. Remote access and workers stay available when OX Desktop is closed; turning this off stops the login service."
             )
+        } else if self.stopping {
+            "Background login service disabled and stopping now. Start OX Desktop or run ox host install to run it again."
+                .into()
         } else {
-            "Starts on demand when OX Desktop opens. Changes take effect on next login; a running host stays active."
+            "Starts on demand when OX Desktop opens. Turn on to keep this host and its workers reachable without OX Desktop."
                 .into()
         }
     }
@@ -81,6 +88,7 @@ fn from_service(state: ox_host_service::LoginServiceState) -> Status {
         managed: state.managed,
         manager: Some(state.manager.to_owned()),
         detail: state.detail,
+        stopping: state.stopping,
     }
 }
 
@@ -103,8 +111,16 @@ pub fn status_for_reply() -> Status {
                 "The login service file is not managed by OX. Run ox host doctor for details."
                     .into(),
             ),
+            stopping: false,
         },
     }
+}
+
+/// Delay slightly so the caller's HTTP/admin response flushes before the
+/// service manager sends SIGTERM to `ox-host`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn schedule_service_stop() {
+    ox_host_service::schedule_stop_loaded_service(std::time::Duration::from_millis(500));
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -150,8 +166,18 @@ mod tests {
             managed: true,
             manager: Some("arbitrary".into()),
             detail: None,
+            stopping: false,
         };
         assert!(!untrusted.summary().contains("arbitrary"));
+
+        let stopping: Status = serde_json::from_value(json!({
+            "installed": false,
+            "stopping": true
+        }))
+        .unwrap();
+        assert!(!stopping.installed);
+        assert!(stopping.stopping);
+        assert!(stopping.summary().contains("stopping now"));
 
         let user_managed: Status = serde_json::from_value(json!({
             "installed": true,

@@ -1,8 +1,8 @@
 //! Background host (start at login / `ox host install`) controls for OX Mobile.
 //!
 //! Reads and toggles the same signed `host_service` setting as OX Desktop.
-//! Disabling removes the login service for future logins without stopping the
-//! currently running host or dropping this phone's connection.
+//! Disabling removes the login service and stops the active login service after
+//! replying, matching `ox host uninstall`.
 use crate::{
     arcade::{self, Palette, Tone},
     mobile::{Mobile, button, column},
@@ -260,8 +260,10 @@ pub(crate) fn settings_card(app: &Mobile, cx: &mut Context<Mobile>) -> impl Into
             "SAVED",
             if status.installed {
                 "Background host enabled for login startup."
+            } else if status.stopping {
+                "Background host disabled and login service stopping. Reopen OX Desktop or run ox host install to bring it back."
             } else {
-                "Background host disabled for future logins. Active sessions stay running."
+                "Background host disabled. It will start on demand when OX Desktop opens."
             },
             cx,
         ));

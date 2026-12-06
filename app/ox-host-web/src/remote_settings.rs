@@ -769,14 +769,25 @@ pub(super) async fn settings(
                 state.dir().to_owned()
             };
             let paths = ox_host_service::Paths { socket, state_dir };
-            let reply = match crate::host_service::apply(&paths, enabled) {
+            let (reply, should_stop) = match crate::host_service::apply(&paths, enabled) {
                 Ok(status) => {
-                    serde_json::to_value(status).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    let stopping = status.stopping;
+                    (
+                        serde_json::to_value(status)
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        stopping,
+                    )
                 }
-                Err(error) => json!({"error": crate::host_service::safe_error_message(&error)}),
+                Err(error) => (
+                    json!({"error": crate::host_service::safe_error_message(&error)}),
+                    false,
+                ),
             };
             if !active.lock().unwrap().alive(&requester) {
                 return Err(DENY);
+            }
+            if should_stop {
+                crate::host_service::schedule_service_stop();
             }
             Ok(Json(reply))
         })

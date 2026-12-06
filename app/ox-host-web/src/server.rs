@@ -193,10 +193,18 @@ async fn serve(
                 .await
                 .map_err(|_| "Host settings service stopped".to_owned())
                 .and_then(|s| s.map_err(|e| e.to_string()));
+                let should_stop = matches!(
+                    &result,
+                    Ok(reply) if reply.host_service.as_ref().is_some_and(|s| s.stopping)
+                );
                 if let Ok(mut bytes) = serde_json::to_vec(&result) {
                     bytes.push(b'\n');
                     let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(&bytes))
                         .await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), stream.flush()).await;
+                }
+                if should_stop {
+                    crate::host_service::schedule_service_stop();
                 }
             });
             continue;

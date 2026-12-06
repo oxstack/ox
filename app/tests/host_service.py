@@ -17,14 +17,14 @@ args = sys.argv[1:]
 state = Path(os.environ["OX_HOST_STATE_DIR"])
 pidfile = state / "mock-service-pid"
 with (state / "manager-events").open("a") as out: print(json.dumps(args), file=out)
-if args[0] == "print":
+if args[0] == "print" or "is-active" in args:
     raise SystemExit(0 if pidfile.exists() else 1)
 if "start" in args or args[0] in ["bootstrap", "kickstart"]:
     p = subprocess.Popen([os.environ["FIXTURE_HOST"], "run", "--socket", os.environ["OX_HOST_SOCKET"],
                           "--state-dir", str(state)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     pidfile.write_text(str(p.pid))
-if args[0] == "bootout" or "--now" in args:
+if args[0] == "bootout" or "--now" in args or "stop" in args:
     if pidfile.exists():
         os.kill(int(pidfile.read_text()), signal.SIGTERM)
         pidfile.unlink()
@@ -186,8 +186,9 @@ def run(ox, host, root):
         first = (directories["state"] / "mock-service-pid").read_text()
         command("install")
         assert (directories["state"] / "mock-service-pid").read_text() == first
-        # Toggling the login service over the admin socket removes and restores
-        # the unit definition without stopping the currently running host.
+        # Toggling the login service off over the admin socket removes the unit
+        # file, returns cleanly with stopping=True, and stops the active login
+        # service so switching it off in the UI matches `ox host uninstall`.
         def admin(req):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.connect(str(directories["state"] / "remote-admin.sock"))
@@ -197,16 +198,26 @@ def run(ox, host, root):
                     return json.loads(reader.readline())
         toggled_off = admin({"type": "host_service", "enabled": False})["Ok"]
         assert toggled_off["host_service"]["installed"] is False, toggled_off
-        assert not unit.exists() and sock.is_socket()
-        assert (directories["state"] / "mock-service-pid").read_text() == first
-        # Status still sees the running host and reports login service uninstalled.
-        status_after_off = admin({"type": "status"})["Ok"]
-        assert status_after_off["host_service"]["installed"] is False, status_after_off
+        assert toggled_off["host_service"]["stopping"] is True, toggled_off
+        assert not unit.exists()
+        wait(lambda: not sock.exists())
+        assert not (directories["state"] / "mock-service-pid").exists()
+        assert "stopped" in command("status").stdout
+        # Re-installing brings the login service back; enabling over the admin
+        # socket while already installed keeps the running PID intact.
+        command("install")
+        wait(sock.is_socket)
+        wait((directories["state"] / "remote-admin.sock").is_socket)
+        reinstalled = (directories["state"] / "mock-service-pid").read_text()
         toggled_on = admin({"type": "host_service", "enabled": True})["Ok"]
         assert toggled_on["host_service"]["installed"] is True, toggled_on
+        assert not toggled_on["host_service"].get("stopping", False), toggled_on
         assert unit.is_file() and sock.is_socket()
-        assert (directories["state"] / "mock-service-pid").read_text() == first
+        assert (directories["state"] / "mock-service-pid").read_text() == reinstalled
         saved_unit = unit.read_text()
+        # Even if the unit file was already removed while the service remained
+        # active, `ox host uninstall` still stops the active service.
+        unit.unlink()
         command("uninstall")
         wait(lambda: not sock.exists())
         assert not unit.exists() and "stopped" in command("status").stdout

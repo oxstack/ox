@@ -8,6 +8,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -28,7 +29,12 @@ pub struct LoginServiceState {
     pub managed: bool,
     pub manager: &'static str,
     pub detail: Option<String>,
+    /// True when disabling removed the login service definition and the native
+    /// service manager still has an active/loaded job that will be stopped.
+    pub stopping: bool,
 }
+
+static STOP_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 enum ServiceFile {
     Missing,
@@ -341,12 +347,14 @@ fn state_at(file: &Path) -> io::Result<LoginServiceState> {
             managed: true,
             manager: MANAGER_NAME,
             detail: None,
+            stopping: false,
         }),
         ServiceFile::Missing => Ok(LoginServiceState {
             installed: false,
             managed: true,
             manager: MANAGER_NAME,
             detail: None,
+            stopping: false,
         }),
         ServiceFile::UserManaged => Ok(LoginServiceState {
             installed: true,
@@ -355,6 +363,7 @@ fn state_at(file: &Path) -> io::Result<LoginServiceState> {
             detail: Some(
                 "The login service file is user-managed and was not created by OX.".into(),
             ),
+            stopping: false,
         }),
     }
 }
@@ -448,6 +457,8 @@ fn write_definition(file: &Path, content: &str) -> io::Result<()> {
     update
 }
 fn install_quiet(paths: &Paths, file: &Path) -> io::Result<()> {
+    // Cancel any pending post-reply stop from a recent disable in this process.
+    STOP_GENERATION.fetch_add(1, Ordering::SeqCst);
     let executable = stable_binary()?;
     #[cfg(target_os = "linux")]
     let content = systemd_unit(&executable, paths)?;
@@ -496,7 +507,81 @@ fn install(paths: &Paths, file: &Path) -> io::Result<()> {
     println!("Installed OX host login service at {}", file.display());
     Ok(())
 }
-fn disable_keep_running(file: &Path) -> io::Result<()> {
+fn service_loaded() -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(service(&["is-active", "--quiet", UNIT]).is_ok())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(loaded_domain()?.is_some())
+    }
+}
+
+fn spawn_detached(tool: &str, args: &[&OsStr]) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(tool);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command.spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn stop_loaded_service_detached() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if service(&["is-active", "--quiet", UNIT]).is_ok() {
+            spawn_detached(
+                "systemctl",
+                &[OsStr::new("--user"), OsStr::new("stop"), OsStr::new(UNIT)],
+            )?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(domain) = loaded_domain()? {
+            let name = format!("{domain}/{LABEL}");
+            spawn_detached("launchctl", &[OsStr::new("bootout"), OsStr::new(&name)])?;
+        }
+        Ok(())
+    }
+}
+
+/// Stop and unload an active login service after a short delay so an in-flight
+/// RPC/HTTP reply flushes before the service manager sends SIGTERM to `ox-host`.
+/// Cancelled automatically if the login service is re-enabled before the delay
+/// elapses.
+pub fn schedule_stop_loaded_service(delay: Duration) {
+    let generation = STOP_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    thread::spawn(move || {
+        thread::sleep(delay);
+        if STOP_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if installed().unwrap_or(true) {
+            return;
+        }
+        let _ = stop_loaded_service_detached();
+    });
+}
+
+fn disable_unit_definition(file: &Path) -> io::Result<()> {
     match inspect_file(file)? {
         ServiceFile::Missing => return Ok(()),
         ServiceFile::UserManaged => {
@@ -507,10 +592,6 @@ fn disable_keep_running(file: &Path) -> io::Result<()> {
         }
         ServiceFile::Owned(_) => {}
     }
-    // Do not stop a currently running host: this may be called from inside the
-    // running host itself (from Desktop or Mobile) while active sessions and the
-    // caller's connection are live. Removing the login service definition
-    // ensures it does not start on future logins.
     #[cfg(target_os = "linux")]
     {
         service(&["disable", UNIT])?;
@@ -527,22 +608,35 @@ fn disable_keep_running(file: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-/// Enable or disable automatic login startup for the host without stopping an
-/// already-running host process.
+/// Enable or disable the per-user login service (`ox host install` / `uninstall`).
+///
+/// When disabling while the service manager still supervises an active job,
+/// `LoginServiceState::stopping` is set to `true` so a host daemon caller can
+/// flush its reply and then invoke [`schedule_stop_loaded_service`].
 pub fn set_login_service(paths: &Paths, enabled: bool) -> io::Result<LoginServiceState> {
     let unit = unit_path()?;
     paths.prepare()?;
     let lock = lock_file(&paths.state_dir.join("startup.lock"))?;
     lock_bounded(&lock, LOCK_TIMEOUT)?;
-    if enabled {
+    let stopping = if enabled {
         install_quiet(paths, &unit)?;
+        false
     } else {
-        disable_keep_running(&unit)?;
-    }
-    state_at(&unit)
+        disable_unit_definition(&unit)?;
+        service_loaded().unwrap_or(false)
+    };
+    let mut state = state_at(&unit)?;
+    state.stopping = stopping;
+    Ok(state)
 }
 fn uninstall(file: &Path) -> io::Result<()> {
     if owned_contents(file)?.is_none() {
+        #[cfg(target_os = "linux")]
+        if service(&["is-active", "--quiet", UNIT]).is_ok() {
+            service(&["stop", UNIT])?;
+            println!("Removed the OX host login service.");
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         if let Some(domain) = loaded_domain()? {
             let name = format!("{domain}/{LABEL}");
@@ -599,7 +693,8 @@ pub fn manage(action: &str, paths: &Paths) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Paths, disable_keep_running, plist, refresh_definition, run_bounded, state_at, systemd_unit,
+        Paths, disable_unit_definition, plist, refresh_definition, run_bounded, state_at,
+        systemd_unit,
     };
     use std::ffi::OsStr;
     use std::path::Path;
@@ -607,12 +702,12 @@ mod tests {
     use std::{fs, io};
 
     #[test]
-    fn disable_keep_running_refuses_user_managed_file_without_modifying_it() {
+    fn disable_unit_definition_refuses_user_managed_file_without_modifying_it() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("ox-host.service");
         let custom = "# Custom unit\n[Unit]\nDescription=Mine\n";
         fs::write(&file, custom).unwrap();
-        let err = disable_keep_running(&file).unwrap_err();
+        let err = disable_unit_definition(&file).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&file).unwrap(), custom);
     }
