@@ -9384,10 +9384,19 @@ impl Mobile {
             app.navigate(Screen::HostDetails, window, cx);
             host_details::refresh(app, window, cx);
         }));
+        // The path this phone has to the host now, as the Hosts tab shows it.
+        let connection_summary = self
+            .client
+            .as_ref()
+            .and_then(|client| ox_host_web::iroh_link::reach(client.origin()))
+            .map_or_else(
+                || "Path, round trip and relay".to_owned(),
+                |reach| reach.short(),
+            );
         let host_connection_row = Self::settings_disclosure(
             "settings-host-connection",
             "Host connection",
-            "Check the paired link",
+            connection_summary,
             None,
             true,
             palette,
