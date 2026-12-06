@@ -332,7 +332,7 @@ fn native_desktop() {
         .keys(&format!(
             "stty -icanon -echo min 1 time 0; \
              printf '\\033[?1h\\033[?2004h\\nSCROLL-ORIGIN\\n{scrollback}\\033[31;44m界\\033[0m\\nKEYS-%s\\n' READY; \
-             dd bs=1 count=20 of=.ox-terminal-keys 2>/dev/null; exit 0\r"
+             dd bs=1 count=28 of=.ox-terminal-keys 2>/dev/null; exit 0\r"
         ))
         .unwrap();
     loop {
@@ -393,11 +393,18 @@ fn native_desktop() {
             ..Default::default()
         })
         .unwrap();
+    operator
+        .key(crate::terminal_protocol::TerminalKey {
+            name: "delete".into(),
+            additional_presses: 1,
+            ..Default::default()
+        })
+        .unwrap();
     operator.paste("a\nb").unwrap();
     while !matches!(next_typed(&operator), Event::Exit { exit: Some(0) }) {}
     assert_eq!(
         fs::read(project.join(".ox-terminal-keys")).unwrap(),
-        "é\x1bOA\x1b[200~a\nb\x1b[201~".as_bytes()
+        "é\x1bOA\x1b[3~\x1b[3~\x1b[200~a\nb\x1b[201~".as_bytes()
     );
     // The Claude sign-in reaches the same signed operator and host review.
     // Dropping it after the preview starts no process and leaves the grant
