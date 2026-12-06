@@ -183,6 +183,8 @@ def run(root, host, helper, log):
         target.act(target_scope, "fork-session", {"fork_thread": session})
         fork_id = response(target, "fork-session", {"opened"})["thread"]
         assert fork_id == "antigravity:fixture-antigravity-fork", fork_id
+        forked_snap = snapshot(target, target_scope)
+        assert FIRST_REPLY in texts(forked_snap["transcripts"][fork_id], "assistant"), forked_snap["transcripts"][fork_id]
         target.act(target_scope, "second-prompt", {"send_text": [session, "Cancel this turn"]})
         second_ask = target.until(ask)
         assert second_ask["id"] != first_ask["id"] and second_ask["thread"] == session, second_ask

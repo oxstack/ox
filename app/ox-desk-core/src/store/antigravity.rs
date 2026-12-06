@@ -1386,52 +1386,77 @@ impl Store {
             (!parts.is_empty()).then(|| parts.join("\n\n"))
         };
         session.stream.chunk = None;
-        let t = self.transcripts.entry(id.clone()).or_default();
-        t.loading = false;
-        t.ready = true;
-        t.verified = true;
-        t.error = None;
-        self.ended_threads.remove(&id);
-        if let Some((_, preview)) = forked {
+        if let Some((source_native, preview)) = forked {
+            let source_id = format!("{PREFIX}{source_native}");
+            let source_turn = self
+                .agy_generation(&source_id)
+                .map(|g| self.agy().sessions[&g].stream.turn)
+                .unwrap_or(0);
+            if let Some(session) = self.agy_mut().sessions.get_mut(&generation) {
+                session.stream.turn_floor = source_turn;
+                session.stream.turn = source_turn;
+            }
+            if let Some(inherited) = self
+                .transcripts
+                .get(&source_id)
+                .map(Transcript::clone_history)
+            {
+                self.transcripts.insert(id.clone(), inherited);
+            } else {
+                let t = self.transcripts.entry(id.clone()).or_default();
+                t.loading = false;
+                t.ready = true;
+                t.verified = true;
+                t.error = None;
+            }
+            self.ended_threads.remove(&id);
             let row: ThreadRow = serde_json::from_value(json!({
                 "id":id, "cwd":self.profile.project, "modelProvider":PROVIDER,
                 "preview":preview.chars().take(120).collect::<String>(),
                 "updatedAt":now_secs()
             }))
             .map_err(io::Error::other)?;
-            if let Err(e) = save_row(&self.agy().index, &row, 0) {
+            if let Err(e) = save_row(&self.agy().index, &row, source_turn) {
                 self.post_notice(format!("Could not save Antigravity session metadata: {e}"));
             }
             self.catalog.insert(row);
             self.catalog_revision += 1;
             self.host_opened = Some(id.clone());
             self.selected = Some(id.clone());
-        } else if let Some(input) = first {
-            let request = crate::handoff::split_claude_turn(&input.text)
-                .map_or(input.text.as_str(), |(_, request)| request);
-            let row: ThreadRow = serde_json::from_value(json!({
-                "id":id, "cwd":self.profile.project, "modelProvider":PROVIDER,
-                "preview":request.lines().find(|s| !s.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>(),
-                "updatedAt":now_secs()
-            })).map_err(io::Error::other)?;
-            self.catalog.insert(row);
-            self.catalog_revision += 1;
-            if let Err(err) =
-                self.antigravity_prompt(generation, input, first_context, first_attachment)
-            {
-                self.catalog.remove(&id);
-                return Err(err);
-            }
-            let session = self
-                .agy_mut()
-                .sessions
-                .get_mut(&generation)
-                .expect("active session");
-            session.first_prompt = None;
-            let background = session.routine || session.worker;
-            self.host_opened = Some(id.clone());
-            if !background {
-                self.selected = Some(id.clone());
+        } else {
+            let t = self.transcripts.entry(id.clone()).or_default();
+            t.loading = false;
+            t.ready = true;
+            t.verified = true;
+            t.error = None;
+            self.ended_threads.remove(&id);
+            if let Some(input) = first {
+                let request = crate::handoff::split_claude_turn(&input.text)
+                    .map_or(input.text.as_str(), |(_, request)| request);
+                let row: ThreadRow = serde_json::from_value(json!({
+                    "id":id, "cwd":self.profile.project, "modelProvider":PROVIDER,
+                    "preview":request.lines().find(|s| !s.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>(),
+                    "updatedAt":now_secs()
+                })).map_err(io::Error::other)?;
+                self.catalog.insert(row);
+                self.catalog_revision += 1;
+                if let Err(err) =
+                    self.antigravity_prompt(generation, input, first_context, first_attachment)
+                {
+                    self.catalog.remove(&id);
+                    return Err(err);
+                }
+                let session = self
+                    .agy_mut()
+                    .sessions
+                    .get_mut(&generation)
+                    .expect("active session");
+                session.first_prompt = None;
+                let background = session.routine || session.worker;
+                self.host_opened = Some(id.clone());
+                if !background {
+                    self.selected = Some(id.clone());
+                }
             }
         }
         self.antigravity_publish_options(&id);
