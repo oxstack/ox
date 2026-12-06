@@ -1,6 +1,8 @@
 //! Native paired client of a host's remote API, reached by the host's key.
 use crate::devices::{ClientIdentity, platform};
-use crate::terminal_protocol::{Event, Input, OpenTerminal};
+use crate::terminal_protocol::{
+    Event, Input, OpenTerminal, TERMINAL_PROTOCOL_VERSION, VersionedOpenTerminal,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
 use ox_desk_core::host_protocol::{Scope, history_stream};
@@ -943,7 +945,10 @@ impl PairedClient {
         &self,
         request: OpenTerminal,
     ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
-        let request = serde_json::to_string(&request)?;
+        let request = serde_json::to_string(&VersionedOpenTerminal {
+            version: TERMINAL_PROTOCOL_VERSION,
+            request,
+        })?;
         let proof = self.proof("terminal", Some(&request)).await?;
         let socket = self
             .websocket("operator", json!({"proof":proof,"request":request}))

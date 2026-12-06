@@ -5,6 +5,7 @@ use std::path::PathBuf;
 /// The host ends the operator connection on an input frame outside these
 /// bounds, so a typed client refuses one before it costs the terminal.
 pub const MAX_KEY_BYTES: usize = 8192;
+pub(crate) const TERMINAL_PROTOCOL_VERSION: u16 = 2;
 /// The WebSocket frame ceiling the host upgrades the operator socket with.
 pub const MAX_FRAME_BYTES: usize = 32768;
 pub const MIN_ROWS: u16 = 8;
@@ -295,6 +296,14 @@ impl OpenTerminal {
         }
     }
 }
+
+#[derive(Serialize)]
+pub(crate) struct VersionedOpenTerminal {
+    pub version: u16,
+    #[serde(flatten)]
+    pub request: OpenTerminal,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Input {
@@ -684,6 +693,18 @@ Paste code here if prompted > ";
             })
             .unwrap(),
             json!({"preset": "shell", "project": "/srv/work"})
+        );
+    }
+
+    #[test]
+    fn terminal_version_is_part_of_the_signed_launch_payload() {
+        let request = VersionedOpenTerminal {
+            version: TERMINAL_PROTOCOL_VERSION,
+            request: OpenTerminal::HostShell,
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"version": TERMINAL_PROTOCOL_VERSION, "preset": "shell"})
         );
     }
 

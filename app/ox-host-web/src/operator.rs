@@ -50,6 +50,7 @@ struct Open {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    version: Option<u16>,
     preset: Preset,
     project: Option<PathBuf>,
     scope: Option<ox_desk_core::host_protocol::Scope>,
@@ -65,7 +66,8 @@ enum Preset {
     NativeSession,
 }
 use crate::terminal_protocol::{
-    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, antigravity_login_url, claude_login_url, size_allowed,
+    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, TERMINAL_PROTOCOL_VERSION, antigravity_login_url,
+    claude_login_url, size_allowed,
 };
 async fn send(ws: &mut WebSocket, v: Value) -> bool {
     matches!(
@@ -137,6 +139,14 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         };
         (g, state.changed.subscribe())
     };
+    if request.version != Some(TERMINAL_PROTOCOL_VERSION) {
+        send(
+            &mut ws,
+            json!({"error":"This device and host use different terminal protocol versions. Update OX on both."}),
+        )
+        .await;
+        return;
+    }
     let Ok(_activity) = crate::host_updates::TERMINALS.try_read() else {
         send(&mut ws,json!({"error":"The host is restarting to update. Reopen the terminal after it reconnects."})).await;
         return;
