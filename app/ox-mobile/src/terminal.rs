@@ -533,11 +533,6 @@ impl Terminal {
         cx.notify();
     }
 
-    fn shortcut(&mut self, keys: &str, cx: &mut Context<Self>) {
-        self.send_keys(keys);
-        cx.notify();
-    }
-
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.platform && event.keystroke.key == "f" {
             self.show_display_controls = true;
@@ -563,20 +558,24 @@ impl Terminal {
                     self.paste(text, false, cx);
                 }
             }
-            input::Input::Key(key) => self.send_key(key),
+            input::Input::Key(key) => {
+                self.send_key(key);
+            }
             input::Input::Copy | input::Input::Ignore => return,
         }
         cx.notify();
         cx.stop_propagation();
     }
 
-    fn send_key(&mut self, mut key: TerminalKey) {
+    fn send_key(&mut self, mut key: TerminalKey) -> bool {
         key.control |= self.sticky_control;
         key.alt |= self.sticky_alt;
-        if self.send_input(|operator| operator.key(key)) {
-            self.sticky_control = false;
-            self.sticky_alt = false;
+        if !self.send_input(|operator| operator.key(key)) {
+            return false;
         }
+        self.sticky_control = false;
+        self.sticky_alt = false;
+        true
     }
 
     fn paste(&mut self, text: String, from_review: bool, cx: &mut Context<Self>) {
@@ -1260,24 +1259,21 @@ impl EntityInputHandler for Terminal {
         if cfg!(target_os = "android") && text.is_empty() {
             if let Some(range) = range {
                 let backspaces = ANDROID_SURROUNDING_TEXT.saturating_sub(range.start);
-                let deletes = range.end.saturating_sub(ANDROID_SURROUNDING_TEXT);
-                if (self.sticky_control || self.sticky_alt) && backspaces + deletes == 1 {
-                    let name = if backspaces == 1 {
-                        "backspace"
-                    } else {
-                        "delete"
-                    };
-                    self.send_key(TerminalKey {
+                let deletes = range
+                    .end
+                    .saturating_sub(ANDROID_SURROUNDING_TEXT)
+                    .min(ANDROID_SURROUNDING_TEXT);
+                for name in std::iter::repeat_n("backspace", backspaces)
+                    .chain(std::iter::repeat_n("delete", deletes))
+                {
+                    if !self.send_key(TerminalKey {
                         name: name.into(),
                         ..Default::default()
-                    });
-                    cx.notify();
-                } else if backspaces + deletes > 0 {
-                    self.shortcut(
-                        &("\x7f".repeat(backspaces) + &"\x1b[3~".repeat(deletes)),
-                        cx,
-                    );
+                    }) {
+                        break;
+                    }
                 }
+                cx.notify();
             }
         } else {
             self.commit_text(text, cx);
@@ -1621,7 +1617,14 @@ impl Render for Terminal {
                                             arcade::haptics::trigger(
                                                 arcade::haptics::Haptic::Warning,
                                             );
-                                            terminal.shortcut("\x03", cx);
+                                            terminal.send_input(|operator| {
+                                                operator.key(TerminalKey {
+                                                    name: "c".into(),
+                                                    control: true,
+                                                    ..Default::default()
+                                                })
+                                            });
+                                            cx.notify();
                                         })),
                                 )
                             })
