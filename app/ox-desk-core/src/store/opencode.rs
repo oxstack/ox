@@ -6,7 +6,7 @@ use crate::{
     changed::Changed,
     host_protocol::{AskView, SessionView, Timeline},
     links::Link,
-    runtime::{Billing, RequestId},
+    runtime::{Access, Billing, RequestId},
     transcript::Transcript,
 };
 use serde_json::{Value, json};
@@ -21,16 +21,34 @@ const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 /// Native I/O stays off the host actor. This transport is internal to the host.
 pub enum Command {
     Select(String),
-    Send(Option<String>, String),
+    Send {
+        /// None starts a new session.
+        id: Option<String>,
+        text: String,
+        /// A new session starts with the rules of this preset, if any.
+        access: Option<Access>,
+        /// What OX tells the agent along with this message, such as who sent it and,
+        /// on a session's first turn, how to use the OX tools and the memory brief.
+        /// The agent reads it; the transcript does not show it.
+        context: Option<String>,
+    },
+    SetAccess(String, Access),
     LoadOlder(String),
     Answer(String, RequestId, String, usize),
     AnswerQuestions(String, RequestId, String, Vec<Vec<String>>),
     Stop(String, u64),
+    /// Stop the session's turn if one runs, then let go of it. Its history stays.
+    End(String),
+    /// Create a session with this title and start no turn in it: the
+    /// destination of a session move.
+    Reserve(String, Option<Access>),
 }
 
 #[derive(Debug)]
 pub enum Event {
     Ready(Vec<SessionView>),
+    /// The process group of the stock server that writes this route's sessions.
+    Writer(u32),
     Snapshot {
         session: Box<SessionView>,
         transcript: Timeline,
@@ -53,6 +71,10 @@ pub enum Event {
 struct Pending {
     sending: Option<Option<String>>,
     submitted: Option<String>,
+    /// The worker or peer notice this send delivers, acknowledged when it finishes.
+    notice: Option<u64>,
+    /// The memory brief a new session's first turn carries.
+    attachment: Option<crate::memory::Attachment>,
 }
 
 pub type Completion = (String, Result<Option<String>, String>);
@@ -66,7 +88,30 @@ pub struct Project {
     asks: HashMap<String, Vec<AskView>>,
     sequences: HashMap<String, u64>,
     volatile: HashMap<String, HashSet<String>>,
+    /// Sessions a client opened or sent to, or that run a turn: the route's live
+    /// sessions. They share one stock server, so ending one frees no process until
+    /// the last is gone and the host closes the route.
+    opened: HashSet<String>,
+    /// Ends the route worker has not finished, by command key. A snapshot it
+    /// read before the end must not list the session as live again.
+    closing: HashMap<String, String>,
+    /// The key of the client action the host is about to dispatch.
+    next_key: Option<String>,
+    /// Counts the keys of actions the host itself dispatches.
+    host_keys: u64,
+    writer: Option<u32>,
+    /// Session moves reserving a destination session, by command key.
+    reserving: HashMap<String, String>,
+    /// Sessions a move is releasing, by command key.
+    releasing: HashMap<String, String>,
+    /// The draft the next send was made from, cleared only once stock accepts it.
+    next_submitted: Option<String>,
 }
+
+/// Prefixes the key of an action the host dispatched for itself: a worker launch, a
+/// handoff, a notice. Its new session is reported through `take_opened` and leaves
+/// the selection alone.
+const HOST_KEY: &str = "host:";
 
 impl Store {
     pub fn open_opencode(profile: Profile, tx: SyncSender<(String, Command)>) -> Self {
@@ -81,6 +126,14 @@ impl Store {
                 asks: HashMap::new(),
                 sequences: HashMap::new(),
                 volatile: HashMap::new(),
+                opened: HashSet::new(),
+                closing: HashMap::new(),
+                next_key: None,
+                host_keys: 0,
+                writer: None,
+                reserving: HashMap::new(),
+                releasing: HashMap::new(),
+                next_submitted: None,
             })),
         )
     }
@@ -101,6 +154,56 @@ impl Store {
             unreachable!("OpenCode link required")
         };
         project
+    }
+
+    fn opencode_opened(&mut self, id: &str) {
+        if self.opencode_mut().opened.insert(id.to_owned()) {
+            self.ended_threads.remove(id);
+            self.changed.mark(Changed::THREADS);
+        }
+    }
+
+    pub(super) fn opencode_live(&self) -> Vec<String> {
+        self.opencode().opened.iter().cloned().collect()
+    }
+
+    pub(super) fn opencode_has_live(&self, id: &str) -> bool {
+        self.opencode().opened.contains(id)
+    }
+
+    /// Let go of one session. The route worker stops its turn first if one runs.
+    pub(super) fn opencode_end(&mut self, id: &str) -> io::Result<()> {
+        if !self.opencode_has_live(id) {
+            return Err(io::Error::other("This session has no live process to end."));
+        }
+        self.opencode_end_as(id, format!("end:{id}"))
+    }
+
+    fn opencode_end_as(&mut self, id: &str, key: String) -> io::Result<()> {
+        self.opencode()
+            .tx
+            .try_send((key.clone(), Command::End(id.to_owned())))
+            .map_err(|_| io::Error::other("OpenCode is busy or offline"))?;
+        let project = self.opencode_mut();
+        project.closing.insert(key, id.to_owned());
+        project.opened.remove(id);
+        // The next open reads the session again from the first snapshot.
+        project.timelines.remove(id);
+        project.sequences.remove(id);
+        project.volatile.remove(id);
+        if project.asks.remove(id).is_some() {
+            self.asks.retain(|ask| ask.thread.as_deref() != Some(id));
+            self.changed.mark(Changed::ASK);
+        }
+        if let Some(t) = self.transcripts.get_mut(id) {
+            t.ready = false;
+            t.verified = false;
+            t.active_turn = None;
+            self.changed.transcript(id);
+        }
+        self.ended_threads.insert(id.to_owned());
+        self.changed.mark(Changed::THREADS);
+        Ok(())
     }
 
     pub fn opencode_has_pending(&self, key: &str) -> bool {
@@ -132,9 +235,11 @@ impl Store {
         self.state == Connection::Ready
             && !self.opencode_sending(id)
             && id.is_none_or(|id| {
-                self.transcripts
-                    .get(id)
-                    .is_some_and(|t| t.ready && t.active_turn().is_none())
+                !self.moving_threads.contains(id)
+                    && self
+                        .transcripts
+                        .get(id)
+                        .is_some_and(|t| t.ready && t.active_turn().is_none())
                     && self
                         .opencode()
                         .sessions
@@ -147,10 +252,129 @@ impl Store {
             })
     }
 
+    pub(super) fn opencode_writer(&self) -> Option<u32> {
+        self.opencode().writer
+    }
+
+    /// The session has no turn of its own yet. A moved session's first turn
+    /// carries the conversation it continues.
+    pub fn opencode_is_blank(&self, id: &str) -> bool {
+        self.is_opencode()
+            && self
+                .opencode()
+                .timelines
+                .get(id)
+                .is_some_and(|timeline| timeline.items.is_empty())
+    }
+
+    /// Reserve a session in the chosen target checkout. No turn starts in it;
+    /// the first one a person sends after the move carries the transferred context.
+    pub fn prepare_opencode_move_writer(
+        &mut self,
+        operation: String,
+        title: String,
+        access: Option<Access>,
+    ) -> io::Result<()> {
+        if !self.is_opencode() || self.state != Connection::Ready {
+            return Err(io::Error::other(
+                "Open the target OpenCode route before preparing a move.",
+            ));
+        }
+        if self
+            .opencode()
+            .reserving
+            .values()
+            .any(|active| active == &operation)
+        {
+            return Ok(());
+        }
+        if let Some(thread) = self.prepared_move_writers.get(&operation).cloned() {
+            self.finish_move_writer_preparation(&operation, Ok(thread));
+            return Ok(());
+        }
+        let key = format!("move:{operation}");
+        self.opencode()
+            .tx
+            .try_send((key.clone(), Command::Reserve(title, access)))
+            .map_err(|_| io::Error::other("OpenCode is busy or offline"))?;
+        self.opencode_mut().reserving.insert(key, operation);
+        Ok(())
+    }
+
+    /// Let go of an idle session for a move. The stock server keeps serving the
+    /// route's other sessions, and this one receives no further input.
+    pub(super) fn release_opencode_writer_for_move(&mut self, id: &str) -> io::Result<()> {
+        if self
+            .opencode()
+            .releasing
+            .values()
+            .any(|active| active == id)
+        {
+            return Ok(());
+        }
+        if !self.opencode_has_live(id) {
+            self.complete_move_writer_release(id, Ok(()));
+            return Ok(());
+        }
+        let key = format!("move-release:{id}");
+        self.opencode_end_as(id, key.clone())?;
+        self.opencode_mut().releasing.insert(key, id.to_owned());
+        Ok(())
+    }
+
+    /// Name the client action the next `dispatch` carries, so its completion is
+    /// acknowledged under that key.
+    pub fn opencode_key(&mut self, key: &str) {
+        self.opencode_mut().next_key = Some(key.to_owned());
+    }
+
+    pub fn opencode_forget_key(&mut self) {
+        if let Link::OpenCode(project) = &mut self.link {
+            project.next_key = None;
+        }
+    }
+
+    /// `dispatch` for this link: under the key the host named, or one of its own.
+    pub(crate) fn opencode_dispatch(&mut self, action: Action) -> io::Result<()> {
+        let project = self.opencode_mut();
+        let key = project.next_key.take().unwrap_or_else(|| {
+            project.host_keys += 1;
+            format!("{HOST_KEY}{}", project.host_keys)
+        });
+        self.dispatch_opencode(&key, action)
+    }
+
+    /// A new session is being created and has not reported its identity yet.
+    pub(super) fn opencode_opening(&self) -> bool {
+        self.is_opencode() && self.opencode_sending(None)
+    }
+
+    pub(super) fn opencode_access(&self, id: &str) -> Option<Access> {
+        serde_json::from_value(self.opencode().sessions.get(id)?.detail["access"].clone()).ok()
+    }
+
+    /// The next send was made from this draft. It is cleared when stock
+    /// accepts the send, if nobody edited it meanwhile.
+    pub fn opencode_submitted(&mut self, draft: String) {
+        self.opencode_mut().next_submitted = Some(draft);
+    }
+
+    /// Sessions whose end the route worker has not confirmed. Until it has,
+    /// their turn may still call the OX tools.
+    pub fn opencode_ending(&self) -> Vec<String> {
+        if !self.is_opencode() {
+            return Vec::new();
+        }
+        self.opencode().closing.values().cloned().collect()
+    }
+
     pub fn dispatch_opencode(&mut self, key: &str, action: Action) -> io::Result<()> {
+        let submitted = self.opencode_mut().next_submitted.take();
         let mut pending = Pending {
             sending: None,
-            submitted: None,
+            submitted,
+            notice: None,
+            attachment: None,
         };
         let command =
             match action {
@@ -193,13 +417,32 @@ impl Store {
                 }
                 Action::Submit(id) => {
                     let text = self.draft(id.as_deref()).to_owned();
-                    pending.sending = Some(id.clone());
                     pending.submitted = Some(text.clone());
-                    Command::Send(id, text)
+                    self.opencode_send(&mut pending, id, text)
                 }
-                Action::SendText(id, text) => {
-                    pending.sending = Some(id.clone());
-                    Command::Send(id, text)
+                Action::SendText(id, text) => self.opencode_send(&mut pending, id, text),
+                // The carried conversation is one delimited block ahead of the request.
+                Action::InjectHandoff(text, _) => self.opencode_send(&mut pending, None, text),
+                Action::SetNextAccess(access) => {
+                    self.set_next_access(access);
+                    self.changed.mark(Changed::CONNECTION);
+                    return Ok(());
+                }
+                Action::SetAccess(id, access) => {
+                    if !self.can_change_access(&id)
+                        || !Access::choices(self.profile.route.runtime).contains(&access)
+                    {
+                        return Err(io::Error::other(
+                            "Permissions cannot be changed for this thread right now",
+                        ));
+                    }
+                    if self.opencode_access(&id) == Some(access) {
+                        return Ok(());
+                    }
+                    Command::SetAccess(id, access)
+                }
+                Action::EndSession(id) | Action::ForceEndSession(id) => {
+                    return self.opencode_end(&id);
                 }
                 _ => {
                     return Err(io::Error::other(
@@ -211,7 +454,9 @@ impl Store {
             return Err(io::Error::other("OpenCode is connecting or offline"));
         }
         match &command {
-            Command::Send(owner, text) => {
+            Command::Send {
+                id: owner, text, ..
+            } => {
                 if !self.can_send(owner.as_deref()) {
                     return Err(io::Error::other(
                         "Open this OpenCode session before sending, or wait for its current turn",
@@ -224,6 +469,7 @@ impl Store {
             Command::Select(id)
             | Command::LoadOlder(id)
             | Command::Stop(id, _)
+            | Command::SetAccess(id, _)
             | Command::Answer(id, ..)
             | Command::AnswerQuestions(id, ..)
                 if self.catalog.get(id).is_none() =>
@@ -243,13 +489,39 @@ impl Store {
             .try_send((key.into(), command))
             .map_err(|_| io::Error::other("OpenCode is busy or offline"))?;
         if let Some(id) = select {
+            self.opencode_opened(&id);
             self.selected = Some(id);
         }
+        if let Some(Some(id)) = &pending.sending {
+            self.opencode_opened(&id.clone());
+        }
+        if pending.sending == Some(None) {
+            // The new session took the mode chosen for it.
+            self.next_preset = None;
+        }
         if let Some(owner) = &pending.sending {
+            pending.notice = self.worker_notice_id();
             self.opencode_send_changed(owner.as_deref());
         }
         self.opencode_mut().pending.insert(key.into(), pending);
         Ok(())
+    }
+
+    /// A message for a session, with what OX tells the agent along with it.
+    fn opencode_send(&self, pending: &mut Pending, id: Option<String>, text: String) -> Command {
+        pending.sending = Some(id.clone());
+        let (context, attachment) = if id.is_none() {
+            self.first_turn_context()
+        } else {
+            (self.sender_context(), None)
+        };
+        pending.attachment = attachment;
+        Command::Send {
+            access: id.is_none().then(|| self.next_access()).flatten(),
+            id,
+            text,
+            context: context.map(|context| format!("<ox-context>\n{context}\n</ox-context>")),
+        }
     }
 
     fn opencode_ask(&self, id: &RequestId) -> io::Result<(&String, &AskView)> {
@@ -293,8 +565,30 @@ impl Store {
                 }
                 self.opencode_snapshot(*session, transcript, asks)?;
             }
+            Event::Writer(group) => self.opencode_mut().writer = Some(group),
             Event::Finished { key, result } => {
-                if let Some(pending) = self.opencode_mut().pending.remove(&key) {
+                if let Some(operation) = self.opencode_mut().reserving.remove(&key) {
+                    let result = result.and_then(|id| {
+                        id.ok_or_else(|| "OpenCode did not report the reserved session.".to_owned())
+                    });
+                    if let Ok(id) = &result {
+                        self.moving_threads.insert(id.clone());
+                        self.unpublished_move_writers.insert(id.clone());
+                        self.prepared_move_writers
+                            .insert(operation.clone(), id.clone());
+                    }
+                    self.finish_move_writer_preparation(&operation, result);
+                } else if let Some(id) = self.opencode_mut().releasing.remove(&key) {
+                    self.opencode_mut().closing.remove(&key);
+                    self.complete_move_writer_release(&id, result.map(|_| ()));
+                } else if let Some(pending) = self.opencode_mut().pending.remove(&key) {
+                    if let Some(notice) = pending.notice {
+                        self.worker_notice_receipts.push(if result.is_ok() {
+                            super::WorkerNoticeReceipt::Accepted(notice)
+                        } else {
+                            super::WorkerNoticeReceipt::Rejected(notice)
+                        });
+                    }
                     if let Some(owner) = pending.sending {
                         if let Some(submitted) = &pending.submitted
                             && result.is_ok()
@@ -305,9 +599,30 @@ impl Store {
                         self.opencode_send_changed(owner.as_deref());
                     }
                     if let Ok(Some(id)) = &result {
-                        self.selected = Some(id.clone());
+                        if let Some(attachment) = pending.attachment {
+                            self.remember_memory_attachment(id, attachment);
+                        }
+                        self.opencode_opened(id);
+                        if key.starts_with(HOST_KEY) {
+                            self.host_opened = Some(id.clone());
+                        } else {
+                            self.selected = Some(id.clone());
+                        }
                     }
                     self.opencode_mut().completed.push((key, result));
+                } else if let Some(id) = self.opencode_mut().closing.remove(&key)
+                    && let Err(error) = result
+                {
+                    // Stock did not confirm the end: the session is still live,
+                    // and its turn may still run. Read it again.
+                    self.ended_threads.remove(&id);
+                    self.opencode_mut().opened.insert(id.clone());
+                    let _ = self
+                        .opencode()
+                        .tx
+                        .try_send((format!("{HOST_KEY}reread"), Command::Select(id.clone())));
+                    self.notice = Some(format!("OpenCode could not end the session: {error}"));
+                    self.changed.mark(Changed::THREADS | Changed::CONNECTION);
                 }
             }
             Event::StreamText {
@@ -325,6 +640,19 @@ impl Store {
                 self.state = Connection::Closed(reason.clone());
                 self.asks.clear();
                 self.opencode_mut().asks.clear();
+                self.opencode_mut().opened.clear();
+                self.opencode_mut().closing.clear();
+                self.opencode_mut().writer = None;
+                let reserving = std::mem::take(&mut self.opencode_mut().reserving);
+                for operation in reserving.into_values() {
+                    self.finish_move_writer_preparation(&operation, Err(reason.clone()));
+                }
+                // The host confirms a release the route did not answer from the
+                // exit of the stock server's process group.
+                let releasing = std::mem::take(&mut self.opencode_mut().releasing);
+                for id in releasing.into_values() {
+                    self.complete_move_writer_release(&id, Err(reason.clone()));
+                }
                 for (id, t) in &mut self.transcripts {
                     t.active_turn = None;
                     t.ready = false;
@@ -332,6 +660,8 @@ impl Store {
                     self.changed.transcript(id);
                 }
                 let pending = std::mem::take(&mut self.opencode_mut().pending);
+                // The route closed before it answered. Whether the turn started
+                // is unknown, so the host reconciles the notice against history.
                 self.opencode_mut()
                     .completed
                     .extend(pending.into_keys().map(|key| (key, Err(reason.clone()))));
@@ -460,6 +790,17 @@ impl Store {
             self.opencode_reset_parts(&id, &parts)?;
         }
         let last_result = session.last_result();
+        // A turn the host found running, such as one from before a restart, is live
+        // without any client having opened it.
+        if timeline.detail["active"].is_string()
+            && !self
+                .opencode()
+                .closing
+                .values()
+                .any(|closing| closing == &id)
+        {
+            self.opencode_opened(&id);
+        }
         self.opencode_row(session);
         let old = self
             .opencode_mut()
@@ -467,6 +808,7 @@ impl Store {
             .remove(&id)
             .unwrap_or_default();
         if old != timeline {
+            let moved = self.moved_history.contains_key(&id);
             let t = self.transcripts.entry(id.clone()).or_default();
             let same_order = old.items.len() <= timeline.items.len()
                 && old
@@ -482,6 +824,21 @@ impl Store {
             for (index, item) in timeline.items.iter().enumerate() {
                 if !same_order || old.items.get(index) != Some(item) {
                     let mut update = item.clone();
+                    // A moved session's first turn carried the conversation it
+                    // continues, which the moved history above it already shows.
+                    if moved
+                        && update.role == "user"
+                        && let Some((_, request)) = crate::handoff::split_claude_turn(&update.text)
+                    {
+                        let request = request.to_owned();
+                        update.detail = json!(crate::transcript::item::Item::UserMessage {
+                            content: vec![crate::transcript::item::Content {
+                                text: Some(request.clone()),
+                                path: None,
+                            }],
+                        });
+                        update.text = request;
+                    }
                     let key = crate::transcript::ItemKey {
                         turn: update.turn.clone(),
                         item: update.id.clone(),
@@ -536,6 +893,14 @@ impl Store {
                 detail: json!({}),
             });
         session.capabilities.push("open".into());
+        if self.can_change_access(id) {
+            session.capabilities.push("access".into());
+        }
+        if self.opencode_has_live(id) {
+            session.capabilities.push("end".into());
+        } else if self.is_ended(id) {
+            session.capabilities.push("ended".into());
+        }
         if self.can_send(Some(id)) {
             session.capabilities.push("send".into());
         }
@@ -548,6 +913,14 @@ impl Store {
         session.detail["route"] = json!(self.profile.route);
         session.detail["options"] = json!(self.options(Some(id)));
         session.detail["sending"] = json!(self.opencode_sending(Some(id)));
+        if let Some((nest, extra)) = self.host_annotations.get(id) {
+            if let (Some(target), Some(fields)) =
+                (session.detail.as_object_mut(), extra.as_object())
+            {
+                target.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            session.parent = session.parent.or_else(|| nest.clone());
+        }
         session
     }
 }
@@ -662,5 +1035,367 @@ mod tests {
             "first restored",
             "late fragments cannot change a finished turn"
         );
+    }
+
+    fn fixture() -> (Store, Scope, std::sync::mpsc::Receiver<(String, Command)>) {
+        let scope = Scope {
+            project: "/fixture".into(),
+            route: Runtime::OpenCode.route(Some("api/model".into())),
+        };
+        let (tx, commands) = std::sync::mpsc::sync_channel(8);
+        let mut store = Store::open_opencode(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "opencode".into(),
+            },
+            tx,
+        );
+        store.opencode_event(Event::Ready(Vec::new())).unwrap();
+        (store, scope, commands)
+    }
+
+    fn idle(id: &str, items: Vec<TimelineItem>) -> Event {
+        Event::Snapshot {
+            session: Box::new(SessionView {
+                id: id.into(),
+                title: "Thread".into(),
+                parent: None,
+                status: "idle".into(),
+                updated_at: 1,
+                capabilities: Vec::new(),
+                detail: json!({ "owned": true }),
+            }),
+            transcript: Timeline {
+                detail: json!({"active": null, "ready": true}),
+                items,
+                ..Default::default()
+            },
+            asks: Vec::new(),
+            sequence: None,
+        }
+    }
+
+    fn user(text: &str) -> TimelineItem {
+        TimelineItem {
+            turn: "turn".into(),
+            id: "user".into(),
+            role: "user".into(),
+            text: text.into(),
+            revision: 0,
+            detail: json!(crate::transcript::item::Item::UserMessage {
+                content: vec![crate::transcript::item::Content {
+                    text: Some(text.into()),
+                    path: None,
+                }],
+            }),
+        }
+    }
+
+    fn opened(store: &mut Store, commands: &std::sync::mpsc::Receiver<(String, Command)>) {
+        store.opencode_event(idle("thread", Vec::new())).unwrap();
+        store
+            .opencode_dispatch(Action::SelectThread("thread".into()))
+            .unwrap();
+        let (select, _) = commands.recv().unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key: select,
+                result: Ok(None),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn an_ending_session_stays_a_possible_tool_caller_until_stock_confirms_the_end() {
+        let (mut store, _, commands) = fixture();
+        opened(&mut store, &commands);
+        store
+            .dispatch_opencode("end", Action::EndSession("thread".into()))
+            .unwrap();
+        let (key, _) = commands.recv().unwrap();
+        assert_eq!(store.opencode_ending(), ["thread"]);
+        store
+            .opencode_event(Event::Finished {
+                key,
+                result: Ok(None),
+            })
+            .unwrap();
+        assert!(store.opencode_ending().is_empty());
+        assert!(store.is_ended("thread"));
+    }
+
+    #[test]
+    fn a_failed_end_keeps_the_session_live_and_reads_it_again() {
+        let (mut store, _, commands) = fixture();
+        opened(&mut store, &commands);
+        store
+            .dispatch_opencode("end", Action::EndSession("thread".into()))
+            .unwrap();
+        let (key, _) = commands.recv().unwrap();
+        assert!(store.is_ended("thread"));
+        store
+            .opencode_event(Event::Finished {
+                key,
+                result: Err("stock did not stop".into()),
+            })
+            .unwrap();
+        assert!(!store.is_ended("thread") && store.opencode_has_live("thread"));
+        assert!(store.opencode_ending().is_empty());
+        assert!(
+            store
+                .notice()
+                .is_some_and(|n| n.contains("stock did not stop"))
+        );
+        assert!(matches!(commands.try_recv(), Ok((_, Command::Select(id))) if id == "thread"));
+    }
+
+    #[test]
+    fn a_submitted_draft_is_cleared_only_when_stock_accepts_the_send() {
+        let (mut store, _, commands) = fixture();
+        opened(&mut store, &commands);
+        store.edit(Some("thread"), "request".into());
+        store.opencode_submitted("request".into());
+        store
+            .dispatch_opencode(
+                "refused",
+                Action::SendText(Some("thread".into()), "carried".into()),
+            )
+            .unwrap();
+        let (key, _) = commands.recv().unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key,
+                result: Err("refused".into()),
+            })
+            .unwrap();
+        assert_eq!(store.draft(Some("thread")), "request");
+        store.opencode_submitted("request".into());
+        store
+            .dispatch_opencode(
+                "accepted",
+                Action::SendText(Some("thread".into()), "carried".into()),
+            )
+            .unwrap();
+        let (key, _) = commands.recv().unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key,
+                result: Ok(None),
+            })
+            .unwrap();
+        assert_eq!(store.draft(Some("thread")), "");
+    }
+
+    #[test]
+    fn a_move_releases_one_session_and_waits_for_the_route_to_let_go() {
+        let (mut store, _, commands) = fixture();
+        store.opencode_event(Event::Writer(4242)).unwrap();
+        store.opencode_event(idle("thread", Vec::new())).unwrap();
+        store
+            .opencode_dispatch(Action::SelectThread("thread".into()))
+            .unwrap();
+        let (select, _) = commands.recv().unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key: select,
+                result: Ok(None),
+            })
+            .unwrap();
+        assert_eq!(store.move_writer_group("thread"), Some(4242));
+        assert!(store.can_send(Some("thread")));
+
+        store.release_writer_for_move("thread").unwrap();
+        let (key, command) = commands.recv().unwrap();
+        assert!(matches!(command, Command::End(id) if id == "thread"));
+        assert!(store.take_move_writer_releases().is_empty());
+        // A repeated request while the route answers sends nothing more.
+        store.opencode_event(idle("thread", Vec::new())).unwrap();
+        assert!(
+            !store.can_send(Some("thread")),
+            "a moving session takes no input"
+        );
+        store
+            .opencode_event(Event::Finished {
+                key,
+                result: Ok(None),
+            })
+            .unwrap();
+        assert_eq!(
+            store.take_move_writer_releases(),
+            [crate::store::MoveWriterRelease {
+                thread: "thread".into(),
+                result: Ok(()),
+            }]
+        );
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_closed_route_does_not_confirm_a_release_it_never_answered() {
+        let (mut store, _, commands) = fixture();
+        store.opencode_event(idle("thread", Vec::new())).unwrap();
+        store
+            .opencode_dispatch(Action::SelectThread("thread".into()))
+            .unwrap();
+        let (select, _) = commands.recv().unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key: select,
+                result: Ok(None),
+            })
+            .unwrap();
+        store.release_writer_for_move("thread").unwrap();
+        store.opencode_event(Event::Closed("gone".into())).unwrap();
+        assert_eq!(
+            store.take_move_writer_releases(),
+            [crate::store::MoveWriterRelease {
+                thread: "thread".into(),
+                result: Err("gone".into()),
+            }]
+        );
+        assert_eq!(store.move_writer_group("thread"), None);
+    }
+
+    #[test]
+    fn a_move_destination_is_reserved_without_a_turn_and_hidden_until_it_is_enabled() {
+        let (mut store, scope, commands) = fixture();
+        store
+            .prepare_opencode_move_writer("move".into(), "Moved".into(), Some(Access::Workspace))
+            .unwrap();
+        // The same reservation asked twice creates one session.
+        store
+            .prepare_opencode_move_writer("move".into(), "Moved".into(), Some(Access::Workspace))
+            .unwrap();
+        let (key, command) = commands.recv().unwrap();
+        assert!(matches!(
+            command,
+            Command::Reserve(title, Some(Access::Workspace)) if title == "Moved"
+        ));
+        assert!(commands.try_recv().is_err());
+        store.opencode_event(idle("target", Vec::new())).unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key,
+                result: Ok(Some("target".into())),
+            })
+            .unwrap();
+        assert_eq!(
+            store.take_move_writer_preparations(),
+            [crate::store::MoveWriterPreparation {
+                operation: "move".into(),
+                result: Ok("target".into()),
+            }]
+        );
+        assert!(store.host_snapshot(&scope).sessions.is_empty());
+        assert!(
+            store.take_opened().is_none(),
+            "a reservation is no new session to announce"
+        );
+        assert!(store.enable_prepared_move_writer("move", "target"));
+        assert_eq!(store.host_snapshot(&scope).sessions[0].id, "target");
+        assert!(store.opencode_is_blank("target"));
+
+        // Its first turn carried the conversation it continues, which the moved
+        // history above it already shows.
+        store.show_moved_history("target", Vec::new(), None);
+        let turn = "<ox-handoff>\ncarried\n</ox-handoff>\n\ncontinue here";
+        store
+            .opencode_event(idle("target", vec![user(turn)]))
+            .unwrap();
+        assert!(!store.opencode_is_blank("target"));
+        let shown = &store.host_snapshot(&scope).transcripts["target"];
+        assert_eq!(shown.items.last().unwrap().text, "continue here");
+    }
+
+    #[test]
+    fn a_failed_reservation_reports_its_reason() {
+        let (mut store, _, commands) = fixture();
+        store
+            .prepare_opencode_move_writer("move".into(), "Moved".into(), None)
+            .unwrap();
+        let (key, _) = commands.recv().unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key,
+                result: Err("refused".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            store.take_move_writer_preparations(),
+            [crate::store::MoveWriterPreparation {
+                operation: "move".into(),
+                result: Err("refused".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_host_launch_opens_a_session_in_its_mode_without_taking_the_selection() {
+        let (mut store, _, commands) = fixture();
+        store
+            .opencode_dispatch(Action::SetNextAccess(Access::ReadOnly))
+            .unwrap();
+        assert_eq!(store.next_access(), Some(Access::ReadOnly));
+        store
+            .dispatch(Action::InjectHandoff(
+                "block and request".into(),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert!(store.opening_thread());
+        let (key, command) = commands.recv().unwrap();
+        assert!(matches!(
+            command,
+            Command::Send { id: None, text, access: Some(Access::ReadOnly), .. }
+                if text == "block and request"
+        ));
+        store.opencode_event(idle("opened", Vec::new())).unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key,
+                result: Ok(Some("opened".into())),
+            })
+            .unwrap();
+        assert_eq!(store.take_opened().as_deref(), Some("opened"));
+        assert_eq!(store.selected(), None);
+        assert!(!store.opening_thread());
+    }
+
+    #[test]
+    fn a_notice_is_acknowledged_when_the_route_accepts_or_refuses_it() {
+        let (mut store, _, commands) = fixture();
+        store.opencode_event(idle("thread", Vec::new())).unwrap();
+        store
+            .opencode_dispatch(Action::SelectThread("thread".into()))
+            .unwrap();
+        let (select, _) = commands.recv().unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key: select,
+                result: Ok(None),
+            })
+            .unwrap();
+        for (id, result, expected) in [
+            (7, Ok(None), crate::store::WorkerNoticeReceipt::Accepted(7)),
+            (
+                8,
+                Err("busy".to_owned()),
+                crate::store::WorkerNoticeReceipt::Rejected(8),
+            ),
+        ] {
+            store
+                .dispatch_as(
+                    Action::SendText(Some("thread".into()), "notice".into()),
+                    crate::surface::Sender::PeerNotice { id },
+                )
+                .unwrap();
+            let (key, _) = commands.recv().unwrap();
+            assert!(store.take_worker_notice_receipts().is_empty());
+            store
+                .opencode_event(Event::Finished { key, result })
+                .unwrap();
+            assert_eq!(store.take_worker_notice_receipts(), [expected]);
+        }
     }
 }

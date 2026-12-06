@@ -154,16 +154,20 @@ impl Adapter {
         Ok(())
     }
 
-    pub(super) fn api_create(&self, title: &str) -> Result<NativeSession> {
+    pub(super) fn api_create(&self, title: &str, rules: Option<Value>) -> Result<NativeSession> {
+        let mut body = json!({
+            "title": title,
+            "model": { "providerID": "ox", "id": self.profile.owner().billing_alias() },
+        });
+        if let Some(rules) = rules {
+            body["permissions"] = rules;
+        }
         let created: Data<SessionInfo> = self.json(
             "create a session",
             Method::POST,
             &["api", "session"],
             &[],
-            Some(json!({
-                "title": title,
-                "model": { "providerID": "ox", "id": self.profile.owner().billing_alias() },
-            })),
+            Some(body),
         )?;
         Ok(created.data.into())
     }
@@ -191,6 +195,23 @@ impl Adapter {
         if accepted.data["id"] != message || accepted.data["sessionID"] != session {
             return Err(Error::InvalidResponse(
                 "OpenCode accepted a different prompt",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `resume: false` holds the message until the prompt that follows runs.
+    pub(super) fn api_synthetic(&self, session: &str, text: &str) -> Result<()> {
+        let accepted: Data<Value> = self.json(
+            "add context",
+            Method::POST,
+            &["api", "session", session, "synthetic"],
+            &[],
+            Some(json!({ "text": text, "resume": false })),
+        )?;
+        if accepted.data["sessionID"] != session {
+            return Err(Error::InvalidResponse(
+                "OpenCode added context to a different session",
             ));
         }
         Ok(())

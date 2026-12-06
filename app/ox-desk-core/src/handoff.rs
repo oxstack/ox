@@ -860,7 +860,7 @@ impl HandoffStart {
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             return None;
         }
-        let usage = "Use /handoff [@host] <codex|claude|antigravity> [--mode <mode>] <request>. Codex and Claude also accept :<alias>.";
+        let usage = "Use /handoff [@host] <codex|claude|antigravity|opencode:ALIAS> [--mode <mode>] <request>. Codex and Claude also accept :<alias>.";
         let rest = rest.trim_start();
         let (host, rest) = if let Some(named) = rest.strip_prefix('@') {
             let Some((host, rest)) = named.split_once(char::is_whitespace) else {
@@ -885,6 +885,7 @@ impl HandoffStart {
             "codex" => Runtime::Codex,
             "claude" => Runtime::Claude,
             "antigravity" => Runtime::Antigravity,
+            "opencode" => Runtime::OpenCode,
             _ => return Some(Err(usage.into())),
         };
         let mut request = words.next().unwrap_or("").trim_start();
@@ -911,8 +912,11 @@ impl HandoffStart {
         Some(start.validate().map(|()| start))
     }
     pub fn validate(&self) -> Result<(), String> {
-        if self.runtime == Runtime::OpenCode {
-            return Err("Hosted OpenCode does not support session handoff.".into());
+        if self.runtime == Runtime::OpenCode && self.model.is_none() {
+            return Err(
+                "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
+                    .into(),
+            );
         }
         if self.request.trim().is_empty() {
             return Err("Write the request for the new session.".into());
@@ -1326,8 +1330,7 @@ mod tests {
             selection: selection.refs.clone(),
         };
         let (sent, first) = match to {
-            Runtime::OpenCode => panic!("Hosted OpenCode is not a handoff target"),
-            Runtime::Claude | Runtime::Antigravity => {
+            Runtime::Claude | Runtime::Antigravity | Runtime::OpenCode => {
                 let turn = context_turn(&source, &selection, request, to == Runtime::Claude);
                 (turn.clone(), turn)
             }

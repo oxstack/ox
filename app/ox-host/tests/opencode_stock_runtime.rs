@@ -86,8 +86,8 @@ fn reconciles_stock_sessions_approvals_and_restart() {
         .is_err()
     );
     for (id, title) in [(first, "first"), (second, "second")] {
-        runtime.create(&owner, id, title).unwrap();
-        runtime.create(&owner, id, title).unwrap();
+        runtime.create(&owner, id, title, None).unwrap();
+        runtime.create(&owner, id, title, None).unwrap();
     }
     assert_eq!(runtime.sessions(&owner).unwrap().len(), 2);
     assert!(matches!(
@@ -106,15 +106,18 @@ fn reconciles_stock_sessions_approvals_and_restart() {
     let mut stream = runtime.events(&owner, first).unwrap();
     event(&mut stream, "server.connected");
     assert_eq!(
-        runtime.send(&owner, first, 1, "reconnect").unwrap().phase,
+        runtime
+            .send(&owner, first, 1, "reconnect", None)
+            .unwrap()
+            .phase,
         Phase::Pending
     );
     assert!(matches!(
-        runtime.send(&owner, first, 1, "replacement"),
+        runtime.send(&owner, first, 1, "replacement", None),
         Err(Error::ConflictingSend)
     ));
     assert!(matches!(
-        runtime.send(&owner, first, 2, "overlap"),
+        runtime.send(&owner, first, 2, "overlap", None),
         Err(Error::TurnInProgress)
     ));
     event(&mut stream, "message.part.delta");
@@ -132,7 +135,10 @@ fn reconciles_stock_sessions_approvals_and_restart() {
     assert_eq!(previous.transcript.items, final_turn.transcript.items[..1]);
     assert!(previous.before.is_none());
     assert_eq!(
-        runtime.send(&owner, first, 1, "reconnect").unwrap().phase,
+        runtime
+            .send(&owner, first, 1, "reconnect", None)
+            .unwrap()
+            .phase,
         Phase::Completed
     );
 
@@ -143,7 +149,7 @@ fn reconciles_stock_sessions_approvals_and_restart() {
     ] {
         let mut stream = runtime.events(&owner, first).unwrap();
         event(&mut stream, "server.connected");
-        runtime.send(&owner, first, sequence, prompt).unwrap();
+        runtime.send(&owner, first, sequence, prompt, None).unwrap();
         event(&mut stream, "permission.asked");
         drop(stream);
         let snapshot = runtime.read(&owner, first).unwrap();
@@ -189,7 +195,9 @@ fn reconciles_stock_sessions_approvals_and_restart() {
 
     let mut stream = runtime.events(&owner, first).unwrap();
     event(&mut stream, "server.connected");
-    runtime.send(&owner, first, 4, "cancel approval").unwrap();
+    runtime
+        .send(&owner, first, 4, "cancel approval", None)
+        .unwrap();
     event(&mut stream, "permission.asked");
     drop(stream);
     let ask = runtime.read(&owner, first).unwrap().asks.remove(0);
@@ -203,7 +211,9 @@ fn reconciles_stock_sessions_approvals_and_restart() {
         Err(Error::UnknownPermission)
     ));
     assert!(!project.join("cancel.txt").exists());
-    runtime.send(&owner, first, 5, "cancel approval").unwrap();
+    runtime
+        .send(&owner, first, 5, "cancel approval", None)
+        .unwrap();
     assert_eq!(
         runtime.stop(&owner, first, 5).unwrap().phase,
         Phase::Stopped
@@ -212,7 +222,9 @@ fn reconciles_stock_sessions_approvals_and_restart() {
 
     let mut stream = runtime.events(&owner, second).unwrap();
     event(&mut stream, "server.connected");
-    runtime.send(&owner, second, 1, "cancel approval").unwrap();
+    runtime
+        .send(&owner, second, 1, "cancel approval", None)
+        .unwrap();
     event(&mut stream, "permission.asked");
     drop(stream);
     let pre_restart = runtime.read(&owner, second).unwrap().asks.remove(0);
@@ -244,12 +256,12 @@ fn reconciles_stock_sessions_approvals_and_restart() {
     ));
     assert_eq!(
         restarted
-            .send(&owner, first, 5, "cancel approval")
+            .send(&owner, first, 5, "cancel approval", None)
             .unwrap()
             .phase,
         Phase::Stopped
     );
-    restarted.send(&owner, first, 6, "next").unwrap();
+    restarted.send(&owner, first, 6, "next", None).unwrap();
     let ready = terminal(&mut restarted, &owner, first);
     assert_eq!(text(&ready, "assistant", "fresh"), 1, "{ready:#?}");
     assert_eq!(text(&ready, "assistant", "first restored"), 1);
@@ -258,7 +270,7 @@ fn reconciles_stock_sessions_approvals_and_restart() {
 
     let mut stream = restarted.events(&owner, first).unwrap();
     event(&mut stream, "server.connected");
-    restarted.send(&owner, first, 7, "read tool").unwrap();
+    restarted.send(&owner, first, 7, "read tool", None).unwrap();
     event(&mut stream, "permission.asked");
     drop(stream);
     let ask = restarted.read(&owner, first).unwrap().asks.remove(0);
@@ -274,23 +286,27 @@ fn reconciles_stock_sessions_approvals_and_restart() {
             item.role == "tool" && item.text.contains("The fixture read this file.")
         })
     );
-    restarted.send(&owner, first, 8, "provider error").unwrap();
+    restarted
+        .send(&owner, first, 8, "provider error", None)
+        .unwrap();
     let failed = terminal(&mut restarted, &owner, first);
     assert_eq!(failed.receipt.unwrap().phase, Phase::Failed);
     assert_eq!(failed.session.status, "failed");
 
-    restarted.send(&owner, first, 9, "automatic").unwrap();
+    restarted.send(&owner, first, 9, "automatic", None).unwrap();
     let allowed = terminal(&mut restarted, &owner, first);
     assert_eq!(allowed.receipt.unwrap().phase, Phase::Completed);
     assert!(allowed.asks.is_empty());
     assert_eq!(fs::read(project.join("automatic.txt")).unwrap(), b"OK");
 
     let question = Uuid::new_v4();
-    restarted.create(&owner, question, "Question").unwrap();
+    restarted
+        .create(&owner, question, "Question", None)
+        .unwrap();
     let mut stream = restarted.events(&owner, question).unwrap();
     event(&mut stream, "server.connected");
     restarted
-        .send(&owner, question, 1, "native question")
+        .send(&owner, question, 1, "native question", None)
         .unwrap();
     event(&mut stream, "question.asked");
     let ask = restarted.read(&owner, question).unwrap().asks.remove(0);
@@ -334,7 +350,7 @@ fn reconciles_stock_sessions_approvals_and_restart() {
         Phase::Completed
     );
     restarted
-        .send(&owner, question, 2, "native question")
+        .send(&owner, question, 2, "native question", None)
         .unwrap();
     event(&mut stream, "question.asked");
     let ask = restarted.read(&owner, question).unwrap().asks.remove(0);
@@ -352,15 +368,17 @@ fn reconciles_stock_sessions_approvals_and_restart() {
 
     let other = Uuid::new_v4();
     let parent = Uuid::new_v4();
-    restarted.create(&owner, other, "Other").unwrap();
-    restarted.create(&owner, parent, "Task").unwrap();
+    restarted.create(&owner, other, "Other", None).unwrap();
+    restarted.create(&owner, parent, "Task", None).unwrap();
     let mut stream = restarted.events(&owner, other).unwrap();
-    restarted.send(&owner, other, 1, "deny").unwrap();
+    restarted.send(&owner, other, 1, "deny", None).unwrap();
     event(&mut stream, "permission.asked");
     let other_ask = restarted.read(&owner, other).unwrap().asks.remove(0);
     let mut stream = restarted.route_events(&owner).unwrap();
     event(&mut stream, "server.connected");
-    restarted.send(&owner, parent, 1, "native task").unwrap();
+    restarted
+        .send(&owner, parent, 1, "native task", None)
+        .unwrap();
     let native_child_ask = event(&mut stream, "permission.asked");
     let mut child_ask = None;
     wait_for(|| {
@@ -446,8 +464,12 @@ fn reconciles_stock_sessions_approvals_and_restart() {
         .unwrap();
 
     let parent = Uuid::new_v4();
-    restarted.create(&owner, parent, "Allow task").unwrap();
-    restarted.send(&owner, parent, 1, "native task").unwrap();
+    restarted
+        .create(&owner, parent, "Allow task", None)
+        .unwrap();
+    restarted
+        .send(&owner, parent, 1, "native task", None)
+        .unwrap();
     let mut child_ask = None;
     wait_for(|| {
         child_ask = restarted

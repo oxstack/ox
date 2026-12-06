@@ -11,6 +11,8 @@ impl Store {
         }
         if self.is_antigravity() {
             self.antigravity_access(id)
+        } else if self.is_opencode() {
+            self.opencode_access(id?)
         } else if self.is_session_scoped() {
             self.claude_applied_access(id)
         } else {
@@ -23,7 +25,11 @@ impl Store {
     pub fn applied_ceiling(&self, id: Option<&str>) -> Option<crate::modes::Level> {
         let runtime = self.profile.route.runtime;
         let preset = |access| crate::modes::Level::of(runtime, access);
-        if self.remote().is_some() || self.is_session_scoped() || self.is_antigravity() {
+        if self.remote().is_some()
+            || self.is_session_scoped()
+            || self.is_antigravity()
+            || self.is_opencode()
+        {
             return self.applied_access(id).and_then(preset);
         }
         let t = self.transcript(id?)?;
@@ -180,6 +186,9 @@ impl Store {
                     .is_some_and(|t| t.active_turn().is_none())
                 && !self.antigravity_access_choices(id).is_empty();
         }
+        if self.is_opencode() {
+            return self.can_send(Some(id));
+        }
         (self.can_send(Some(id))
             || self.can_configure_saved_claude(id)
             || (self.resume_held(id)
@@ -214,6 +223,9 @@ impl Store {
         }
         if self.is_antigravity() {
             return self.antigravity_set_access(id, preset);
+        }
+        if self.is_opencode() {
+            return self.opencode_dispatch(crate::actions::Action::SetAccess(id.into(), preset));
         }
         if self.is_session_scoped() {
             if self.can_configure_saved_claude(id) {

@@ -35,9 +35,15 @@ impl HostLink {
             Self::Remote(host) => Some(host),
         }
     }
-    pub(crate) fn local_opencode_available(&self, project: &Path) -> io::Result<bool> {
+    /// Whether the host this link reaches can run OpenCode for `project`.
+    pub(crate) fn opencode_available(&self, project: &Path) -> io::Result<bool> {
         if self.remote().is_some() {
-            return Ok(false);
+            // A paired host lists OpenCode among its routes when it has it installed.
+            return Ok(self
+                .check_project(project)?
+                .routes
+                .iter()
+                .any(|route| route.runtime == ox_desk_core::runtime::Runtime::OpenCode));
         }
         // The picker checks the running host without preparing a session subscription.
         let Some(mut socket) = connect_running(&Paths::discover()?)? else {

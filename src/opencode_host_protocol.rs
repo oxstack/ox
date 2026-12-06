@@ -10,6 +10,18 @@ const MAX_FRAME: usize = 16 * 1024;
 pub struct Launch {
     pub profile: PathBuf,
     pub model: String,
+    /// How the route's sessions reach the OX tools through the session host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Tools>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tools {
+    /// The host's lifetime socket, which serves the OX tools.
+    pub socket: PathBuf,
+    /// The helper credential the host issued for this route.
+    pub token: String,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -202,7 +202,7 @@ fn accepts_a_different_version_with_the_same_scoped_session_contract() {
     });
     let (address, server) = listen(first.clone(), script);
     let adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
-    let session = adapter.create(&first, "test").unwrap();
+    let session = adapter.create(&first, "test", None).unwrap();
     assert!(matches!(
         adapter.history(&foreign, &session, 20, None),
         Err(Error::OwnerMismatch)
@@ -212,7 +212,7 @@ fn accepts_a_different_version_with_the_same_scoped_session_contract() {
         Err(Error::InvalidInput(_))
     ));
     adapter
-        .push_text(&first, &session, "msg_1", "hello")
+        .push_text(&first, &session, "msg_1", "hello", None)
         .unwrap();
     let page = adapter.history(&first, &session, 1, None).unwrap();
     assert_eq!(page.before.as_deref(), Some("previous"));
@@ -268,7 +268,7 @@ fn fences_an_ambiguous_stop_until_the_exact_stale_ask_is_gone() {
     ]);
     let (address, server) = listen(scope.clone(), script);
     let mut adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
-    let session = adapter.create(&scope, "test").unwrap();
+    let session = adapter.create(&scope, "test", None).unwrap();
     assert!(matches!(
         adapter.cancel(&scope, &session),
         Err(Error::NativeStatus {
@@ -277,7 +277,7 @@ fn fences_an_ambiguous_stop_until_the_exact_stale_ask_is_gone() {
         })
     ));
     assert!(matches!(
-        adapter.push_text(&scope, &session, "msg_1", "hello"),
+        adapter.push_text(&scope, &session, "msg_1", "hello", None),
         Err(Error::BlockedByCancellation)
     ));
     assert!(matches!(
@@ -356,7 +356,7 @@ fn event_timeout_tracks_inactivity_instead_of_the_age_of_the_stream() {
     let profile = Profile::prepare(root.path(), scope.clone()).unwrap();
     let (address, startup_server) = listen(scope.clone(), startup(&profile));
     let mut adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
-    adapter.create(&scope, "test").unwrap();
+    adapter.create(&scope, "test", None).unwrap();
     startup_server.join().unwrap();
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -527,9 +527,9 @@ fn speaks_the_api_contract_when_the_server_offers_it() {
     });
     let (address, server) = listen(first.clone(), script);
     let adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
-    let session = adapter.create(&first, "test").unwrap();
+    let session = adapter.create(&first, "test", None).unwrap();
     adapter
-        .push_text(&first, &session, "msg_1", "hello")
+        .push_text(&first, &session, "msg_1", "hello", None)
         .unwrap();
     let page = adapter.history(&first, &session, 2, None).unwrap();
     assert_eq!(page.before, None);

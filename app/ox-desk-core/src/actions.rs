@@ -114,6 +114,9 @@ impl Store {
         if self.remote().is_some() {
             return self.dispatch_remote(action);
         }
+        if self.is_opencode() {
+            return self.opencode_dispatch(action).map(|()| Effect::Applied);
+        }
         match action {
             Action::ConfirmAliasAndResume(row) => self.select_catalog_origin(*row, true)?,
             Action::OpenCatalogRow(row) => self.select_from_catalog(*row)?,

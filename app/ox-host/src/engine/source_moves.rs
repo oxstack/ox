@@ -7,8 +7,16 @@ use crate::{
     move_writer::WriterGroup,
 };
 use ox_desk_core::host_protocol::Timeline;
-use std::{collections::HashMap, io, path::Path};
+use std::{
+    collections::HashMap,
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
+
+/// How often a move that waits on this host is looked at again.
+pub(super) const CHECK_EVERY: Duration = Duration::from_secs(1);
 
 pub(super) struct SourceMoves {
     pub(super) ledger: Ledger,
@@ -283,6 +291,20 @@ impl Engine {
                 .pending
                 .iter()
                 .any(|notice| &notice.scope == scope && &notice.session == thread)
+    }
+
+    /// When to look again at a move that waits for something on this host
+    /// which sends no message when it happens: the thread falling quiet, or
+    /// its writer's processes exiting. Without it such a move advanced only
+    /// when another timer came due, up to a minute later.
+    pub(super) fn move_check_deadline(&self) -> Option<Instant> {
+        self.source_moves
+            .ledger
+            .pending_sources()
+            .ok()?
+            .iter()
+            .any(|(_, status)| matches!(status, Status::Queued | Status::Fenced | Status::Released))
+            .then_some(self.next_move_check)
     }
 
     pub(super) fn advance_source_moves(&mut self) -> io::Result<()> {

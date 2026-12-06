@@ -1134,10 +1134,9 @@ ox host project new-thread-route set antigravity
 ox host project new-thread-route unset
 ```
 
-A route is `codex`, `claude`, `antigravity`, `codex:ALIAS` or `claude:ALIAS`.
-The host refuses a runtime it does not have installed. OpenCode cannot be the
-default: OpenCode threads are started from OX Desktop on the computer that runs
-them, and the host offers them to no other client. The
+A route is `codex`, `claude`, `antigravity`, `codex:ALIAS`, `claude:ALIAS` or
+`opencode:ALIAS`. The host refuses a runtime it does not have installed.
+OpenCode runs on OX API models only, so it always names an alias. The
 default is saved in the host's projects file, so it shares the projects'
 revision check and **Repair**, which keeps it when it is a route OX can open
 and otherwise drops it with a note.
@@ -1150,9 +1149,10 @@ In OX Desktop, use **Continue in…** in the command palette or type one of thes
 /handoff codex:<alias> <request>
 /handoff claude[:<alias>] <request>
 /handoff antigravity <request>
+/handoff opencode:<alias> <request>
 ```
 
-On the phone, use **Continue in…** in the session menu. The new session receives a budgeted selection of the source's messages and most recent visible plan, followed by your request. Codex and Claude Code can use `read_ox_thread` for remaining source context. Unless you choose a mode with `--mode` or in the sheet, the target starts in the mode saved for new sessions of its runtime (Settings › Accounts › Agents), YOLO included, on the host it starts on. With none saved, it inherits a supported permission mode from its source. The source must be idle with no pending requests. OX identifies the receiving provider before sending a conversation to it.
+On the phone, use **Continue in…** in the session menu. The new session receives a budgeted selection of the source's messages and most recent visible plan, followed by your request. Codex, Claude Code and OpenCode can use `read_ox_thread` for remaining source context. Unless you choose a mode with `--mode` or in the sheet, the target starts in the mode saved for new sessions of its runtime (Settings › Accounts › Agents), YOLO included, on the host it starts on. With none saved, it inherits a supported permission mode from its source. An OpenCode session on **OpenCode default** follows its project's own rules, which OX cannot verify, so it passes on no mode: choose a preset for that session, or save one under **New OpenCode sessions**. The source must be idle with no pending requests. OX identifies the receiving provider before sending a conversation to it.
 
 #### Antigravity
 

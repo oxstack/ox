@@ -35,6 +35,28 @@ pub(super) struct Outgoing {
     reopening: HashMap<Uuid, u64>,
     cancellations: HashMap<Uuid, CancellationDelivery>,
     pub(super) errors: HashMap<Uuid, String>,
+    /// Committed moves whose destination could not be reached: how many
+    /// times each was tried, and when it is tried again.
+    activations: HashMap<Uuid, (u32, Instant)>,
+}
+
+/// How long to wait before telling the destination again that a move is
+/// committed, after that many failures to reach it.
+pub(super) fn activation_wait(failures: u32) -> Duration {
+    Duration::from_secs(match failures {
+        0 | 1 => 2,
+        2 => 5,
+        3 => 15,
+        _ => 30,
+    })
+}
+
+/// The destination was not reached, as opposed to reached and refusing.
+fn unreached(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotConnected | io::ErrorKind::TimedOut
+    )
 }
 
 enum CancellationDelivery {
@@ -58,6 +80,15 @@ pub(crate) enum Outcome {
 }
 
 impl Outgoing {
+    /// When the next committed move is told to its destination again.
+    pub(super) fn activation_deadline(&self) -> Option<Instant> {
+        self.activations
+            .iter()
+            .filter(|(id, _)| !self.transferring.contains(id))
+            .map(|(_, (_, at))| *at)
+            .min()
+    }
+
     pub(super) fn project_row(
         &self,
         ledger: &Ledger,
@@ -334,6 +365,7 @@ impl Engine {
             self.source_moves.ledger.cancel_source(&plan)?;
         }
         self.move_send.errors.remove(&id);
+        self.move_send.activations.remove(&id);
         self.move_send.reopening.remove(&id);
         if matches!(command, Action::RetryMove(_)) {
             let ledger = &self.source_moves.ledger;
@@ -409,6 +441,26 @@ impl Engine {
                 (plan, result)
             }
             Outcome::Activated(plan, result) => {
+                // The thread is committed to the destination and writable on
+                // neither host until the destination hears of it. A
+                // destination that was out of reach is told again without
+                // waiting for someone to press Retry.
+                match &result {
+                    Err(error) if unreached(error) => {
+                        let failures = self
+                            .move_send
+                            .activations
+                            .get(&plan.id)
+                            .map_or(1, |(failures, _)| failures + 1);
+                        self.move_send.activations.insert(
+                            plan.id,
+                            (failures, Instant::now() + activation_wait(failures)),
+                        );
+                    }
+                    _ => {
+                        self.move_send.activations.remove(&plan.id);
+                    }
+                }
                 let result =
                     result.and_then(|receipt| self.confirm_move(plan.target_host, &receipt));
                 (plan, result)
@@ -424,7 +476,24 @@ impl Engine {
 
     pub(super) fn drive_move_transfers(&mut self) -> io::Result<()> {
         self.drive_move_cancellations()?;
-        for (plan, phase) in self.source_moves.ledger.pending_sources()? {
+        let pending = self.source_moves.ledger.pending_sources()?;
+        // A move that is no longer committed and waiting has nothing to retry.
+        self.move_send.activations.retain(|id, _| {
+            pending
+                .iter()
+                .any(|(plan, phase)| plan.id == *id && *phase == Status::Committed)
+        });
+        for (plan, phase) in pending {
+            if phase == Status::Committed
+                && !self.move_send.transferring.contains(&plan.id)
+                && self
+                    .move_send
+                    .activations
+                    .get(&plan.id)
+                    .is_some_and(|(_, at)| *at <= Instant::now())
+            {
+                self.move_send.errors.remove(&plan.id);
+            }
             self.publish_move_progress(&plan.source.scope, &plan.source.native)?;
             if self.move_send.transferring.contains(&plan.id)
                 || self.move_send.errors.contains_key(&plan.id)
