@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from host_antigravity_session import Client, ready, response, setup, snapshot
+from host_antigravity_session import Client, ask, ready, response, setup, snapshot
 from host_fixture import session_host
 from opencode_host_contract import MODEL, blocked_proxy_env, report_version
 from opencode_host_runtime import RuntimeProvider
@@ -276,7 +276,7 @@ def exercise(root, host, ox, stock, provider, network):
             assert state["transcripts"][thread]["detail"]["active"] is not None
             assert state["capabilities"] == ["start", "access"], state["capabilities"]
             row = next(row for row in state["sessions"] if row["id"] == thread)
-            assert set(row["capabilities"]) == {"open", "end", "stop", "move_session"}, row
+            assert set(row["capabilities"]) == {"open", "access", "queue_access", "end", "stop", "move_session"}, row
             if idle_switches is not None:
                 active_switches = route_worker_switches(local.pid)
                 time.sleep(.35)
@@ -354,15 +354,20 @@ def exercise(root, host, ox, stock, provider, network):
             access = lambda rows, id: next(row for row in rows if row["id"] == id)["detail"]["access"]
             assert access(snapshot(client, route)["sessions"], thread) == "default"
             (project / "allow.txt").unlink()
-            client.act(route, "next-yolo", {"set_next_access": "yolo"})
-            await_result(client, "next-yolo")
+            policy = Path(env["OX_HOST_STATE_DIR"]) / "host-mode-policy.json"
+            policy.write_text(json.dumps("yolo_asks_every_time"))
             client.act(route, "yolo-turn", {"send_text": [None, "allow"]})
+            review = client.until(ask)
+            assert review["thread"] is None and "Open this session in YOLO" in review["title"], review
+            assert not (project / "allow.txt").exists()
+            client.act(route, "approve-yolo", {"answer_ask": [review["id"], 0]}, review["token"])
             yolo = response(client, "yolo-turn", {"opened"})["thread"]
             await_result(client, "yolo-turn")
             state = state_with(client, route, yolo, lambda tl, rows: completed(tl, rows, yolo, "allow"))
             assert not state["asks"] and (project / "allow.txt").read_text() == "OK", state["asks"]
             assert access(state["sessions"], yolo) == "yolo", state["sessions"]
-            assert state["detail"]["next_access"] is None, state["detail"]
+            assert state["detail"]["next_access"] == "yolo", state["detail"]
+            policy.unlink()
             request_failure(client, route, "bad-mode", {"set_access": [yolo, "plan"]}, "cannot be changed")
             client.act(route, "read-only", {"set_access": [yolo, "read_only"]})
             await_result(client, "read-only")
@@ -378,10 +383,25 @@ def exercise(root, host, ox, stock, provider, network):
                 time.sleep(.08)
             asked = state["asks"][0]
             assert asked["thread"] == yolo and not (project / "allow.txt").exists(), asked
+            client.act(route, "queue-yolo", {"set_access": [yolo, "yolo"]})
+            await_result(client, "queue-yolo")
+            queued = snapshot(client, route)
+            row = next(row for row in queued["sessions"] if row["id"] == yolo)
+            assert row["detail"]["access"] == "read_only", row
+            assert row["detail"]["queued_access"] == "yolo", row
+            assert any(ask["id"] == asked["id"] for ask in queued["asks"]), queued["asks"]
+
             client.act(route, "reject", {"answer_ask": [asked["id"], 1]}, asked["token"])
             await_result(client, "reject")
-            state_with(client, route, yolo, lambda _, rows: outcome(rows, yolo) is not None)
+            state_with(client, route, yolo, lambda _, rows:
+                       outcome(rows, yolo) is not None and access(rows, yolo) == "yolo")
             assert not (project / "allow.txt").exists()
+            client.act(route, "now-yolo", {"send_text": [yolo, "allow"]})
+            await_result(client, "now-yolo")
+            state = state_with(client, route, yolo, lambda tl, rows: completed(tl, rows, yolo, "allow"))
+            assert not state["asks"] and (project / "allow.txt").read_text() == "OK", state["asks"]
+            (project / "allow.txt").unlink()
+
 
         with session_host(binary, root, env, log), closing(DesktopClient(env["OX_HOST_SOCKET"])) as client:
             ready(client, route)

@@ -67,10 +67,12 @@ struct Session {
     first_prompt: Option<PromptInput>,
     start_mode: Option<Access>,
     start_model: Option<String>,
+    start_effort: Option<String>,
     embedded_context: bool,
     system_prompt_append: bool,
     system_prompt_sent: bool,
     session_fork: bool,
+    load_session: bool,
     image_input: bool,
     opening_image_request: Option<String>,
     prompts: BTreeMap<i64, SentPrompt>,
@@ -93,6 +95,7 @@ struct SpawnOptions {
     first_prompt: Option<PromptInput>,
     start_mode: Option<Access>,
     start_model: Option<String>,
+    start_effort: Option<String>,
     handoff: bool,
     worker: bool,
 }
@@ -131,6 +134,7 @@ enum Pending {
     Open,
     StartMode(Access),
     StartModel(String),
+    StartEffort(String),
     Mode(Access),
     Model(String),
     Effort,
@@ -458,19 +462,13 @@ impl Store {
         if self.antigravity_has_live(id) {
             return Ok(());
         }
-        let saved = saved_sessions(&self.agy().index)?
-            .into_iter()
-            .find(|saved| {
-                let row = &saved.row;
-                row.id == id && row.cwd == self.profile.project && row.model_provider == PROVIDER
-            });
-        let saved = saved.filter(|_| native_id(id).is_some()).ok_or_else(|| {
-            io::Error::other("This Antigravity session was not saved for this project.")
-        })?;
+        let saved = self.antigravity_saved(id)?;
         let fixed = self.host_start_access(id);
-        let mode = self
-            .routine_resume_access(id)
-            .map_or(fixed, |access| self.starting_access(fixed, Some(access)));
+        let mode = if let Some(access) = self.routine_resume_access(id) {
+            self.starting_access(fixed, Some(access))
+        } else {
+            self.requested_resume_access.get(id).copied().or(fixed)
+        };
         self.antigravity_spawn(SpawnOptions {
             saved: Some(saved),
             start_mode: mode,
@@ -480,6 +478,30 @@ impl Store {
         Ok(())
     }
 
+    fn antigravity_saved(&self, id: &str) -> io::Result<SavedSession> {
+        saved_sessions(&self.agy().index)?
+            .into_iter()
+            .find(|saved| {
+                let row = &saved.row;
+                row.id == id
+                    && row.cwd == self.profile.project
+                    && row.model_provider == PROVIDER
+                    && native_id(id).is_some()
+            })
+            .ok_or_else(|| {
+                io::Error::other("This Antigravity session was not saved for this project.")
+            })
+    }
+
+    pub(super) fn can_configure_saved_antigravity(&self, id: &str) -> bool {
+        self.is_antigravity()
+            && self.state == Connection::Ready
+            && !self.antigravity_has_live(id)
+            && !self.moving_threads.contains(id)
+            && !self.in_terminal(id)
+            && self.catalog.get(id).is_some()
+    }
+
     fn antigravity_spawn(&mut self, opts: SpawnOptions) -> io::Result<()> {
         let SpawnOptions {
             saved,
@@ -487,6 +509,7 @@ impl Store {
             first_prompt,
             start_mode,
             start_model,
+            start_effort,
             handoff,
             worker,
         } = opts;
@@ -517,6 +540,7 @@ impl Store {
             first_prompt,
             start_mode,
             start_model,
+            start_effort,
             handoff,
             worker,
             routine: self.routine_input(),
@@ -524,6 +548,7 @@ impl Store {
             system_prompt_append: false,
             system_prompt_sent: false,
             session_fork: false,
+            load_session: false,
             image_input: false,
             opening_image_request: None,
             prompts: BTreeMap::new(),
@@ -930,11 +955,27 @@ impl Store {
     }
 
     pub(super) fn antigravity_access_choices(&self, id: &str) -> Vec<Access> {
-        self.agy_generation(id)
-            .map(|generation| &self.agy().sessions[&generation])
-            .filter(|session| session.start_mode != Some(Access::Yolo))
-            .map(|session| session.options.available_access())
-            .unwrap_or_default()
+        let choices = Access::choices(crate::runtime::Runtime::Antigravity);
+        let Some(generation) = self.agy_generation(id) else {
+            return if self.can_configure_saved_antigravity(id) {
+                choices.to_vec()
+            } else {
+                vec![]
+            };
+        };
+        let session = &self.agy().sessions[&generation];
+        if session.start_mode == Some(Access::Yolo) {
+            return if session.load_session {
+                choices.to_vec()
+            } else {
+                vec![]
+            };
+        }
+        let mut offered = session.options.available_access();
+        if session.load_session && !offered.contains(&Access::Yolo) {
+            offered.push(Access::Yolo);
+        }
+        offered
     }
 
     pub(super) fn antigravity_configuring(&self, id: &str) -> bool {
@@ -947,16 +988,41 @@ impl Store {
     }
 
     pub(super) fn antigravity_set_access(&mut self, id: &str, access: Access) -> io::Result<()> {
+        if self.can_configure_saved_antigravity(id) {
+            self.antigravity_saved(id)?;
+            self.restore_requested_resume_access(id, access);
+            self.changed.transcript(id);
+            return Ok(());
+        }
         let generation = self
             .agy_generation(id)
             .ok_or_else(|| io::Error::other("Open an Antigravity session first."))?;
+        if self.antigravity_access(Some(id)) == Some(access) {
+            return Ok(());
+        }
         let session = &self.agy().sessions[&generation];
         if access == Access::Yolo || session.start_mode == Some(Access::Yolo) {
-            return Err(io::Error::other(
-                "Choose YOLO when starting an Antigravity session. End this session to reopen it with regular permissions.",
-            ));
-        }
-        if session.options.access() == Some(access) {
+            if !session.load_session {
+                return Err(io::Error::other(
+                    "This Antigravity CLI cannot reopen the session in another mode.",
+                ));
+            }
+            let saved = self.antigravity_saved(id)?;
+            let start_model = self.transcript(id).and_then(|t| t.model.clone());
+            let start_effort = session.options.effort();
+            // The new subprocess only loads the journal after Initialize. Start
+            // it first so a spawn failure leaves the current session usable.
+            self.antigravity_spawn(SpawnOptions {
+                saved: Some(saved),
+                start_mode: Some(access),
+                start_model,
+                start_effort,
+                ..SpawnOptions::default()
+            })?;
+            self.antigravity_remove(generation);
+            self.restore_requested_resume_access(id, access);
+            self.mark_loading(id);
+            self.changed.transcript(id);
             return Ok(());
         }
         let (method, params) = session
@@ -1182,6 +1248,7 @@ impl Store {
                 let images = caps["image"] == true;
                 let system_prompt_append =
                     agent_caps["_meta"]["antigravity"]["systemPrompt"]["append"] == true;
+                let load_session = agent_caps["loadSession"] == true;
                 let session_fork = agent_caps["sessionCapabilities"]["fork"].is_object()
                     || agent_caps["session_capabilities"]["fork"].is_object();
                 let owner = get_owner(self);
@@ -1197,6 +1264,7 @@ impl Store {
                 session.embedded_context = caps["embeddedContext"] == true;
                 session.system_prompt_append = system_prompt_append;
                 session.session_fork = session_fork;
+                session.load_session = load_session;
                 session.image_input = images;
                 if !images
                     && (resumed_images
@@ -1237,7 +1305,7 @@ impl Store {
                     params["sessionId"] = json!(source);
                     "session/fork"
                 } else if let Some(id) = id.as_deref() {
-                    if agent_caps["loadSession"] != true {
+                    if !load_session {
                         return Err(io::Error::other(
                             "This Antigravity CLI cannot load saved sessions. Update agy and retry.",
                         ));
@@ -1296,7 +1364,7 @@ impl Store {
                         params,
                     );
                 }
-                self.antigravity_apply_start_model_or_ready(generation)?;
+                self.antigravity_apply_start_options_or_ready(generation)?;
             }
             Pending::Mode(access) | Pending::StartMode(access) => {
                 let session = self
@@ -1314,7 +1382,7 @@ impl Store {
                     ));
                 }
                 if matches!(pending, Pending::StartMode(_)) {
-                    self.antigravity_apply_start_model_or_ready(generation)?;
+                    self.antigravity_apply_start_options_or_ready(generation)?;
                 } else if let Some(id) = get_owner(self) {
                     self.changed.transcript(&id);
                 }
@@ -1333,6 +1401,20 @@ impl Store {
                     return Err(io::Error::other(format!(
                         "Antigravity did not confirm the requested model \"{model}\". Nothing was run."
                     )));
+                }
+                self.antigravity_apply_start_options_or_ready(generation)?;
+            }
+            Pending::StartEffort(effort) => {
+                let session = self
+                    .agy_mut()
+                    .sessions
+                    .get_mut(&generation)
+                    .expect("active session");
+                session.options.apply(&value);
+                if session.options.effort().as_deref() != Some(effort.as_str()) {
+                    return Err(io::Error::other(
+                        "Antigravity did not restore the session's reasoning effort.",
+                    ));
                 }
                 self.antigravity_ready(generation)?;
             }
@@ -1364,31 +1446,37 @@ impl Store {
         Ok(())
     }
 
-    fn antigravity_apply_start_model_or_ready(&mut self, generation: i64) -> io::Result<()> {
-        let request = {
-            let session = &self.agy().sessions[&generation];
-            if let Some(model) = session.start_model.as_deref()
-                && !session.options.matches_model(model)
-            {
-                let native = session
-                    .owner
-                    .as_deref()
-                    .and_then(native_id)
-                    .expect("known session");
-                let (method, params) = session.options.set_model(native, model).ok_or_else(|| {
-                    io::Error::other(format!(
-                        "Antigravity did not advertise the requested model \"{model}\". Nothing was run."
-                    ))
-                })?;
-                Some((model.to_owned(), method, params))
-            } else {
-                None
-            }
-        };
-        if let Some((model, method, params)) = request {
+    fn antigravity_apply_start_options_or_ready(&mut self, generation: i64) -> io::Result<()> {
+        let session = &self.agy().sessions[&generation];
+        let native = session
+            .owner
+            .as_deref()
+            .and_then(native_id)
+            .expect("known session");
+        if let Some(model) = session.start_model.as_deref()
+            && !session.options.matches_model(model)
+        {
+            let (method, params) = session.options.set_model(native, model).ok_or_else(|| {
+                io::Error::other(format!(
+                    "Antigravity did not advertise the requested model \"{model}\". Nothing was run."
+                ))
+            })?;
             return self.antigravity_request(
                 generation,
-                Pending::StartModel(model),
+                Pending::StartModel(model.to_owned()),
+                method,
+                params,
+            );
+        }
+        if let Some(effort) = session.start_effort.as_deref()
+            && session.options.effort().as_deref() != Some(effort)
+        {
+            let (method, params) = session.options.set_effort(native, effort).ok_or_else(|| {
+                io::Error::other("Antigravity did not advertise the session's reasoning effort.")
+            })?;
+            return self.antigravity_request(
+                generation,
+                Pending::StartEffort(effort.to_owned()),
                 method,
                 params,
             );
@@ -1497,6 +1585,9 @@ impl Store {
         }
         self.antigravity_publish_options(&id);
         self.changed.transcript(&id);
+        if self.routine_resume_access(&id).is_none() {
+            self.requested_resume_access.remove(&id);
+        }
         if self.resume_sends.contains(&id) {
             self.flush_resume_sends();
         }

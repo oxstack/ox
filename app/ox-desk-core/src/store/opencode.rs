@@ -69,6 +69,7 @@ pub enum Event {
 }
 
 struct Pending {
+    access: Option<String>,
     sending: Option<Option<String>>,
     submitted: Option<String>,
     /// The worker or peer notice this send delivers, acknowledged when it finishes.
@@ -231,6 +232,13 @@ impl Store {
                 .any(|p| p.sending.is_some())
     }
 
+    pub(super) fn opencode_changing_access(&self, id: &str) -> bool {
+        self.opencode()
+            .pending
+            .values()
+            .any(|p| p.access.as_deref() == Some(id))
+    }
+
     pub(super) fn opencode_can_send(&self, id: Option<&str>) -> bool {
         self.state == Connection::Ready
             && !self.opencode_sending(id)
@@ -371,6 +379,7 @@ impl Store {
     pub fn dispatch_opencode(&mut self, key: &str, action: Action) -> io::Result<()> {
         let submitted = self.opencode_mut().next_submitted.take();
         let mut pending = Pending {
+            access: None,
             sending: None,
             submitted,
             notice: None,
@@ -429,7 +438,7 @@ impl Store {
                     return Ok(());
                 }
                 Action::SetAccess(id, access) => {
-                    if !self.can_change_access(&id)
+                    if !self.can_apply_access(&id)
                         || !Access::choices(self.profile.route.runtime).contains(&access)
                     {
                         return Err(io::Error::other(
@@ -439,6 +448,7 @@ impl Store {
                     if self.opencode_access(&id) == Some(access) {
                         return Ok(());
                     }
+                    pending.access = Some(id.clone());
                     Command::SetAccess(id, access)
                 }
                 Action::EndSession(id) | Action::ForceEndSession(id) => {
@@ -502,6 +512,9 @@ impl Store {
         if let Some(owner) = &pending.sending {
             pending.notice = self.worker_notice_id();
             self.opencode_send_changed(owner.as_deref());
+        }
+        if let Some(id) = &pending.access {
+            self.changed.transcript(id);
         }
         self.opencode_mut().pending.insert(key.into(), pending);
         Ok(())
@@ -582,6 +595,15 @@ impl Store {
                     self.opencode_mut().closing.remove(&key);
                     self.complete_move_writer_release(&id, result.map(|_| ()));
                 } else if let Some(pending) = self.opencode_mut().pending.remove(&key) {
+                    if let Some(id) = &pending.access {
+                        self.changed.transcript(id);
+                        if key.starts_with(HOST_KEY)
+                            && let Err(error) = &result
+                        {
+                            self.notice = Some(error.clone());
+                            self.changed.mark(Changed::NOTICE);
+                        }
+                    }
                     if let Some(notice) = pending.notice {
                         self.worker_notice_receipts.push(if result.is_ok() {
                             super::WorkerNoticeReceipt::Accepted(notice)
@@ -895,7 +917,11 @@ impl Store {
         session.capabilities.push("open".into());
         if self.can_change_access(id) {
             session.capabilities.push("access".into());
+            if self.can_queue_access(id) {
+                session.capabilities.push("queue_access".into());
+            }
         }
+        session.detail["queued_access"] = json!(self.queued_access(id));
         if self.opencode_has_live(id) {
             session.capabilities.push("end".into());
         } else if self.is_ended(id) {

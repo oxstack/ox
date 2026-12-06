@@ -1,6 +1,7 @@
 """Kill the host during a stock Codex turn, then continue on the recovered thread."""
 from contextlib import closing, ExitStack
 from http.server import ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,7 +11,7 @@ import threading
 
 from host_fixture import descendants, session_host, wait_gone
 from host_interruptions import row_of
-from host_stock_session import Client, change
+from host_stock_session import Client, ask, change
 from stock_session import Fixture
 
 
@@ -23,13 +24,14 @@ def ready(client, scope):
 
 def run(root, host, helper, codex):
     first, second = "OX interrupted turn", "OX explicit continuation"
+    third, fourth = "Start after choosing Auto-review", "Start after accepting YOLO"
     prompts = []
     reached, release = threading.Event(), threading.Event()
 
     def on_turn(body):
         assert body["model"] == "demo", body["model"]
         history = [part["text"] for msg in body["input"] if msg.get("role") == "user"
-                   for part in msg["content"] if part.get("text") in (first, second)]
+                   for part in msg["content"] if part.get("text") in (first, second, third, fourth)]
         prompts.append(history)
         if history and history[-1] == first:
             reached.set()
@@ -84,10 +86,48 @@ def run(root, host, helper, codex):
             client.until(lambda f: (row := row_of([f], thread)) and
                          row["detail"]["owned"] and row["status"] == "interrupted")
             assert prompts == [[first]], prompts
+            policy = Path(env["OX_HOST_STATE_DIR"]) / "host-mode-policy.json"
+            policy.write_text(json.dumps("yolo_asks_every_time"))
+            client.act(scope, "choose-yolo", {"set_access": [thread, "yolo"]})
+            switch = client.until(ask)
+            assert switch["thread"] == thread and "YOLO" in switch["title"], switch
+            client.act(scope, "accept-switch", {"answer_ask": [switch["id"], 0]}, switch["token"])
+            client.until(lambda f: f.get("id") == "accept-switch" and f["type"] == "ack")
+            client.open(scope)
+            client.until(lambda f: (row := row_of([f], thread)) and
+                         row["detail"].get("resume_access") == "yolo")
             client.act(scope, "continue", {"send_text": [thread, second]})
-            client.until(lambda f: (n := change(f, "notification")) and n["event"] == "finished")
+            result = client.until(lambda f: ((n := change(f, "notification")) and n["thread"] == thread
+                                             and n["event"] == "finished") or bool(ask(f)))
+            assert not ask(result), result
             assert prompts == [[first], [first, second]], prompts
-    print("Stock Codex recovered its interrupted thread and delivered only the explicit follow-up.")
+
+            created = []
+            for request, text, choice in (("lower", third, 1), ("accept", fourth, 0)):
+                client.act(scope, request, {"send_text": [None, text]})
+                pending = client.until(ask)
+                assert pending["thread"] is None and "Open this session in YOLO" in pending["title"], pending
+                assert not any(text in history for history in prompts), prompts
+                client.act(scope, "approve-" + request,
+                           {"answer_ask": [pending["id"], choice]}, pending["token"])
+                new = client.until(lambda f: f.get("id") == request and f["type"] == "opened")["thread"]
+                created.append(new)
+                client.until(lambda f: (n := change(f, "notification")) and n["thread"] == new and n["event"] == "finished")
+                assert prompts[-1] == [text], prompts
+
+        def context(id):
+            [journal] = list(root.rglob(f"rollout-*{id}.jsonl"))
+            frames = [json.loads(line) for line in journal.read_text().splitlines()]
+            turn = [frame["payload"] for frame in frames if frame["type"] == "turn_context"][-1]
+            return turn["sandbox_policy"]["type"], turn["approval_policy"], turn["approvals_reviewer"]
+
+        assert context(thread)[:2] == ("danger-full-access", "never")
+        sandbox, approval, reviewer = context(created[0])
+        assert (sandbox, approval) == ("workspace-write", "on-request")
+        assert reviewer in ("auto_review", "guardian_subagent"), reviewer
+        assert context(created[1])[:2] == ("danger-full-access", "never")
+    print("Stock Codex applied the ended thread's selected mode and used the approved mode for each new lead.")
+
 
 
 if __name__ == "__main__":

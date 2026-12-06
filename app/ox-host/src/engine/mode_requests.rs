@@ -32,11 +32,13 @@ pub(super) struct ModeRequest {
 
 impl Engine {
     pub(super) fn waiting_open_client(&mut self, scope: &Scope, key: &str) -> Option<&mut u64> {
-        if scope.route.runtime == ox_desk_core::runtime::Runtime::Antigravity
-            && let Some((client, pending)) = self
-                .running
-                .get_mut(scope)
-                .and_then(|live| live.opening.as_mut())
+        if matches!(
+            scope.route.runtime,
+            Runtime::Antigravity | Runtime::OpenCode
+        ) && let Some((client, pending)) = self
+            .running
+            .get_mut(scope)
+            .and_then(|live| live.opening.as_mut())
             && pending == key
         {
             return Some(client);
@@ -352,9 +354,12 @@ impl Engine {
                     Some((level, sender)),
                 );
                 if result.is_ok()
-                    && scope.route.runtime == ox_desk_core::runtime::Runtime::Antigravity
+                    && matches!(
+                        scope.route.runtime,
+                        Runtime::Antigravity | Runtime::OpenCode
+                    )
                 {
-                    // ACP startup still needs to confirm the native session.
+                    // The runtime still needs to confirm the native session.
                     return Ok(());
                 }
                 self.finish_open_request(
