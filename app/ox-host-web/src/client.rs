@@ -855,6 +855,16 @@ impl PairedClient {
         Ok(response)
     }
     pub(crate) async fn websocket(&self, path: &str, first: Value) -> io::Result<Socket> {
+        self.websocket_with(path, async { Ok(first) }).await
+    }
+    /// Open a socket while its first message is still being made. The host
+    /// reads that message after the upgrade, so a message that needs a round
+    /// trip of its own, like a signed proof, costs the connection no extra one.
+    async fn websocket_with(
+        &self,
+        path: &str,
+        first: impl Future<Output = io::Result<Value>>,
+    ) -> io::Result<Socket> {
         let authority = self.origin.trim_start_matches(crate::pairing::IROH_SCHEME);
         // A stream to a host key is already encrypted to that key, so the
         // socket on it is plain.
@@ -886,10 +896,14 @@ impl PairedClient {
             used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
             tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await
         };
-        let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
+        let (connected, first) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(12), connect),
+            first
+        );
         if !matches!(connected, Ok(Ok(_))) {
             crate::iroh_link::forget(&self.origin, used.into_inner());
         }
+        let first = first?;
         let (mut socket, _) = connected?.map_err(websocket_error)?;
         socket
             .send(Message::text(first.to_string()))
@@ -952,8 +966,9 @@ impl PairedClient {
     /// Adapt the paired session socket for the shared host protocol reader.
     /// Dropping the desktop stream ends the task without affecting any runtime on the host.
     pub async fn session(&self) -> io::Result<UnixStream> {
-        let proof = self.proof("connect", None).await?;
-        let socket = self.websocket("socket", proof).await?;
+        let socket = self
+            .websocket_with("socket", self.proof("connect", None))
+            .await?;
         let (desktop, bridge) = UnixStream::pair()?;
         bridge.set_nonblocking(true)?;
         let (input, output) = tokio::net::UnixStream::from_std(bridge)?.into_split();

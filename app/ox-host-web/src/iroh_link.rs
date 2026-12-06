@@ -48,6 +48,8 @@ const SILENT: Duration = Duration::from_millis(7500);
 const ANSWER: Duration = Duration::from_secs(3);
 /// How often the wall clock is compared with the timer, to notice that the
 /// machine slept: timers stop during sleep and the wall clock does not.
+/// How long after connecting the addresses in use are saved a second time.
+const DIRECT_PATH: Duration = Duration::from_secs(5);
 const WAKE_CHECK: Duration = Duration::from_secs(2);
 const WAKE_GAP: Duration = Duration::from_secs(4);
 
@@ -206,6 +208,138 @@ fn saved_key() -> Option<iroh::SecretKey> {
     }
 }
 
+static ADDRESS_CACHE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Where this process keeps the addresses its hosts were last reached at.
+/// Set once at startup, before the first connection. With it, a dial starts
+/// from the relay and the addresses that worked last time while the address
+/// lookup service is asked, and still works when that service does not
+/// answer. Without it the addresses are remembered for this run only.
+///
+/// The addresses are only where to look. A host is whoever holds its key, so
+/// a wrong address reaches nobody.
+pub fn set_address_cache(path: impl Into<std::path::PathBuf>) {
+    let _ = ADDRESS_CACHE.set(path.into());
+}
+
+/// The addresses hosts were last reached at, as one of the endpoint's address
+/// lookup services.
+fn remembered() -> &'static iroh::address_lookup::MemoryLookup {
+    static REMEMBERED: OnceLock<iroh::address_lookup::MemoryLookup> = OnceLock::new();
+    REMEMBERED.get_or_init(|| iroh::address_lookup::MemoryLookup::with_provenance("ox-remembered"))
+}
+
+/// Hosts whose addresses are kept, and addresses kept for each.
+const REMEMBERED_HOSTS: usize = 64;
+const REMEMBERED_ADDRESSES: usize = 8;
+
+/// The saved file: for each host key, where it was reached and when.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Addresses {
+    hosts: std::collections::BTreeMap<String, Reached>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Reached {
+    /// Relay URLs and `ip:port` socket addresses.
+    at: Vec<String>,
+    /// Seconds since the Unix epoch.
+    seen: u64,
+}
+
+fn read_addresses(path: &Path) -> Addresses {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(1 << 20).read_to_end(&mut bytes))
+        .ok()
+        .and_then(|_| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn load_addresses(path: &Path, into: &iroh::address_lookup::MemoryLookup) {
+    for (key, reached) in read_addresses(path).hosts {
+        let Ok(id) = EndpointId::from_str(&key) else {
+            continue;
+        };
+        let addrs = reached
+            .at
+            .iter()
+            .take(REMEMBERED_ADDRESSES)
+            .filter_map(|at| {
+                at.parse()
+                    .map(iroh::TransportAddr::Ip)
+                    .ok()
+                    .or_else(|| at.parse().map(iroh::TransportAddr::Relay).ok())
+            });
+        into.set_endpoint_info(EndpointAddr::from_parts(id, addrs));
+    }
+}
+
+fn save_addresses(path: &Path, id: EndpointId, at: Vec<String>) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut saved = read_addresses(path);
+    let seen = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    saved.hosts.insert(id.to_string(), Reached { at, seen });
+    while saved.hosts.len() > REMEMBERED_HOSTS {
+        let oldest = saved
+            .hosts
+            .iter()
+            .min_by_key(|(_, reached)| reached.seen)
+            .map(|(key, _)| key.clone());
+        let Some(oldest) = oldest else { break };
+        saved.hosts.remove(&oldest);
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("The address file needs a directory"))?;
+    // A temporary file is private to this user (mode 0600).
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut file, &saved)?;
+    file.flush()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Remember where this host is reached: its relay, and the addresses in use.
+async fn remember(endpoint: &Endpoint, id: EndpointId) {
+    use iroh::{TransportAddr, endpoint::TransportAddrUsage};
+    let Some(info) = endpoint.remote_info(id).await else {
+        return;
+    };
+    let addrs: Vec<TransportAddr> = info
+        .addrs()
+        .filter(|addr| match addr.addr() {
+            TransportAddr::Relay(_) => true,
+            TransportAddr::Ip(_) => matches!(addr.usage(), TransportAddrUsage::Active),
+            _ => false,
+        })
+        .map(|addr| addr.addr().clone())
+        .take(REMEMBERED_ADDRESSES)
+        .collect();
+    if addrs.is_empty() {
+        return;
+    }
+    let at = addrs
+        .iter()
+        .filter_map(|addr| match addr {
+            TransportAddr::Relay(url) => Some(url.to_string()),
+            TransportAddr::Ip(socket) => Some(socket.to_string()),
+            _ => None,
+        })
+        .collect();
+    remembered().set_endpoint_info(EndpointAddr::from_parts(id, addrs));
+    if let Some(path) = ADDRESS_CACHE.get() {
+        let path = path.clone();
+        let saved = tokio::task::spawn_blocking(move || save_addresses(&path, id, at)).await;
+        if let Ok(Err(e)) = saved {
+            eprintln!("OX: could not save where the host was reached: {e}");
+        }
+    }
+}
+
 /// This process's own endpoint. A device is known to a host by its pairing
 /// credential and signing key; the endpoint key is what a relay admits, so it
 /// is kept across starts when [`set_key_source`] says where.
@@ -213,9 +347,12 @@ async fn endpoint() -> io::Result<&'static Endpoint> {
     ENDPOINT
         .get_or_try_init(|| {
             on_runtime(async {
-                let mut builder = builder();
+                let mut builder = builder().address_lookup(remembered().clone());
                 if let Some(key) = saved_key() {
                     builder = builder.secret_key(key);
+                }
+                if let Some(path) = ADDRESS_CACHE.get() {
+                    load_addresses(path, remembered());
                 }
                 let endpoint = builder.bind().await.map_err(io::Error::other)?;
                 tokio::spawn(watch_for_wake());
@@ -493,6 +630,13 @@ async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> 
             .get_or_insert_default()
             .insert(id, connection.clone());
         tokio::spawn(watch(id, connection.clone()));
+        // Once now, for the relay it answered on, and once when a direct
+        // path has had time to open.
+        tokio::spawn(async move {
+            remember(endpoint, id).await;
+            tokio::time::sleep(DIRECT_PATH).await;
+            remember(endpoint, id).await;
+        });
         Ok(connection)
     })
     .await
@@ -680,6 +824,13 @@ mod tests {
     }
 
     async fn host() -> Host {
+        let (host, addr) = unknown_host().await;
+        know(addr);
+        host
+    }
+
+    /// A host and where it listens, which nothing has been told yet.
+    async fn unknown_host() -> (Host, EndpointAddr) {
         let endpoint = builder().alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
         let mut addr = EndpointAddr::new(endpoint.id());
         for mut socket in endpoint.bound_sockets() {
@@ -691,7 +842,6 @@ mod tests {
             }
             addr = addr.with_ip_addr(socket);
         }
-        know(addr);
         let muted = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
         let (accepting, mute, count) = (endpoint.clone(), muted.clone(), connections.clone());
@@ -715,13 +865,92 @@ mod tests {
                 });
             }
         });
-        Host {
+        let host = Host {
             origin: origin_of(endpoint.id()),
             id: endpoint.id(),
             muted,
             connections,
             _endpoint: endpoint,
+        };
+        (host, addr)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_is_dialed_where_it_was_last_reached_and_that_is_remembered() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iroh-addresses.json");
+        let (host, addr) = unknown_host().await;
+        let at: Vec<String> = addr.ip_addrs().map(|socket| socket.to_string()).collect();
+        // Nothing but the saved file says where this host is: tests have no
+        // address lookup service.
+        save_addresses(&path, host.id, at.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        load_addresses(&path, remembered());
+        open(&host.origin).await.unwrap();
+
+        // A connection records where it reached its host.
+        let (other, addr) = unknown_host().await;
+        know(addr.clone());
+        open(&other.origin).await.unwrap();
+        let found = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(info) = remembered().get_endpoint_info(other.id) {
+                    break info;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the address in use is remembered");
+        assert!(
+            found
+                .ip_addrs()
+                .any(|socket| addr.ip_addrs().any(|a| a == socket))
+        );
+    }
+
+    #[test]
+    fn the_address_file_keeps_the_hosts_seen_last_and_survives_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iroh-addresses.json");
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(read_addresses(&path).hosts.is_empty());
+        let key = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public();
+        for n in 0..=REMEMBERED_HOSTS as u8 {
+            let mut saved = read_addresses(&path);
+            // Each host was seen a second after the one before.
+            for reached in saved.hosts.values_mut() {
+                reached.seen -= 1;
+            }
+            std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            save_addresses(&path, key(n), vec!["127.0.0.1:1".into()]).unwrap();
         }
+        let saved = read_addresses(&path);
+        assert_eq!(saved.hosts.len(), REMEMBERED_HOSTS);
+        assert!(!saved.hosts.contains_key(&key(0).to_string()));
+        assert!(
+            saved
+                .hosts
+                .contains_key(&key(REMEMBERED_HOSTS as u8).to_string())
+        );
+
+        // An address that is neither a socket nor a relay URL is dropped.
+        let lookup = iroh::address_lookup::MemoryLookup::new();
+        save_addresses(
+            &path,
+            key(200),
+            vec![
+                "192.0.2.7:4433".into(),
+                "https://relay.example./".into(),
+                "nonsense".into(),
+            ],
+        )
+        .unwrap();
+        load_addresses(&path, &lookup);
+        let info = lookup.get_endpoint_info(key(200)).unwrap();
+        assert_eq!(info.ip_addrs().count(), 1);
+        assert_eq!(info.relay_urls().count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

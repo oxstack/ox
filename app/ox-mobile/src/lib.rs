@@ -220,6 +220,9 @@ fn launch(cx: &mut App) {
     stacksafe::set_stack_allocation_size(STACK_SEGMENT);
     gpui_component::init(cx);
     ox_host_web::iroh_link::set_key_source(endpoint_key);
+    if let Ok(path) = storage::path("iroh-addresses.json") {
+        ox_host_web::iroh_link::set_address_cache(path);
+    }
     cx.open_window(WindowOptions::default(), |window, cx| {
         let app = cx.new(|cx| mobile::Mobile::new(window, cx));
         cx.new(|cx| Root::new(app, window, cx))

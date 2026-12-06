@@ -48,6 +48,10 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) {
             .create(&dir)?;
         ox_host_web::iroh_link::load_or_create_key(&dir.join("iroh-endpoint-key.json"))
     });
+    // Where its hosts were last reached, so the next start dials them there.
+    if let Some(dir) = ox_desk_core::desktop_behavior::directory() {
+        ox_host_web::iroh_link::set_address_cache(dir.join("iroh-addresses.json"));
+    }
     let started = std::time::Instant::now();
     let mut args = args.peekable();
     let mut client_only = false;

@@ -111,6 +111,7 @@ async fn serve(
     // The key this host dials linked hosts with is kept, so its relay can
     // admit it.
     let client_key = crate::relay::client_key_path(&dir);
+    crate::iroh_link::set_address_cache(dir.join("iroh-addresses.json"));
     crate::iroh_link::set_key_source(move || crate::iroh_link::load_or_create_key(&client_key));
     crate::worker_checkout::receiver::recover(&store.worker_directory())?;
     if moves.is_some() {
