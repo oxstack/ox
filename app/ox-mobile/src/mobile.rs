@@ -30,10 +30,11 @@ use crate::{
     turn_review, updates,
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder, px, relative, rgb,
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, MouseButton,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder, px, relative,
+    rgb,
 };
 #[cfg(target_os = "android")]
 use gpui::{ClipboardItem, EntityInputHandler as _};
@@ -509,6 +510,8 @@ pub(crate) struct Mobile {
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
     access_picker: access_picker::AccessPicker,
+    file_preview: crate::file_preview::FilePreviewState,
+    file_preview_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -1042,6 +1045,8 @@ impl Mobile {
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
             access_picker: access_picker::AccessPicker::default(),
+            file_preview: crate::file_preview::FilePreviewState::default(),
+            file_preview_task: None,
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -2048,7 +2053,8 @@ impl Mobile {
                         .session_actions
                         .thread()
                         .is_some_and(|thread| self.owner() == Some(thread))
-                    || self.access_picker.belongs_to(self.owner()) =>
+                    || self.access_picker.belongs_to(self.owner())
+                    || self.file_preview.is_open() =>
             {
                 ComposerOwner::Hidden
             }
@@ -2443,6 +2449,8 @@ impl Mobile {
         }
         self.session_actions.navigate();
         self.access_picker.navigate();
+        self.file_preview.close();
+        self.file_preview_task = None;
         self.conversation_tools_open = false;
         self.copied_ask_id = None;
         let returning_from_find =
@@ -3079,6 +3087,8 @@ impl Mobile {
         self.worker_form = None;
         self.linked_workers_owner = None;
         self.access_picker = access_picker::AccessPicker::default();
+        self.file_preview.close();
+        self.file_preview_task = None;
         self.move_destinations.close();
         self.move_review_task = None;
         self.creating = false;
@@ -7137,6 +7147,11 @@ impl Mobile {
                 self.access_picker.close();
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 cx.notify();
+                return;
+            }
+            if self.file_preview.is_open() {
+                self.close_file_preview(cx);
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 return;
             }
             if self.conversation_tools_open {
@@ -11306,6 +11321,8 @@ impl Mobile {
                 if app.conversation_tools_open {
                     app.session_actions.close();
                     app.access_picker.close();
+                    app.file_preview.close();
+                    app.file_preview_task = None;
                 }
                 cx.notify();
             }))
@@ -11626,6 +11643,7 @@ impl Mobile {
             .when_some(self.access_picker_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
+            .when_some(self.file_preview_sheet(cx), |view, sheet| view.child(sheet))
             .when_some(
                 store
                     .and_then(Store::notice)
@@ -12565,6 +12583,12 @@ impl Mobile {
         cx: &App,
     ) -> AnyElement {
         let palette = Palette::get(cx);
+        let link_cwd = self
+            .owner()
+            .and_then(|id| self.store()?.catalog_row(id).map(|row| row.cwd.clone()))
+            .or_else(|| self.scope.as_ref().map(|scope| scope.project.clone()))
+            .unwrap_or_default();
+        let link_app = entity.downgrade();
         let Item::FileChange { status, changes } = &entry.item else {
             return match &entry.item {
                 Item::UserMessage { content } => {
@@ -12633,6 +12657,8 @@ impl Mobile {
                         self.owner().unwrap_or_default(),
                         key,
                         text.clone(),
+                        link_app,
+                        link_cwd,
                     ))
                     .into_any_element(),
                 Item::Plan { text } => div()
@@ -12645,6 +12671,8 @@ impl Mobile {
                                 self.owner().unwrap_or_default(),
                                 key,
                                 text.clone(),
+                                link_app,
+                                link_cwd,
                             )),
                     )
                     .into_any_element(),
@@ -12665,6 +12693,8 @@ impl Mobile {
                         self.owner().unwrap_or_default(),
                         key,
                         reasoning_parts(summary).collect::<Vec<_>>().join("\n\n"),
+                        link_app,
+                        link_cwd,
                     ))
                     .into_any_element(),
                 Item::CommandExecution {
@@ -13680,7 +13710,14 @@ fn patch_pending(status: &str) -> bool {
     )
 }
 
-fn conversation_markdown(origin: &str, owner: &str, key: &ItemKey, text: String) -> TextView {
+fn conversation_markdown(
+    origin: &str,
+    owner: &str,
+    key: &ItemKey,
+    text: String,
+    app: WeakEntity<Mobile>,
+    cwd: PathBuf,
+) -> TextView {
     let card = StyleRefinement::default()
         .pt(px(code_copy::CODE_BLOCK_TOP_PAD))
         .pb(px(14.))
@@ -13699,6 +13736,21 @@ fn conversation_markdown(origin: &str, owner: &str, key: &ItemKey, text: String)
     .min_w_0()
     .whitespace_normal()
     .style(TextViewStyle::default().code_block(card))
+    .on_link_click(move |url, event, window, cx| {
+        let activate = match event {
+            ClickEvent::Mouse(click) => {
+                matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+            }
+            ClickEvent::Keyboard(_) => true,
+            ClickEvent::Touch(click) => !click.long_press,
+        };
+        if !activate {
+            return;
+        }
+        let _ = app.update(cx, |app, cx| {
+            app.activate_markdown_link(url.as_ref(), &cwd, window, cx);
+        });
+    })
     .code_block_actions(move |block, _, cx| {
         let code = block.code();
         let has_code = !code.is_empty();
@@ -13748,6 +13800,7 @@ fn excerpt(text: &str) -> String {
 }
 
 mod access_picker;
+mod file_preview;
 mod model_picker;
 mod session_actions;
 mod session_details;

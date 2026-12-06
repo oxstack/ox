@@ -194,7 +194,11 @@ impl Hosts {
                         )
                     });
                 }
-                ox_host_web::host_service::apply(&paths, enabled)
+                let status = ox_host_web::host_service::apply(&paths, enabled)?;
+                if status.stopping {
+                    ox_host_web::host_service::schedule_service_stop(paths.state_dir);
+                }
+                Ok(status)
             }
         }
     }
@@ -208,12 +212,16 @@ impl Hosts {
                 if s.selection_gen != selection_gen {
                     return;
                 }
+                let stopping = service.stopping;
                 s.host_service = Some(service);
                 if let Some(enabled) = enabled {
                     s.notice = if enabled {
                         "Background host enabled. It will start automatically at login.".into()
+                    } else if stopping {
+                        "Background host disabled and login service stopping. OX Desktop will start a local on-demand host as needed."
+                            .into()
                     } else {
-                        "Background host disabled. It will start on demand on next login; the running host stays active."
+                        "Background host disabled. It will start on demand when OX Desktop opens."
                             .into()
                     };
                 }

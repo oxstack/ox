@@ -325,28 +325,54 @@ fn a_relay_home_has_the_public_relays_as_its_fallback() {
 }
 
 #[test]
+fn a_custom_gate_must_fit_the_published_address_record() {
+    let label = "a".repeat(60);
+    let prefix = format!("https://{label}.{label}.{label}.");
+    let available = iroh::address_lookup::UserData::MAX_LENGTH
+        - crate::iroh_link::GATE_PREFIX.len()
+        - prefix.len();
+    let gate = format!("{prefix}{}", "b".repeat(available));
+    assert!(Config::new(OX_RELAY, Some(&gate), TOKEN).is_ok());
+    assert!(Config::new(OX_RELAY, Some(&(gate + "b")), TOKEN).is_err());
+}
+
+#[test]
 fn the_address_record_names_the_gate_for_devices_that_pair() {
     // The OX relay's gate is named also before the host is admitted, so a
     // device that pairs admits itself and can follow the host there.
-    for setting in [
-        Setting::Ox,
-        Setting::Own(Config::new(OX_RELAY, None, TOKEN).unwrap()),
+    let key = iroh::SecretKey::from_bytes(&[1; 32]);
+    for (setting, gate) in [
+        (Setting::Ox, OX_GATE),
+        (
+            Setting::Own(Config::new(OX_RELAY, None, TOKEN).unwrap()),
+            OX_GATE,
+        ),
+        (
+            Setting::Own(
+                Config::new(
+                    "https://relay.example",
+                    Some("https://gate.example:8443"),
+                    TOKEN,
+                )
+                .unwrap(),
+            ),
+            "https://gate.example:8443",
+        ),
     ] {
-        let data = setting.user_data().unwrap();
-        assert_eq!(data.as_ref(), "ox-gate=https://gate.oxstack.eu");
+        let info = iroh::endpoint_info::EndpointInfo::new(key.public())
+            .with_user_data(setting.user_data());
+        let packet = info.to_pkarr_signed_packet(&key, 60).unwrap();
+        let received =
+            iroh::endpoint_info::EndpointInfo::from_pkarr_signed_packet(&packet).unwrap();
         assert_eq!(
-            crate::iroh_link::gate_from_user_data(data.as_ref()).as_deref(),
-            Some(OX_GATE)
+            received
+                .user_data()
+                .and_then(|data| crate::iroh_link::gate_from_user_data(data.as_ref()))
+                .as_deref(),
+            Some(gate)
         );
-        assert!(!data.as_ref().contains(TOKEN));
+        assert!(!info.to_txt_strings().join(" ").contains(TOKEN));
     }
-    let own = Setting::Own(
-        Config::new("https://relay.example", Some("https://gate.example"), TOKEN).unwrap(),
-    );
-    assert_eq!(
-        own.user_data().unwrap().as_ref(),
-        "ox-gate=https://gate.example"
-    );
     assert_eq!(Setting::Public.user_data(), None);
 }
 

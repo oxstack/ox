@@ -21,6 +21,7 @@ pub mod error_report;
 #[cfg(test)]
 #[path = "../../../tests/common/executable.rs"]
 mod executable;
+pub mod file_links;
 pub mod host_policy;
 pub mod host_protocol;
 pub mod inbox;

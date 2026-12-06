@@ -373,6 +373,11 @@ mod host {
                     .ok_or_else(|| invalid("Name the relay's gate with --gate https://<name>."))?
                     .to_owned(),
             };
+            if advertised_gate(&gate).is_none() {
+                return Err(invalid(
+                    "The gate address is too long for the host's discovery record.",
+                ));
+            }
             let token = token.trim();
             if !valid_token(token) {
                 return Err(invalid(
@@ -395,6 +400,12 @@ mod host {
         pub(crate) fn relay_url(&self) -> RelayUrl {
             self.url.parse().expect("validated relay origin")
         }
+    }
+
+    fn advertised_gate(gate: &str) -> Option<iroh::address_lookup::UserData> {
+        format!("{}{gate}", crate::iroh_link::GATE_PREFIX)
+            .parse()
+            .ok()
     }
 
     /// The relay a host uses, as stored.
@@ -455,9 +466,7 @@ mod host {
         /// that pairs knows where to admit itself.
         pub(crate) fn user_data(&self) -> Option<iroh::address_lookup::UserData> {
             let (_, gate) = self.relay()?;
-            format!("{}{gate}", crate::iroh_link::GATE_PREFIX)
-                .parse()
-                .ok()
+            advertised_gate(&gate)
         }
     }
 

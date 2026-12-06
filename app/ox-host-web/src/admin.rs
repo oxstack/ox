@@ -364,7 +364,7 @@ fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> 
         if matches!(req, Request::WorkerLinks { .. }) {
             75
         } else if matches!(req, Request::HostService { .. }) {
-            15
+            35
         } else {
             8
         },
