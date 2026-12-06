@@ -1235,6 +1235,10 @@ impl Mobile {
                     arcade::phone_motion_allowed().or(app.phone_motion_allowed);
                 app.refresh_motion(cx);
                 app.sync_platform_appearance(cx);
+                // The phone may have changed network or slept in the
+                // background. A connection that died there is found and
+                // closed now, which starts the recovery below.
+                ox_host_web::iroh_link::network_changed();
                 app.recovery.activated();
                 match app.screen {
                     Screen::Projects => app.watch_home_routines(window, cx),
