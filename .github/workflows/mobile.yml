@@ -106,7 +106,9 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.100.0
           CARGO_TARGET_DIR: ${{ runner.temp }}/ox-ios-target
-        run: cargo build --locked --manifest-path app/Cargo.toml -p ox-host --features ox-host-web/fixture-transport
+        run: |
+          cargo build --locked --bin ox
+          cargo build --locked --manifest-path app/Cargo.toml -p ox-host --features ox-host-web/fixture-transport
       - name: Build for the iPhone simulator
         env:
           RUSTUP_TOOLCHAIN: 1.100.0
@@ -162,7 +164,9 @@ jobs:
       - name: Run host-side mobile Rust tests
         run: cargo test --locked --manifest-path app/Cargo.toml -p ox-mobile
       - name: Build the disposable paired-terminal host
-        run: cargo build --locked --manifest-path app/Cargo.toml -p ox-host --features ox-host-web/fixture-transport
+        run: |
+          cargo build --locked --bin ox
+          cargo build --locked --manifest-path app/Cargo.toml -p ox-host --features ox-host-web/fixture-transport
       - name: Build the debug APK
         env:
           OX_PAIRED_TERMINAL_SMOKE: "1"
