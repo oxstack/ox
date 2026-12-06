@@ -1,17 +1,51 @@
 //! A typed session on the signed operator WebSocket.
 //!
-//! The host still owns the terminal grant, the signed review, expiration and
-//! revocation. This wrapper adds the client half of that protocol: it keeps the
-//! review before the first start, sends the single `run` answer the host waits
-//! for, and refuses input frames the host would answer by closing the socket.
-use crate::terminal_protocol::{Event, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, size_allowed};
+//! Interactive shells start on open. Supplied commands still require the
+//! host's preview and a single Run answer.
+use crate::terminal_protocol::{
+    Event, Input, MAX_COLS, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_ROWS, MIN_COLS, MIN_ROWS,
+    TerminalKey, Viewport, WireViewport, scroll_allowed, size_allowed,
+};
+use ox_terminal_grid::{ViewportState, ViewportUpdate};
 use std::{io, sync::Mutex};
+
+#[derive(Default)]
+pub(super) struct RemoteViewport {
+    state: ViewportState,
+    awaiting_full: bool,
+}
+
+pub(super) enum ViewportAction {
+    Show(Viewport),
+    Resync,
+    Wait,
+}
+
+impl RemoteViewport {
+    pub fn apply(&mut self, frame: WireViewport) -> ViewportAction {
+        if self.awaiting_full && matches!(frame.update, ViewportUpdate::Delta(_)) {
+            return ViewportAction::Wait;
+        }
+        if let Some(grid) = self.state.apply(frame.sequence, frame.update) {
+            self.awaiting_full = false;
+            ViewportAction::Show(Viewport {
+                sequence: frame.sequence,
+                grid: grid.clone(),
+                echo: frame.echo,
+                login_url: frame.login_url,
+            })
+        } else if self.awaiting_full {
+            ViewportAction::Wait
+        } else {
+            self.awaiting_full = true;
+            ViewportAction::Resync
+        }
+    }
+}
 
 /// One connection to `/api/operator`, opened with a signed terminal proof.
 ///
-/// Nothing starts on its own: the host sends its preview, and only
-/// [`Operator::run`] answers it. Dropping this value closes the terminal and
-/// lets the host reap the process, as with any other operator disconnect.
+/// Dropping this value detaches a running session. Provider login ends with its connection.
 pub struct Operator {
     input: flume::Sender<Input>,
     events: flume::Receiver<Event>,
@@ -21,6 +55,7 @@ pub struct Operator {
 /// How far the host's review/start exchange has come on this connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
+    OpeningShell,
     AwaitingReview,
     Reviewed,
     Starting,
@@ -33,12 +68,25 @@ struct Gate {
 }
 
 impl Operator {
+    #[cfg(test)]
     pub(crate) fn new(input: flume::Sender<Input>, events: flume::Receiver<Event>) -> Self {
+        Self::with_review(input, events, true)
+    }
+
+    pub(crate) fn with_review(
+        input: flume::Sender<Input>,
+        events: flume::Receiver<Event>,
+        review: bool,
+    ) -> Self {
         Self {
             input,
             events,
             gate: Mutex::new(Gate {
-                phase: Phase::AwaitingReview,
+                phase: if review {
+                    Phase::AwaitingReview
+                } else {
+                    Phase::OpeningShell
+                },
             }),
         }
     }
@@ -80,10 +128,45 @@ impl Operator {
         Ok(())
     }
 
-    /// Keys for the running process. The host closes the socket on a frame
-    /// over 8 KiB of text or over the socket's 32 KiB frame, so an oversized
-    /// paste is refused here instead.
+    /// End the PTY explicitly and continue receiving until the host reports its exit.
+    /// Send a bounded UI operation for an active terminal.
+    pub fn operate(&self, input: Input) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if !input.fits_frame() {
+            return Err(refused("Terminal input exceeds the operator frame size."));
+        }
+        self.input.try_send(input).map_err(queue_error)
+    }
+
+    pub fn close(&self) -> io::Result<()> {
+        self.input.try_send(Input::Close).map_err(queue_error)
+    }
+
+    /// Send a single bounded frame of committed keyboard text.
     pub fn keys(&self, text: &str) -> io::Result<()> {
+        self.send_keys(text)
+    }
+
+    pub fn paste(&self, text: &str) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        self.input
+            .try_send(Input::Paste { text: text.into() })
+            .map_err(queue_error)
+    }
+
+    pub fn key(&self, event: TerminalKey) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if !event.fits_frame() {
+            return Err(refused(
+                "Terminal keystroke exceeds the operator frame size.",
+            ));
+        }
+        self.input
+            .try_send(Input::Key { event })
+            .map_err(queue_error)
+    }
+
+    fn send_keys(&self, text: &str) -> io::Result<()> {
         self.gate.lock().unwrap().started()?;
         if text.len() > MAX_KEY_BYTES {
             return Err(refused(format!(
@@ -106,16 +189,27 @@ impl Operator {
     }
 
     /// Give the running process its viewport. The host closes the socket on a
-    /// size outside 8–60 rows by 20–180 columns, so it is refused here.
+    /// size outside the remote bounds, so it is refused here.
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
         self.gate.lock().unwrap().started()?;
         if !size_allowed(rows, cols) {
             return Err(refused(format!(
-                "Terminal size must be 8–60 rows by 20–180 columns, not {rows} by {cols}."
+                "Terminal size must be {MIN_ROWS}–{MAX_ROWS} rows by {MIN_COLS}–{MAX_COLS} columns, not {rows} by {cols}."
             )));
         }
         self.input
             .try_send(Input::Resize { rows, cols })
+            .map_err(queue_error)
+    }
+
+    /// Move the host's viewport through its scrollback, in terminal rows.
+    pub fn scroll(&self, rows: i16) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if !scroll_allowed(rows) {
+            return Err(refused("Invalid terminal scroll distance."));
+        }
+        self.input
+            .try_send(Input::Scroll { rows })
             .map_err(queue_error)
     }
 }
@@ -129,8 +223,10 @@ impl Gate {
         self.phase = match (self.phase, event) {
             (Phase::Closed, _) => Phase::Closed,
             (_, Event::Exit { .. } | Event::Error { .. }) => Phase::Closed,
-            (Phase::AwaitingReview, Event::Review { .. }) => Phase::Reviewed,
-            (Phase::Starting, Event::Running { running: true }) => Phase::Running,
+            (Phase::AwaitingReview | Phase::OpeningShell, Event::Review { .. }) => Phase::Reviewed,
+            (Phase::Starting | Phase::OpeningShell, Event::Running { running: true }) => {
+                Phase::Running
+            }
             _ => self.phase,
         };
     }
@@ -138,7 +234,7 @@ impl Gate {
     fn can_run(&self) -> io::Result<()> {
         match self.phase {
             Phase::Reviewed => Ok(()),
-            Phase::AwaitingReview => Err(refused(
+            Phase::AwaitingReview | Phase::OpeningShell => Err(refused(
                 "The host has not shown this terminal's review yet.",
             )),
             Phase::Starting | Phase::Running => Err(refused("This terminal was already started.")),
@@ -152,7 +248,9 @@ impl Gate {
             Phase::AwaitingReview | Phase::Reviewed => {
                 Err(refused("Run the reviewed terminal before typing into it."))
             }
-            Phase::Starting => Err(refused("The host is still starting this terminal.")),
+            Phase::Starting | Phase::OpeningShell => {
+                Err(refused("The host is still starting this terminal."))
+            }
             Phase::Closed => Err(refused("This terminal has ended.")),
         }
     }
@@ -177,7 +275,54 @@ fn queue_error(error: flume::TrySendError<Input>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal_protocol::{MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS};
+
+    #[test]
+    fn viewport_gap_requests_resync_once_and_recovers_from_a_full_grid() {
+        use ox_terminal_grid::{Cell, Grid, Row, RowDelta};
+
+        let mut viewport = RemoteViewport::default();
+        let size = (MIN_ROWS, MIN_COLS);
+        let full = |sequence| WireViewport {
+            sequence,
+            update: ViewportUpdate::Full(Grid {
+                size,
+                cursor: None,
+                rows: vec![
+                    Row {
+                        cells: vec![Cell::default(); usize::from(MIN_COLS)],
+                        ..Row::default()
+                    };
+                    usize::from(MIN_ROWS)
+                ],
+                ..Grid::default()
+            }),
+            echo: None,
+            login_url: None,
+        };
+        let delta = |sequence| WireViewport {
+            sequence,
+            update: ViewportUpdate::Delta(RowDelta {
+                size,
+                cursor: Some((1, 2)),
+                rows: vec![],
+                presentation: Default::default(),
+            }),
+            echo: Some(false),
+            login_url: None,
+        };
+        assert!(matches!(viewport.apply(delta(1)), ViewportAction::Resync));
+        assert!(matches!(viewport.apply(full(2)), ViewportAction::Show(_)));
+        assert!(matches!(viewport.apply(delta(4)), ViewportAction::Resync));
+        assert!(matches!(viewport.apply(delta(3)), ViewportAction::Wait));
+        assert!(matches!(viewport.apply(full(2)), ViewportAction::Wait));
+        assert!(matches!(viewport.apply(delta(5)), ViewportAction::Wait));
+        assert!(matches!(viewport.apply(full(6)), ViewportAction::Show(_)));
+        let ViewportAction::Show(viewport) = viewport.apply(delta(7)) else {
+            panic!("expected updates to resume after the full viewport");
+        };
+        assert_eq!(viewport.grid.cursor, Some((1, 2)));
+        assert_eq!(viewport.echo, Some(false));
+    }
 
     fn fixture() -> (Operator, flume::Sender<Event>, flume::Receiver<Input>) {
         let (input, frames) = flume::bounded(64);
@@ -189,6 +334,29 @@ mod tests {
     fn the_session_can_share_one_task_with_a_mobile_view() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Operator>();
+    }
+
+    #[test]
+    fn shell_keys_are_enabled_by_running_without_a_run_frame() {
+        let (input, frames) = flume::bounded(1);
+        let (events, updates) = flume::bounded(1);
+        let operator = Operator::with_review(input, updates, false);
+        assert!(operator.keys("é").is_err());
+        events.send(Event::Running { running: true }).unwrap();
+        operator.try_next().unwrap();
+        assert!(operator.run().is_err());
+        operator.keys("é").unwrap();
+        assert!(matches!(frames.try_recv(), Ok(Input::Keys { text }) if text == "é"));
+    }
+
+    #[test]
+    fn oversized_paste_is_one_queue_item() {
+        let (operator, host, frames) = fixture();
+        running(&operator, &host, &frames);
+        let text = "ø".repeat(MAX_KEY_BYTES);
+        operator.paste(&text).unwrap();
+        assert!(matches!(frames.try_recv(), Ok(Input::Paste { text: sent }) if sent == text));
+        assert!(frames.is_empty());
     }
 
     fn review() -> Event {
@@ -252,6 +420,21 @@ mod tests {
         operator.try_next().unwrap();
         operator.keys("x").unwrap();
         assert!(matches!(frames.try_recv().unwrap(), Input::Keys { .. }));
+    }
+
+    #[test]
+    fn scroll_is_only_sent_for_a_running_terminal() {
+        let (operator, host, frames) = fixture();
+        assert!(operator.scroll(-1).is_err());
+        running(&operator, &host, &frames);
+        assert!(operator.scroll(0).is_err());
+        assert!(operator.scroll(MAX_ROWS as i16 + 1).is_err());
+        operator.scroll(-12).unwrap();
+        assert!(matches!(frames.try_recv(), Ok(Input::Scroll { rows: -12 })));
+        host.send(Event::Exit { exit: None }).unwrap();
+        operator.try_next().unwrap();
+        assert!(operator.scroll(1).is_err());
+        assert!(frames.try_recv().is_err());
     }
 
     #[test]

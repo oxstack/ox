@@ -300,14 +300,13 @@ impl Mobile {
                     false
                 }
                 Event::Running { running: false } => false,
-                Event::Screen {
-                    screen, login_url, ..
-                } => {
+                Event::Viewport(viewport) => {
                     // The host's output stays in this view only. The app opens
                     // just the official page these parsers accept, never a URL
                     // it guesses at. Antigravity has no screen fallback and its
                     // raw screen is dropped because it may echo a pasted code.
-                    login.capture_url(login_url.as_deref(), &screen);
+                    let screen = viewport.grid.contents();
+                    login.capture_url(viewport.login_url.as_deref(), &screen);
                     if login.runtime == SignInRuntime::ChatGpt
                         && login.sign_in_url.is_some()
                         && let Some(code) = codex_device_code(&screen)
@@ -336,7 +335,11 @@ impl Mobile {
                     });
                     true
                 }
-                Event::Unknown(_) => false,
+                Event::Session { .. }
+                | Event::Sessions { .. }
+                | Event::Closed { .. }
+                | Event::Notice { .. }
+                | Event::Unknown(_) => false,
             }
         };
         if ended {

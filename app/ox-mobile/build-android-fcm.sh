@@ -288,17 +288,11 @@ native_lib="$out/$variant/libox_mobile.so"
 
 gpui_dir="$(android/gpui-mobile-dir.sh "$target")"
 rm -rf "$staging"
-mkdir -p "$staging/jniLibs/$abi" "$staging/assets/fonts" "$staging/java/dev/gpui/mobile"
+mkdir -p "$staging/jniLibs/$abi" "$staging/assets/fonts"
 cp "$native_lib" "$staging/jniLibs/$abi/libox_mobile.so"
 cp "$gpui_dir/example/android/gradle/app/src/main/assets/fonts/NotoColorEmoji.ttf" "$staging/assets/fonts/"
 cp android/NotoColorEmoji-LICENSE.txt "$staging/assets/fonts/"
-# The normal build compiles only these three framework-only GPUI hosts. The
-# gpui-mobile example tree also contains AndroidX-dependent activities that
-# this app does not ship.
-gpui_java="$gpui_dir/example/android/gradle/app/src/main/java/dev/gpui/mobile"
-for name in GpuiInputActivity.java GpuiClipboard.java GpuiPathPicker.java; do
-    cp "$gpui_java/$name" "$staging/java/dev/gpui/mobile/"
-done
+sh android/stage-gpui-java.sh "$gpui_dir" "$staging/java"
 
 gradle_args=(
     --no-daemon --console=plain

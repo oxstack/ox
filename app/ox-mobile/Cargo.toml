@@ -8,6 +8,8 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
+# Paired terminal CI launch on iOS simulator and Android debug only.
+paired-terminal-smoke = ["ox-host-web/fixture-transport"]
 # Explicitly enabled by build-android-fcm.sh for the opt-in pilot only.
 android-fcm = []
 # The app-local Live Activity session preview calls the iOS C shim. Only the

@@ -101,15 +101,25 @@ jobs:
           persist-credentials: false
       - name: Install Rust for the iPhone simulator
         run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios-sim
+      - uses: ./.github/actions/ghostty-vt
+      - name: Build the disposable paired-terminal host
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.0
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ox-ios-target
+        run: |
+          cargo build --locked --bin ox
+          cargo build --locked --manifest-path app/Cargo.toml -p ox-host --features ox-host-web/fixture-transport
       - name: Build for the iPhone simulator
         env:
           RUSTUP_TOOLCHAIN: 1.100.0
           CARGO_TARGET_DIR: ${{ runner.temp }}/ox-ios-target
+          OX_PAIRED_TERMINAL_SMOKE: "1"
         run: app/ox-mobile/build.sh aarch64-apple-ios-sim
       - name: Launch OX Mobile in the iPhone simulator
         run: |
           bash app/ox-mobile/check-ios-launch.sh \
-            "$RUNNER_TEMP/ox-ios-target/aarch64-apple-ios-sim/OXGPUIProbe.app" "$RUNNER_TEMP/ox-ios-launch"
+            "$RUNNER_TEMP/ox-ios-target/aarch64-apple-ios-sim/OXGPUIProbe.app" \
+            "$RUNNER_TEMP/ox-ios-launch" "$RUNNER_TEMP/ox-ios-target/debug/ox-host"
       - name: Upload iOS simulator diagnostics
         id: ios_launch_artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -150,9 +160,16 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             'ndk;29.0.14206865' 'platforms;android-36' 'build-tools;36.0.0' \
             'emulator' 'system-images;android-35;default;x86_64'
+      - uses: ./.github/actions/ghostty-vt
       - name: Run host-side mobile Rust tests
         run: cargo test --locked --manifest-path app/Cargo.toml -p ox-mobile
+      - name: Build the disposable paired-terminal host
+        run: |
+          cargo build --locked --bin ox
+          cargo build --locked --manifest-path app/Cargo.toml -p ox-host --features ox-host-web/fixture-transport
       - name: Build the debug APK
+        env:
+          OX_PAIRED_TERMINAL_SMOKE: "1"
         run: |
           export JAVA_HOME="$JAVA_HOME_21_X64"
           unset ANDROID_NDK_HOME
@@ -206,7 +223,7 @@ jobs:
           adb shell settings put secure immersive_mode_confirmations confirmed
           if ! bash app/ox-mobile/check-android-relaunch.sh \
               "$CARGO_TARGET_DIR/x86_64-linux-android/OXMobile-debug.apk" \
-              "$RUNNER_TEMP/android-relaunch"; then
+              "$RUNNER_TEMP/android-relaunch" "$CARGO_TARGET_DIR/debug/ox-host"; then
             tail -60 "$emulator_log"
             timeout 10 adb logcat -d -t 500 || true
             timeout 10 adb logcat -b crash -d || true

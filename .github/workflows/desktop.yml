@@ -105,6 +105,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-apple-darwin
           rustup default 1.100.0
+      - uses: ./.github/actions/ghostty-vt
       - name: Prepare the Metal compiler
         run: |
           if ! xcrun -sdk macosx metal --version; then
@@ -258,6 +259,8 @@ jobs:
           if ! xcrun -sdk macosx metal --version; then
             xcodebuild -downloadComponent MetalToolchain
           fi
+      - uses: ./.github/actions/ghostty-vt
+        if: matrix.runner != 'macos-26-intel'
       # fmt, the contract check and clippy run in the fast lane, which gates
       # every push and every release. Tests run again here in release mode.
       #

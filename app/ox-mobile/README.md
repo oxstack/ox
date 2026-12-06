@@ -931,23 +931,51 @@ environment either way. `AppAttest.m` and `src/relay_vouch.rs` are the client;
 
 ## Open a terminal
 
-Tap **Host terminal** in Host settings to start in the host's home folder.
-Tap **Project terminal** on the Sessions screen, or enter `/terminal` in a
-conversation, to start in that project. Review the command and working directory,
-then tap **Run**. Enter or
-**Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
-**Disconnect** closes the shell. **Reconnect** opens a new one.
+Tap **Host terminal** to start the host’s configured shell or resume a
+running terminal. **Project terminal** opens it in the project. Tap
+**Keyboard** to type directly into the running program. The extra key row
+contains sticky Ctrl and Alt modifiers, navigation keys, and common shell
+symbols. The app asks before pasting multiple lines when bracketed paste is
+off. **Back** detaches and **Close terminal** ends the process.
+
+Touch and hold terminal text, drag to extend the selection, then tap
+**Copy selection**. Pinch to zoom or change the font in **Display options**.
+Use **Find** to search the host’s scrollback. When the shell emits prompt
+marks, use **Previous prompt**, **Next prompt**, or select part of a command’s
+output and tap **Copy command output**. **New shell here** opens another
+terminal in the working directory reported by the current shell.
+
+Enter `/terminal` in an idle conversation to continue it in the stock client.
+Review the command and working directory, then tap **Run** to hand off the
+session.
 
 The paired device needs terminal access. Enable it with
-`ox host terminal <device> on` or pair with `ox host pair --terminal`. The
-terminal shows the host's 24×80 screen and wraps long lines on the phone.
+`ox host terminal <device> on` or pair with `ox host pair --terminal`.
+The Ghostty terminal adjusts to the phone's available space, including when
+the keyboard opens. Swipe to view scrollback. Typing returns to the live
+screen. The first upgrade from the earlier terminal protocol requires updating the host and phone once. Later versions negotiate their common terminal capabilities.
 
 On iPhone, set a device passcode in iOS Settings and enable **Require Face ID
 or passcode for terminal** in OX.
 On Android, set a screen lock in Android Settings and enable **Require
 device lock for terminal** in OX. Phone protection verifies the device owner
 before each open or reconnect and before changing the setting. The host still
-checks the phone's terminal grant and shows its command review.
+checks the phone's terminal grant.
+
+### Paired terminal simulator smoke
+
+The unsigned mobile CI jobs build a simulator-only app with
+`OX_PAIRED_TERMINAL_SMOKE=1` and launch a disposable host. The production
+pairing and operator clients open a real PTY. The test checks indexed colors,
+grid cells and cursor placement at two checkpoints, submits input through
+the native text path, and verifies the process exit. Both launch scripts
+preserve screenshots and logs as artifacts.
+
+For a manual check, run `python3 app/ox-mobile/tests/fixtures/terminal_smoke.py`
+inside a paired terminal on the host. The script requires a viewport of at
+least 10 columns and 6 rows. Check the colors and cursor at `READY`, type
+`ox7` and Return, then type `q` after `INPUT OK`. A zero exit means the
+program received both input steps through the PTY.
 
 ## Send selected keys to another host
 

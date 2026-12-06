@@ -10,14 +10,24 @@ use axum::{
     response::Response,
 };
 use ox_desk_core::host_protocol::{Client, Server, VERSION};
-use ox_pty::{Terminal, TerminalCommand};
+use ox_pty::{
+    MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, ScrollOutcome, Terminal,
+    TerminalCommand, TerminalOptions, TerminalTheme,
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::Duration,
 };
-use tokio::{io::BufReader, time::timeout};
+use tokio::{io::BufReader, net::UnixStream, sync::watch, time::timeout};
+
+#[path = "operator_effects.rs"]
+mod effects;
+#[path = "operator_sessions.rs"]
+mod sessions;
+pub(crate) use sessions::Registry;
+use sessions::Session;
 
 pub(super) async fn upgrade(
     State(app): State<App>,
@@ -50,35 +60,134 @@ struct Open {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default)]
+    protocols: Offers,
+    #[serde(rename = "version")]
+    _legacy_version: Option<u16>,
     preset: Preset,
     project: Option<PathBuf>,
     scope: Option<ox_desk_core::host_protocol::Scope>,
     thread: Option<String>,
+    session: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Preset {
     Shell,
+    ShellFrom,
+    List,
+    Attach,
+    Close,
     CodexLogin,
     ClaudeLogin,
     AntigravityLogin,
     NativeSession,
 }
 use crate::terminal_protocol::{
-    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, antigravity_login_url, claude_login_url, size_allowed,
+    ClientTheme, Control, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, Offers, Pointer,
+    PointerAction, PointerButton, TerminalNotice, TerminalSession, TerminalTarget,
+    antigravity_login_url, claude_login_url, scroll_allowed, size_allowed,
 };
-async fn send(ws: &mut WebSocket, v: Value) -> bool {
-    matches!(
-        timeout(
-            Duration::from_secs(3),
-            ws.send(Message::Text(v.to_string().into()))
-        )
-        .await,
-        Ok(Ok(()))
-    )
+enum Transport {
+    Paired(WebSocket),
+    Local(tokio_tungstenite::WebSocketStream<UnixStream>),
 }
-fn allowed(app: &App, id: &str, generation: u64) -> bool {
-    app.state.lock().unwrap().terminal_generation(id) == Some(generation)
+
+impl Transport {
+    async fn recv(&mut self) -> Option<Message> {
+        match self {
+            Self::Paired(ws) => ws.recv().await?.ok(),
+            Self::Local(ws) => {
+                use futures_util::StreamExt;
+                use tokio_tungstenite::tungstenite::Message as Local;
+                match ws.next().await?.ok()? {
+                    Local::Text(text) => Some(Message::Text(text.as_str().to_owned().into())),
+                    Local::Ping(_) | Local::Pong(_) => Some(Message::Pong(Default::default())),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    async fn send(&mut self, control: Control) -> bool {
+        let Ok(text) = serde_json::to_string(&control) else {
+            return false;
+        };
+        self.send_message(Message::Text(text.into())).await
+    }
+
+    async fn send_error(&mut self, error: &str) -> bool {
+        self.send(Control::Error {
+            error: error.to_owned(),
+        })
+        .await
+    }
+
+    async fn send_message(&mut self, message: Message) -> bool {
+        matches!(
+            timeout(Duration::from_secs(3), async {
+                match self {
+                    Self::Paired(ws) => ws.send(message).await.is_ok(),
+                    Self::Local(ws) => {
+                        use futures_util::SinkExt;
+                        use tokio_tungstenite::tungstenite::Message as Local;
+                        let frame = match message {
+                            Message::Text(text) => Local::text(text.as_str()),
+                            Message::Binary(bytes) => Local::binary(bytes),
+                            _ => return false,
+                        };
+                        ws.send(frame).await.is_ok()
+                    }
+                }
+            })
+            .await,
+            Ok(true)
+        )
+    }
+}
+
+fn theme(client: ClientTheme) -> TerminalTheme {
+    TerminalTheme {
+        foreground: Some(client.foreground),
+        background: Some(client.background),
+        cursor: Some(client.cursor),
+        palette: Some(client.palette()),
+    }
+}
+
+fn pointer(event: Pointer, (rows, cols): (u16, u16)) -> MouseEvent {
+    MouseEvent {
+        action: match event.action {
+            PointerAction::Press => MouseAction::Press,
+            PointerAction::Release => MouseAction::Release,
+            PointerAction::Motion => MouseAction::Motion,
+        },
+        button: event.button.map(|button| match button {
+            PointerButton::Left => MouseButton::Left,
+            PointerButton::Middle => MouseButton::Middle,
+            PointerButton::Right => MouseButton::Right,
+        }),
+        position: MousePosition {
+            x: f32::from(event.column.min(cols.saturating_sub(1))) + 0.5,
+            y: f32::from(event.row.min(rows.saturating_sub(1))) + 0.5,
+            cell_size: [1, 1],
+        },
+        modifiers: MouseModifiers {
+            shift: event.shift,
+            control: event.control,
+            alt: event.alt,
+            platform: event.platform,
+        },
+        any_button_pressed: event.pressed,
+    }
+}
+
+type Grant = Option<(String, u64)>;
+
+fn allowed(app: &App, grant: &Grant) -> bool {
+    grant.as_ref().is_none_or(|(id, generation)| {
+        app.state.lock().unwrap().terminal_generation(id) == Some(*generation)
+    })
 }
 
 /// The stock Claude Code login prints the page on its own line, or after a
@@ -88,11 +197,9 @@ fn claude_login_line(line: &str) -> bool {
     claude_login_url(line).is_some()
 }
 
-async fn project(app: &App, requested: Option<&Path>) -> Option<PathBuf> {
+async fn project(app: &App, requested: Option<&Path>, local: bool) -> Option<PathBuf> {
     let Some(path) = requested else {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_dir());
+        return std::env::home_dir().filter(|p| p.is_absolute() && p.is_dir());
     };
     if !path.is_absolute() {
         return None;
@@ -100,6 +207,9 @@ async fn project(app: &App, requested: Option<&Path>) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     if !path.is_dir() {
         return None;
+    }
+    if local {
+        return Some(path);
     }
     let mut conn = bridge::connect(&app.host).await.ok()?;
     bridge::write(&mut conn, &Client::Hello { version: VERSION })
@@ -130,19 +240,85 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
     let Ok(request) = serde_json::from_str::<Request>(&open.request) else {
         return;
     };
-    let (generation, mut revoked) = {
-        let mut state = app.state.lock().unwrap();
-        let Some(g) =
-            state.prove_terminal(&id, &open.proof.nonce, &open.proof.signature, &open.request)
-        else {
-            return;
-        };
-        (g, state.changed.subscribe())
-    };
-    let Ok(_activity) = crate::host_updates::TERMINALS.try_read() else {
-        send(&mut ws,json!({"error":"The host is restarting to update. Reopen the terminal after it reconnects."})).await;
+    let generation = app.state.lock().unwrap().prove_terminal(
+        &id,
+        &open.proof.nonce,
+        &open.proof.signature,
+        &open.request,
+    );
+    if let Some(generation) = generation {
+        serve(app, Some((id, generation)), Transport::Paired(ws), request).await;
+    }
+}
+
+pub(super) async fn local(app: App, stream: UnixStream, buffered: Vec<u8>, request: String) {
+    use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+    let Ok(_slot) = app.slots.clone().try_acquire_owned() else {
         return;
     };
+    let Ok(request) = serde_json::from_str::<Request>(&request) else {
+        return;
+    };
+    // The private admin socket already verified the peer uid. Its first line
+    // carries the request, and subsequent bytes use ordinary WebSocket frames.
+    let socket = tokio_tungstenite::WebSocketStream::from_partially_read(
+        stream,
+        buffered,
+        Role::Server,
+        Some(
+            WebSocketConfig::default()
+                .max_message_size(Some(MAX_FRAME_BYTES))
+                .max_frame_size(Some(MAX_FRAME_BYTES)),
+        ),
+    )
+    .await;
+    serve(app, None, Transport::Local(socket), request).await;
+}
+
+async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
+    let mut revoked = app.state.lock().unwrap().changed.subscribe();
+    if !allowed(&app, &grant) {
+        return;
+    }
+    let Some(selected) = request.protocols.select() else {
+        ws.send_error("This device and host have no common terminal protocol. Update OX on both.")
+            .await;
+        return;
+    };
+    if !ws
+        .send(Control::Selected {
+            version: selected.version,
+            capability: selected.capability.into(),
+        })
+        .await
+    {
+        return;
+    }
+    let Ok(activity) = crate::host_updates::TERMINALS.try_read() else {
+        ws.send_error("The host is restarting to update. Reopen the terminal after it reconnects.")
+            .await;
+        return;
+    };
+    if matches!(
+        request.preset,
+        Preset::List | Preset::Attach | Preset::Close
+    ) {
+        manage(&app, &grant, &mut ws, request, &mut revoked).await;
+        return;
+    }
+    if request.session.is_some() && !matches!(request.preset, Preset::ShellFrom) {
+        return;
+    }
+    let mut target = match request.preset {
+        Preset::Shell | Preset::ShellFrom => Some(TerminalTarget::HostShell),
+        Preset::NativeSession => request
+            .scope
+            .clone()
+            .zip(request.thread.clone())
+            .map(|(scope, thread)| TerminalTarget::NativeSession { scope, thread }),
+        _ => None,
+    };
+    let interactive_shell = matches!(request.preset, Preset::Shell | Preset::ShellFrom);
     let mut lease = None;
     let login_matcher = match request.preset {
         Preset::AntigravityLogin => {
@@ -152,6 +328,30 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         _ => None,
     };
     let (cwd, mut cmd) = match request.preset {
+        Preset::ShellFrom => {
+            if request.project.is_some() || request.scope.is_some() || request.thread.is_some() {
+                return;
+            }
+            let Some(source) = request
+                .session
+                .as_deref()
+                .and_then(|id| app.terminals.get(id))
+                .and_then(|session| session.info())
+            else {
+                ws.send_error("That terminal has ended or its directory is unavailable.")
+                    .await;
+                return;
+            };
+            if let TerminalTarget::ProjectShell { project } = source.target {
+                target = Some(TerminalTarget::ProjectShell {
+                    project: project.or_else(|| Some(source.cwd.clone())),
+                });
+            }
+            (
+                source.working_directory.unwrap_or(source.cwd),
+                TerminalCommand::shell(),
+            )
+        }
         Preset::NativeSession => {
             let (Some(scope), Some(thread), None) =
                 (request.scope, request.thread, request.project)
@@ -170,7 +370,8 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
                     (cwd, cmd)
                 }
                 _ => {
-                    send(&mut ws,json!({"error":"Open an idle parent session before handing it to the terminal."})).await;
+                    ws.send_error("Open an idle parent session before handing it to the terminal.")
+                        .await;
                     return;
                 }
             }
@@ -185,19 +386,25 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
             }
             let Ok(Some(cwd)) = timeout(
                 Duration::from_secs(4),
-                project(&app, request.project.as_deref()),
+                project(&app, request.project.as_deref(), grant.is_none()),
             )
             .await
             else {
-                send(
-                    &mut ws,
-                    json!({"error":"Choose an available project on the host."}),
-                )
+                ws.send_error(if request.project.is_some() {
+                    "Choose an available project on the host."
+                } else {
+                    "The host home directory is unavailable."
+                })
                 .await;
                 return;
             };
             let cmd = if shell {
-                TerminalCommand::line_input_shell()
+                if request.project.is_some() {
+                    target = Some(TerminalTarget::ProjectShell {
+                        project: Some(cwd.clone()),
+                    });
+                }
+                TerminalCommand::shell()
             } else if matches!(mode, Preset::AntigravityLogin) {
                 TerminalCommand {
                     program: "agy".into(),
@@ -223,42 +430,44 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         }
     };
     if cmd.resolve().is_err() {
-        send(
-            &mut ws,
-            json!({"error":"The terminal program could not be found on this host."}),
-        )
-        .await;
+        ws.send_error("The terminal program could not be found on this host.")
+            .await;
         return;
     }
-    let Ok(preview) = cmd.preview() else {
-        send(
-            &mut ws,
-            json!({"error":"The host could not prepare a terminal preview."}),
-        )
-        .await;
-        return;
-    };
-    if !allowed(&app, &id, generation) || !send(&mut ws, json!({"review":preview,"cwd":cwd})).await
-    {
-        return;
-    }
-    let review_timeout = tokio::time::sleep(Duration::from_secs(120));
-    tokio::pin!(review_timeout);
-    loop {
-        if !allowed(&app, &id, generation) {
+    if !interactive_shell {
+        let Ok(preview) = cmd.preview() else {
+            ws.send_error("The host could not prepare a terminal preview.")
+                .await;
+            return;
+        };
+        if !allowed(&app, &grant)
+            || !ws
+                .send(Control::Review {
+                    review: preview,
+                    cwd: cwd.clone(),
+                })
+                .await
+        {
             return;
         }
-        tokio::select! {biased;
-            _=revoked.changed()=>continue,
-            _=&mut review_timeout=>{send(&mut ws,json!({"error":"Terminal review expired. Open the terminal again."})).await;return;},
-            msg=ws.recv()=>match msg{
-                Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
-                Some(Ok(Message::Text(s))) if matches!(serde_json::from_str::<Input>(&s),Ok(Input::Run))=>break,
-                _=>return
+        let review_timeout = tokio::time::sleep(Duration::from_secs(120));
+        tokio::pin!(review_timeout);
+        loop {
+            if !allowed(&app, &grant) {
+                return;
+            }
+            tokio::select! {biased;
+                _=revoked.changed()=>continue,
+                _=&mut review_timeout=>{ws.send_error("Terminal review expired. Open the terminal again.").await;return;},
+                msg=ws.recv()=>match msg{
+                    Some(Message::Ping(_) | Message::Pong(_))=>continue,
+                    Some(Message::Text(s)) if matches!(serde_json::from_str::<Input>(&s),Ok(Input::Run))=>break,
+                    _=>return
+                }
             }
         }
     }
-    if !allowed(&app, &id, generation) {
+    if !allowed(&app, &grant) {
         return;
     }
     if let Some(session) = &mut lease {
@@ -267,93 +476,806 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         let acquire = timeout(Duration::from_secs(20), session.acquire());
         tokio::pin!(acquire);
         loop {
-            if !allowed(&app, &id, generation) {
+            if !allowed(&app, &grant) {
                 return;
             }
             tokio::select! {biased;
                 _=revoked.changed()=>continue,
                 msg=ws.recv()=>match msg {
-                    Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
+                    Some(Message::Ping(_) | Message::Pong(_))=>continue,
                     _=>return,
                 },
                 result=&mut acquire=>{
-                    if !matches!(result,Ok(Ok(()))){send(&mut ws,json!({"error":"Native session handoff was refused."})).await;return;}
+                    if !matches!(result,Ok(Ok(()))){ws.send_error("Native session handoff was refused.").await;return;}
                     break;
                 }
             }
         }
     }
     let check = app.clone();
-    let owner = id.clone();
-    let Ok((pty, screen, events)) = Terminal::start_with_line_capture(
+    let launch_grant = grant.clone();
+    let check: ox_pty::Check = Box::new(move || {
+        allowed(&check, &launch_grant)
+            .then_some(())
+            .ok_or_else(|| "Terminal access was disabled.".into())
+    });
+    let info = target.map(|target| TerminalSession {
+        id: crate::state::random(),
+        cwd: cwd.clone(),
+        target,
+        title: None,
+        working_directory: None,
+    });
+    let active_effects = effects::Effects::default();
+    let attachment =
+        active_effects.launch_attachment(grant.as_ref().map(|(device, _)| device.as_str()));
+    let notices = attachment.subscribe();
+    let (hooks, effects) = effects::hooks(&active_effects);
+    let started = Terminal::start_with_options(
         cwd,
         cmd,
-        Box::new(move || {
-            allowed(&check, &owner, generation)
-                .then_some(())
-                .ok_or_else(|| "Terminal access was disabled.".into())
-        }),
+        check,
         (24, 80),
-        login_matcher,
-    ) else {
-        send(
-            &mut ws,
-            json!({"error":"The host could not start the terminal process."}),
-        )
-        .await;
+        TerminalOptions {
+            theme: request.protocols.theme.map(theme).unwrap_or_default(),
+            hooks,
+            line_matcher: login_matcher,
+            interactive_shell,
+        },
+    );
+    let Ok((pty, screen, events)) = started else {
+        ws.send_error("The host could not start the terminal process.")
+            .await;
         return;
     };
     pty.observe_echo();
-    if let Some(session) = &mut lease {
-        session.process(screen.clone(), events.clone());
+    if let Some(lease) = &mut lease {
+        lease.process(screen.clone(), events.clone());
     }
-    if !send(&mut ws, json!({"running":true})).await {
-        return;
+    let session = app.terminals.publish(
+        Session::new(info, pty, screen, active_effects),
+        events,
+        lease,
+        activity,
+    );
+    let active_effects = session.effects.clone();
+    let effects_app = app.clone();
+    let _effects = tokio::spawn(async move {
+        active_effects.watch(&effects_app, effects).await;
+    });
+    attach(
+        &app,
+        &grant,
+        &mut ws,
+        &session,
+        attachment,
+        notices,
+        &mut revoked,
+    )
+    .await;
+    if session.info.is_none() {
+        // Login commands remain bound to their original operator connection.
+        session.close();
     }
+}
+
+fn encode_key(
+    screen: &mut ox_pty::Screen,
+    event: &crate::terminal_protocol::TerminalKey,
+) -> Option<Vec<u8>> {
+    let bytes = screen
+        .encode_key(ox_pty::KeyEvent {
+            key: &event.name,
+            utf8: event.text.as_deref(),
+            shift: event.shift,
+            control: event.control,
+            alt: event.alt,
+            platform: false,
+            repeat: event.repeat,
+        })
+        .ok()?;
+    Some(if event.additional_presses == 0 {
+        bytes
+    } else {
+        bytes.repeat(usize::from(event.additional_presses) + 1)
+    })
+}
+
+fn encode_keys(
+    screen: &mut ox_pty::Screen,
+    events: &[crate::terminal_protocol::TerminalKey],
+) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    for event in events {
+        output.append(&mut encode_key(screen, event)?);
+    }
+    Some(output)
+}
+
+const PASTE_IDLE: Duration = Duration::from_secs(5);
+
+async fn recover_paste(session: &Session, pty: &Terminal) -> bool {
+    let recovery = session.interrupted_paste.lock().unwrap().take();
+    let Some(bytes) = recovery else {
+        return true;
+    };
+    if matches!(
+        timeout(PASTE_IDLE, pty.send_input_async(bytes.clone())).await,
+        Ok(true)
+    ) {
+        return true;
+    }
+    *session.interrupted_paste.lock().unwrap() = Some(bytes);
+    false
+}
+
+async fn attach(
+    app: &App,
+    grant: &Grant,
+    ws: &mut Transport,
+    session: &Session,
+    attachment: effects::Attachment,
+    mut notices: tokio::sync::broadcast::Receiver<effects::Notice>,
+    revoked: &mut watch::Receiver<u64>,
+) {
+    let screen = &session.screen;
+    let mut updates = session.changed.subscribe();
+    let mut last = None;
+    let mut sequence = 0u64;
+    let mut announced_running = false;
+    let mut viewport_changed = true;
+    let mut paste: Option<(
+        ox_pty::Paste,
+        tokio::time::Instant,
+        tokio::sync::OwnedMutexGuard<()>,
+    )> = None;
     loop {
-        if !allowed(&app, &id, generation) {
+        if !allowed(app, grant) {
             break;
         }
+        let paste_deadline = paste.as_ref().map(|(_, deadline, _)| *deadline);
         tokio::select! {biased;
             _=revoked.changed()=>continue,
+            _=async {
+                if let Some(deadline) = paste_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }=>{
+                if let Some((state, _, _guard)) = paste.take() && !state.end().is_empty() {
+                    *session.interrupted_paste.lock().unwrap() = Some(state.end().to_vec());
+                    let pty = session.pty.lock().unwrap().clone();
+                    if let Some(pty) = pty { recover_paste(session, &pty).await; }
+                }
+            },
+            notice=notices.recv(), if announced_running=>{
+                if let Ok(notice) = notice
+                    && notice.recipient.is_none_or(|recipient| recipient == attachment.id)
+                    && allowed(app, grant)
+                    && !ws.send(Control::Notice { notice: notice.value }).await
+                {
+                    break;
+                }
+            },
             msg=ws.recv()=>{
-                let Some(Ok(msg))=msg else{break};
-                if !allowed(&app,&id,generation){break;}
+                let Some(msg)=msg else{break};
+                if !allowed(app,grant){break;}
                 match msg {
-                    Message::Text(s)=>match serde_json::from_str::<Input>(&s){
-                        Ok(Input::Keys{text}) if text.len()<=MAX_KEY_BYTES=>{if !pty.send(text.into_bytes()){break;}},
-                        Ok(Input::Resize{rows,cols}) if size_allowed(rows,cols)=>pty.resize((rows,cols)),
-                        _=>break
-                    },
+                    Message::Text(s) => {
+                        let mut frame = serde_json::from_str::<Input>(&s);
+                        if let Ok(Input::Scroll { rows }) = frame {
+                            let (height, width) = screen.lock().unwrap().size();
+                            frame = Ok(Input::ScrollAt { rows, pointer: Pointer {
+                                row: height / 2, column: width / 2, ..Pointer::default()
+                            } });
+                        }
+                        let Some(pty) = session.pty.lock().unwrap().clone() else { continue; };
+                        if matches!(frame, Ok(Input::Close)) {
+                            session.close();
+                            continue;
+                        }
+                        if !matches!(frame, Ok(Input::PasteChunk { first: false, .. }))
+                            && let Some((state, _, _guard)) = paste.take()
+                            && !state.end().is_empty()
+                        {
+                            *session.interrupted_paste.lock().unwrap() = Some(state.end().to_vec());
+                        }
+                        let mut input_guard = if paste.is_none() {
+                            let guard = tokio::select! {
+                                biased;
+                                _ = revoked.changed() => continue,
+                                guard = session.input.clone().lock_owned() => guard,
+                            };
+                            Some(guard)
+                        } else {
+                            None
+                        };
+                        if input_guard.is_some() && !recover_paste(session, &pty).await {
+                            continue;
+                        }
+                        match &frame {
+                            Ok(Input::Focus { focused: false }) => attachment.deactivate(),
+                            Ok(Input::Focus { focused: true } | Input::Keys { .. } | Input::Key { .. } | Input::KeySequence { .. } | Input::Paste { .. }
+                                | Input::PasteChunk { first: true, .. } | Input::Mouse {
+                                    pointer: Pointer { action: PointerAction::Press, .. },
+                                }) => attachment.activate(),
+                            _ => {}
+                        }
+                        let finishing_paste = matches!(frame, Ok(Input::PasteChunk { last: true, .. }));
+                        let bytes = match frame {
+                            Ok(Input::Keys { text }) if text.len() <= MAX_KEY_BYTES => text.into_bytes(),
+                            Ok(Input::Key { event }) if event.fits_frame() => {
+                                let Some(bytes) = encode_key(&mut screen.lock().unwrap(), &event)
+                                else { break };
+                                bytes
+                            }
+                            Ok(Input::KeySequence { events }) if crate::terminal_protocol::key_sequence_fits(&events) => {
+                                let Some(bytes) = encode_keys(&mut screen.lock().unwrap(), &events)
+                                else { break };
+                                bytes
+                            }
+                            Ok(Input::Paste { text }) if text.len() <= MAX_KEY_BYTES =>
+                                screen.lock().unwrap().input_modes().encode_paste(&text),
+                            Ok(Input::PasteChunk { text, first, last }) if text.len() <= MAX_KEY_BYTES => {
+                                if first {
+                                    paste = Some((
+                                        ox_pty::Paste::new(screen.lock().unwrap().input_modes()),
+                                        tokio::time::Instant::now() + PASTE_IDLE,
+                                        input_guard.take().expect("first paste chunk owns session input"),
+                                    ));
+                                }
+                                let Some((state, deadline, _)) = paste.as_mut() else { continue };
+                                *deadline = tokio::time::Instant::now() + PASTE_IDLE;
+                                state.chunk(&text, first, last)
+                            }
+                            Ok(Input::Resize { rows, cols }) if size_allowed(rows, cols) => {
+                                pty.resize((rows, cols));
+                                continue;
+                            }
+                            Ok(Input::Resync) => {
+                                last = None;
+                                viewport_changed = true;
+                                continue;
+                            }
+                            Ok(Input::ScrollAt { rows, pointer: event }) if scroll_allowed(rows) => {
+                                let routed = {
+                                    let mut screen = screen.lock().unwrap();
+                                    let event = pointer(event, screen.size());
+                                    screen.route_scroll(isize::from(rows), event.position, event.modifiers)
+                                };
+                                match routed {
+                                    Ok(ScrollOutcome::Input(bytes)) => bytes,
+                                    Ok(ScrollOutcome::Viewport) => {
+                                        session.scrolled.store(true, Ordering::Relaxed);
+                                        session.refresh();
+                                        viewport_changed = true;
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            Ok(Input::Mouse { pointer: event }) => {
+                                let mut screen = screen.lock().unwrap();
+                                let event = pointer(event, screen.size());
+                                let Ok(bytes) = screen.encode_mouse(event) else { break };
+                                bytes
+                            }
+                            Ok(Input::Focus { focused }) => {
+                                let Ok(bytes) = screen.lock().unwrap().encode_focus(focused) else { break };
+                                bytes
+                            }
+                            Ok(Input::Theme { theme: client }) => {
+                                if screen.lock().unwrap().set_theme(&theme(client)).is_err() { break; }
+                                session.refresh();
+                                viewport_changed = true;
+                                continue;
+                            }
+                            Ok(Input::Find { query, backwards }) if query.len() <= MAX_KEY_BYTES => {
+                                let found = screen.lock().unwrap().find_history(&query, backwards).unwrap_or(false);
+                                if found {
+                                    session.scrolled.store(true, Ordering::Relaxed);
+                                    session.refresh();
+                                    viewport_changed = true;
+                                }
+                                if !ws.send(Control::Notice { notice: TerminalNotice::SearchResult { found } }).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Ok(Input::JumpPrompt { backwards }) => {
+                                if screen.lock().unwrap().jump_prompt(backwards).is_err() { break; }
+                                session.scrolled.store(true, Ordering::Relaxed);
+                                session.refresh();
+                                viewport_changed = true;
+                                continue;
+                            }
+                            Ok(Input::CopyCommandOutput { sequence: displayed, row, column }) => {
+                                let text = if displayed == sequence {
+                                    session.command_output(last, row, column)
+                                } else {
+                                    None
+                                };
+                                let notice = text.filter(|text| text.len() <= (MAX_OUTPUT_BYTES - 1024) / 6)
+                                    .map_or(TerminalNotice::CopyUnavailable, |text| TerminalNotice::CommandOutput { text });
+                                if !ws.send(Control::Notice { notice }).await { break; }
+                                continue;
+                            }
+                            Ok(Input::ClipboardReply { id, text }) =>
+                                session.effects.clipboard_reply(attachment.id, id, text.as_deref()),
+                            Ok(Input::Close) => {
+                                session.close();
+                                continue;
+                            }
+                            _ => break,
+                        };
+                        if bytes.is_empty() {
+                            if finishing_paste { paste = None; }
+                            continue;
+                        }
+                        if session.scrolled.swap(false, Ordering::Relaxed) {
+                            if screen.lock().unwrap().scroll_to_bottom().is_err() { break; }
+                            session.refresh();
+                            viewport_changed = true;
+                        }
+                        if !allowed(app, grant) { break; }
+                        let revoked_access = async {
+                            while allowed(app, grant) && revoked.changed().await.is_ok() {}
+                        };
+                        let sent = tokio::select! {
+                            biased;
+                            _ = revoked_access => false,
+                            sent = timeout(PASTE_IDLE, pty.send_input_async(bytes)) => matches!(sent, Ok(true)),
+                        };
+                        if !sent { break; }
+                        if finishing_paste {
+                            paste = None;
+                        }
+                        if let Some((_, deadline, _)) = &mut paste {
+                            *deadline = tokio::time::Instant::now() + PASTE_IDLE;
+                        }
+                    }
                     Message::Ping(_) | Message::Pong(_)=>(),
                     _=>break
                 }
             },
-            update=events.recv_async()=>{
-                if update.is_err() || !allowed(&app,&id,generation){break;}
-                let (frame, outcome) = {
-                    let mut view = screen.lock().unwrap();
-                    let terminal = view.parser.screen();
-                    let mut frame = json!({
-                        "screen": terminal.contents(),
-                        "echo": view.echo,
-                        "application_cursor": terminal.application_cursor(),
-                    });
-                    if let Some(url) = view.take_captured_line() {
-                        frame["login_url"] = url.into();
+            update=async { viewport_changed || updates.changed().await.is_ok() }=>{
+                if !update || !allowed(app,grant){break;}
+                viewport_changed = false;
+                let (frame, outcome) = session.viewport(&mut last, &mut sequence);
+                let Some(frame) = frame else {
+                    if outcome.is_some() {
+                        ws.send_error("The host could not start the terminal process.").await;
+                        break;
                     }
-                    (frame, view.outcome.clone())
+                    continue;
                 };
-                if !send(&mut ws, frame).await { break; }
+                if !announced_running {
+                    if !ws.send(Control::Running { running: true }).await { break; }
+                    if let Some(info) = session.info()
+                        && !ws.send(Control::Session { session: info }).await { break; }
+                    announced_running = true;
+                }
+                let frame = frame.encode();
+                if frame.len() > MAX_OUTPUT_BYTES || !allowed(app, grant) {
+                    break;
+                }
+                // A client stalled on a large viewport must not delay revocation.
+                let revoked_access = async {
+                    while allowed(app, grant) && revoked.changed().await.is_ok() {}
+                };
+                tokio::select! {biased;
+                    _ = revoked_access => break,
+                    sent = ws.send_message(Message::Binary(frame.into())) => if !sent { break; }
+                }
                 if let Some(result)=outcome{
+                    if !allowed(app, grant) { break; }
                     match result{
-                        Ok(code)=>{send(&mut ws,json!({"exit":code})).await;}
-                        Err(_)=>{send(&mut ws,json!({"error":"The host could not start or continue this terminal."})).await;}
+                        Ok(code)=>{ws.send(Control::Exit { exit: code }).await;}
+                        Err(_)=>{ws.send_error("The host could not start or continue this terminal.").await;}
                     }
                     break;
                 }
             }
         }
     }
-    // Closing the last input handle wakes the supervisor; it kills and reaps the operator session.
+    if let Some((state, _, _guard)) = paste.take()
+        && !state.end().is_empty()
+    {
+        *session.interrupted_paste.lock().unwrap() = Some(state.end().to_vec());
+        let pty = session.pty.lock().unwrap().clone();
+        if let Some(pty) = pty {
+            recover_paste(session, &pty).await;
+        }
+    }
+}
+
+async fn manage(
+    app: &App,
+    grant: &Grant,
+    ws: &mut Transport,
+    request: Request,
+    revoked: &mut watch::Receiver<u64>,
+) {
+    if request.project.is_some() || request.scope.is_some() || request.thread.is_some() {
+        return;
+    }
+    match (request.preset, request.session) {
+        (Preset::List, None) if allowed(app, grant) => {
+            ws.send(Control::Sessions {
+                sessions: app.terminals.list(),
+            })
+            .await;
+        }
+        (Preset::Attach | Preset::Close, Some(id)) if allowed(app, grant) => {
+            let Some(session) = app.terminals.get(&id) else {
+                ws.send_error("That terminal session has ended or is unavailable.")
+                    .await;
+                return;
+            };
+            if matches!(request.preset, Preset::Attach) {
+                if let Some(client_theme) = request.protocols.theme {
+                    if session
+                        .screen
+                        .lock()
+                        .unwrap()
+                        .set_theme(&theme(client_theme))
+                        .is_err()
+                    {
+                        ws.send_error("Could not apply the terminal theme.").await;
+                        return;
+                    }
+                    session.refresh();
+                }
+                let attachment = session
+                    .effects
+                    .attach(grant.as_ref().map(|(device, _)| device.as_str()));
+                let notices = attachment.subscribe();
+                attach(app, grant, ws, &session, attachment, notices, revoked).await;
+            } else {
+                let mut updates = session.changed.subscribe();
+                session.close();
+                // Acknowledge only after the existing supervisor has reaped the process.
+                while session.screen.lock().unwrap().outcome.is_none() {
+                    tokio::select! { biased;
+                        _ = revoked.changed() => if !allowed(app, grant) { return; },
+                        result = updates.changed() => if result.is_err() { return; },
+                    }
+                }
+                if allowed(app, grant) {
+                    ws.send(Control::Closed { closed: true }).await;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_protocol::{Event, OpenTerminal, VersionedOpenTerminal};
+    use std::sync::{Arc, Mutex};
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    type Socket = (flume::Sender<Input>, flume::Receiver<Event>);
+
+    fn signed_grant(app: &App, request: &str) -> Grant {
+        use crate::{admin, state::Purpose};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+        use sha2::{Digest, Sha256};
+
+        let key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let public = B64.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+        let sign = |message: &str| {
+            let signature: Signature = key.sign(message.as_bytes());
+            B64.encode(signature.to_bytes())
+        };
+        let mut state = app.state.lock().unwrap();
+        state
+            .set_iroh(Some(format!("iroh://{}", "b".repeat(64))))
+            .unwrap();
+        let invitation = state.invite(admin::Grants::DEVICE).unwrap();
+        let code = invitation.url.split_once("#pair=").unwrap().1;
+        let cookie = state
+            .pair(
+                code,
+                &public,
+                &sign(code),
+                "Fixture phone",
+                admin::DeviceClass::Phone,
+            )
+            .unwrap();
+        let id = state.identity(&cookie).unwrap();
+        let digest = B64.encode(Sha256::digest(request.as_bytes()));
+        let nonce = state.challenge(&id, Purpose::Terminal, None).unwrap();
+        assert!(
+            state
+                .prove_terminal(&id, &nonce, &sign(&format!("{nonce}.{digest}")), request)
+                .is_none()
+        );
+        state.terminal_grant(&id, true).unwrap();
+        let nonce = state.challenge(&id, Purpose::Terminal, None).unwrap();
+        let generation = state
+            .prove_terminal(&id, &nonce, &sign(&format!("{nonce}.{digest}")), request)
+            .unwrap();
+        Some((id, generation))
+    }
+
+    async fn connect(app: &App, request: OpenTerminal) -> (Socket, tokio::task::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let open = serde_json::to_string(&VersionedOpenTerminal {
+            protocols: Offers::local(),
+            request: request.clone(),
+        })
+        .unwrap();
+        let task = if matches!(request, OpenTerminal::Shell { .. }) {
+            tokio::spawn(local(app.clone(), server, Vec::new(), open))
+        } else {
+            let grant = signed_grant(app, &open);
+            let ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            tokio::spawn(serve(
+                app.clone(),
+                grant,
+                Transport::Local(ws),
+                serde_json::from_str(&open).unwrap(),
+            ))
+        };
+        (
+            crate::client::terminal_channels(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            ),
+            task,
+        )
+    }
+
+    async fn event(socket: &mut Socket) -> Event {
+        let event = timeout(Duration::from_secs(5), socket.1.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Event::Error { error } = &event {
+            panic!("{error}");
+        }
+        event
+    }
+
+    async fn keys(socket: &mut Socket, text: &str) {
+        socket
+            .0
+            .send_async(Input::Keys { text: text.into() })
+            .await
+            .unwrap();
+    }
+
+    async fn session(socket: &mut Socket) -> TerminalSession {
+        loop {
+            if let Event::Session { session } = event(socket).await {
+                return session;
+            }
+        }
+    }
+
+    async fn list(app: &App) -> Vec<TerminalSession> {
+        let (mut socket, task) = connect(app, OpenTerminal::List).await;
+        let Event::Sessions { sessions } = event(&mut socket).await else {
+            panic!("expected terminal list");
+        };
+        task.await.unwrap();
+        sessions
+    }
+
+    async fn wait_for_line(socket: &mut Socket, line: &str) {
+        loop {
+            if let Event::Viewport(frame) = event(socket).await
+                && frame
+                    .grid
+                    .contents()
+                    .lines()
+                    .any(|row| row.trim_end() == line)
+            {
+                return;
+            }
+        }
+    }
+
+    fn app() -> (tempfile::TempDir, PathBuf, App) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let app = App {
+            state: Arc::new(Mutex::new(crate::state::State::load(&path).unwrap())),
+            host: Arc::new(path.join("unused.sock")),
+            inventory: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            jobs: None,
+            moves: None,
+            discovered: Default::default(),
+            push_relay: None,
+            terminals: Registry::default(),
+        };
+        (directory, path, app)
+    }
+
+    #[tokio::test]
+    async fn large_terminal_paste_has_one_bracket_pair_over_the_operator_socket() {
+        let (_directory, project, app) = app();
+        let (mut socket, _task) = connect(
+            &app,
+            OpenTerminal::Shell {
+                project: project.clone(),
+            },
+        )
+        .await;
+        session(&mut socket).await;
+        let paste = ["a".repeat(3500), "b".repeat(3500), "c".repeat(3500)].join("\n");
+        let wrapped = format!("\x1b[200~{paste}\x1b[201~");
+        // A line-oriented reader exercises the OS's canonical input buffer,
+        // whose limits differ across platforms. Read the application bytes.
+        keys(
+            &mut socket,
+            &format!(
+                concat!(
+                    r"stty -icanon -echo min 1 time 0; printf '\033[?2004hPASTE_READY\n'; ",
+                    r"dd bs=1 count={} of=.paste-capture 2>/dev/null && printf 'PASTE_DONE\n'",
+                    "\r"
+                ),
+                wrapped.len()
+            ),
+        )
+        .await;
+        loop {
+            if let Event::Viewport(view) = event(&mut socket).await
+                && view
+                    .grid
+                    .contents()
+                    .lines()
+                    .any(|row| row.trim_end() == "PASTE_READY")
+                && view.grid.presentation.bracketed_paste
+            {
+                break;
+            }
+        }
+        socket
+            .0
+            .send_async(Input::Paste { text: paste })
+            .await
+            .unwrap();
+        wait_for_line(&mut socket, "PASTE_DONE").await;
+        assert_eq!(
+            std::fs::read(project.join(".paste-capture")).unwrap(),
+            wrapped.as_bytes(),
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_from_keeps_its_project_after_changing_directory() {
+        let (_directory, path, app) = app();
+        let project = OpenTerminal::Shell {
+            project: path.clone(),
+        };
+        let (mut first, _task) = connect(&app, project.clone()).await;
+        let original = session(&mut first).await;
+        let subdirectory = path.join("nested");
+        std::fs::create_dir(&subdirectory).unwrap();
+        keys(
+            &mut first,
+            concat!(
+                r#"cd nested && printf '\033]7;file://localhost%s\007' "$PWD""#,
+                "\r"
+            ),
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            let original = app.terminals.get(&original.id).unwrap();
+            while original.info().unwrap().working_directory.as_ref() != Some(&subdirectory) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (mut second, _task) = connect(
+            &app,
+            OpenTerminal::ShellFrom {
+                session: original.id,
+            },
+        )
+        .await;
+        let second = session(&mut second).await;
+        assert_eq!(second.cwd, subdirectory);
+        assert!(second.matches(&project));
+        assert!(
+            list(&app)
+                .await
+                .iter()
+                .any(|session| { session.id == second.id && session.matches(&project) })
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_terminal_keeps_pty_and_snapshot_until_close_or_exit() {
+        let (_directory, path, app) = app();
+        let project = OpenTerminal::Shell {
+            project: path.clone(),
+        };
+        let (mut first, first_task) = connect(&app, project.clone()).await;
+        let original = session(&mut first).await;
+        assert_eq!(original.cwd, path);
+        assert!(original.matches(&project));
+        keys(&mut first,
+            "stty -echo; export OX_TERMINAL_FIXTURE=continuity; printf '%s\\n' READY; while [ ! -f release ]; do sleep 0.05; done; printf 'DETACHED-%s\\n' \"$OX_TERMINAL_FIXTURE\"\r"
+        ).await;
+        wait_for_line(&mut first, "READY").await;
+        drop(first);
+        timeout(Duration::from_secs(5), first_task)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(path.join("release"), "").unwrap();
+        let listed = list(&app).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, original.id);
+        assert_eq!(listed[0].cwd, original.cwd);
+        let detached = app.terminals.get(&original.id).unwrap();
+        timeout(Duration::from_secs(5), async {
+            let mut updates = detached.changed.subscribe();
+            while !detached.contains("DETACHED-continuity") {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let (mut resumed, _task) = connect(
+            &app,
+            OpenTerminal::Attach {
+                session: original.id.clone(),
+            },
+        )
+        .await;
+        assert_eq!(session(&mut resumed).await.id, original.id);
+        let Event::Viewport(snapshot) = event(&mut resumed).await else {
+            panic!("expected a snapshot on reattach");
+        };
+        assert!(snapshot.grid.contents().contains("DETACHED-continuity"));
+        keys(
+            &mut resumed,
+            "printf 'RESUMED-%s\\n' \"$OX_TERMINAL_FIXTURE\"; exit 7\r",
+        )
+        .await;
+        let mut saw_resumed = false;
+        loop {
+            match event(&mut resumed).await {
+                Event::Viewport(frame) => {
+                    saw_resumed |= frame.grid.contents().contains("RESUMED-continuity");
+                }
+                Event::Exit { exit } => {
+                    assert_eq!(exit, Some(7));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_resumed);
+        assert!(list(&app).await.is_empty());
+
+        let (mut active, active_task) = connect(&app, project.clone()).await;
+        let second = session(&mut active).await;
+        drop(active);
+        active_task.await.unwrap();
+        let (mut closer, _task) = connect(&app, OpenTerminal::Close { session: second.id }).await;
+        assert!(matches!(
+            event(&mut closer).await,
+            Event::Closed { closed: true }
+        ));
+        assert!(list(&app).await.is_empty());
+
+        let (mut active, _task) = connect(&app, project).await;
+        session(&mut active).await;
+        active.0.send_async(Input::Close).await.unwrap();
+        while !matches!(event(&mut active).await, Event::Exit { .. }) {}
+        assert!(list(&app).await.is_empty());
+    }
 }

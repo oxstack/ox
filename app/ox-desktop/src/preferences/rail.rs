@@ -153,7 +153,7 @@ pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
             rail(
                 Page::Behavior,
                 "Appearance & input",
-                "appearance theme text size input weather idle timeout updates titles motion animation font ceiling enter",
+                "appearance theme text size input weather idle timeout updates titles motion animation font ceiling enter terminal option alt multiline paste",
             ),
             rail(Page::Notifications, "Notifications", "notifications alerts"),
             rail(Page::NewThreads, "New threads", "new threads default route"),

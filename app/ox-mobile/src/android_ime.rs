@@ -11,6 +11,100 @@ use std::sync::Mutex;
 use jni::objects::JValue;
 use jni::{jni_sig, jni_str};
 
+// Both Android package variants use the same IME proxy. Read the focus owner
+// when Android creates the connection so an Activity recreation gets it too.
+static TERMINAL_FOCUS: Mutex<Option<gpui::FocusHandle>> = Mutex::new(None);
+
+pub(crate) fn set_terminal_focus(focus: &gpui::FocusHandle) {
+    *TERMINAL_FOCUS.lock().expect("terminal focus lock") = Some(focus.clone());
+}
+
+pub(crate) fn clear_terminal_focus(focus: &gpui::FocusHandle) {
+    let mut current = TERMINAL_FOCUS.lock().expect("terminal focus lock");
+    if current.as_ref() == Some(focus) {
+        *current = None;
+    }
+}
+
+/// Called by the Android IME proxy on the UI thread.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_oxTerminalFocused(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) -> jni::sys::jboolean {
+    jni::sys::jboolean::from(
+        TERMINAL_FOCUS
+            .lock()
+            .expect("terminal focus lock")
+            .is_some(),
+    )
+}
+
+struct TerminalPinch {
+    owner: gpui::FocusHandle,
+    deltas: flume::Sender<f32>,
+    region: [f32; 4],
+}
+
+static PINCH: Mutex<Option<TerminalPinch>> = Mutex::new(None);
+
+pub(crate) fn watch_terminal_pinch(owner: gpui::FocusHandle) -> flume::Receiver<f32> {
+    let (deltas, receiver) = flume::bounded(32);
+    *PINCH.lock().unwrap() = Some(TerminalPinch {
+        owner,
+        deltas,
+        region: [0.; 4],
+    });
+    receiver
+}
+
+pub(crate) fn set_terminal_pinch_area(
+    owner: &gpui::FocusHandle,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    scale: f32,
+) {
+    if let Some(pinch) = PINCH.lock().unwrap().as_mut().filter(|p| &p.owner == owner) {
+        pinch.region = [
+            f32::from(bounds.origin.x) * scale,
+            f32::from(bounds.origin.y) * scale,
+            f32::from(bounds.origin.x + bounds.size.width) * scale,
+            f32::from(bounds.origin.y + bounds.size.height) * scale,
+        ];
+    }
+}
+
+pub(crate) fn clear_terminal_pinch(owner: &gpui::FocusHandle) {
+    let mut pinch = PINCH.lock().unwrap();
+    if pinch
+        .as_ref()
+        .is_some_and(|current| &current.owner == owner)
+    {
+        *pinch = None;
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_oxTerminalPinch(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+    x: f32,
+    y: f32,
+    delta: f32,
+) -> jni::sys::jboolean {
+    let pinch = PINCH.lock().unwrap();
+    let handled = pinch.as_ref().is_some_and(|pinch| {
+        let [left, top, right, bottom] = pinch.region;
+        if delta == 0. && !(x >= left && x < right && y >= top && y < bottom) {
+            return false;
+        }
+        if delta.is_finite() {
+            let _ = pinch.deltas.try_send(delta);
+        }
+        true
+    });
+    jni::sys::jboolean::from(handled)
+}
+
 struct Insets {
     bottom: i32,
     listener: Option<flume::Sender<i32>>,

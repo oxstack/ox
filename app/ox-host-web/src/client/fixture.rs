@@ -150,18 +150,152 @@ fn native_desktop() {
         settings(json!({"action":"host_mode_policy","set":"follow_interface"}));
     }
     let home = PathBuf::from(env::var_os("HOME").unwrap());
+    rt.block_on(async {
+        for request in [
+            json!({"preset": "shell"}),
+            json!({"preset": "shell", "version": 2}),
+            json!({"preset": "shell", "protocols": {
+                "versions": [1],
+                "capabilities": ["binary-viewport-rich-delta"],
+            }}),
+        ] {
+            let request = request.to_string();
+            let proof = client.proof("terminal", Some(&request)).await.unwrap();
+            let mut socket = client
+                .websocket("operator", json!({ "proof": proof, "request": request }))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(text) = frame else {
+                panic!("expected an error for an unsupported terminal protocol");
+            };
+            assert!(matches!(
+                serde_json::from_str::<Control>(&text).unwrap(),
+                Control::Error { error } if error.contains("no common terminal protocol")
+            ));
+        }
+    });
+    rt.block_on(async {
+        use ox_terminal_grid::ViewportUpdate;
+        let request = json!({
+            "preset": "shell",
+            "protocols": {
+                "versions": [1, 2, 3],
+                "capabilities": ["binary-viewport-rich-delta", "future-codec"]
+            }
+        })
+        .to_string();
+        let proof = client.proof("terminal", Some(&request)).await.unwrap();
+        let mut socket = client
+            .websocket("operator", json!({ "proof": proof, "request": request }))
+            .await
+            .unwrap();
+        async fn frame(socket: &mut Socket) -> Message {
+            tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        }
+        let Message::Text(selection) = frame(&mut socket).await else {
+            panic!("expected terminal protocol selection");
+        };
+        assert!(matches!(
+            serde_json::from_str::<Control>(&selection).unwrap(),
+            Control::Selected { version: 2, capability } if capability == "binary-viewport-rich-delta"
+        ));
+        let Message::Text(running) = frame(&mut socket).await else {
+            panic!("expected terminal startup");
+        };
+        assert!(matches!(
+            serde_json::from_str::<Control>(&running).unwrap(),
+            Control::Running { running: true }
+        ));
+        let Message::Text(session) = frame(&mut socket).await else {
+            panic!("expected terminal session information");
+        };
+        assert!(matches!(
+            serde_json::from_str::<Control>(&session).unwrap(),
+            Control::Session { .. }
+        ));
+        let Message::Binary(initial) = frame(&mut socket).await else {
+            panic!("expected initial terminal viewport");
+        };
+        let initial = WireViewport::decode(&initial).unwrap();
+        assert_eq!(initial.sequence, 1);
+        assert!(matches!(initial.update, ViewportUpdate::Full(_)));
+
+        let (rows, cols) = (
+            crate::terminal_protocol::MAX_ROWS,
+            crate::terminal_protocol::MAX_COLS,
+        );
+        socket
+            .send(Message::text(
+                serde_json::to_string(&Input::Resize { rows, cols }).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let mut sequence = initial.sequence;
+        loop {
+            let Message::Binary(bytes) = frame(&mut socket).await else {
+                panic!("expected resized terminal viewport");
+            };
+            let viewport = WireViewport::decode(&bytes).unwrap();
+            sequence += 1;
+            assert_eq!(viewport.sequence, sequence);
+            if matches!(viewport.update, ViewportUpdate::Full(grid) if grid.size == (rows, cols)) {
+                break;
+            }
+        }
+
+        socket
+            .send(Message::text(
+                serde_json::to_string(&Input::Resync).unwrap(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let Message::Binary(bytes) = frame(&mut socket).await else {
+                panic!("expected resynced terminal viewport");
+            };
+            let viewport = WireViewport::decode(&bytes).unwrap();
+            sequence += 1;
+            assert_eq!(viewport.sequence, sequence);
+            if matches!(viewport.update, ViewportUpdate::Full(grid) if grid.size == (rows, cols)) {
+                break;
+            }
+        }
+    });
     let home_operator = rt
         .block_on(client.operator(OpenTerminal::HostShell))
         .unwrap();
+    let next_typed = |operator: &Operator| {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), operator.next())
+                .await
+                .expect("timed out waiting for the terminal")
+                .expect("terminal disconnected")
+        })
+    };
     assert!(matches!(
-        rt.block_on(home_operator.next()),
-        Some(Event::Review { cwd, .. }) if cwd == home
+        next_typed(&home_operator),
+        Event::Running { running: true }
     ));
+    assert!(home_operator.run().is_err());
+    home_operator
+        .keys("pwd -P > .ox-terminal-cwd; exit 0\r")
+        .unwrap();
+    while !matches!(next_typed(&home_operator), Event::Exit { exit: Some(0) }) {}
     assert_eq!(
-        home_operator.keys("exit 0\r").unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
+        fs::read_to_string(home.join(".ox-terminal-cwd"))
+            .unwrap()
+            .trim(),
+        home.canonicalize().unwrap().to_str().unwrap()
     );
-    drop(home_operator);
 
     let (input, events) = rt
         .block_on(client.terminal(OpenTerminal::Shell {
@@ -169,38 +303,117 @@ fn native_desktop() {
         }))
         .unwrap();
     let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(matches!(next(), Event::Review { cwd, .. } if cwd == project));
-    input.send(Input::Run).unwrap();
     assert!(matches!(next(), Event::Running { running: true }));
     input
         .send(Input::Keys {
-            text: "exit 7\r".into(),
+            text: "pwd -P > .ox-terminal-cwd; exit 7\r".into(),
         })
         .unwrap();
     while !matches!(next(), Event::Exit { exit: Some(7) }) {}
-    // The typed session used by the native mobile terminal has the same
-    // review/start boundary and refuses input the host would end the socket on.
+    assert_eq!(
+        fs::read_to_string(project.join(".ox-terminal-cwd"))
+            .unwrap()
+            .trim(),
+        project.canonicalize().unwrap().to_str().unwrap()
+    );
+
+    // A running program receives separate key frames before any Return.
     let operator = rt
-        .block_on(client.operator(OpenTerminal::Shell { project }))
+        .block_on(client.operator(OpenTerminal::Shell {
+            project: project.clone(),
+        }))
         .unwrap();
     assert!(matches!(
-        rt.block_on(operator.next()),
-        Some(Event::Review { .. })
+        next_typed(&operator),
+        Event::Running { running: true }
     ));
+    let scrollback = "older line\\n".repeat(34);
+    operator
+        .keys(&format!(
+            "stty -icanon -echo min 1 time 0; \
+             printf '\\033[?1h\\033[?2004h\\nSCROLL-ORIGIN\\n{scrollback}\\033[31;44m界\\033[0m\\nKEYS-%s\\n' READY; \
+             dd bs=1 count=29 of=.ox-terminal-keys 2>/dev/null; exit 0\r"
+        ))
+        .unwrap();
+    loop {
+        match next_typed(&operator) {
+            Event::Viewport(viewport)
+                if viewport
+                    .grid
+                    .contents()
+                    .lines()
+                    .any(|line| line == "KEYS-READY") =>
+            {
+                let cell = viewport
+                    .grid
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .find(|cell| cell.text == "界")
+                    .expect("colored wide glyph");
+                assert!(cell.foreground.is_some());
+                assert!(cell.background.is_some());
+                assert_ne!(cell.foreground, cell.background);
+                assert_eq!(cell.width, crate::terminal_protocol::CellWidth::Double);
+                assert!(!viewport.grid.contents().contains("SCROLL-ORIGIN"));
+                assert!(viewport.grid.cursor.is_some());
+                break;
+            }
+            Event::Exit { .. } | Event::Error { .. } => {
+                panic!("terminal exited before the input reader was ready")
+            }
+            _ => {}
+        }
+    }
+    operator.scroll(-36).unwrap();
+    loop {
+        match next_typed(&operator) {
+            Event::Viewport(viewport) if viewport.grid.contents().contains("SCROLL-ORIGIN") => {
+                assert!(!viewport.grid.contents().contains("KEYS-READY"));
+                break;
+            }
+            Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during scrollback"),
+            _ => {}
+        }
+    }
+    operator.keys("é").unwrap();
+    loop {
+        match next_typed(&operator) {
+            Event::Viewport(viewport) if viewport.grid.contents().contains("KEYS-READY") => {
+                assert!(!viewport.grid.contents().contains("SCROLL-ORIGIN"));
+                break;
+            }
+            Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during input"),
+            _ => {}
+        }
+    }
+    operator
+        .key(crate::terminal_protocol::TerminalKey {
+            name: "up".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    operator
+        .operate(Input::KeySequence {
+            events: vec![
+                crate::terminal_protocol::TerminalKey {
+                    name: "backspace".into(),
+                    ..Default::default()
+                },
+                crate::terminal_protocol::TerminalKey {
+                    name: "delete".into(),
+                    additional_presses: 1,
+                    ..Default::default()
+                },
+            ],
+        })
+        .unwrap();
+    operator.paste("a\nb").unwrap();
+    while !matches!(next_typed(&operator), Event::Exit { exit: Some(0) }) {}
     assert_eq!(
-        operator.keys("exit 0\r").unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
+        fs::read(project.join(".ox-terminal-keys")).unwrap(),
+        "é\x1bOA\x7f\x1b[3~\x1b[3~\x1b[200~a\nb\x1b[201~".as_bytes()
     );
-    operator.run().unwrap();
-    assert!(matches!(
-        rt.block_on(operator.next()),
-        Some(Event::Running { running: true })
-    ));
-    operator.keys("exit 0\r").unwrap();
-    while !matches!(
-        rt.block_on(operator.next()),
-        Some(Event::Exit { exit: Some(0) })
-    ) {}
     // The Claude sign-in reaches the same signed operator and host review.
     // Dropping it after the preview starts no process and leaves the grant
     // untouched.
@@ -1152,7 +1365,7 @@ fn native_continuity_terminal() {
     let mut screen = String::new();
     while screen.trim().is_empty() {
         match rt.block_on(operator.next()) {
-            Some(Event::Screen { screen: text, .. }) => screen = text,
+            Some(Event::Viewport(viewport)) => screen = viewport.grid.contents(),
             Some(Event::Error { error }) => panic!("the terminal failed: {error}"),
             Some(Event::Exit { .. }) => panic!("the terminal exited before drawing its screen"),
             Some(_) => {}
@@ -1160,9 +1373,45 @@ fn native_continuity_terminal() {
         }
     }
     witness("screen");
-    // The phone's Disconnect closes the operator socket: the host kills and
-    // reaps the PTY, then resumes the same thread for the host's own turn.
+    // Disconnect leaves the PTY and its native lease with the host. Attach to
+    // the exact session before explicitly closing it to return the lease.
     drop(operator);
+    let sessions = rt.block_on(client.list_terminals()).unwrap();
+    let session = sessions
+        .into_iter()
+        .find(|session| {
+            session.matches(&OpenTerminal::NativeSession {
+                scope: scope.clone(),
+                thread: thread.clone(),
+            })
+        })
+        .expect("the native session stays listed after disconnect");
+    let resumed = rt
+        .block_on(client.operator(OpenTerminal::Attach {
+            session: session.id,
+        }))
+        .unwrap();
+    let mut running = false;
+    let mut session = false;
+    loop {
+        match rt.block_on(resumed.next()) {
+            Some(Event::Running { running: true }) => running = true,
+            Some(Event::Session { .. }) => session = true,
+            Some(Event::Viewport(_)) if running && session => break,
+            Some(Event::Error { error }) => panic!("could not reattach native terminal: {error}"),
+            Some(_) => {}
+            None => panic!("the operator socket ended before reattaching"),
+        }
+    }
+    resumed.close().unwrap();
+    loop {
+        match rt.block_on(resumed.next()) {
+            Some(Event::Exit { .. }) => break,
+            Some(Event::Error { error }) => panic!("the terminal failed to close: {error}"),
+            Some(_) => {}
+            None => panic!("the operator socket ended before the PTY was reaped"),
+        }
+    }
     // The host's TerminalText releases the stock process: this same stream
     // loses the thread's send capability, then regains it only after the
     // returned lease has resumed the thread and reloaded its history.

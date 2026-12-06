@@ -472,6 +472,24 @@ impl Preferences {
                 p,
                 cx,
             ))
+            .when(cfg!(target_os = "macos"), |view| {
+                view.child(self.preference_choices(
+                    "Terminal Option key",
+                    &[
+                        ("Compose text", Behavior { terminal_option_as_alt: false, ..b }),
+                        ("Send Alt", Behavior { terminal_option_as_alt: true, ..b }),
+                    ],
+                    b, p, cx,
+                ))
+            })
+            .child(self.preference_choices(
+                "Unbracketed multiline paste",
+                &[
+                    ("Paste immediately", Behavior { terminal_confirm_multiline_paste: false, ..b }),
+                    ("Confirm paste", Behavior { terminal_confirm_multiline_paste: true, ..b }),
+                ],
+                b, p, cx,
+            ))
             .child(self.preference_choices(
                 "Theme",
                 &[

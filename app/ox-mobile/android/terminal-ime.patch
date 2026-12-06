@@ -1,0 +1,55 @@
+--- GpuiInputActivity.java
++++ GpuiInputActivity.java
+@@ -10,0 +11,2 @@
++import android.view.MotionEvent;
++import android.view.ScaleGestureDetector;
+@@ -21,0 +24,2 @@
++    private ScaleGestureDetector terminalPinch;
++    private boolean terminalPinching;
+@@ -34,0 +39,33 @@
++    @Override public boolean dispatchTouchEvent(MotionEvent event) {
++        if (terminalPinch == null) {
++            terminalPinch = new ScaleGestureDetector(this,
++                    new ScaleGestureDetector.SimpleOnScaleGestureListener() {
++                        @Override public boolean onScaleBegin(ScaleGestureDetector detector) {
++                            terminalPinching = oxTerminalPinch(
++                                    detector.getFocusX(), detector.getFocusY(), 0f);
++                            return terminalPinching;
++                        }
++
++                        @Override public boolean onScale(ScaleGestureDetector detector) {
++                            return oxTerminalPinch(detector.getFocusX(), detector.getFocusY(),
++                                    (float) Math.log(detector.getScaleFactor()));
++                        }
++                    });
++            terminalPinch.setQuickScaleEnabled(false);
++            terminalPinch.setStylusScaleEnabled(false);
++        }
++        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) terminalPinching = false;
++        boolean previouslyPinching = terminalPinching;
++        terminalPinch.onTouchEvent(event);
++        if (terminalPinching) {
++            if (!previouslyPinching) {
++                MotionEvent cancel = MotionEvent.obtain(event);
++                cancel.setAction(MotionEvent.ACTION_CANCEL);
++                super.dispatchTouchEvent(cancel);
++                cancel.recycle();
++            }
++            return true;
++        }
++        return super.dispatchTouchEvent(event);
++    }
++
+@@ -131 +168,3 @@
+-            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
++            // Let Android dismiss the terminal IME without synthesizing Escape.
++            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP
++                    && !oxTerminalFocused()) {
+@@ -139,0 +179,4 @@
++            if (oxTerminalFocused()) {
++                info.inputType = (info.inputType & ~InputType.TYPE_TEXT_FLAG_AUTO_CORRECT)
++                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
++            }
+@@ -228,0 +272,2 @@
++    private static native boolean oxTerminalFocused();
++    private static native boolean oxTerminalPinch(float x, float y, float delta);

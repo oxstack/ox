@@ -31,7 +31,6 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 raw-window-handle = "0.6"
 libc = "0.2"
-vt100 = "0.16.2"
 tempfile = "3"
 notify = "8"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }

@@ -120,6 +120,7 @@ jobs:
         with:
           path: ${{ steps.downloads.outputs.path }}
           key: ${{ steps.downloads.outputs.key }}
+      - uses: ./.github/actions/ghostty-vt
       - run: cargo fmt --manifest-path app/Cargo.toml --all -- --check
       - run: python3 -m unittest discover -s app/ci -p test_pr_scope.py
       - run: python3 -m unittest discover -s app/ci -p test_queue_timing.py
@@ -251,6 +252,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup default 1.100.0
+      - uses: ./.github/actions/ghostty-vt
       - name: Build the host and helper while stock clients install
         run: |
           nohup sh -c '{ cargo build --locked --bin ox && cargo build --locked --manifest-path app/Cargo.toml -p ox-host; } \

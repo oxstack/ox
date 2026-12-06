@@ -55,6 +55,9 @@ pub enum Request {
         command: crate::host_updates::Command,
     },
     Status,
+    Terminal {
+        request: String,
+    },
     /// Answer on the host's own key, or stop doing so. This is remote access.
     Iroh {
         enabled: bool,

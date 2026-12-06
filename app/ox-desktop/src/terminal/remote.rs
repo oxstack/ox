@@ -1,89 +1,127 @@
 //! The same signed PTY review and screen stream used by paired phones.
-use super::{FONT, dimensions, key_bytes};
+use super::{
+    DisplayAction, client_theme, display, input, measure_terminal, paste_confirmation,
+    terminal_metrics, terminal_shortcut, terminal_toolbar,
+};
 use crate::{
     appearance::Palette,
-    kit::{button, col, small},
+    kit::{button, col, danger_button, small},
     platform::hosts::SavedHost,
 };
 use gpui::{prelude::*, *};
-use gpui_component::Root;
-use ox_host_web::terminal_protocol::{Event, Input, OpenTerminal};
+use ox_host_web::{
+    client,
+    terminal_protocol::{
+        ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal,
+        Pointer, TerminalNotice,
+    },
+};
+use std::io;
 
-pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Result<(), String> {
-    let title = format!("OX Terminal · {}", host.name);
-    let bounds = Bounds::centered(None, size(px(800.), px(490.)), cx);
-    cx.open_window(
-        crate::chrome::window_options(
-            title.clone(),
-            bounds,
-            Some(size(px(360.), px(230.))),
-            Some("dev.ox.desktop"),
-        ),
-        move |w, cx| {
-            crate::appearance::observe_window(w);
-            crate::chrome::observe_window(w);
-            let panel = cx.new(|cx| {
-                cx.observe_window_activation(w, |_, _, cx| cx.notify())
-                    .detach();
-                let focus = cx.focus_handle();
-                focus.focus(w, cx);
-                let mut panel = Panel {
-                    title,
-                    focus,
-                    input: None,
-                    preview: None,
-                    running: false,
-                    screen: String::new(),
-                    application_cursor: false,
-                    status: format!("Connecting to {}", host.name),
-                    size: None,
-                };
-                panel.connect(host, request, cx);
-                panel
-            });
-            cx.new(|cx| Root::new(panel, w, cx))
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+#[derive(Clone)]
+enum Host {
+    Local,
+    Paired(SavedHost),
 }
+
+impl Host {
+    async fn terminal(self, request: OpenTerminal) -> io::Result<Channels> {
+        self.terminal_with_theme(request, None).await
+    }
+
+    async fn terminal_with_theme(
+        self,
+        request: OpenTerminal,
+        theme: Option<ClientTheme>,
+    ) -> io::Result<Channels> {
+        match self {
+            Self::Paired(host) => host.client()?.terminal_with_theme(request, theme).await,
+            Self::Local => {
+                let paths = ox_host_service::Paths::discover()?;
+                ox_host_service::ensure_running(&paths)?;
+                client::local_terminal_with_theme(&paths.state_dir, request, theme).await
+            }
+        }
+    }
+}
+
+type Channels = (flume::Sender<Input>, flume::Receiver<Event>);
+
+#[path = "workspace.rs"]
+mod workspace;
+pub(crate) use workspace::{Workspace, open, open_local};
+
 struct Panel {
-    title: String,
     focus: FocusHandle,
+    session: Option<String>,
+    finished: bool,
+    split: bool,
+    managed: bool,
     input: Option<flume::Sender<Input>>,
     preview: Option<String>,
     running: bool,
-    screen: String,
-    application_cursor: bool,
+    grid: Option<Grid>,
+    grid_sequence: u64,
+    display: display::Display,
+    scroll_remainder: f32,
     status: String,
     size: Option<(u16, u16)>,
+    pending_paste: Option<String>,
+    clipboard_request: Option<u64>,
+    allow_clipboard_reads: bool,
+    theme: Option<ClientTheme>,
+    focused: Option<bool>,
+    reporting_focus: Option<Task<()>>,
+    title: Option<String>,
+    pointer: Pointer,
 }
 impl Panel {
-    fn connect(&mut self, host: SavedHost, request: OpenTerminal, cx: &mut Context<Self>) {
+    fn connect(
+        &mut self,
+        host: Host,
+        request: OpenTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = client_theme(Palette::get(cx));
+        self.theme = Some(theme);
         let task = cx.background_spawn(async move {
-            ox_host_web::client::runtime()?.block_on(host.client()?.terminal(request))
+            client::runtime()?.block_on(host.terminal_with_theme(request, Some(theme)))
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (input, events) = match task.await {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let _ = this.update(cx, |s, cx| {
+                    let _ = this.update_in(cx, |s, _, cx| {
                         s.status = e.to_string();
+                        s.finished = true;
                         cx.notify()
                     });
                     return;
                 }
             };
-            if this.update(cx, |s, _| s.input = Some(input)).is_err() {
+            if this
+                .update_in(cx, |s, _, _| {
+                    s.input = Some(input);
+                })
+                .is_err()
+            {
                 return;
             }
             let mut finished = false;
             while let Ok(v) = events.recv_async().await {
                 let end = matches!(v, Event::Exit { .. } | Event::Error { .. });
                 if this
-                    .update(cx, |s, cx| {
+                    .update_in(cx, |s, window, cx| {
                         match v {
-                            Event::Unknown(_) => return,
+                            Event::Session { session } => {
+                                s.session = Some(session.id);
+                                s.title = session.title;
+                            }
+                            Event::Notice { notice } => s.notice(notice, window, cx),
+                            Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => {
+                                return;
+                            }
                             Event::Review { review, cwd } => {
                                 s.preview = Some(review);
                                 s.status = format!("Run on host · {}", cwd.display());
@@ -91,14 +129,14 @@ impl Panel {
                             Event::Running { running } => {
                                 s.running = running;
                                 s.status.clear();
+                                s.report_focus(
+                                    s.focus.is_focused(window) && window.is_window_active(),
+                                    cx,
+                                );
                             }
-                            Event::Screen {
-                                screen,
-                                application_cursor,
-                                ..
-                            } => {
-                                s.screen = screen;
-                                s.application_cursor = application_cursor;
+                            Event::Viewport(viewport) => {
+                                s.grid_sequence = viewport.sequence;
+                                s.grid = Some(viewport.grid);
                             }
                             Event::Error { error } => s.status = error,
                             Event::Exit { exit } => {
@@ -119,65 +157,237 @@ impl Panel {
                     break;
                 }
             }
-            let _ = this.update(cx, |s, cx| {
+            let _ = this.update_in(cx, |s, _, cx| {
                 if !finished {
                     s.status = "Host terminal disconnected".into();
                 }
                 s.running = false;
+                s.finished = true;
                 s.preview = None;
                 s.input = None;
+                s.pending_paste = None;
                 cx.notify()
             });
         })
         .detach()
     }
+    fn notice(&mut self, notice: TerminalNotice, window: &Window, cx: &mut Context<Self>) {
+        let focused = self.focus.is_focused(window) && window.is_window_active();
+        match notice {
+            TerminalNotice::Bell => self.status = "Terminal bell".into(),
+            TerminalNotice::CopyUnavailable => {
+                self.status = "The command output could not be copied from this selection.".into()
+            }
+            TerminalNotice::Title { title } => self.title = (!title.is_empty()).then_some(title),
+            TerminalNotice::CommandOutput { text } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text))
+            }
+            TerminalNotice::ClipboardWrite { text } if focused => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text))
+            }
+            TerminalNotice::ClipboardRead { id } if focused => {
+                self.clipboard_request = Some(id);
+                if self.allow_clipboard_reads {
+                    self.clipboard_reply(true, cx);
+                }
+            }
+            TerminalNotice::ClipboardWrite { .. } | TerminalNotice::ClipboardRead { .. } => {}
+            TerminalNotice::SearchResult { found } => {
+                self.status = if found {
+                    String::new()
+                } else {
+                    "No match in scrollback.".into()
+                };
+            }
+            TerminalNotice::Notification { title, body } => {
+                self.status = if title.is_empty() {
+                    body
+                } else {
+                    format!("{title} · {body}")
+                };
+            }
+        }
+    }
+
+    fn display_action(
+        &mut self,
+        action: DisplayAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = match action {
+            DisplayAction::FindMatch(backwards) => {
+                self.display.query(cx).map(|query| Input::Find {
+                    query: query.to_string(),
+                    backwards,
+                })
+            }
+            DisplayAction::Prompt(backwards) => Some(Input::JumpPrompt { backwards }),
+            DisplayAction::CopyOutput => {
+                self.display
+                    .selection_origin()
+                    .map(|position| Input::CopyCommandOutput {
+                        sequence: self.grid_sequence,
+                        row: position.row as u16,
+                        column: position.column as u16,
+                    })
+            }
+            _ => None,
+        };
+        if let Some(input) = input {
+            self.send(input);
+        }
+        action.apply(&mut self.display, &self.focus, window, cx);
+    }
+
+    fn clipboard_reply(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if let Some(id) = self.clipboard_request.take() {
+            let text = allow.then(|| input::clipboard(cx)).flatten();
+            let mut reply = Input::ClipboardReply { id, text };
+            if !reply.fits_frame() {
+                reply = Input::ClipboardReply { id, text: None };
+            }
+            self.send(reply);
+        }
+        cx.notify();
+    }
+
+    fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if !self.running || self.focused == Some(focused) {
+            return;
+        }
+        let Some(input) = self.input.clone() else {
+            return;
+        };
+        self.focused = Some(focused);
+        self.reporting_focus = Some(cx.background_spawn(async move {
+            let _ = input.send_async(Input::Focus { focused }).await;
+        }));
+    }
+
     fn send(&mut self, frame: Input) -> bool {
         self.input
             .as_ref()
             .is_some_and(|tx| tx.try_send(frame).is_ok())
     }
-    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.send(Input::Paste { text }) {
+            self.scroll_remainder = 0.;
+        } else {
+            self.status = "Terminal input is full.".into();
+        }
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if terminal_shortcut(&mut self.display, &self.focus, e, window, cx) {
+            return;
+        }
+        if display::Display::copy_shortcut(e) {
+            self.display.copy(self.grid.as_ref(), cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !self.focus.is_focused(window) {
+            return;
+        }
         if !self.running {
             return;
         }
-        let k = &e.keystroke;
-        let text =
-            if k.key == "v" && (k.modifiers.platform || k.modifiers.control && k.modifiers.shift) {
-                cx.read_from_clipboard().and_then(|c| c.text()).map(|s| {
-                    s.replace('\x1b', "")
-                        .replace("\r\n", "\r")
-                        .replace('\n', "\r")
-                })
-            } else {
-                key_bytes(k, self.application_cursor).and_then(|v| String::from_utf8(v).ok())
-            };
-        if let Some(text) = text {
-            let mut tail = text.as_str();
-            while !tail.is_empty() {
-                let end = tail.floor_char_boundary(8192.min(tail.len()));
-                if !self.send(Input::Keys {
-                    text: tail[..end].into(),
-                }) {
-                    self.status = "Terminal input is full.".into();
+        let behavior = cx.global::<crate::preferences::behavior::Active>().0;
+        let frame = match input::key(e, behavior.terminal_option_as_alt, false, false) {
+            input::Input::Paste => {
+                let Some(text) = input::clipboard(cx) else {
+                    return;
+                };
+                if input::confirm_paste(
+                    behavior.terminal_confirm_multiline_paste,
+                    self.grid
+                        .as_ref()
+                        .is_some_and(|grid| grid.presentation.bracketed_paste),
+                    &text,
+                ) {
+                    self.pending_paste = Some(text);
                     cx.notify();
-                    break;
+                    cx.stop_propagation();
+                    return;
                 }
-                tail = &tail[end..];
+                self.paste(text, cx);
+                cx.stop_propagation();
+                return;
             }
-            cx.stop_propagation()
+            input::Input::Key(event) if event.fits_frame() => Input::Key { event },
+            _ => return,
+        };
+        if self.send(frame) {
+            self.scroll_remainder = 0.;
+        } else {
+            self.status = "Terminal input is full.".into();
+            cx.notify();
         }
+        self.display.clear_selection();
+        cx.stop_propagation();
     }
 }
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::platform::layout_probe::begin_frame(w, "OX Terminal", || {
+            serde_json::json!({
+                "reviewing": self.preview.is_some(),
+                "running": self.running,
+                "exited": self.finished,
+                "status": self.status,
+            })
+        });
         let p = Palette::get(cx);
+        if self.running {
+            let theme = client_theme(p);
+            if self.theme != Some(theme) && self.send(Input::Theme { theme }) {
+                self.theme = Some(theme);
+            }
+            let focused = self.focus.is_focused(w) && w.is_window_active();
+            if self.focused != Some(focused) {
+                self.report_focus(focused, cx);
+                if focused {
+                    self.size = None;
+                }
+            }
+        }
+        let this = cx.entity().downgrade();
+        self.display.set_pointer(
+            self.grid
+                .as_ref()
+                .filter(|grid| grid.presentation.mouse_tracking)
+                .map(|_| {
+                    let callback: display::PointerHandler = std::rc::Rc::new(move |pointer, cx| {
+                        let _ = this.update(cx, |panel, _| {
+                            panel.pointer = pointer;
+                            panel.send(Input::Mouse { pointer });
+                        });
+                    });
+                    callback
+                }),
+        );
         let mut content = col()
             .flex_1()
             .min_h_0()
             .p_3()
             .gap_2()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key));
+            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+                if !s.display.search_open() {
+                    return;
+                }
+                if event.keystroke.key == "escape" {
+                    terminal_shortcut(&mut s.display, &s.focus, event, w, cx);
+                } else if event.keystroke.key == "enter" {
+                    s.display_action(
+                        DisplayAction::FindMatch(event.keystroke.modifiers.shift),
+                        w,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }));
         if !self.status.is_empty() {
             content = content.child(small(p, self.status.clone()));
         }
@@ -198,43 +408,142 @@ impl Render for Panel {
                 }),
             ));
         }
-        if self.running {
-            let (rows, cols) = dimensions(w, cx);
-            let sz = (rows.clamp(8, 60), cols.clamp(20, 180));
-            if self.size != Some(sz)
-                && self.send(Input::Resize {
-                    rows: sz.0,
-                    cols: sz.1,
-                })
-            {
-                self.size = Some(sz);
-            }
-        }
-        col()
-            .size_full()
-            .bg(rgb(p.bg))
-            .text_color(rgb(p.fg))
-            .child(crate::chrome::secondary_titlebar(
+        if self.managed && self.running {
+            content = content.child(crate::kit::row().child(danger_button(
                 p,
-                "remote-terminal-titlebar",
-                self.title.clone(),
-                None,
-                w,
-                cx,
-            ))
-            .child(
-                content.child(
-                    div()
-                        .flex_1()
-                        .font_family(FONT)
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .child(super::display::linked_text(
-                            "remote-terminal-screen",
-                            self.screen.clone(),
-                            p,
-                        )),
-                ),
-            )
+                "close-terminal",
+                "Close terminal",
+                true,
+                cx.listener(|s, _, _, cx| {
+                    if !s.send(Input::Close) {
+                        s.status = "Could not send Close to the host.".into();
+                    }
+                    cx.notify();
+                }),
+            )));
+        }
+        if !self.managed
+            && let Some(title) = &self.title
+        {
+            content = content.child(small(p, title.clone()));
+        }
+        if self.clipboard_request.is_some() {
+            content = content.child(
+                col()
+                    .gap_1()
+                    .child("Clipboard contents may include passwords. Allow this terminal to read them?")
+                    .child(crate::kit::row().gap_2().children(
+                        [("Allow once", true, false), ("Allow for this connection", true, true), ("Deny", false, false)]
+                            .map(|(label, allow, remember)| {
+                                button(
+                                    p, label, label, allow && !remember, true,
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.allow_clipboard_reads = remember;
+                                        s.clipboard_reply(allow, cx);
+                                    }),
+                                )
+                            }),
+                    )),
+            );
+        }
+        if self.running && self.allow_clipboard_reads {
+            content = content.child(button(
+                p,
+                "terminal-revoke-clipboard",
+                "Ask before clipboard reads",
+                false,
+                true,
+                cx.listener(|s, _, _, cx| {
+                    s.allow_clipboard_reads = false;
+                    cx.notify();
+                }),
+            ));
+        }
+        if self.running && self.pending_paste.is_some() {
+            content = content.child(paste_confirmation(
+                p,
+                cx.listener(|panel, _, _, cx| {
+                    if let Some(text) = panel.pending_paste.take() {
+                        panel.paste(text, cx);
+                    }
+                }),
+                cx.listener(|panel, _, _, cx| {
+                    panel.pending_paste = None;
+                    cx.notify();
+                }),
+            ));
+        }
+        let (font, font_size, cells) = terminal_metrics(&self.display, p, cx);
+        if self.grid.is_some() {
+            let entity = cx.entity();
+            content = content.child(terminal_toolbar(p, &self.display, move |action, w, cx| {
+                entity.update(cx, |s, cx| s.display_action(action, w, cx));
+            }));
+        }
+        let resize = cx.entity().downgrade();
+        col().size_full().child(
+            content.child(
+                col()
+                    .id("remote-terminal-grid")
+                    .role(Role::Terminal)
+                    .aria_label("Terminal screen")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .track_focus(&self.focus)
+                    .capture_key_down(cx.listener(Self::key))
+                    .child(measure_terminal(
+                        cells,
+                        px(0.),
+                        move |(rows, cols), _, cx| {
+                            let _ = resize.update(cx, |s, _| {
+                                let rows = rows.clamp(MIN_ROWS, MAX_ROWS);
+                                let cols = cols.clamp(MIN_COLS, MAX_COLS);
+                                if s.running
+                                    && s.size != Some((rows, cols))
+                                    && s.send(Input::Resize { rows, cols })
+                                {
+                                    s.size = Some((rows, cols));
+                                }
+                            });
+                        },
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
+                    )
+                    .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
+                        if !s.running {
+                            return;
+                        }
+                        s.scroll_remainder -= f32::from(e.delta.pixel_delta(cells.height).y)
+                            / f32::from(cells.height);
+                        let rows =
+                            (s.scroll_remainder as i16).clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
+                        if rows != 0
+                            && s.send(Input::ScrollAt {
+                                rows,
+                                pointer: s.pointer,
+                            })
+                        {
+                            s.scroll_remainder -= f32::from(rows);
+                            s.display.clear_selection();
+                            cx.notify();
+                        }
+                    }))
+                    .children(self.grid.as_ref().map(|grid| {
+                        self.display.view(
+                            grid,
+                            [p.fg, p.bg, p.accent],
+                            font,
+                            font_size,
+                            cells,
+                            p.motion,
+                            cx,
+                        )
+                    })),
+            ),
+        )
     }
 }

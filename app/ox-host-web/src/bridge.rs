@@ -638,6 +638,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         };
         let hello = |capabilities: Vec<String>| {
@@ -719,6 +720,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         };
         let hello = serde_json::to_vec(&Server::Hello {
@@ -798,6 +800,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         };
         let mut a = Access::default();
@@ -917,6 +920,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1049,6 +1053,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1132,6 +1137,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1197,6 +1203,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1296,6 +1303,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         };
         (dir, app)

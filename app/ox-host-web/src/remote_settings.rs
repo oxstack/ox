@@ -1418,6 +1418,7 @@ mod lookup_tests {
             slots: Arc::new(Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            terminals: Default::default(),
             push_relay: None,
         }
     }

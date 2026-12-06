@@ -24,27 +24,31 @@ fn command(project: &Path, script: &str, args: &[&str]) -> State {
     .unwrap()
 }
 #[track_caller]
-fn wait(screen: &Mutex<Screen>, updates: &flume::Receiver<()>, until: impl Fn(&Screen) -> bool) {
+fn wait(
+    screen: &Mutex<Screen>,
+    updates: &flume::Receiver<()>,
+    until: impl Fn(&mut Screen) -> bool,
+) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        if until(&screen.lock().unwrap()) {
+        if until(&mut screen.lock().unwrap()) {
             return;
         }
         if let Err(error) = updates.recv_deadline(deadline) {
-            let screen = screen.lock().unwrap();
-            if until(&screen) {
+            let mut screen = screen.lock().unwrap();
+            if until(&mut screen) {
                 return;
             }
+            let text = output(&mut screen);
             panic!(
-                "PTY did not reach its expected state: {error}; outcome: {:?}; screen: {:?}",
+                "PTY did not reach its expected state: {error}; outcome: {:?}; screen: {text:?}",
                 screen.outcome,
-                output(&screen),
             );
         }
     }
 }
-fn output(s: &Screen) -> String {
-    s.parser.screen().contents()
+fn output(s: &mut Screen) -> String {
+    s.grid().unwrap().contents()
 }
 fn code(s: &Screen) -> Option<i32> {
     s.outcome
@@ -68,7 +72,7 @@ fn observes_echo_changes_even_when_the_child_writes_nothing() {
     wait(&screen, &events, |s| s.echo == Some(true));
     assert!(tty.send(b"last\r".to_vec()));
     wait(&screen, &events, |s| s.outcome.is_some());
-    assert!(!output(&screen.lock().unwrap()).contains("private-fixture"));
+    assert!(!output(&mut screen.lock().unwrap()).contains("private-fixture"));
 }
 
 #[test]
@@ -81,12 +85,12 @@ fn real_terminal_honors_noecho_and_size() {
     );
     wait(&screen, &events, |s| output(s).contains("Credential>"));
     tty.resize((31, 91));
-    wait(&screen, &events, |s| s.parser.screen().size() == (31, 91));
+    wait(&screen, &events, |s| s.size() == (31, 91));
     assert!(tty.send(b"fixture-private-canary\r".to_vec()));
     wait(&screen, &events, |s| s.outcome.is_some());
-    let s = screen.lock().unwrap();
+    let mut s = screen.lock().unwrap();
     assert_eq!(code(&s), Some(17));
-    let text = output(&s);
+    let text = output(&mut s);
     assert!(
         text.contains("accepted") && text.contains("31 91"),
         "{text}"
@@ -229,4 +233,376 @@ fn rejected_preflight_cannot_start_program() {
         Some(Err("Mapping changed".into()))
     );
     assert!(!temp.path().join("marker").exists());
+}
+
+#[test]
+fn ghostty_snapshot_preserves_graphemes_styles_and_alternate_screen() {
+    use super::{CellWidth, ghostty::Engine};
+
+    let mut engine = Engine::new((3, 4)).unwrap();
+    engine.process(b"\x1b[1;3;7;38;2;1;2;3m");
+    let text = "e\u{301}界ab".as_bytes();
+    engine.process(&text[..2]);
+    engine.process(&text[2..]);
+    let original = engine.grid().unwrap();
+    assert_eq!(original.size, (3, 4));
+    assert_eq!(original.cursor, Some((1, 1)));
+    assert_eq!(original.contents(), "e\u{301}界ab");
+    assert!(original.rows[0].wrapped);
+    let cells = &original.rows[0].cells;
+    assert_eq!(cells[0].text, "e\u{301}");
+    assert_eq!(cells[0].foreground, Some([1, 2, 3]));
+    assert!(cells[0].bold && cells[0].italic && cells[0].inverse);
+    assert_eq!(cells[1].width, CellWidth::Double);
+    assert_eq!(cells[2].width, CellWidth::Continuation);
+
+    engine.process(b"\x1b[?1049h\x1b[H\x1b[?25lalt");
+    let alt = engine.grid().unwrap();
+    assert_eq!(alt.contents(), "alt");
+    assert_eq!(alt.cursor, None);
+    engine.process(b"\x1b[?1049l");
+    assert_eq!(engine.grid().unwrap().contents(), original.contents());
+}
+
+#[test]
+fn ghostty_modes_and_scrollback_follow_terminal_state() {
+    use super::ghostty::Engine;
+
+    let mut engine = Engine::new((2, 8)).unwrap();
+    let modes = engine.input_modes();
+    assert!(!modes.application_cursor);
+    assert_eq!(modes.encode_paste("a\nb"), b"a\rb");
+    engine.process(b"\x1b[?1h\x1b[?2004hfirst\r\nsecond\r\nthird");
+    let modes = engine.input_modes();
+    assert!(modes.application_cursor);
+    assert_eq!(modes.encode_paste("a\nb"), b"\x1b[200~a\nb\x1b[201~");
+    assert_eq!(engine.grid().unwrap().contents(), "second\nthird");
+    engine.scroll(Some(-1)).unwrap();
+    assert_eq!(engine.grid().unwrap().contents(), "first\nsecond");
+    engine.scroll(None).unwrap();
+    assert_eq!(engine.grid().unwrap().contents(), "second\nthird");
+    engine.process(b"\x1b[?1l\x1b[?2004l");
+    assert_eq!(engine.input_modes(), super::InputModes::default());
+    engine.resize((3, 10)).unwrap();
+    let resized = engine.grid().unwrap();
+    assert_eq!(resized.size, (3, 10));
+    assert_eq!(resized.contents(), "first\nsecond\nthird");
+    engine.process(b"\x1b[18t");
+    assert_eq!(engine.drain_replies().collect::<Vec<_>>(), b"\x1b[8;3;10t");
+}
+
+#[test]
+fn ghostty_writes_device_status_reply_to_the_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_tty, screen, updates) = command(
+        temp.path(),
+        r#"stty -echo -icanon min 1 time 0
+           printf '\033[5n'
+           reply=$(dd bs=1 count=4 2>/dev/null)
+           test "$reply" = "$(printf '\033[0n')""#,
+        &[],
+    );
+    wait(&screen, &updates, |s| s.outcome.is_some());
+    assert_eq!(code(&screen.lock().unwrap()), Some(0));
+}
+
+#[test]
+fn ghostty_reply_backpressure_drops_a_whole_batch_and_recovers() {
+    let mut screen = Screen {
+        engine: super::ghostty::Engine::new((24, 80)).unwrap(),
+        started: false,
+        outcome: None,
+        echo: None,
+        line_capture: None,
+        captured_line: None,
+    };
+    let mut pending = std::collections::VecDeque::from(vec![b'x'; 64 * 1024 - 1]);
+    screen.process(b"\x1b[5n");
+    screen.queue_replies(&mut pending);
+    assert_eq!(pending.len(), 64 * 1024 - 1);
+    pending.clear();
+    screen.process(b"\x1b[5n");
+    screen.queue_replies(&mut pending);
+    assert_eq!(pending.make_contiguous(), b"\x1b[0n");
+}
+
+#[test]
+fn login_line_capture_survives_viewport_wrapping_and_scrolling() {
+    let temp = tempfile::tempdir().unwrap();
+    let url = "https://example.test/device?code=fixture";
+    let (_tty, screen, updates) = Terminal::start_with_line_capture(
+        temp.path().into(),
+        TerminalCommand {
+            program: "/bin/sh".into(),
+            args: ["-c", "printf '%s\n' \"$1\"", "fixture", url]
+                .map(Into::into)
+                .to_vec(),
+        },
+        Box::new(|| Ok(())),
+        (2, 12),
+        Some(Box::new(|line| line.starts_with("https://"))),
+    )
+    .unwrap();
+    wait(&screen, &updates, |s| s.outcome.is_some());
+    let mut screen = screen.lock().unwrap();
+    assert_eq!(code(&screen), Some(0));
+    assert!(!output(&mut screen).contains(url));
+    assert_eq!(screen.take_captured_line().as_deref(), Some(url));
+    assert_eq!(screen.take_captured_line(), None);
+}
+
+#[test]
+fn ghostty_encodes_terminal_keys_with_current_modes() {
+    use super::{KeyEvent, ghostty::Engine};
+
+    let mut engine = Engine::new((24, 80)).unwrap();
+    let up = KeyEvent {
+        key: "up",
+        utf8: Some("\u{f700}"),
+        ..Default::default()
+    };
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1b[A");
+    engine.process(b"\x1b[?1h");
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1bOA");
+    assert_eq!(
+        engine
+            .encode_key(KeyEvent {
+                control: true,
+                ..up
+            })
+            .unwrap(),
+        b"\x1b[1;5A"
+    );
+    engine.process(b"\x1b[?1l");
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1b[A");
+
+    for (key, shift, expected) in [
+        ("return", false, &b"\r"[..]),
+        ("delete", false, b"\x1b[3~"),
+        ("pageup", false, b"\x1b[5~"),
+        ("f12", false, b"\x1b[24~"),
+        ("tab", true, b"\x1b[Z"),
+        ("backspace", false, b"\x7f"),
+    ] {
+        let event = KeyEvent {
+            key,
+            utf8: Some("\x7f"),
+            shift,
+            ..Default::default()
+        };
+        assert_eq!(engine.encode_key(event).unwrap(), expected, "{key}");
+    }
+}
+
+#[test]
+fn ghostty_encodes_logical_text_and_modifiers() {
+    use super::{KeyEvent, ghostty::Engine};
+
+    let engine = Engine::new((24, 80)).unwrap();
+    let encode = |event| engine.encode_key(event).unwrap();
+    let ctrl_c = KeyEvent {
+        key: "c",
+        utf8: Some("\x03"),
+        control: true,
+        ..Default::default()
+    };
+    assert_eq!(encode(ctrl_c), b"\x03");
+    assert_eq!(
+        encode(KeyEvent {
+            alt: true,
+            ..ctrl_c
+        }),
+        b"\x1b\x03"
+    );
+    assert_eq!(
+        encode(KeyEvent {
+            shift: true,
+            ..ctrl_c
+        }),
+        b"\x1b[99;6u"
+    );
+    assert_eq!(
+        encode(KeyEvent {
+            key: "x",
+            alt: true,
+            ..Default::default()
+        }),
+        b"\x1bx"
+    );
+    assert_eq!(
+        encode(KeyEvent {
+            key: "space",
+            control: true,
+            ..Default::default()
+        }),
+        b"\0"
+    );
+    let text = "e\u{301} 한글 ".repeat(10);
+    assert_eq!(
+        encode(KeyEvent {
+            key: "unknown",
+            utf8: Some(&text),
+            ..Default::default()
+        }),
+        text.as_bytes()
+    );
+    assert!(
+        encode(KeyEvent {
+            key: "dead_acute",
+            ..Default::default()
+        })
+        .is_empty()
+    );
+}
+
+#[test]
+fn ghostty_encodes_kitty_presses_and_repeats() {
+    use super::{KeyEvent, ghostty::Engine};
+
+    let mut engine = Engine::new((24, 80)).unwrap();
+    let key = KeyEvent {
+        key: "a",
+        utf8: Some("a"),
+        ..Default::default()
+    };
+    engine.process(b"\x1b[>31u");
+    assert_eq!(engine.encode_key(key).unwrap(), b"\x1b[97;;97u");
+    let non_ascii_layout = KeyEvent {
+        key: "a",
+        utf8: Some("ф"),
+        ..key
+    };
+    assert_eq!(
+        engine.encode_key(non_ascii_layout).unwrap(),
+        b"\x1b[1092;;1092u"
+    );
+    assert_eq!(
+        engine
+            .encode_key(KeyEvent {
+                repeat: true,
+                ..key
+            })
+            .unwrap(),
+        b"\x1b[97;1:2;97u"
+    );
+    let shifted = KeyEvent {
+        utf8: Some("A"),
+        shift: true,
+        ..key
+    };
+    assert_eq!(engine.encode_key(shifted).unwrap(), b"\x1b[97:65;2;65u");
+    assert_eq!(
+        engine
+            .encode_key(KeyEvent {
+                control: true,
+                ..key
+            })
+            .unwrap(),
+        b"\x1b[97;5u"
+    );
+    engine.process(b"\x1b[<u");
+    assert_eq!(engine.encode_key(shifted).unwrap(), b"A");
+}
+
+#[test]
+fn ghostty_viewport_updates_use_dirty_rows_and_reset_after_resize_or_resync() {
+    use ox_terminal_grid::{ViewportState, ViewportUpdate};
+
+    let mut engine = super::ghostty::Engine::new((8, 20)).unwrap();
+    let mut client = ViewportState::default();
+    let initial = engine.viewport_update(false).unwrap();
+    assert!(matches!(initial, ViewportUpdate::Full(_)));
+    client.apply(1, initial).unwrap();
+
+    engine.process(b"\x1b[3;2Hnew");
+    // A concurrent handoff snapshot reader leaves dirty rows available.
+    let expected = engine.grid().unwrap();
+    let update = engine.viewport_update(false).unwrap();
+    let ViewportUpdate::Delta(delta) = &update else {
+        panic!("expected dirty rows");
+    };
+    assert!(delta.rows.len() < usize::from(delta.size.0));
+    assert!(delta.rows.iter().any(|(index, _)| *index == 2));
+    assert_eq!(client.apply(2, update), Some(&expected));
+
+    engine.process(b"\x1b[1;1H");
+    let update = engine.viewport_update(false).unwrap();
+    let ViewportUpdate::Delta(delta) = &update else {
+        panic!("expected an incremental update after moving the cursor");
+    };
+    assert!(delta.rows.len() < usize::from(delta.size.0));
+    assert_eq!(client.apply(3, update).unwrap().cursor, Some((0, 0)));
+
+    let ViewportUpdate::Delta(idle) = engine.viewport_update(false).unwrap() else {
+        panic!("expected an incremental idle update");
+    };
+    assert!(idle.rows.is_empty());
+
+    engine.resize((9, 21)).unwrap();
+    let update = engine.viewport_update(false).unwrap();
+    assert!(matches!(update, ViewportUpdate::Full(_)));
+    assert_eq!(client.apply(4, update).unwrap().size, (9, 21));
+
+    let update = engine.viewport_update(true).unwrap();
+    assert!(matches!(update, ViewportUpdate::Full(_)));
+    assert_eq!(client.apply(7, update), Some(&engine.grid().unwrap()));
+}
+
+#[test]
+fn cached_encoder_uses_fresh_text_and_terminal_modes() {
+    use super::{KeyEvent, ghostty::Engine};
+
+    let mut engine = Engine::new((24, 80)).unwrap();
+    for (name, symbol) in [("7", "|"), ("2", "@")] {
+        let event = KeyEvent {
+            key: name,
+            utf8: Some(symbol),
+            ..Default::default()
+        };
+        assert_eq!(engine.encode_key(event).unwrap(), symbol.as_bytes());
+        let meta = KeyEvent {
+            utf8: None,
+            alt: true,
+            ..event
+        };
+        assert_eq!(
+            engine.encode_key(meta).unwrap(),
+            format!("\x1b{name}").as_bytes()
+        );
+    }
+    engine.process(b"\x1b[?1h");
+    let up = KeyEvent {
+        key: "up",
+        ..Default::default()
+    };
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1bOA");
+    engine.process(b"\x1b[?1l");
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1b[A");
+}
+
+#[test]
+fn paste_stream_wraps_once_and_normalizes_across_chunks() {
+    use super::{InputModes, Paste};
+
+    for bracketed_paste in [true, false] {
+        let modes = InputModes {
+            bracketed_paste,
+            ..Default::default()
+        };
+        let mut paste = Paste::new(modes);
+        let mut output = paste.chunk("first\r", true, false);
+        output.extend(paste.chunk("\nsecond\x1b[201~", false, false));
+        output.extend(paste.chunk("\nfinal", false, true));
+        assert_eq!(
+            output,
+            modes.encode_paste("first\r\nsecond\x1b[201~\nfinal")
+        );
+        if bracketed_paste {
+            assert_eq!(output, b"\x1b[200~first\r\nsecond[201~\nfinal\x1b[201~");
+            assert_eq!(paste.end(), b"\x1b[201~");
+        } else {
+            assert_eq!(output, b"first\rsecond[201~\rfinal");
+            assert!(paste.end().is_empty());
+        }
+    }
 }

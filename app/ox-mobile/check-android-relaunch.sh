@@ -164,3 +164,22 @@ fi
 } > "$artifacts/relaunch.txt"
 printf 'OX Mobile ended PID %s with Back and relaunched as resumed PID %s with no crash.\n' \
   "$old_pid" "$new_pid"
+
+# Use a separate debug launch after the ordinary Back/relaunch assertions.
+timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
+  --ez ox-terminal-grid-test true > "$artifacts/terminal-grid-launch.txt" 2>&1 \
+  || diagnose "The terminal grid fixture did not launch."
+grid_painted() {
+  timeout 15 "$adb" logcat -d -s ox-mobile:I 2>/dev/null \
+    | grep -F 'OX Mobile painted the terminal grid' > /dev/null
+}
+wait_for "the terminal grid to paint" 30 grid_painted \
+  || diagnose "The Android emulator did not paint the terminal grid."
+timeout 15 "$adb" exec-out screencap -p > "$artifacts/terminal-grid.png" \
+  || diagnose "Capturing the terminal grid failed."
+
+# These checks also support ordinary local app builds without the CI feature.
+if [[ -n "${3:-}" ]]; then
+  ADB="$adb" python3 "$(dirname "$0")/tests/fixtures/paired_terminal.py" \
+    "$3" "$artifacts/paired-terminal"
+fi

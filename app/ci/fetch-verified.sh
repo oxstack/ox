@@ -44,27 +44,39 @@ case "$sha256" in
     *[!0-9a-f]* | "") echo "fetch-verified.sh: not a SHA-256: $sha256" >&2; exit 2 ;;
 esac
 [ "${#sha256}" -eq 64 ] || { echo "fetch-verified.sh: not a SHA-256: $sha256" >&2; exit 2; }
-matches() { [ -f "$1" ] && echo "$sha256  $1" | sha256sum --check --strict --status; }
+matches() {
+    [ -f "$1" ] || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum < "$1") || return 1
+    else
+        actual=$(shasum -a 256 < "$1") || return 1
+    fi
+    [ "${actual%% *}" = "$sha256" ]
+}
 
+partial="$output.partial"
 cache=${OX_DOWNLOAD_CACHE:-}
 if [ -n "$cache" ]; then
     mkdir -p "$cache"
     echo "$sha256" >> "$cache/used"
-    if matches "$cache/$sha256"; then
-        cp "$cache/$sha256" "$output"
+    if [ -f "$cache/$sha256" ] && cp "$cache/$sha256" "$partial" && matches "$partial"; then
+        mv "$partial" "$output"
         echo "Using the kept copy of ${sha256}"
         exit 0
     fi
-    rm -f "$cache/$sha256"
+    rm -f "$cache/$sha256" "$partial"
 fi
-partial="$output.partial"
 for url in "$@"; do
     # --retry-all-errors: a dropped HTTP/2 stream is not one of the errors --retry repeats.
     if curl --proto '=https' --fail --silent --show-error --location --connect-timeout 10 --max-time 300 \
         --retry 3 --retry-all-errors --output "$partial" "$url" && matches "$partial"; then
         mv "$partial" "$output"
         if [ -n "$cache" ]; then
-            cp "$output" "$cache/$sha256.partial" && mv "$cache/$sha256.partial" "$cache/$sha256"
+            cached=$(mktemp "$cache/.$sha256.XXXXXX")
+            if ! cp "$output" "$cached" || ! mv "$cached" "$cache/$sha256"; then
+                rm -f "$cached"
+                exit 1
+            fi
             : > "$cache/changed"
         fi
         echo "Downloaded ${sha256} from ${url}"

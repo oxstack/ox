@@ -39,6 +39,7 @@ pub(crate) struct App {
     pub host: Arc<PathBuf>,
     pub inventory: Arc<crate::inventory::Cache>,
     pub slots: Arc<Semaphore>,
+    pub(crate) terminals: operator::Registry,
     pub jobs: Option<crate::linked_jobs::Dispatch>,
     pub moves: Option<crate::move_transport::Receiver>,
     pub discovered: Arc<Mutex<std::collections::HashSet<ox_desk_core::host_protocol::Scope>>>,
@@ -53,7 +54,7 @@ mod iroh_serve;
 #[path = "key_transfer.rs"]
 mod key_transfer;
 #[path = "operator.rs"]
-mod operator;
+pub(crate) mod operator;
 #[path = "operator_handoff.rs"]
 mod operator_handoff;
 #[path = "remote_settings.rs"]
@@ -125,6 +126,7 @@ async fn serve(
         slots: Arc::new(Semaphore::new(64)),
         inventory: Default::default(),
         discovered: Default::default(),
+        terminals: Default::default(),
         push_relay: Some(Arc::new(crate::push_relay::service::Service::new(
             dir.clone(),
         ))),
@@ -187,11 +189,23 @@ async fn serve(
         if cred.uid() != unsafe { libc::geteuid() } {
             continue;
         }
+        let mut reader = BufReader::new(stream);
         let Ok(Ok(req)) =
-            tokio::time::timeout(Duration::from_secs(3), read_request(&mut stream)).await
+            tokio::time::timeout(Duration::from_secs(3), read_request(&mut reader)).await
         else {
             continue;
         };
+        if let Request::Terminal { request } = req {
+            let buffered = reader.buffer().to_vec();
+            tokio::spawn(operator::local(
+                app.clone(),
+                reader.into_inner(),
+                buffered,
+                request,
+            ));
+            continue;
+        }
+        stream = reader.into_inner();
         if matches!(
             req,
             Request::Update { .. } | Request::WorkerLinks { .. } | Request::HostService { .. }
@@ -248,9 +262,10 @@ async fn serve(
         }
     }
 }
-async fn read_request(stream: &mut UnixStream) -> io::Result<Request> {
+async fn read_request(stream: &mut BufReader<UnixStream>) -> io::Result<Request> {
     let mut bytes = Vec::new();
-    BufReader::new(stream.take(16 * 1024 + 1))
+    stream
+        .take(16 * 1024 + 1)
         .read_until(b'\n', &mut bytes)
         .await?;
     if bytes.len() > 16 * 1024 || !bytes.ends_with(b"\n") {
@@ -325,6 +340,7 @@ async fn administer(
             }
         }
         Request::Status => {}
+        Request::Terminal { .. } => unreachable!("streaming admin request"),
         Request::OpenWindow { login: _ } => {
             if iroh.is_none() {
                 return Err(io::Error::other(
@@ -931,6 +947,7 @@ mod tests {
                 slots: Arc::new(Semaphore::new(4)),
                 inventory: Default::default(),
                 discovered: Default::default(),
+                terminals: Default::default(),
                 push_relay: Some(Arc::new(crate::push_relay::service::Service::new(
                     dir.path().to_path_buf(),
                 ))),

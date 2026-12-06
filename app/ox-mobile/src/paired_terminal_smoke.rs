@@ -1,0 +1,235 @@
+//! CI launch of the real mobile terminal with a disposable signed phone pairing.
+use crate::terminal::Terminal;
+use gpui::{
+    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Task, Window, div,
+};
+use ox_host_web::client::{self, Invitation, PairedClient};
+use serde::Deserialize;
+use std::io;
+
+#[derive(Deserialize)]
+pub(crate) struct Config {
+    origin: String,
+    port: u16,
+    code: String,
+}
+
+impl Config {
+    fn pair(self) -> io::Result<PairedClient> {
+        client::know_simulator_host(&self.origin, self.port)?;
+        let invitation = Invitation::parse(&self.origin, &self.code)?;
+        let (_, identity) = crate::device_identity::local();
+        let credential = client::runtime()?.block_on(client::register_phone(
+            invitation,
+            "Paired terminal smoke",
+            &identity,
+        ))?;
+        Ok(PairedClient::new(&self.origin, &credential)?.with_identity(identity))
+    }
+}
+
+pub(crate) fn requested() -> Option<Config> {
+    launch_argument().map(|value| serde_json::from_str(&value).expect("paired terminal config"))
+}
+
+#[cfg(target_os = "ios")]
+fn launch_argument() -> Option<String> {
+    std::env::args()
+        .skip_while(|arg| arg != "--paired-terminal-smoke")
+        .nth(1)
+}
+
+#[cfg(target_os = "android")]
+fn launch_argument() -> Option<String> {
+    use gpui_mobile::android::jni::{activity, with_env};
+    use jni::{jni_sig, jni_str, objects::JValue};
+
+    with_env(|env| {
+        let activity = activity(env)?;
+        let intent = env
+            .call_method(
+                &activity,
+                jni_str!("getIntent"),
+                jni_sig!("()Landroid/content/Intent;"),
+                &[],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| error.to_string())?;
+        let key = env
+            .new_string("ox-paired-terminal-smoke")
+            .map_err(|error| error.to_string())?;
+        let value = env
+            .call_method(
+                &intent,
+                jni_str!("getStringExtra"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(&key)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| error.to_string())?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(gpui_mobile::android::jni::get_string(env, &value)))
+    })
+    .unwrap_or_default()
+}
+
+fn report(message: &str) {
+    #[cfg(target_os = "ios")]
+    eprintln!("OX paired terminal {message}");
+    #[cfg(target_os = "android")]
+    log::info!("OX paired terminal {message}");
+}
+
+pub(crate) struct Smoke {
+    terminal: Option<Entity<Terminal>>,
+    stage: u8,
+    _pairing: Task<()>,
+    _input: Task<()>,
+}
+
+impl Smoke {
+    pub(crate) fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let executor = cx.background_executor().clone();
+        Self {
+            terminal: None,
+            stage: 0,
+            _pairing: cx.spawn_in(window, async move |this, cx| {
+                let result = executor.spawn(async move { config.pair() }).await;
+                let _ = this.update_in(cx, |smoke, window, cx| match result {
+                    Ok(client) => {
+                        let terminal =
+                            cx.new(|cx| Terminal::new_host(client, "CI host".into(), window, cx));
+                        cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
+                        smoke.terminal = Some(terminal);
+                        cx.notify();
+                    }
+                    Err(error) => report(&format!("failed pairing: {error}")),
+                });
+            }),
+            _input: Self::input(window, cx),
+        }
+    }
+
+    fn input(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        use std::time::Duration;
+
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |_, _| {
+            for index in 0..2 {
+                let path = crate::storage::path(&format!("terminal-smoke-input-{index}"))
+                    .expect("private smoke input path");
+                // Wait until the runner has captured the rendered checkpoint.
+                while !path.is_file() {
+                    executor.timer(Duration::from_millis(150)).await;
+                }
+                if let Err(error) = submit_input(index) {
+                    report(&format!("failed to submit keyboard input: {error}"));
+                    return;
+                }
+            }
+        })
+    }
+
+    fn checkpoint(&mut self, cx: &Context<Self>) -> Option<String> {
+        let terminal = self.terminal.as_ref()?.read(cx);
+        if self.stage < 3
+            && let Some(outcome) = terminal.smoke_outcome()
+        {
+            let complete = self.stage == 2;
+            self.stage = 3;
+            return Some(match outcome {
+                Ok(()) if complete => "exit 0".into(),
+                Ok(()) => "failed: terminal exited before both checkpoints".into(),
+                Err(error) => format!("failed: {error}"),
+            });
+        }
+        let label = match self.stage {
+            0 => "READY",
+            1 => "INPUT OK",
+            _ => return None,
+        };
+        let grid = terminal.smoke_grid()?;
+        let rows: Vec<_> = grid
+            .rows
+            .iter()
+            .take(6)
+            .map(|row| row.cells.iter().take(10).collect::<Vec<_>>())
+            .collect();
+        let text: String = rows
+            .get(3)?
+            .iter()
+            .skip(2)
+            .map(|cell| cell.text.as_str())
+            .collect();
+        if text != label || grid.size.0 < 6 || grid.size.1 < 10 {
+            return None;
+        }
+        self.stage += 1;
+        Some(format!(
+            "grid {}",
+            serde_json::json!({
+                "label": label, "size": grid.size, "cursor": grid.cursor, "rows": rows,
+                "background": grid.presentation.background
+            })
+        ))
+    }
+}
+
+impl Render for Smoke {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(message) = self.checkpoint(cx) {
+            window.on_next_frame(move |_, _| report(&message));
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(self.terminal.clone())
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn submit_input(index: usize) -> Result<(), String> {
+    use core_foundation::{base::TCFType as _, string::CFString};
+    use gpui_mobile::ios::ffi::{gpui_ios_get_window, gpui_ios_handle_text_input};
+
+    let window = gpui_ios_get_window();
+    if window.is_null() {
+        return Err("paired terminal window is unavailable".into());
+    }
+    for commit in if index == 0 {
+        ["ox7", "\n"].as_slice()
+    } else {
+        &["q"]
+    } {
+        // CFString is toll-free bridged to NSString. Feed the platform text
+        // dispatch that calls the focused terminal input handler.
+        let text = CFString::new(commit);
+        gpui_ios_handle_text_input(window, text.as_concrete_TypeRef().cast_mut().cast());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn submit_input(index: usize) -> Result<(), String> {
+    use gpui_mobile::android::jni::{activity, find_app_class, with_env};
+    use jni::{jni_sig, jni_str, objects::JValue};
+
+    if index == 0 {
+        gpui_mobile::show_keyboard();
+    }
+    with_env(|env| {
+        let activity = activity(env)?;
+        let class = find_app_class(env, "dev.ox.mobile.PairedTerminalInput")?;
+        env.call_static_method(
+            &class,
+            jni_str!("commit"),
+            jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[JValue::Object(&activity), JValue::Bool(index == 0)],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+}

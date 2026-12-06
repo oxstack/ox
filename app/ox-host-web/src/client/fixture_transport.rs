@@ -48,3 +48,19 @@ pub(super) fn register(origin: &str) {
         crate::iroh_link::know(addr);
     }
 }
+
+/// Register the runner's key listener for a simulator build. Android's
+/// emulator routes 10.0.2.2 to the runner's loopback interface.
+#[cfg(feature = "fixture-transport")]
+pub fn know_simulator_host(origin: &str, port: u16) -> std::io::Result<()> {
+    let key = crate::pairing::iroh_origin(origin)
+        .and_then(|origin| origin[crate::pairing::IROH_SCHEME.len()..].parse().ok())
+        .ok_or_else(|| std::io::Error::other("Invalid fixture host key"))?;
+    let ip = if cfg!(target_os = "android") {
+        std::net::Ipv4Addr::new(10, 0, 2, 2)
+    } else {
+        std::net::Ipv4Addr::LOCALHOST
+    };
+    crate::iroh_link::know(iroh::EndpointAddr::new(key).with_ip_addr((ip, port).into()));
+    Ok(())
+}

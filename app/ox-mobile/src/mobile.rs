@@ -2543,7 +2543,7 @@ impl Mobile {
             self.session_details_open = None;
         }
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
-            // Back drops the operator socket; the host reaps the shell.
+            // Back detaches the view while the host keeps the terminal running.
             self.host_terminal = None;
         }
         if screen != Screen::Settings {
@@ -4586,18 +4586,28 @@ impl Mobile {
         true
     }
 
+    fn terminal_project(&self) -> Option<&PathBuf> {
+        self.scope
+            .as_ref()
+            .map(|scope| &scope.project)
+            .or(self.project.as_ref())
+    }
+
     fn open_project_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !matches!(self.screen, Screen::Sessions | Screen::Conversation) {
             return;
         }
-        let (Some(client), Some(scope)) = (self.client.clone(), self.scope.clone()) else {
+        let (Some(client), Some(project)) = (self.client.clone(), self.terminal_project().cloned())
+        else {
             self.failure(
-                io::Error::other("Choose a project and route before opening the project terminal."),
+                io::Error::other("Choose a project before opening the project terminal."),
                 cx,
             );
             return;
         };
-        self.show_terminal(client, scope, None, None, window, cx);
+        self.host_terminal = Some(cx.new(|cx| Terminal::new_project(client, project, window, cx)));
+        self.host_terminal_back = self.screen;
+        self.navigate(Screen::Terminal, window, cx);
     }
 
     fn open_host_terminal(
@@ -4634,10 +4644,13 @@ impl Mobile {
             || store.state() != &Connection::Ready
             || store.selected() != Some(thread)
             || !matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude)
-            || !store.has_capability(thread, "send")
+            || !(store.has_capability(thread, "send")
+                || store
+                    .session_mark(thread, "terminal")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true))
             || store.sending(Some(thread))
             || store.has_capability(thread, "stop")
-            || store.in_terminal(thread)
             || row.worker
             || row.parent_thread_id.is_some()
             || store.origin(thread).is_some()
@@ -4652,17 +4665,19 @@ impl Mobile {
         Some((self.client.as_ref()?.local_pairing_id(), scope, thread))
     }
 
-    fn show_terminal(
+    fn show_session_terminal(
         &mut self,
         client: PairedClient,
         scope: Scope,
-        thread: Option<String>,
+        thread: String,
         initial_command: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.host_terminal =
-            Some(cx.new(|cx| Terminal::new(client, scope, thread, initial_command, window, cx)));
+            Some(cx.new(|cx| {
+                Terminal::new_session(client, scope, thread, initial_command, window, cx)
+            }));
         self.host_terminal_back = self.screen;
         self.navigate(Screen::Terminal, window, cx);
     }
@@ -5027,10 +5042,10 @@ impl Mobile {
         if let (Some(client), Some((scope, thread))) = (self.client.clone(), target)
             && !self.session_actions.has_pending()
         {
-            // The terminal input edits one line. Keep multiline drafts in
-            // the conversation and still open the reviewed session terminal.
+            // Only single-line commands are offered for review in the
+            // terminal. Multiline drafts stay in the conversation.
             let initial = (!plain_terminal && !command.contains(['\r', '\n'])).then_some(command);
-            self.show_terminal(client, scope, Some(thread), initial, window, cx);
+            self.show_session_terminal(client, scope, thread, initial, window, cx);
         } else if plain_terminal {
             self.open_project_terminal(window, cx);
         } else {
@@ -8684,7 +8699,7 @@ impl Mobile {
     ) -> impl IntoElement {
         let palette = Palette::get(cx);
         let store = self.store();
-        let terminal_scope = self.scope.clone();
+        let terminal_project = self.terminal_project().cloned();
         let terminal_pairing = self
             .client
             .as_ref()
@@ -8774,11 +8789,11 @@ impl Mobile {
             .child(
                 button("project-terminal", "Project terminal")
                     .w_full()
-                    .disabled(self.busy || terminal_scope.is_none() || terminal_pairing.is_none())
-                    .accessibility_label("Open the reviewed shell for this project")
+                    .disabled(self.busy || terminal_project.is_none() || terminal_pairing.is_none())
+                    .accessibility_label("Open the terminal for this project")
                     .on_click(window.listener_for(entity, move |app, _, window, cx| {
                         if app.screen == Screen::Sessions
-                            && app.scope == terminal_scope
+                            && app.terminal_project() == terminal_project.as_ref()
                             && app.client.as_ref().is_some_and(|client| {
                                 terminal_pairing.as_deref() == Some(client.local_pairing_id())
                             })
@@ -9477,7 +9492,7 @@ impl Mobile {
         let host_terminal = Self::settings_disclosure(
             "settings-host-terminal",
             "Host terminal",
-            "Reviewed shell in the host home folder",
+            "Resume or start a terminal on this host",
             None,
             host_terminal_enabled,
             palette,
@@ -9648,11 +9663,29 @@ impl Mobile {
             advanced
         };
 
+        let confirm_paste = preferences::confirm_multiline_terminal_paste();
         let app_card = arcade::card(palette)
             .child(self.text_size_button(cx).w_full())
             .child(self.appearance_button(cx).w_full())
             .child(self.reduce_motion_setting("settings-reduce-motion", cx))
             .child(self.enter_key_button(cx).w_full())
+            .child(
+                button(
+                    "terminal-multiline-paste-setting",
+                    if confirm_paste {
+                        "Unbracketed multiline paste · Confirm"
+                    } else {
+                        "Unbracketed multiline paste · Paste immediately"
+                    },
+                )
+                .w_full()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.error = preferences::save_confirm_multiline_terminal_paste(!confirm_paste)
+                        .err()
+                        .map(|_| "Could not save the terminal paste setting.".into());
+                    cx.notify();
+                })),
+            )
             .when(cfg!(debug_assertions), |card| {
                 card.child(
                     button("settings-input-test", "Input test")
@@ -10777,7 +10810,7 @@ impl Mobile {
             )
             .when(
                 self.screen == Screen::Conversation
-                    && self.scope.is_some()
+                    && self.terminal_project().is_some()
                     && self.client.is_some(),
                 |view| {
                     view.child(

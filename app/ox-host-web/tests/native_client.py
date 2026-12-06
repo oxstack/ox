@@ -167,7 +167,7 @@ def stop_continuity(host_state, root, env, harness, thread, project, route, stac
 
 
 def terminal_continuity(host_state, root, env, harness, thread, project, route, stack):
-    """Preview, run and disconnect the exact stock thread from a signed client, then continue it."""
+    """Preview, run, reattach and close the exact stock thread, then continue it."""
     if not thread:
         raise AssertionError("Expected an exact thread")
     state_dir, root, reach = paired_host(host_state, root, stack, terminal=True)
@@ -258,7 +258,7 @@ def run(host, cli, harness, stock=None):
         assert not admin(host_state, {"type": "status"})["devices"]
         assert "fixture-native-brave" in (Path(env["CODEX_HOME"]) / "ox-api-keys.json").read_text()
         print("PASS native manual pairing, signed key import, host identity on reconnect, "
-              "remote PTY review and exit, device revocation", flush=True)
+              "remote interactive shells, login review and exit, device revocation", flush=True)
 
 
 def check_pairing_restart(previous_host, host, cli, harness):

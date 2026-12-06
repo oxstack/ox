@@ -13,12 +13,35 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod ghostty;
+
+pub use ghostty::{
+    ClipboardReadAuthorizer, ClipboardReadDecision, ClipboardWriter, EffectHandler, InputModes,
+    KeyEvent, MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, Paste, Rgb,
+    ScrollOutcome, TerminalHooks, TerminalTheme,
+};
+pub use ox_terminal_grid::{
+    AuthorizedClipboardRead, Cell, CellWidth, ClipboardContent, ClipboardLocation, ClipboardRead,
+    ClipboardWrite, CursorShape, Grid, PromptEvent, PromptKind, PromptMark, Row, TerminalEffect,
+    Underline,
+};
+
 pub type Size = (u16, u16);
 pub type Check = Box<dyn FnOnce() -> Result<(), String> + Send>;
 pub type Outcome = Result<Option<i32>, String>;
 pub type LineMatcher = Box<dyn Fn(&str) -> bool + Send>;
+/// Terminal configuration installed before the child can emit output.
+#[derive(Default)]
+pub struct TerminalOptions {
+    pub theme: TerminalTheme,
+    pub hooks: TerminalHooks,
+    pub line_matcher: Option<LineMatcher>,
+    pub interactive_shell: bool,
+}
+
 pub struct Screen {
-    pub parser: vt100::Parser,
+    engine: ghostty::Engine,
+    started: bool,
     pub outcome: Option<Outcome>,
     /// Reported only to an operator viewing this PTY. Unknown modes are treated as private.
     pub echo: Option<bool>,
@@ -60,18 +83,117 @@ impl LineCapture {
 }
 
 impl Screen {
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
     /// Read the first complete matching line as the process wrote it, before terminal wrapping.
     pub fn take_captured_line(&mut self) -> Option<String> {
         self.captured_line.take()
     }
 
+    pub fn grid(&mut self) -> io::Result<Grid> {
+        self.engine.grid()
+    }
+
+    /// Take the dirty rows for the incremental viewport consumer.
+    pub fn viewport_update(&mut self, full: bool) -> io::Result<ox_terminal_grid::ViewportUpdate> {
+        self.engine.viewport_update(full)
+    }
+
+    pub fn size(&self) -> Size {
+        self.engine.size()
+    }
+
+    pub fn input_modes(&self) -> InputModes {
+        self.engine.input_modes()
+    }
+
+    pub fn encode_key(&self, key: KeyEvent<'_>) -> io::Result<Vec<u8>> {
+        self.engine.encode_key(key)
+    }
+
+    pub fn encode_mouse(&mut self, event: MouseEvent) -> io::Result<Vec<u8>> {
+        self.engine.encode_mouse(event)
+    }
+
+    pub fn encode_focus(&self, focused: bool) -> io::Result<Vec<u8>> {
+        self.engine.encode_focus(focused)
+    }
+
+    /// Route a wheel event and return any bytes the caller should send to the PTY.
+    /// Negative deltas scroll up. Use one unit per wheel detent or viewport row.
+    pub fn route_scroll(
+        &mut self,
+        delta: isize,
+        position: MousePosition,
+        modifiers: MouseModifiers,
+    ) -> io::Result<ScrollOutcome> {
+        self.engine.route_scroll(delta, position, modifiers)
+    }
+
+    pub fn set_theme(&mut self, theme: &TerminalTheme) -> io::Result<()> {
+        self.engine.set_theme(theme)
+    }
+
+    pub fn palette(&self) -> io::Result<[Rgb; 256]> {
+        self.engine.palette()
+    }
+
+    pub fn hyperlink_at(&self, row: u16, column: u16) -> io::Result<Option<String>> {
+        self.engine.hyperlink_at(row, column)
+    }
+
+    pub fn title(&self) -> io::Result<String> {
+        self.engine.title()
+    }
+
+    /// The working directory as reported by the program, commonly an OSC 7 file URI.
+    pub fn working_directory(&self) -> io::Result<String> {
+        self.engine.working_directory()
+    }
+
+    pub fn set_terminal_hooks(&mut self, hooks: TerminalHooks) {
+        self.engine.set_hooks(hooks);
+    }
+
+    pub fn scroll_viewport(&mut self, delta: isize) -> io::Result<()> {
+        self.engine.scroll(Some(delta))
+    }
+
+    pub fn command_output(&self, row: u16, column: u16) -> io::Result<Option<String>> {
+        self.engine.command_output(row, column)
+    }
+
+    pub fn jump_prompt(&mut self, backwards: bool) -> io::Result<()> {
+        self.engine.jump_prompt(backwards)
+    }
+
+    pub fn find_history(&mut self, query: &str, backwards: bool) -> io::Result<bool> {
+        self.engine.find_history(query, backwards)
+    }
+
+    pub fn scroll_to_bottom(&mut self) -> io::Result<()> {
+        self.engine.scroll(None)
+    }
+
     fn process(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        self.engine.process(bytes);
         if let Some(capture) = &mut self.line_capture
             && let Some(line) = capture.process(bytes)
         {
             self.captured_line = Some(line);
             self.line_capture = None;
+        }
+    }
+
+    fn queue_replies(&mut self, pending: &mut VecDeque<u8>) {
+        const MAX_PENDING_INPUT: usize = 64 * 1024;
+        let replies = self.engine.drain_replies();
+        // A child can keep printing queries after it stops reading stdin.
+        // Drop complete reply batches under pressure so output still drains.
+        if replies.len() <= MAX_PENDING_INPUT.saturating_sub(pending.len()) {
+            pending.extend(replies);
         }
     }
 }
@@ -97,6 +219,24 @@ impl Terminal {
         Self::start_with_line_capture(project, command, check, size, None)
     }
 
+    pub fn start_shell(
+        project: PathBuf,
+        command: TerminalCommand,
+        check: Check,
+        size: Size,
+    ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
+        Self::start_with_options(
+            project,
+            command,
+            check,
+            size,
+            TerminalOptions {
+                interactive_shell: true,
+                ..TerminalOptions::default()
+            },
+        )
+    }
+
     pub fn start_with_line_capture(
         project: PathBuf,
         command: TerminalCommand,
@@ -104,16 +244,45 @@ impl Terminal {
         size: Size,
         matcher: Option<LineMatcher>,
     ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
+        Self::start_with_options(
+            project,
+            command,
+            check,
+            size,
+            TerminalOptions {
+                line_matcher: matcher,
+                ..TerminalOptions::default()
+            },
+        )
+    }
+
+    pub fn start_with_options(
+        project: PathBuf,
+        command: TerminalCommand,
+        check: Check,
+        size: Size,
+        options: TerminalOptions,
+    ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
         let (wake, mut listener) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         listener.set_nonblocking(true)?;
         let (input, events) = flume::bounded(64);
         let (changed, updates) = flume::bounded(1);
+        let mut engine = ghostty::Engine::new(size)?;
+        let TerminalOptions {
+            theme,
+            hooks,
+            line_matcher,
+            interactive_shell,
+        } = options;
+        engine.set_theme(&theme)?;
+        engine.set_hooks(hooks);
         let screen = Arc::new(Mutex::new(Screen {
-            parser: vt100::Parser::new(size.0, size.1, 300),
+            engine,
+            started: false,
             outcome: None,
             echo: None,
-            line_capture: matcher.map(|matches| LineCapture {
+            line_capture: line_matcher.map(|matches| LineCapture {
                 matches,
                 pending: Vec::new(),
                 overflow: false,
@@ -137,8 +306,10 @@ impl Terminal {
                     if events.is_disconnected() {
                         return Ok(None);
                     }
-                    let (mut master, mut child) =
-                        spawn(project, command, size).map_err(|e| e.to_string())?;
+                    let (mut master, mut child) = spawn(project, command, size, interactive_shell)
+                        .map_err(|e| e.to_string())?;
+                    worker_screen.lock().unwrap().started = true;
+                    let _ = changed.try_send(());
                     // The waiter signals the poll loop on exit without reaping the leader. Its
                     // PID remains reserved until we have closed the entire PTY session.
                     let result = supervise(
@@ -159,12 +330,30 @@ impl Terminal {
     }
 
     pub fn send(&self, data: Vec<u8>) -> bool {
-        if data.len() > 32 * 1024 || self.input.try_send(data).is_err() {
+        data.len() <= 32 * 1024 && self.queue_input(data)
+    }
+
+    /// Queue the encoded paste as one write batch so keystrokes cannot split it.
+    pub fn send_paste(&self, data: Vec<u8>) -> bool {
+        self.queue_input(data)
+    }
+
+    fn queue_input(&self, data: Vec<u8>) -> bool {
+        if self.input.try_send(data).is_err() {
             return false;
         }
         self.notify();
         true
     }
+    /// Wait for space in the PTY input queue without blocking the caller's executor.
+    pub async fn send_input_async(&self, data: Vec<u8>) -> bool {
+        if self.input.send_async(data).await.is_err() {
+            return false;
+        }
+        self.notify();
+        true
+    }
+
     pub fn resize(&self, size: Size) {
         let mut desired = self.display.lock().unwrap();
         if desired.size != size {
@@ -226,7 +415,12 @@ fn winsize(fd: RawFd, (rows, cols): Size) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn(project: PathBuf, command: TerminalCommand, size: Size) -> io::Result<(File, Child)> {
+fn spawn(
+    project: PathBuf,
+    command: TerminalCommand,
+    size: Size,
+    interactive_shell: bool,
+) -> io::Result<(File, Child)> {
     let (master, slave) = open_pair()?;
     let fd = master.as_raw_fd();
     winsize(fd, size)?;
@@ -237,7 +431,7 @@ fn spawn(project: PathBuf, command: TerminalCommand, size: Size) -> io::Result<(
             syscall(libc::fcntl(fd, libc::F_GETFL))? | libc::O_NONBLOCK,
         ))?;
     }
-    let mut process = Command::new(command.program);
+    let mut process = Command::new(&command.program);
     environment::configure(&mut process);
     // A native session resumes from the same stock configuration and history directories.
     for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
@@ -245,12 +439,15 @@ fn spawn(project: PathBuf, command: TerminalCommand, size: Size) -> io::Result<(
             process.env(key, directory);
         }
     }
+    if !interactive_shell {
+        process
+            .env("HISTFILE", "/dev/null")
+            .env("LESSHISTFILE", "-");
+    }
     process
         .args(command.args)
         .current_dir(project)
         .env("TERM", "xterm-256color")
-        .env("HISTFILE", "/dev/null")
-        .env("LESSHISTFILE", "-")
         .env("PATH", child_path())
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
@@ -386,7 +583,7 @@ fn pump(
 ) -> io::Result<bool> {
     let mut pending = VecDeque::<u8>::new();
     let mut buffer = [0; 16384];
-    let mut size = screen.lock().unwrap().parser.screen().size();
+    let mut size = screen.lock().unwrap().size();
     let mut slave_open = true;
     loop {
         if input.is_disconnected() {
@@ -403,12 +600,9 @@ fn pump(
         };
         if slave_open && new_size != size {
             winsize(master.as_raw_fd(), new_size)?;
-            screen
-                .lock()
-                .unwrap()
-                .parser
-                .screen_mut()
-                .set_size(new_size.0, new_size.1);
+            let mut view = screen.lock().unwrap();
+            view.engine.resize(new_size)?;
+            view.queue_replies(&mut pending);
             size = new_size;
             let _ = changed.try_send(());
         }
@@ -463,24 +657,23 @@ fn pump(
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::Interrupted => {}
+                // The child can exit before reading a queued reply. Still drain
+                // its output and report the real wait status.
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => pending.clear(),
                 Err(e) => return Err(e),
             }
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match master.read(&mut buffer) {
                 Ok(n) if n > 0 => {
-                    screen.lock().unwrap().process(&buffer[..n]);
+                    {
+                        let mut view = screen.lock().unwrap();
+                        view.process(&buffer[..n]);
+                        view.queue_replies(&mut pending);
+                    }
                     let _ = changed.try_send(());
                     if fds[2].revents == 0 {
                         continue;
-                    }
-                    // Drain the child's last writes even when exit and output are reported together.
-                    // Cap the tail in case a surviving background writer is still flooding the PTY.
-                    for _ in 0..4 {
-                        match master.read(&mut buffer) {
-                            Ok(n) if n > 0 => screen.lock().unwrap().process(&buffer[..n]),
-                            _ => break,
-                        }
                     }
                 }
                 Ok(0) => slave_open = false,
@@ -495,6 +688,17 @@ fn pump(
             }
         }
         if fds[2].revents != 0 {
+            // The exit signal can arrive independently of master readability.
+            // Cap the tail so a surviving writer cannot hold the session open.
+            if slave_open {
+                for _ in 0..4 {
+                    match master.read(&mut buffer) {
+                        Ok(n) if n > 0 => screen.lock().unwrap().process(&buffer[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        _ => break,
+                    }
+                }
+            }
             return Ok(true);
         }
     }
@@ -504,6 +708,39 @@ use std::{
     env,
     ffi::{OsStr, OsString},
 };
+// Login services can start without SHELL in their environment.
+fn account_shell() -> Option<PathBuf> {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+    let mut user = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut entry = std::ptr::null_mut();
+    let size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut buffer = vec![
+        0;
+        usize::try_from(size)
+            .ok()
+            .filter(|size| *size > 0)
+            .unwrap_or(16_384)
+    ];
+    unsafe {
+        if libc::getpwuid_r(
+            libc::getuid(),
+            user.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut entry,
+        ) != 0
+            || entry.is_null()
+            || (*entry).pw_shell.is_null()
+        {
+            return None;
+        }
+        let path = PathBuf::from(OsStr::from_bytes(
+            CStr::from_ptr((*entry).pw_shell).to_bytes(),
+        ));
+        path.is_absolute().then_some(path)
+    }
+}
+
 #[derive(Clone)]
 pub struct TerminalCommand {
     pub program: PathBuf,
@@ -515,27 +752,12 @@ impl TerminalCommand {
         let program = std::env::var_os("SHELL")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
+            .or_else(account_shell)
             .unwrap_or_else(|| PathBuf::from("/bin/sh"));
         Self {
             program,
             args: vec!["-i".into()],
         }
-    }
-
-    /// The phone edits whole lines locally. Bash readline and Zsh ZLE otherwise keep ECHO
-    /// disabled at ordinary prompts, making them indistinguishable from password input.
-    pub fn line_input_shell() -> Self {
-        let mut shell = Self::shell();
-        let executable = shell
-            .program
-            .canonicalize()
-            .unwrap_or_else(|_| shell.program.clone());
-        match executable.file_name().and_then(OsStr::to_str) {
-            Some("bash") => shell.args.insert(0, "--noediting".into()),
-            Some("zsh") => shell.args = vec!["-o".into(), "nozle".into(), "-i".into()],
-            _ => (),
-        }
-        shell
     }
 
     pub fn resolve(&mut self) -> Result<(), String> {

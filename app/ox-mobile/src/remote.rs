@@ -325,12 +325,16 @@ pub(crate) fn remove(
     ))
 }
 
-/// Open the reviewed terminal for this paired host.
+/// Open a terminal for this paired host.
 ///
 /// The host still authorizes the terminal, shows its explicit command review and
 /// owns the PTY. Nothing starts until the returned [`Operator`] is asked to run.
-pub(crate) fn operator(client: PairedClient, request: OpenTerminal) -> io::Result<Operator> {
-    client::runtime()?.block_on(client.operator(request))
+pub(crate) fn operator(
+    client: PairedClient,
+    request: OpenTerminal,
+    theme: ox_host_web::terminal_protocol::ClientTheme,
+) -> io::Result<Operator> {
+    client::runtime()?.block_on(client.operator_with_theme(request, Some(theme)))
 }
 
 #[derive(Clone, Default)]

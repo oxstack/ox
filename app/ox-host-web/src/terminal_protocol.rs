@@ -1,19 +1,114 @@
 //! Reviewed actions and screen updates exchanged on the operator WebSocket.
+pub use ox_terminal_grid::{
+    CellWidth, ClientTheme, CursorShape, Grid, Position, Row, Selection, Underline,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// The host ends the operator connection on an input frame outside these
 /// bounds, so a typed client refuses one before it costs the terminal.
 pub const MAX_KEY_BYTES: usize = 8192;
-/// The WebSocket frame ceiling the host upgrades the operator socket with.
+/// The WebSocket frame ceiling for client-to-host traffic.
 pub const MAX_FRAME_BYTES: usize = 32768;
 pub const MIN_ROWS: u16 = 8;
-pub const MAX_ROWS: u16 = 60;
+pub const MAX_ROWS: u16 = 100;
 pub const MIN_COLS: u16 = 20;
-pub const MAX_COLS: u16 = 180;
+pub const MAX_COLS: u16 = 240;
+
+mod viewport_wire;
+pub(crate) use viewport_wire::{MAX_OUTPUT_BYTES, WireViewport};
+
+/// Negotiation is part of the request covered by the terminal proof.
+/// Keep each supported version's required codec here as new versions are added.
+pub(crate) const TERMINAL_PROTOCOLS: &[ProtocolSelection] = &[ProtocolSelection {
+    version: 2,
+    capability: "binary-viewport-rich-delta",
+}];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProtocolSelection {
+    pub version: u16,
+    pub capability: &'static str,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Offers {
+    pub versions: Vec<u16>,
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<ClientTheme>,
+}
+
+impl Offers {
+    #[cfg(test)]
+    pub fn local() -> Self {
+        Self::with_theme(None)
+    }
+
+    pub fn with_theme(theme: Option<ClientTheme>) -> Self {
+        Self {
+            theme,
+            versions: TERMINAL_PROTOCOLS
+                .iter()
+                .map(|protocol| protocol.version)
+                .collect(),
+            capabilities: TERMINAL_PROTOCOLS
+                .iter()
+                .map(|protocol| protocol.capability.to_owned())
+                .collect(),
+        }
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub fn select(&self) -> Option<ProtocolSelection> {
+        self.select_from(TERMINAL_PROTOCOLS)
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn select_from(&self, local: &[ProtocolSelection]) -> Option<ProtocolSelection> {
+        local
+            .iter()
+            .copied()
+            .filter(|protocol| {
+                self.versions.contains(&protocol.version)
+                    && self
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == protocol.capability)
+            })
+            .max_by_key(|protocol| protocol.version)
+    }
+}
+
+/// One scroll request moves at most a viewport. Positive deltas move down.
+pub fn scroll_allowed(rows: i16) -> bool {
+    rows != 0 && rows.unsigned_abs() <= MAX_ROWS
+}
+
+/// Materialized viewport delivered to the terminal view and sign-in consumers.
+#[derive(Debug)]
+pub struct Viewport {
+    pub sequence: u64,
+    pub grid: Grid,
+    pub echo: Option<bool>,
+    /// A complete provider sign-in line captured before terminal wrapping.
+    pub login_url: Option<String>,
+}
 
 pub fn size_allowed(rows: u16, cols: u16) -> bool {
     (MIN_ROWS..=MAX_ROWS).contains(&rows) && (MIN_COLS..=MAX_COLS).contains(&cols)
+}
+
+pub fn hyperlink_url(candidate: &str) -> Option<String> {
+    if candidate.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url::Url::parse(candidate).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
 }
 
 /// Byte ranges and validated browser targets for URLs visible in a terminal frame.
@@ -40,12 +135,8 @@ pub fn web_links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
                 candidate = prefix;
             }
         }
-        if let Ok(url) = url::Url::parse(candidate)
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-        {
-            links.push((start..start + candidate.len(), url.into()));
+        if let Some(url) = hyperlink_url(candidate) {
+            links.push((start..start + candidate.len(), url));
         }
     }
     links
@@ -179,21 +270,37 @@ pub fn antigravity_login_url(line: &str) -> Option<&str> {
     .then_some(line)
 }
 
-#[derive(Clone, Serialize)]
+/// Convert native keyboard line breaks to terminal Return.
+pub fn normalize_keyboard_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\n') {
+        text.replace("\r\n", "\r").replace('\n', "\r").into()
+    } else {
+        text.into()
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {
         project: PathBuf,
     },
-    /// The reviewed host shell: the same `{"preset":"shell"}` request the
-    /// browser sends, with the project omitted so the host chooses its own
-    /// folder. Kept as its own variant so the typed project shell above cannot
-    /// be mistaken for it.
+    /// Start the configured shell in the host home directory.
     #[serde(rename = "shell")]
     HostShell,
     NativeSession {
         scope: ox_desk_core::host_protocol::Scope,
         thread: String,
+    },
+    List,
+    ShellFrom {
+        session: String,
+    },
+    Attach {
+        session: String,
+    },
+    Close {
+        session: String,
     },
     CodexLogin,
     ClaudeLogin,
@@ -201,6 +308,13 @@ pub enum OpenTerminal {
 }
 
 impl OpenTerminal {
+    pub fn is_shell(&self) -> bool {
+        matches!(
+            self,
+            Self::Shell { .. } | Self::HostShell | Self::ShellFrom { .. }
+        )
+    }
+
     pub fn login(runtime: ox_desk_core::runtime::Runtime) -> Option<Self> {
         use ox_desk_core::runtime::Runtime;
         match runtime {
@@ -211,17 +325,247 @@ impl OpenTerminal {
         }
     }
 }
+
+#[derive(Serialize)]
+pub(crate) struct VersionedOpenTerminal {
+    pub protocols: Offers,
+    #[serde(flatten)]
+    pub request: OpenTerminal,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Input {
     Run,
-    Keys { text: String },
-    Resize { rows: u16, cols: u16 },
+    Close,
+    Keys {
+        text: String,
+    },
+    Key {
+        event: TerminalKey,
+    },
+    KeySequence {
+        events: Vec<TerminalKey>,
+    },
+    Paste {
+        text: String,
+    },
+    PasteChunk {
+        text: String,
+        first: bool,
+        last: bool,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    Scroll {
+        rows: i16,
+    },
+    ScrollAt {
+        rows: i16,
+        pointer: Pointer,
+    },
+    Mouse {
+        pointer: Pointer,
+    },
+    Focus {
+        focused: bool,
+    },
+    Theme {
+        theme: ClientTheme,
+    },
+    Find {
+        query: String,
+        backwards: bool,
+    },
+    JumpPrompt {
+        backwards: bool,
+    },
+    CopyCommandOutput {
+        sequence: u64,
+        row: u16,
+        column: u16,
+    },
+    ClipboardReply {
+        id: u64,
+        text: Option<String>,
+    },
+    Resync,
     Cancel,
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub enum Event {
+
+impl Input {
+    pub fn fits_frame(&self) -> bool {
+        if let Self::KeySequence { events } = self
+            && !key_sequence_fits(events)
+        {
+            return false;
+        }
+        if let Self::Paste { text } | Self::PasteChunk { text, .. } | Self::Keys { text } = self
+            && text.len() > MAX_KEY_BYTES
+        {
+            return false;
+        }
+        serde_json::to_vec(self).is_ok_and(|encoded| encoded.len() <= MAX_FRAME_BYTES)
+    }
+}
+
+pub(crate) fn key_sequence_fits(events: &[TerminalKey]) -> bool {
+    (1..=3).contains(&events.len())
+        && events.iter().all(|event| {
+            matches!(event.name.as_str(), "backspace" | "delete") && event.fits_frame()
+        })
+}
+
+/// Split only at UTF-8 boundaries and budget for worst-case JSON escaping.
+#[cfg(any(feature = "client", test))]
+pub(crate) fn paste_chunks(mut text: &str) -> impl Iterator<Item = Input> {
+    const CHUNK_BYTES: usize = (MAX_FRAME_BYTES - 128) / 6;
+    let mut first = true;
+    std::iter::from_fn(move || {
+        if text.is_empty() && !first {
+            return None;
+        }
+        let (chunk, rest) = text.split_at(text.floor_char_boundary(CHUNK_BYTES.min(MAX_KEY_BYTES)));
+        text = rest;
+        let frame = Input::PasteChunk {
+            text: chunk.into(),
+            first,
+            last: rest.is_empty(),
+        };
+        first = false;
+        Some(frame)
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Pointer {
+    pub row: u16,
+    pub column: u16,
+    pub action: PointerAction,
+    pub button: Option<PointerButton>,
+    pub pressed: bool,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub platform: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerAction {
+    Press,
+    Release,
+    #[default]
+    Motion,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalNotice {
+    Bell,
+    CopyUnavailable,
+    CommandOutput { text: String },
+    Title { title: String },
+    ClipboardWrite { text: String },
+    ClipboardRead { id: u64 },
+    SearchResult { found: bool },
+    Notification { title: String, body: String },
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalKey {
+    pub name: String,
+    pub text: Option<String>,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub repeat: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub additional_presses: u8,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+
+impl TerminalKey {
+    pub fn fits_frame(&self) -> bool {
+        self.name.len() <= 64
+            && self.text.as_ref().is_none_or(|text| text.len() <= 128)
+            && (self.additional_presses == 0
+                || (self.additional_presses < 128
+                    && matches!(self.name.as_str(), "backspace" | "delete")
+                    && self.text.is_none()
+                    && !self.shift
+                    && !self.control
+                    && !self.alt
+                    && !self.repeat))
+    }
+}
+/// A running host-owned PTY. IDs are valid for the lifetime of this host process.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalSession {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub target: TerminalTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<PathBuf>,
+}
+
+impl TerminalSession {
+    pub fn matches(&self, request: &OpenTerminal) -> bool {
+        match (&self.target, request) {
+            (TerminalTarget::ProjectShell { project: owner }, OpenTerminal::Shell { project }) => {
+                owner.as_ref().unwrap_or(&self.cwd) == project
+            }
+            (TerminalTarget::HostShell, OpenTerminal::HostShell) => true,
+            (
+                TerminalTarget::NativeSession { scope, thread },
+                OpenTerminal::NativeSession {
+                    scope: target,
+                    thread: target_thread,
+                },
+            ) => scope == target && thread == target_thread,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalTarget {
+    ProjectShell {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
+    HostShell,
+    NativeSession {
+        scope: ox_desk_core::host_protocol::Scope,
+        thread: String,
+    },
+}
+
+/// Text frames have an explicit tag. Binary frames carry only viewport updates.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Control {
+    Selected {
+        version: u16,
+        capability: String,
+    },
     Review {
         review: String,
         cwd: PathBuf,
@@ -229,27 +573,45 @@ pub enum Event {
     Running {
         running: bool,
     },
-    Screen {
-        screen: String,
-        echo: Option<bool>,
-        #[serde(default)]
-        application_cursor: bool,
-        /// A complete sign-in URL the host captured from the terminal's last
-        /// line, when the program wrapped it across the screen.
-        login_url: Option<String>,
+    Session {
+        session: TerminalSession,
+    },
+    Sessions {
+        sessions: Vec<TerminalSession>,
+    },
+    Notice {
+        notice: TerminalNotice,
+    },
+    Closed {
+        closed: bool,
     },
     Error {
         error: String,
     },
     Exit {
-        #[serde(deserialize_with = "exit_code")]
+        #[serde(deserialize_with = "required_exit")]
         exit: Option<i32>,
     },
-    Unknown(serde::de::IgnoredAny),
+    #[serde(other)]
+    Unknown,
 }
 
-fn exit_code<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+fn required_exit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
     Option::deserialize(d)
+}
+
+pub enum Event {
+    Review { review: String, cwd: PathBuf },
+    Running { running: bool },
+    Viewport(Viewport),
+    Session { session: TerminalSession },
+    Sessions { sessions: Vec<TerminalSession> },
+    Notice { notice: TerminalNotice },
+    Closed { closed: bool },
+
+    Error { error: String },
+    Exit { exit: Option<i32> },
+    Unknown(serde::de::IgnoredAny),
 }
 
 #[cfg(test)]
@@ -258,19 +620,62 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn terminal_events_accept_new_metadata_without_treating_unknown_events_as_exit() {
+    fn oversized_paste_frames_preserve_utf8_and_bound_json() {
+        let text = "\0".repeat(5408) + &"🙂ø".repeat(5000);
+        let frames: Vec<_> = paste_chunks(&text).collect();
+        let len = frames.len();
+        assert!(len > 2);
+        let mut joined = String::new();
+        for (index, frame) in frames.into_iter().enumerate() {
+            assert!(frame.fits_frame());
+            let Input::PasteChunk { text, first, last } = frame else {
+                panic!("paste chunk expected")
+            };
+            assert_eq!(first, index == 0);
+            assert_eq!(last, index + 1 == len);
+            joined.push_str(&text);
+        }
+        assert_eq!(joined, text);
+    }
+
+    #[test]
+    fn a_project_shell_without_an_explicit_project_uses_its_starting_directory() {
+        let session: TerminalSession = serde_json::from_value(serde_json::json!({
+            "id": "test",
+            "cwd": "/workspace",
+            "target": { "kind": "project_shell" }
+        }))
+        .unwrap();
+        assert!(session.matches(&OpenTerminal::Shell {
+            project: "/workspace".into(),
+        }));
+    }
+
+    #[test]
+    fn terminal_events_require_tags_and_ignore_unknown_tags() {
+        assert!(serde_json::from_str::<Control>(r#"{"exit":null}"#).is_err());
+        assert!(serde_json::from_str::<Control>(r#"{"type":"exit"}"#).is_err());
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"screen":"ok","echo":true,"revision":1}"#).unwrap(),
-            Event::Screen { .. }
+            serde_json::from_str::<Control>(r#"{"type":"heartbeat","exit":null}"#).unwrap(),
+            Control::Unknown
         ));
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"heartbeat":42}"#).unwrap(),
-            Event::Unknown(_)
+            serde_json::from_str::<Control>(r#"{"type":"exit","exit":null}"#).unwrap(),
+            Control::Exit { exit: None }
         ));
-        assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"exit":null}"#).unwrap(),
-            Event::Exit { exit: None }
-        ));
+    }
+
+    #[test]
+    fn terminal_scroll_uses_bounded_signed_row_deltas() {
+        assert_eq!(
+            serde_json::to_value(Input::Scroll { rows: -12 }).unwrap(),
+            json!({"type": "scroll", "rows": -12})
+        );
+        assert!(scroll_allowed(-(MAX_ROWS as i16)));
+        assert!(scroll_allowed(MAX_ROWS as i16));
+        assert!(!scroll_allowed(0));
+        assert!(!scroll_allowed(MAX_ROWS as i16 + 1));
+        assert!(!scroll_allowed(i16::MIN));
     }
 
     #[test]
@@ -287,55 +692,30 @@ mod tests {
     // paired client. A change to either side has to keep them true.
     #[test]
     fn operator_events_from_the_host_reach_a_typed_client() {
-        let Event::Review { review, cwd } =
-            serde_json::from_str(r#"{"review":"ox login claude","cwd":"/work/ox"}"#).unwrap()
-        else {
+        let Control::Review { review, cwd } = serde_json::from_str(
+            r#"{"type":"review","review":"ox login claude","cwd":"/work/ox"}"#,
+        )
+        .unwrap() else {
             panic!("expected the review frame");
         };
         assert_eq!(review, "ox login claude");
         assert_eq!(cwd, PathBuf::from("/work/ox"));
 
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"running":true}"#).unwrap(),
-            Event::Running { running: true }
+            serde_json::from_str::<Control>(r#"{"type":"running","running":true}"#).unwrap(),
+            Control::Running { running: true }
         ));
 
-        let Event::Screen {
-            screen,
-            echo,
-            login_url,
-            application_cursor,
-        } = serde_json::from_str(
-            r#"{"screen":"Open this URL","echo":false,"application_cursor":true,"login_url":"https://accounts.google.com/o/oauth2/auth?client_id=x"}"#,
-        )
-        .unwrap()
-        else {
-            panic!("expected a screen frame");
-        };
-        assert_eq!(screen, "Open this URL");
-        assert_eq!(echo, Some(false));
-        assert!(application_cursor);
-        assert_eq!(
-            login_url.as_deref(),
-            Some("https://accounts.google.com/o/oauth2/auth?client_id=x")
-        );
-
-        let Event::Screen {
-            echo, login_url, ..
-        } = serde_json::from_str(r#"{"screen":"$ "}"#).unwrap()
-        else {
-            panic!("expected a screen frame");
-        };
-        assert_eq!(echo, None);
-        assert_eq!(login_url, None);
-
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"error":"Terminal review expired."}"#).unwrap(),
-            Event::Error { .. }
+            serde_json::from_str::<Control>(
+                r#"{"type":"error","error":"Terminal review expired."}"#
+            )
+            .unwrap(),
+            Control::Error { .. }
         ));
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"exit":0}"#).unwrap(),
-            Event::Exit { exit: Some(0) }
+            serde_json::from_str::<Control>(r#"{"type":"exit","exit":0}"#).unwrap(),
+            Control::Exit { exit: Some(0) }
         ));
     }
 
@@ -361,6 +741,7 @@ mod tests {
             r#"{"type":"run"}"#,
             r#"{"type":"keys","text":"ls\r"}"#,
             r#"{"type":"resize","rows":8,"cols":20}"#,
+            r#"{"type":"resync"}"#,
             r#"{"type":"cancel"}"#,
         ] {
             serde_json::from_str::<Input>(frame).unwrap();
@@ -567,6 +948,12 @@ Paste code here if prompted > ";
     }
 
     #[test]
+    fn native_keyboard_commits_normalize_line_breaks_without_changing_unicode() {
+        assert_eq!(normalize_keyboard_text("漢字"), "漢字");
+        assert_eq!(normalize_keyboard_text("é\r\n終\n"), "é\r終\r");
+    }
+
+    #[test]
     fn shell_requests_keep_the_project_and_host_wire_forms_distinct() {
         // The browser opens the host shell with no project, and each paired
         // shell names its exact registered project. Both are `shell` presets.
@@ -581,6 +968,70 @@ Paste code here if prompted > ";
             .unwrap(),
             json!({"preset": "shell", "project": "/srv/work"})
         );
+    }
+
+    #[test]
+    fn terminal_protocol_offers_are_part_of_the_signed_launch_payload() {
+        let request = VersionedOpenTerminal {
+            protocols: Offers::local(),
+            request: OpenTerminal::HostShell,
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"protocols": {"versions": [2], "capabilities": ["binary-viewport-rich-delta"]}, "preset": "shell"})
+        );
+    }
+
+    #[test]
+    fn negotiation_uses_a_common_version_and_capability() {
+        let mut peer = Offers::local();
+        peer.versions.extend([1, 3, u16::MAX]);
+        peer.capabilities.push("future-codec".into());
+        assert_eq!(peer.select(), Some(TERMINAL_PROTOCOLS[0]));
+        peer.versions.retain(|&version| version != 2);
+        assert_eq!(peer.select(), None);
+        peer.versions.push(2);
+        peer.capabilities.swap_remove(0);
+        assert_eq!(peer.select(), None);
+    }
+
+    #[test]
+    fn either_upgrade_order_selects_the_retained_codec() {
+        let stable = Offers::local();
+        let mut newer = Offers::local();
+        newer.versions.push(3);
+        newer.capabilities.push("next-viewport-codec".into());
+        let upgraded_host = [
+            TERMINAL_PROTOCOLS[0],
+            ProtocolSelection {
+                version: 3,
+                capability: "next-viewport-codec",
+            },
+        ];
+        assert_eq!(
+            stable.select_from(&upgraded_host),
+            Some(TERMINAL_PROTOCOLS[0])
+        );
+        assert_eq!(newer.select(), Some(TERMINAL_PROTOCOLS[0]));
+        assert_eq!(newer.select_from(&upgraded_host), Some(upgraded_host[1]));
+
+        // Opening parameters can grow within the signed offer without forcing
+        // an existing peer to accept new fields on the operation itself.
+        #[derive(Deserialize)]
+        struct EarlierOffer {
+            versions: Vec<u16>,
+            capabilities: Vec<String>,
+        }
+        let themed = Offers::with_theme(Some(ClientTheme {
+            foreground: [1, 2, 3],
+            background: [4, 5, 6],
+            cursor: [7, 8, 9],
+            ansi: [[0; 3]; 16],
+        }));
+        let decoded: EarlierOffer =
+            serde_json::from_value(serde_json::to_value(themed).unwrap()).unwrap();
+        assert_eq!(decoded.versions, stable.versions);
+        assert_eq!(decoded.capabilities, stable.capabilities);
     }
 
     #[test]
