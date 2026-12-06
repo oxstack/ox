@@ -224,7 +224,7 @@ impl Capabilities {
 
     pub fn choices(&self) -> Vec<(String, String)> {
         if self.provider == crate::store::antigravity::PROVIDER {
-            return self
+            let mut rows: Vec<(String, String)> = self
                 .session_commands
                 .as_ref()
                 .map(|commands| {
@@ -234,6 +234,13 @@ impl Capabilities {
                         .collect()
                 })
                 .unwrap_or_default();
+            if !rows.iter().any(|(cmd, _)| cmd == "/terminal") {
+                rows.push((
+                    "/terminal".into(),
+                    "Open this session in the stock Antigravity CLI".into(),
+                ));
+            }
+            return rows;
         }
         let mut rows = vec![
             ("/new", "Start a new session"),

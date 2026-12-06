@@ -209,18 +209,27 @@ def run(root, host, helper, log):
         assert detail["access"] == "plan", detail
         assert detail["last_result"]["outcome"] == "completed", detail
         assert detail["last_result"]["turn"] != stopped_result["turn"], detail
+        target.send(type="terminal_preview", id="term-preview", scope=target_scope, thread=session)
+        preview = response(target, "term-preview", {"terminal_preview"})
+        assert preview["argv"] == ["agy", "--resume", "fixture-antigravity-session"], preview
+        target.act(target_scope, "term-handoff", {"terminal_text": [session, "/terminal"]})
+        handoff_frame = target.until(lambda f: f["type"] == "handoff" and f["thread"] == session)
+        assert handoff_frame["argv"] == ["agy", "--resume", "fixture-antigravity-session"], handoff_frame
+        target.act(target_scope, "term-resume", {"resume_here": session})
+        target.until(lambda f: (t := timeline_detail(f, session)) and t.get("ready") and not t.get("loading"))
 
     first = prompt_path.read_text()
     assert first.startswith("<ox-handoff>\n") and first.endswith("</ox-handoff>\n\n" + REQUEST), first
     assert SOURCE_PLAN in first and "read_ox_thread" in first, first
     frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
-    assert frames[-1]["params"]["prompt"][-1] == ACP_IMAGE
+    assert any(f.get("method") == "session/prompt" and f["params"]["prompt"][-1] == ACP_IMAGE for f in frames), frames
     methods = [frame["method"] for frame in frames if "method" in frame]
     assert methods == ["initialize", "session/new", "session/set_config_option", "session/prompt",
                        "session/set_config_option", "session/set_config_option", "session/set_config_option",
                        "initialize", "session/fork", "session/set_config_option",
                        "session/prompt", "session/cancel", "initialize",
-                       "session/load", "session/set_config_option", "session/prompt"], methods
+                       "session/load", "session/set_config_option", "session/prompt",
+                       "initialize", "session/load", "session/set_config_option"], methods
     print("PASS: Google account handoff carries the plan and ACP streams, changes model/effort/auto, forks, answers, cancels and reopens")
 
 
