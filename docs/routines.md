@@ -111,7 +111,11 @@ On the routine's owner, bind a registered workspace to the repository and
 give OX a randomly generated signing secret. Keep the secret in a private file
 and pass it on standard input.
 
+For example, generate a secret into a file readable only by your account.
+
 ```sh
+umask 077
+openssl rand -hex 32 > /path/to/secret
 ox routine github-webhook configure PROJECT_ID OWNER/REPO < /path/to/secret
 ox routine github-webhook serve PROJECT_ID 8090
 ```

@@ -54,7 +54,7 @@ fn platform(executable: &Path) -> Result<(Command, std::path::PathBuf), RelayErr
             "--property=NoNewPrivileges=yes",
             "--property=InaccessiblePaths=/proc",
             "--property=RestrictAddressFamilies=AF_INET",
-            "--property=SystemCallFilter=~connect",
+            "--property=SystemCallFilter=~connect io_uring_setup",
             "--property=SystemCallErrorNumber=EPERM",
         ])
         .arg(format!(
@@ -76,7 +76,8 @@ const PROFILE: &str = r#"
 (deny default)
 (allow process-exec (literal (param "OX_EXECUTABLE")))
 (allow file-read-metadata)
-(allow file-read* (literal (param "OX_EXECUTABLE")) (subpath "/System/Library") (subpath "/usr/lib"))
+; The runtime opens its working directory before executing main.
+(allow file-read* (literal "/") (literal (param "OX_EXECUTABLE")) (subpath "/System/Library") (subpath "/usr/lib"))
 (allow sysctl-read)
 (allow system-socket (socket-domain AF_INET))
 (allow network-bind (local ip "localhost:*"))
@@ -90,6 +91,7 @@ fn platform(executable: &Path) -> Result<(Command, std::path::PathBuf), RelayErr
     parameter.push(executable);
     command
         .env_clear()
+        .current_dir("/")
         .arg("-D")
         .arg(parameter)
         .args(["-p", PROFILE]);
@@ -106,7 +108,7 @@ mod macos_tests {
     use super::*;
     use std::{
         io::{BufRead, BufReader, Write},
-        net::{Ipv4Addr, TcpListener, TcpStream},
+        net::{Ipv4Addr, TcpStream},
         process::Stdio,
         sync::mpsc,
         time::Duration,
@@ -135,6 +137,8 @@ mod macos_tests {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some(port) = line.strip_prefix("port=") {
                     let _ = sender.send(port.parse::<u16>().unwrap());
+                } else {
+                    eprintln!("Seatbelt test child: {line}");
                 }
             }
         });
@@ -147,7 +151,8 @@ mod macos_tests {
         if result.is_err() {
             let _ = child.kill();
         }
-        assert!(child.wait().unwrap().success());
+        let status = child.wait().unwrap();
+        assert!(status.success(), "Seatbelt child exited with {status}");
         result.unwrap();
     }
 
@@ -157,13 +162,22 @@ mod macos_tests {
             return;
         };
         assert!(std::fs::read(secret).is_err());
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
-        println!("port={port}");
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut message = [0; 2];
-        std::io::Read::read_exact(&mut stream, &mut message).unwrap();
-        assert_eq!(&message, b"ok");
+        use tokio::io::AsyncReadExt;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let port = listener.local_addr().unwrap().port();
+                assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+                println!("port={port}");
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut message = [0; 2];
+                stream.read_exact(&mut message).await.unwrap();
+                assert_eq!(&message, b"ok");
+            });
     }
 }
