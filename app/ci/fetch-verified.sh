@@ -44,7 +44,15 @@ case "$sha256" in
     *[!0-9a-f]* | "") echo "fetch-verified.sh: not a SHA-256: $sha256" >&2; exit 2 ;;
 esac
 [ "${#sha256}" -eq 64 ] || { echo "fetch-verified.sh: not a SHA-256: $sha256" >&2; exit 2; }
-matches() { [ -f "$1" ] && echo "$sha256  $1" | sha256sum --check --strict --status; }
+matches() {
+    [ -f "$1" ] || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        echo "$sha256  $1" | sha256sum --check --strict --status
+    else
+        actual=$(shasum -a 256 < "$1") || return 1
+        [ "${actual%% *}" = "$sha256" ]
+    fi
+}
 
 cache=${OX_DOWNLOAD_CACHE:-}
 if [ -n "$cache" ]; then

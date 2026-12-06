@@ -174,6 +174,13 @@ Install Rust 1.100 or later. On macOS, install Xcode and the Metal toolchain. On
 app/package.sh
 ```
 
+The first host or desktop build prepares a checksummed static libghostty-vt.
+On macOS it extracts the native archive from the official XCFramework. On
+Linux it builds from the official source and offline dependency archives,
+using an installed compatible Zig or a checksummed Zig release. For builds
+without network access, set `OX_GHOSTTY_VT_LIB_DIR` to the directory that
+contains a compatible `libghostty-vt.a` for the target architecture.
+
 The host-native archive appears in `app/dist`. To run a development build, build the app, host and gateway in the same target directory:
 
 ```sh

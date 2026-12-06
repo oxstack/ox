@@ -47,6 +47,7 @@ case "$(uname -s)" in
             done
         done
         iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/OX.icns"
+        cp app/packaging/Ghostty-LICENSES.txt "$bundle/Contents/Resources/"
         cp app/packaging/Info.plist "$bundle/Contents/"
         cp "$build/release/ox-desktop" "$build/release/ox-host" "$build/release/ox" "$bundle/Contents/MacOS/"
         plutil -replace CFBundleShortVersionString -string "${version%%-*}" "$bundle/Contents/Info.plist"
@@ -59,6 +60,7 @@ case "$(uname -s)" in
         mkdir "$stage/ox-desktop"
         cp "$build/release/ox-desktop" "$build/release/ox-host" "$build/release/ox" "$stage/ox-desktop/"
         cp app/packaging/dev.ox.desktop.desktop app/packaging/ox-desktop.png "$stage/ox-desktop/"
+        cp app/packaging/Ghostty-LICENSES.txt "$stage/ox-desktop/"
         (cd "$stage/ox-desktop" && ldd ./ox-desktop && ldd ./ox-host && ldd ./ox) > "$stage/linked"
         if grep -q 'not found' "$stage/linked"; then cat "$stage/linked" >&2; exit 1; fi
         awk '/=>/ {print $1}' "$stage/linked" | LC_ALL=C sort -u > "$stage/ox-desktop/shared-libraries.txt"

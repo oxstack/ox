@@ -13,12 +13,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod ghostty;
+
+pub use ghostty::{Cell, CellWidth, Grid, InputModes, Row};
+
 pub type Size = (u16, u16);
 pub type Check = Box<dyn FnOnce() -> Result<(), String> + Send>;
 pub type Outcome = Result<Option<i32>, String>;
 pub type LineMatcher = Box<dyn Fn(&str) -> bool + Send>;
 pub struct Screen {
-    pub parser: vt100::Parser,
+    engine: ghostty::Engine,
     pub outcome: Option<Outcome>,
     /// Reported only to an operator viewing this PTY. Unknown modes are treated as private.
     pub echo: Option<bool>,
@@ -65,8 +69,28 @@ impl Screen {
         self.captured_line.take()
     }
 
+    pub fn grid(&mut self) -> io::Result<Grid> {
+        self.engine.grid()
+    }
+
+    pub fn size(&self) -> Size {
+        self.engine.size()
+    }
+
+    pub fn input_modes(&self) -> InputModes {
+        self.engine.input_modes()
+    }
+
+    pub fn scroll_viewport(&mut self, delta: isize) -> io::Result<()> {
+        self.engine.scroll(Some(delta))
+    }
+
+    pub fn scroll_to_bottom(&mut self) -> io::Result<()> {
+        self.engine.scroll(None)
+    }
+
     fn process(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        self.engine.process(bytes);
         if let Some(capture) = &mut self.line_capture
             && let Some(line) = capture.process(bytes)
         {
@@ -110,7 +134,7 @@ impl Terminal {
         let (input, events) = flume::bounded(64);
         let (changed, updates) = flume::bounded(1);
         let screen = Arc::new(Mutex::new(Screen {
-            parser: vt100::Parser::new(size.0, size.1, 300),
+            engine: ghostty::Engine::new(size)?,
             outcome: None,
             echo: None,
             line_capture: matcher.map(|matches| LineCapture {
@@ -386,7 +410,7 @@ fn pump(
 ) -> io::Result<bool> {
     let mut pending = VecDeque::<u8>::new();
     let mut buffer = [0; 16384];
-    let mut size = screen.lock().unwrap().parser.screen().size();
+    let mut size = screen.lock().unwrap().size();
     let mut slave_open = true;
     loop {
         if input.is_disconnected() {
@@ -403,12 +427,9 @@ fn pump(
         };
         if slave_open && new_size != size {
             winsize(master.as_raw_fd(), new_size)?;
-            screen
-                .lock()
-                .unwrap()
-                .parser
-                .screen_mut()
-                .set_size(new_size.0, new_size.1);
+            let mut view = screen.lock().unwrap();
+            view.engine.resize(new_size)?;
+            pending.extend(view.engine.drain_replies());
             size = new_size;
             let _ = changed.try_send(());
         }
@@ -463,13 +484,20 @@ fn pump(
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::Interrupted => {}
+                // The child can exit before reading a queued reply. Still drain
+                // its output and report the real wait status.
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => pending.clear(),
                 Err(e) => return Err(e),
             }
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match master.read(&mut buffer) {
                 Ok(n) if n > 0 => {
-                    screen.lock().unwrap().process(&buffer[..n]);
+                    {
+                        let mut view = screen.lock().unwrap();
+                        view.process(&buffer[..n]);
+                        pending.extend(view.engine.drain_replies());
+                    }
                     let _ = changed.try_send(());
                     if fds[2].revents == 0 {
                         continue;

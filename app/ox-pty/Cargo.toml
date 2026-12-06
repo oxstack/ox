@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-vt100 = "0.16"
 flume = { version = "0.12", default-features = false, features = ["async"] }
 
 [dev-dependencies]

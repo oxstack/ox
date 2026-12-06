@@ -181,24 +181,19 @@ impl Panel {
         let key = &event.keystroke;
         let m = key.modifiers;
         let mut locked = screen.lock().unwrap();
-        let screen = locked.parser.screen_mut();
+        let modes = locked.input_modes();
         let paste = key.key == "v" && (m.platform || (m.control && m.shift));
         let bytes = if paste {
-            cx.read_from_clipboard().and_then(|c| c.text()).map(|s| {
-                let clean = s.replace('\x1b', "");
-                if screen.bracketed_paste() {
-                    format!("\x1b[200~{clean}\x1b[201~").into_bytes()
-                } else {
-                    clean.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
-                }
-            })
+            cx.read_from_clipboard()
+                .and_then(|c| c.text())
+                .map(|text| modes.encode_paste(&text))
         } else {
-            key_bytes(key, screen.application_cursor())
+            key_bytes(key, modes.application_cursor)
         };
         let Some(bytes) = bytes else {
             return;
         };
-        screen.set_scrollback(0);
+        let _ = locked.scroll_to_bottom();
         drop(locked);
         if !tty.send(bytes) {
             self.status = Some("Terminal input is full. Try again.".into());
@@ -292,8 +287,8 @@ impl Render for Panel {
             if let Some(tty) = &self.terminal {
                 tty.resize(dimensions(window, cx));
             }
-            let screen = screen.lock().unwrap();
-            let lines = display::rows(screen.parser.screen(), p);
+            let grid = screen.lock().unwrap().grid();
+            let lines = grid.map_or_else(|_| Vec::new(), |grid| display::rows(&grid, p));
             let status = self
                 .status
                 .clone()
@@ -328,13 +323,9 @@ impl Render for Panel {
                     .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
                         if let Some(screen) = &s.screen {
                             let mut guard = screen.lock().unwrap();
-                            let grid = guard.parser.screen_mut();
                             let delta = f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE;
                             if delta.abs() > 0.01 {
-                                grid.set_scrollback(
-                                    grid.scrollback()
-                                        .saturating_add_signed(delta.round() as isize),
-                                );
+                                let _ = guard.scroll_viewport(-(delta.round() as isize));
                                 cx.notify();
                             }
                         }
