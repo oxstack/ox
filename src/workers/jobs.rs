@@ -605,6 +605,7 @@ impl Start {
                 "Install the official Antigravity CLI (agy) on this host and run agy acp --login.",
             )?;
             let mut command = Command::new(program);
+            super::antigravity::configure_env(&mut command);
             command.arg("acp").stdin(Stdio::piped());
             command
         } else if let Some(model) = &self.model {
@@ -2079,5 +2080,19 @@ for line in sys.stdin:
             assert_eq!(report["actual_model"], "gemini-4-carbon-low");
             assert_eq!(report["model_state"], "confirmed");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_worker_env_strips_provider_credentials() {
+        let mut command = Command::new("sh");
+        super::super::antigravity::configure_env(&mut command);
+        // Verify env_clear() drops non-allowlisted variables even if present in the parent env.
+        command.args([
+            "-c",
+            r#"test -z "${OPENAI_API_KEY:-}" && test -z "${ANTHROPIC_API_KEY:-}" && test -z "${GEMINI_API_KEY:-}" && test -z "${OPENROUTER_API_KEY:-}""#,
+        ]);
+        let status = command.status().await.expect("check allowlisted env");
+        assert!(status.success());
     }
 }

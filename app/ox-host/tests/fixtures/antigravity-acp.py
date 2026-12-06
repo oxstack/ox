@@ -201,6 +201,11 @@ for line in sys.stdin:
             assert model == "fixture-gemini-b" and effort == "xhigh", (model, effort)
             chunk("agent", "Antigravity goal worker finished.", "worker-goal-reply")
             reply(key, stopReason="end_turn")
+        elif "Routine backup failover fixture" in text:
+            assert mode == "accept-edits", f"expected backup routine in accept-edits mode, got {mode}"
+            assert model == "fixture-gemini-b" and effort == "xhigh", (model, effort)
+            chunk("agent", "Antigravity backup routine finished.", "routine-backup-reply")
+            reply(key, stopReason="end_turn")
         elif text.startswith("<ox-handoff>"):
             assert mode == "plan", "the plan must be applied before the first prompt"
             with worker_mcp(worker_gateway) as call:

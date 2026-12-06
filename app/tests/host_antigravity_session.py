@@ -510,6 +510,13 @@ def antigravity_worker_and_system_prompt(root, host, helper, log):
         assert row["detail"]["worker_model"]["model_state"] == "confirmed", row
         assert row["detail"]["memory_attachment"] == {"entries": 1, "from_parent_host": False}, row
         assert "Antigravity goal worker finished." in texts(state["transcripts"][worker_session], "assistant")
+        # Changing the idle worker's model without running another turn must not overwrite its answering model.
+        target.act(target_scope, "idle-model-switch", {"model_options": [worker_session, {"model": "fixture-gemini-a"}]})
+        target.until(lambda f: (t := timeline_detail(f, worker_session)) and t["model"] == "fixture-gemini-a")
+        after_switch = snapshot(target, target_scope)
+        switched_row = next(r for r in after_switch["sessions"] if r["id"] == worker_session)
+        assert switched_row["detail"]["worker_model"]["actual_model"] == "fixture-gemini-b-xhigh", switched_row
+        assert switched_row["detail"]["worker_model"]["model_state"] == "confirmed", switched_row
 
     frames = [json.loads(line) for line in (root / "agy.jsonl").read_text().splitlines()]
     new_req = next(f for f in frames if f.get("method") == "session/new")
@@ -518,6 +525,97 @@ def antigravity_worker_and_system_prompt(root, host, helper, log):
     prompt_req = next(f for f in frames if f.get("method") == "session/prompt")
     assert all(PINNED_MEMORY not in json.dumps(part) for part in prompt_req["params"]["prompt"]), prompt_req
     print("PASS: Antigravity runs a pinned-model goal worker and delivers OX memory via systemPrompt.append")
+
+
+def routine_claude_failover_to_antigravity_backup(root, host, helper, log):
+    env = setup(root, host, helper)
+    claude_log = root / "claude-frames.jsonl"
+    claude = root / "bin/claude"
+    claude.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+if "auth" in sys.argv[1:]:
+    print(json.dumps({{"loggedIn": True, "apiProvider": "firstParty", "authMethod": "claude.ai"}}), flush=True)
+    raise SystemExit(0)
+
+log = Path({str(claude_log)!r})
+for line in sys.stdin:
+    with log.open("a") as out:
+        out.write(line)
+    frame = json.loads(line)
+    if frame.get("type") == "control_request" and frame["request"].get("subtype") == "initialize":
+        print(json.dumps({{
+            "type": "control_response",
+            "response": {{
+                "subtype": "success",
+                "request_id": frame["request_id"],
+                "response": {{
+                    "claude_code_version": "2.1.330",
+                    "account": {{"apiProvider": "firstParty"}},
+                    "commands": [],
+                    "models": [],
+                }},
+            }},
+        }}), flush=True)
+        continue
+    if frame.get("type") == "user":
+        raise AssertionError(f"Primary Claude received a prompt after inconclusive startup: {{frame!r}}")
+""")
+    claude.chmod(0o700)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    env["CLAUDE_CONFIG_DIR"] = str(root / "project/native")
+
+    def routine_rpc(client, op, **fields):
+        key = f"routine-{op}-{fields.get('routine', 'new')}"
+        client.send(type="routine", id=key, request={"op": op, **fields})
+        return client.until(lambda f: f["type"] == "routines" and f["id"] == key)["response"]
+
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as owner:
+        definition = routine_rpc(owner, "save", definition={
+            "folder": str(root / "project"),
+            "title": "Claude primary to Antigravity backup",
+            "instructions": "Routine backup failover fixture",
+            "primary": {"route": {"runtime": "claude", "billing": "subscription"}, "access": "plan"},
+            "backup": {
+                "route": {"runtime": "antigravity", "billing": "subscription"},
+                "access": "accept_edits",
+                "model": "fixture-gemini-b-xhigh",
+            },
+        })["definitions"][0]
+        routine_rpc(owner, "run", routine=definition["id"])
+        run_record = None
+        for _ in range(300):
+            runs = routine_rpc(owner, "get", routine=definition["id"])["runs"]
+            assert not [r for r in runs if r["status"] in {"failed", "interrupted"}], runs
+            completed = [r for r in runs if r["status"] == "completed"]
+            if completed:
+                run_record = completed[0]
+                break
+            import time
+            time.sleep(0.1)
+        assert run_record is not None, "Routine did not complete on Antigravity backup"
+        assert len(run_record["attempts"]) == 2, run_record
+        primary, backup = run_record["attempts"]
+        assert primary["route"]["route"] == {"runtime": "claude", "billing": "subscription"}, primary
+        assert "Claude Code could not verify the subscription" in (backup["reason"] or ""), backup
+        assert backup["route"]["route"] == {"runtime": "antigravity", "billing": "subscription"}, backup
+        assert backup["route"]["model"] == "fixture-gemini-b-xhigh", backup
+        assert backup["actual_model"] == "fixture-gemini-b-xhigh", backup
+        assert run_record["output"] == "Antigravity backup routine finished.", run_record
+
+    claude_frames = [json.loads(line) for line in claude_log.read_text().splitlines()] if claude_log.exists() else []
+    assert not [f for f in claude_frames if f.get("type") == "user"], claude_frames
+    agy_frames = [json.loads(line) for line in (root / "agy.jsonl").read_text().splitlines()]
+    prompts = [f for f in agy_frames if f.get("method") == "session/prompt"]
+    assert len(prompts) == 1, prompts
+    assert any(
+        f.get("method") == "session/set_config_option"
+        and f["params"].get("configId") == "model"
+        and f["params"].get("value") == "fixture-gemini-b-xhigh"
+        for f in agy_frames
+    ), agy_frames
+    print("PASS: inconclusive Claude startup fails over before sending to the pinned Antigravity backup")
 
 
 def check(test, *paths):
@@ -543,6 +641,7 @@ if __name__ == "__main__":
     check(run, *paths[:2])
     check(worker_launch, *paths[:2])
     check(antigravity_worker_and_system_prompt, *paths[:2])
+    check(routine_claude_failover_to_antigravity_backup, *paths[:2])
     check(steer, *paths[:2])
     check(yolo_with_memory, *paths[:2])
     check(text_only, *paths[:2])

@@ -491,6 +491,7 @@ mod tests {
             worker_model: None,
             serial: 0,
             native: Default::default(),
+            failed_before_send: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
         store.state = Connection::Ready;
@@ -617,6 +618,7 @@ mod tests {
             worker_model: None,
             serial: 0,
             native: Default::default(),
+            failed_before_send: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
         store.state = Connection::Ready;

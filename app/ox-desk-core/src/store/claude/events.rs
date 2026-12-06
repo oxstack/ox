@@ -158,6 +158,11 @@ impl Store {
         let Some(mut p) = self.claude_mut().sessions.remove(owner) else {
             return;
         };
+        if !p.initialized && p.first.is_some() {
+            self.claude_mut()
+                .failed_before_send
+                .insert(owner.to_owned(), reason.clone());
+        }
         if p.move_release.is_some() {
             self.complete_move_writer_release(owner, Err(reason.clone()));
         }
@@ -951,6 +956,7 @@ mod tests {
             worker_model: None,
             serial: 2,
             native: Default::default(),
+            failed_before_send: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project)));
         for k in [&a, &b] {

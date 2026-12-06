@@ -44,6 +44,7 @@ pub struct Project {
     permissions: HashMap<RequestId, (i64, RequestId)>,
     image_capability: Option<bool>,
     image_results: HashMap<String, (u64, Vec<ImageResult>)>,
+    answered_models: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -311,6 +312,7 @@ impl Store {
                 permissions: HashMap::new(),
                 image_capability: None,
                 image_results: HashMap::new(),
+                answered_models: HashMap::new(),
             })),
         );
         store.state = Connection::Ready;
@@ -619,11 +621,37 @@ impl Store {
         })
     }
 
+    pub fn antigravity_answering_models(&self, id: &str) -> &[String] {
+        let Link::Antigravity(project) = &self.link else {
+            return &[];
+        };
+        project.answered_models.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    fn antigravity_record_answering_model(&mut self, id: &str) {
+        let requested = self
+            .agy_generation(id)
+            .and_then(|g| self.agy().sessions[&g].start_model.clone());
+        if let Some(model) = self.antigravity_confirmed_model(id, requested.as_deref()) {
+            let models = self
+                .agy_mut()
+                .answered_models
+                .entry(id.to_owned())
+                .or_default();
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+    }
+
     /// The confirmed model for a live Antigravity session. When a caller pinned a
     /// combined `agy models` ID (such as `gemini-4-neon-high`) and the session
     /// confirmed that base model plus effort, report that exact ID so `model_state`
     /// stays `confirmed`.
     pub fn antigravity_confirmed_model(&self, id: &str, requested: Option<&str>) -> Option<String> {
+        if !self.is_antigravity() {
+            return None;
+        }
         let generation = self.agy_generation(id)?;
         let options = &self.agy().sessions[&generation].options;
         if let Some(requested) = requested
@@ -1068,6 +1096,14 @@ impl Store {
         {
             if self.next_preset.is_none() {
                 self.next_preset = session.start_mode;
+            }
+            if self.next_options.is_none()
+                && let Some(model) = session.start_model
+            {
+                self.next_options = Some(super::routes_thread::Options {
+                    model,
+                    ..super::routes_thread::Options::default()
+                });
             }
             input.restore(self, None);
         }
@@ -1540,6 +1576,9 @@ impl Store {
             return;
         }
         self.antigravity_clear_asks(generation, true);
+        if matches!(outcome, PromptOutcome::Completed) {
+            self.antigravity_record_answering_model(id);
+        }
         let (interrupted, error) = match outcome {
             PromptOutcome::Stopped => (true, None),
             PromptOutcome::Completed => (false, None),
@@ -1620,12 +1659,19 @@ impl Store {
                 }
             }
             update => {
+                let record_answer = !replay && matches!(update, wire::Update::AgentText { .. });
                 let stream = &mut session.stream;
-                if let Some(t) = self.transcripts.get_mut(&id)
+                let observed = if let Some(t) = self.transcripts.get_mut(&id)
                     && (replay || t.active_turn().is_some())
                 {
                     stream.observe(t, update, replay);
                     self.changed.transcript(&id);
+                    true
+                } else {
+                    false
+                };
+                if record_answer && observed {
+                    self.antigravity_record_answering_model(&id);
                 }
             }
         }

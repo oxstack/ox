@@ -774,6 +774,8 @@ impl Engine {
             outcome(result.outcome)
         } else if row.is_some_and(|row| row.status == "needs_input") {
             RoutineStatus::Waiting
+        } else if let Some(error) = live.store.failed_before_send(thread) {
+            return self.fail_routine(entry, error.to_owned(), true);
         } else if matches!(live.store.state(), Connection::Closed(_)) {
             return self.fail_routine(
                 entry,
@@ -810,7 +812,14 @@ impl Engine {
                         .map(|item| item.text.chars().take(4096).collect::<String>())
                 })
             });
-        let model = live.store.actual_model(thread).map(str::to_owned);
+        let model = live
+            .store
+            .actual_model(thread)
+            .map(str::to_owned)
+            .or_else(|| {
+                live.store
+                    .antigravity_confirmed_model(thread, attempt.route.model.as_deref())
+            });
         let cancel_error = if entry.cancelling && !status.terminal() {
             self.act(
                 ROUTINE_CLIENT,
