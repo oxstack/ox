@@ -42,14 +42,14 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 
 1. **Connect.** Choose Codex, Claude Code, Antigravity or an API key on the first-run card. It checks again while you install or sign in. Later, choose the runtime and billing route in the header. To add an API model, open **Settings → Accounts → Configure provider**, or run `ox setup`. A saved provider becomes the active route. Run `ox help settings` for the desktop and phone screens, file paths and checks.
 2. **Send a prompt.** Choose **New session**, type, press Enter. Existing Codex and Claude Code sessions from your terminal appear in the sidebar.
-3. **Keep it running.** Run `ox host install` so the session host starts at login. Close the window during a turn; reopen it and the turn is still there.
+3. **Keep it running.** Turn on **Background host (start at login)** in Desktop **Settings → Remote access** or **Settings → Hosts** (or on your phone under **Settings → HOST & FLEET**), or run `ox host install`, so the session host starts at login. Close the window during a turn; reopen it and the turn is still there.
 4. **Check the setup.** `ox host doctor` checks the host, remote access by its key, paired devices and the stock client versions, and names the fix for anything that blocks.
 
 ## What OX is
 
 - **The relay (`ox`).** One small binary between the stock clients and your model provider. Add a provider key once and both clients get the same models, picker and web search. Any model in either client: a Claude model in Codex, a GPT model in Claude Code, OpenRouter or a self-hosted model in both. [Relay and CLI](docs/relay.md)
 - **OX Desktop (`ox-desktop`).** A native Linux and macOS workbench for Codex, Claude Code and Antigravity sessions across projects and billing routes. [Desktop guide](app/README.md)
-- **The session host (`ox-host`).** A per-user background process that owns every session, its approvals and its workers. Closing the desktop does not stop a turn. It starts on demand, or at login with `ox host install`. [Host design](docs/design/desktop/host-notes.md)
+- **The session host (`ox-host`).** A per-user background process that owns every session, its approvals and its workers. Closing the desktop does not stop a turn. It starts on demand, or at login via the **Background host** switch in Settings or `ox host install`. [Host design](docs/design/desktop/host-notes.md)
 - **OX Mobile.** The [native iPhone and Android app](app/ox-mobile/README.md) connects to your host by the host's key. The connection is encrypted end to end, goes directly when the networks allow, and otherwise passes through a relay that cannot read it. Scan a pairing QR code to follow turns, answer approvals and questions, and start sessions.
 - **Workers.** A session can start a background Codex goal, Claude Code workflow or plain session as a separate job, on an API model or a subscription. Workers appear under their parent on both screens. Without the session host, workers start read-only unless the main agent asks for write, and classifier or YOLO workers are refused.
 - **Design reviews.** Ask Codex or Claude for a second opinion from Antigravity. The answer comes back to the same thread. [Design review setup](docs/configuration.md#ask-antigravity-for-a-design-review)
@@ -96,7 +96,7 @@ Installer-managed copies of OX Desktop download and verify a complete release in
 
 For an older installation, rerun the install command once to enable background updates. Include `--desktop` for the full suite or omit it for the standalone CLI. Run `ox update` to apply an update from the terminal, including on a headless machine. A running host gives active turns up to ten minutes to finish. Check the running version with `ox host doctor`.
 
-To remove the login service, run `ox host uninstall`. It keeps your sessions and pairings. `ox host uninstall --purge` also deletes OX's host state. Neither touches Codex or Claude Code sessions or sign-ins.
+To disable login startup, turn off **Background host (start at login)** in Settings (keeps the running host active until next login) or run `ox host uninstall` (stops the login service now). Both keep your sessions and pairings. `ox host uninstall --purge` also deletes OX's host state. Neither touches Codex or Claude Code sessions or sign-ins.
 
 ## When something is wrong
 

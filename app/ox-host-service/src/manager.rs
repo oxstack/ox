@@ -3,17 +3,38 @@ use super::{Paths, binary, home, is_running, lock_file};
 use std::{
     env,
     ffi::OsStr,
-    fs,
-    io::{self, Write},
+    fs::{self, File},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 const MARKER: &str = "Managed by OX session host";
 #[cfg(target_os = "linux")]
 const UNIT: &str = "ox-host.service";
 #[cfg(target_os = "macos")]
 const LABEL: &str = "dev.ox.session-host";
+#[cfg(target_os = "linux")]
+const MANAGER_NAME: &str = "systemd";
+#[cfg(target_os = "macos")]
+const MANAGER_NAME: &str = "launchd";
+
+/// Current state of the per-user login service (`ox host install`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginServiceState {
+    pub installed: bool,
+    pub managed: bool,
+    pub manager: &'static str,
+    pub detail: Option<String>,
+}
+
+enum ServiceFile {
+    Missing,
+    Owned(String),
+    UserManaged,
+}
 
 fn unit_path() -> io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
@@ -34,15 +55,71 @@ pub(super) fn installed() -> io::Result<bool> {
     Ok(owned_contents(&unit_path()?)?.is_some())
 }
 
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn run(tool: &str, args: &[&OsStr]) -> io::Result<()> {
-    let result = Command::new(tool).args(args).output()?;
-    if result.status.success() {
+    run_bounded(tool, args, COMMAND_TIMEOUT)
+}
+
+fn run_bounded(tool: &str, args: &[&OsStr], timeout: Duration) -> io::Result<()> {
+    let mut child = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_reader.join();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{tool} did not finish within {}s", timeout.as_secs()),
+                ));
+            }
+            None => thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if status.success() {
         return Ok(());
     }
     Err(io::Error::other(format!(
         "{tool}: {}",
-        String::from_utf8_lossy(&result.stderr).trim()
+        String::from_utf8_lossy(&stderr).trim()
     )))
+}
+
+fn lock_bounded(lock: &File, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Another OX host service operation is already in progress. Try again shortly.",
+                ));
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
 }
 fn stable_binary() -> io::Result<PathBuf> {
     let selected = binary()?;
@@ -229,7 +306,7 @@ pub(super) fn start() -> io::Result<()> {
         )))
     }
 }
-fn owned_contents(file: &Path) -> io::Result<Option<String>> {
+fn inspect_file(file: &Path) -> io::Result<ServiceFile> {
     match fs::symlink_metadata(file) {
         Ok(m) if !m.is_file() => Err(io::Error::other(format!(
             "Service definition is not a regular file: {}",
@@ -238,17 +315,52 @@ fn owned_contents(file: &Path) -> io::Result<Option<String>> {
         Ok(_) => {
             let doc = fs::read_to_string(file)?;
             if doc.lines().take(4).any(|l| l.contains(MARKER)) {
-                Ok(Some(doc))
+                Ok(ServiceFile::Owned(doc))
             } else {
-                Err(io::Error::other(format!(
-                    "Service definition is user-managed: {}",
-                    file.display()
-                )))
+                Ok(ServiceFile::UserManaged)
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ServiceFile::Missing),
         Err(e) => Err(e),
     }
+}
+fn owned_contents(file: &Path) -> io::Result<Option<String>> {
+    match inspect_file(file)? {
+        ServiceFile::Owned(doc) => Ok(Some(doc)),
+        ServiceFile::Missing => Ok(None),
+        ServiceFile::UserManaged => Err(io::Error::other(format!(
+            "Service definition is user-managed: {}",
+            file.display()
+        ))),
+    }
+}
+fn state_at(file: &Path) -> io::Result<LoginServiceState> {
+    match inspect_file(file)? {
+        ServiceFile::Owned(_) => Ok(LoginServiceState {
+            installed: true,
+            managed: true,
+            manager: MANAGER_NAME,
+            detail: None,
+        }),
+        ServiceFile::Missing => Ok(LoginServiceState {
+            installed: false,
+            managed: true,
+            manager: MANAGER_NAME,
+            detail: None,
+        }),
+        ServiceFile::UserManaged => Ok(LoginServiceState {
+            installed: true,
+            managed: false,
+            manager: MANAGER_NAME,
+            detail: Some(
+                "The login service file is user-managed and was not created by OX.".into(),
+            ),
+        }),
+    }
+}
+/// Inspect whether the OX login service is installed and managed by OX.
+pub fn login_service_state() -> io::Result<LoginServiceState> {
+    state_at(&unit_path()?)
 }
 /// Older installs without the public launcher on PATH recorded an immutable
 /// host path. Preserve the original service arguments and environment.
@@ -335,19 +447,32 @@ fn write_definition(file: &Path, content: &str) -> io::Result<()> {
     }
     update
 }
-fn install(paths: &Paths, file: &Path) -> io::Result<()> {
+fn install_quiet(paths: &Paths, file: &Path) -> io::Result<()> {
     let executable = stable_binary()?;
     #[cfg(target_os = "linux")]
     let content = systemd_unit(&executable, paths)?;
     #[cfg(target_os = "macos")]
     let content = plist(&executable, paths)?;
-    if owned_contents(file)?.as_deref() != Some(&content) {
+    let previous = owned_contents(file)?;
+    let wrote = previous.as_deref() != Some(&content);
+    if wrote {
         write_definition(file, &content)?;
     }
+    let rollback = |file: &Path, previous: &Option<String>| {
+        if let Some(old) = previous {
+            let _ = write_definition(file, old);
+        } else {
+            let _ = fs::remove_file(file);
+        }
+    };
     #[cfg(target_os = "linux")]
     {
-        service(&["daemon-reload"])?;
-        service(&["enable", UNIT])?;
+        if let Err(err) = service(&["daemon-reload"]).and_then(|()| service(&["enable", UNIT])) {
+            if wrote {
+                rollback(file, &previous);
+            }
+            return Err(err);
+        }
     }
     // Clear any earlier `launchctl disable`, even when a host started on demand
     // is already running, so the agent loads at the next login.
@@ -356,14 +481,75 @@ fn install(paths: &Paths, file: &Path) -> io::Result<()> {
         let name = format!("{domain}/{LABEL}");
         let _ = run("launchctl", &["enable".as_ref(), name.as_ref()]);
     }
-    if !is_running(paths)? {
-        start()?;
+    if !is_running(paths)?
+        && let Err(err) = start()
+    {
+        if wrote {
+            rollback(file, &previous);
+        }
+        return Err(err);
     }
+    Ok(())
+}
+fn install(paths: &Paths, file: &Path) -> io::Result<()> {
+    install_quiet(paths, file)?;
     println!("Installed OX host login service at {}", file.display());
     Ok(())
 }
+fn disable_keep_running(file: &Path) -> io::Result<()> {
+    match inspect_file(file)? {
+        ServiceFile::Missing => return Ok(()),
+        ServiceFile::UserManaged => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The login service file is user-managed and cannot be removed by OX.",
+            ));
+        }
+        ServiceFile::Owned(_) => {}
+    }
+    // Do not stop a currently running host: this may be called from inside the
+    // running host itself (from Desktop or Mobile) while active sessions and the
+    // caller's connection are live. Removing the login service definition
+    // ensures it does not start on future logins.
+    #[cfg(target_os = "linux")]
+    {
+        service(&["disable", UNIT])?;
+        fs::remove_file(file)?;
+        // The unit file is already gone and disabled; reload is best-effort.
+        let _ = service(&["daemon-reload"]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Removing the owned LaunchAgent plist is sufficient so launchd will
+        // not load it on future logins, without leaving a persistent
+        // `launchctl disable` override behind.
+        fs::remove_file(file)?;
+    }
+    Ok(())
+}
+/// Enable or disable automatic login startup for the host without stopping an
+/// already-running host process.
+pub fn set_login_service(paths: &Paths, enabled: bool) -> io::Result<LoginServiceState> {
+    let unit = unit_path()?;
+    paths.prepare()?;
+    let lock = lock_file(&paths.state_dir.join("startup.lock"))?;
+    lock_bounded(&lock, LOCK_TIMEOUT)?;
+    if enabled {
+        install_quiet(paths, &unit)?;
+    } else {
+        disable_keep_running(&unit)?;
+    }
+    state_at(&unit)
+}
 fn uninstall(file: &Path) -> io::Result<()> {
     if owned_contents(file)?.is_none() {
+        #[cfg(target_os = "macos")]
+        if let Some(domain) = loaded_domain()? {
+            let name = format!("{domain}/{LABEL}");
+            run("launchctl", &["bootout".as_ref(), name.as_ref()])?;
+            println!("Removed the OX host login service.");
+            return Ok(());
+        }
         println!("OX host login service is already uninstalled.");
         return Ok(());
     }
@@ -412,9 +598,60 @@ pub fn manage(action: &str, paths: &Paths) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Paths, plist, refresh_definition, systemd_unit};
+    use super::{
+        Paths, disable_keep_running, plist, refresh_definition, run_bounded, state_at, systemd_unit,
+    };
+    use std::ffi::OsStr;
     use std::path::Path;
+    use std::time::Duration;
     use std::{fs, io};
+
+    #[test]
+    fn disable_keep_running_refuses_user_managed_file_without_modifying_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("ox-host.service");
+        let custom = "# Custom unit\n[Unit]\nDescription=Mine\n";
+        fs::write(&file, custom).unwrap();
+        let err = disable_keep_running(&file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&file).unwrap(), custom);
+    }
+
+    #[test]
+    fn run_bounded_times_out_stuck_service_command() {
+        let err = run_bounded("sleep", &[OsStr::new("5")], Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn login_service_state_distinguishes_missing_owned_and_user_managed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("ox-host.service");
+        let missing = state_at(&file).unwrap();
+        assert!(!missing.installed);
+        assert!(missing.managed);
+        assert!(missing.detail.is_none());
+
+        fs::write(&file, "# Custom unit\n[Unit]\nDescription=Mine\n").unwrap();
+        let user = state_at(&file).unwrap();
+        assert!(user.installed);
+        assert!(!user.managed);
+        assert!(user.detail.is_some());
+
+        let paths = Paths {
+            socket: tmp.path().join("host.sock"),
+            state_dir: tmp.path().join("state"),
+        };
+        #[cfg(target_os = "linux")]
+        let doc = systemd_unit(Path::new("/usr/bin/ox-host"), &paths).unwrap();
+        #[cfg(target_os = "macos")]
+        let doc = plist(Path::new("/usr/bin/ox-host"), &paths).unwrap();
+        fs::write(&file, doc).unwrap();
+        let owned = state_at(&file).unwrap();
+        assert!(owned.installed);
+        assert!(owned.managed);
+        assert!(owned.detail.is_none());
+    }
     #[test]
     fn update_retries_failed_reload_and_preserves_service_arguments() {
         use super::super::managed_install::{BIN_DIR, active_binary};

@@ -26,6 +26,7 @@ use std::io;
 
 mod policy;
 mod relay;
+pub(crate) mod service;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
@@ -36,6 +37,7 @@ enum Request {
 pub(crate) struct Details {
     policy: policy::State,
     relay: relay::State,
+    pub(crate) service: service::State,
     /// The host profile this form was filled from. A save sends it as
     /// `Edit::before`, so an edit made on another device is refused by the
     /// host instead of overwriting it.
@@ -64,6 +66,7 @@ impl Details {
         Self {
             policy: policy::State::default(),
             relay: relay::State::default(),
+            service: service::State::default(),
             before: None,
             loaded: false,
             name,
@@ -102,9 +105,16 @@ impl Details {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Stop waiting for a background-host reply when leaving Settings and Host details,
+    /// keeping the cached status so re-entering Settings does not flicker.
+    pub(crate) fn leave_service(&mut self) {
+        self.service.leave();
+    }
+
     /// Forget everything shown for the previous host, including its draft.
     pub(crate) fn reset(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
         self.cancel();
+        self.service.reset();
         self.before = None;
         self.loaded = false;
         self.load_error = None;
@@ -153,6 +163,9 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
     }
     if app.details.relay.needs_initial_read() {
         relay::read(app, window, cx);
+    }
+    if app.details.service.needs_initial_read() {
+        service::read(app, window, cx);
     }
     let Some(client) = app.client.clone().filter(|_| app.details.pending.is_none()) else {
         return;
@@ -336,6 +349,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                         }),
                 )
         })
+        .child(service::controls(app, cx))
         .child(policy::controls(app, cx))
         .child(relay::controls(app, cx))
 }

@@ -337,6 +337,10 @@ impl Preferences {
         });
         self.page = page;
         self.saved = false;
+        if page == Page::Hosts {
+            self.hosts
+                .update(cx, |hosts, cx| hosts.refresh_local_service(cx));
+        }
         if page == Page::Accounts && self.link.remote().is_some() {
             self.refresh_remote_behavior(cx);
         }

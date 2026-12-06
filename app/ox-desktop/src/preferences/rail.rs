@@ -104,8 +104,16 @@ pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
     (
         "HOST & FLEET",
         &[
-            rail(Page::Hosts, "Hosts", "hosts fleet pairing computers"),
-            rail(Page::Remote, "Remote access", "remote phone access"),
+            rail(
+                Page::Hosts,
+                "Hosts",
+                "hosts fleet pairing computers headless background login service install",
+            ),
+            rail(
+                Page::Remote,
+                "Remote access",
+                "remote phone access headless background login service install",
+            ),
             rail(
                 Page::Sessions,
                 "Sessions",

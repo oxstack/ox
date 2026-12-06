@@ -4,7 +4,9 @@ pub mod errlog;
 #[path = "../../../src/managed_install.rs"]
 pub mod managed_install;
 mod manager;
-pub use manager::{manage, refresh_update_service};
+pub use manager::{
+    LoginServiceState, login_service_state, manage, refresh_update_service, set_login_service,
+};
 
 /// Whether the login service (launchd agent or systemd user unit) is installed.
 pub fn service_installed() -> io::Result<bool> {

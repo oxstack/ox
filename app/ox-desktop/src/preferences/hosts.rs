@@ -9,6 +9,7 @@ use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
 use ox_desk_core::host_policy::HostPolicy;
 use ox_host_web::host_profile::{Edit, HostProfile};
+use ox_host_web::host_service::Status as HostServiceStatus;
 use ox_host_web::host_updates::{Channel, Command, Mode, Status};
 use ox_host_web::push_service::{self, PushService};
 use std::io;
@@ -27,6 +28,8 @@ pub(crate) struct Hosts {
     push: Option<PushService>,
     pair_policy: Option<HostPolicy>,
     choosing_pair_policy: bool,
+    host_service: Option<HostServiceStatus>,
+    selection_gen: u64,
     status: Option<Status>,
     review: Option<KeyReview>,
     busy: bool,
@@ -70,6 +73,9 @@ impl Hosts {
             push: None,
             pair_policy: None,
             choosing_pair_policy: false,
+            host_service: (!cx.global::<crate::app::ClientOnly>().0)
+                .then(ox_host_web::host_service::status_for_reply),
+            selection_gen: 0,
             status: None,
             review: None,
             busy: false,
@@ -101,15 +107,132 @@ impl Hosts {
         .detach();
         cx.notify();
     }
+    pub(super) fn refresh_local_service(&mut self, cx: &mut Context<Self>) {
+        if self.selected.is_none() && !cx.global::<crate::app::ClientOnly>().0 {
+            self.host_service = Some(ox_host_web::host_service::status_for_reply());
+            cx.notify();
+        }
+    }
     fn select(&mut self, host: Option<SavedHost>, cx: &mut Context<Self>) {
         self.links = None;
         self.selected = host;
         self.policy = None;
         self.push = None;
         self.profile_fields = None;
+        self.host_service = None;
+        self.selection_gen = self.selection_gen.wrapping_add(1);
         self.status = None;
         self.review = None;
-        self.update(Command::Status, cx);
+        self.load_host_overview(cx);
+    }
+    fn fetch_host_service(
+        host: Option<&SavedHost>,
+        enabled: Option<bool>,
+    ) -> io::Result<HostServiceStatus> {
+        match host {
+            Some(host) => {
+                let reply = host
+                    .settings(ox_host_web::host_service::request(enabled))
+                    .map_err(|err| {
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                        ) {
+                            io::Error::other(
+                                "Update OX on this host to manage its background login service.",
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                serde_json::from_value(reply).map_err(|_| {
+                    io::Error::other(
+                        "Update OX on this host to manage its background login service.",
+                    )
+                })
+            }
+            None => {
+                let paths = ox_host_service::Paths::discover()?;
+                // Route writes through the running ox-host daemon when available so
+                // Desktop Hosts, Desktop Remote, and Mobile all write the same unit
+                // using the host daemon's own binary path and environment.
+                if enabled.is_some() && ox_host_service::is_running(&paths).unwrap_or(false) {
+                    return ox_host_web::admin::request(
+                        &paths.state_dir,
+                        &ox_host_web::admin::Request::HostService { enabled },
+                    )?
+                    .host_service
+                    .ok_or_else(|| {
+                        io::Error::other(
+                            "Update this host to manage its background login service here.",
+                        )
+                    });
+                }
+                ox_host_web::host_service::apply(&paths, enabled)
+            }
+        }
+    }
+    fn edit_host_service(&mut self, enabled: Option<bool>, cx: &mut Context<Self>) {
+        let host = self.selected.clone();
+        let selection_gen = self.selection_gen;
+        self.work(
+            cx,
+            move || Self::fetch_host_service(host.as_ref(), enabled),
+            move |s, service, _| {
+                if s.selection_gen != selection_gen {
+                    return;
+                }
+                s.host_service = Some(service);
+                if let Some(enabled) = enabled {
+                    s.notice = if enabled {
+                        "Background host enabled. It will start automatically at login.".into()
+                    } else {
+                        "Background host disabled. It will start on demand on next login; the running host stays active."
+                            .into()
+                    };
+                }
+            },
+        );
+    }
+    fn load_host_overview(&mut self, cx: &mut Context<Self>) {
+        let host = self.selected.clone();
+        let selection_gen = self.selection_gen;
+        self.work(
+            cx,
+            move || {
+                // Check update status first so an unreachable remote host fails
+                // after a single timeout instead of two back-to-back timeouts.
+                let status = match host.as_ref() {
+                    Some(host) => host.updates(Command::Status)?,
+                    None => {
+                        let paths = ox_host_service::Paths::discover()?;
+                        ox_host_web::access::status(&paths).map_err(io::Error::other)?;
+                        ox_host_web::admin::request(
+                            &paths.state_dir,
+                            &ox_host_web::admin::Request::Update {
+                                command: Command::Status,
+                            },
+                        )?
+                        .update
+                        .ok_or_else(|| {
+                            io::Error::other("The host needs an update to manage its settings here")
+                        })?
+                    }
+                };
+                let service = match host.as_ref() {
+                    Some(host) => Self::fetch_host_service(Some(host), None).ok(),
+                    None => Some(ox_host_web::host_service::status_for_reply()),
+                };
+                Ok((status, service))
+            },
+            move |s, (status, service), _| {
+                if s.selection_gen != selection_gen {
+                    return;
+                }
+                s.status = Some(status);
+                s.host_service = service;
+            },
+        );
     }
     fn update(&mut self, command: Command, cx: &mut Context<Self>) {
         let host = self.selected.clone();
@@ -294,6 +417,9 @@ impl Hosts {
                 s.policy = None;
                 s.push = None;
                 s.profile_fields = None;
+                s.selection_gen = s.selection_gen.wrapping_add(1);
+                s.host_service = (!cx.global::<crate::app::ClientOnly>().0)
+                    .then(ox_host_web::host_service::status_for_reply);
                 s.review = None;
                 s.status = None;
                 cx.set_global(HostDirectory::new(s.hosts.clone()));
@@ -384,6 +510,58 @@ impl Hosts {
         .detach()
     }
 }
+/// Shared Background host (start at login) row for Settings → Hosts and
+/// Settings → Remote access.
+pub(super) fn login_service_control<F>(
+    p: Palette,
+    id_prefix: &'static str,
+    service: &HostServiceStatus,
+    busy: bool,
+    mut on_toggle: impl FnMut(bool) -> F,
+) -> Div
+where
+    F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+{
+    let installed = service.installed;
+    let can_toggle = !busy && service.managed;
+    let status_label = if !service.managed {
+        "User-managed"
+    } else if installed {
+        "On"
+    } else {
+        "Off"
+    };
+    let mut row = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .items_center()
+        .child(format!("Background host (start at login) · {status_label}"));
+    if service.managed {
+        for (index, (label, target)) in [("On", true), ("Off", false)].into_iter().enumerate() {
+            let click = on_toggle(target);
+            row = row.child(crate::kit::choice_button(
+                p,
+                (id_prefix, index),
+                label,
+                installed == target,
+                can_toggle,
+                move |event, window, cx| {
+                    if installed != target {
+                        click(event, window, cx);
+                    }
+                },
+            ));
+        }
+    }
+    div().flex().flex_col().gap_1().child(row).child(
+        div()
+            .text_size(p.text(Step::Label))
+            .text_color(rgb(p.muted))
+            .child(service.summary()),
+    )
+}
+
 /// The paired hosts this desktop can open. Pairings made through Tailscale
 /// are left out: only Settings → Hosts lists them, to be removed.
 #[derive(Default)]
@@ -677,6 +855,26 @@ impl Render for Hosts {
                         }),
                     )),
             );
+        }
+        if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
+            if let Some(service) = self.host_service.clone() {
+                list = list.child(login_service_control(
+                    p,
+                    "host-login-service",
+                    &service,
+                    self.busy,
+                    |target| cx.listener(move |s, _, _, cx| s.edit_host_service(Some(target), cx)),
+                ));
+            } else {
+                list = list.child(button(
+                    p,
+                    "check-host-login-service",
+                    "Background host (start at login)…",
+                    false,
+                    !self.busy,
+                    cx.listener(|s, _, _, cx| s.edit_host_service(None, cx)),
+                ));
+            }
         }
         if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
             if let Some(current) = self.policy {

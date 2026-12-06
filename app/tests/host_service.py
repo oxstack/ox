@@ -186,6 +186,26 @@ def run(ox, host, root):
         first = (directories["state"] / "mock-service-pid").read_text()
         command("install")
         assert (directories["state"] / "mock-service-pid").read_text() == first
+        # Toggling the login service over the admin socket removes and restores
+        # the unit definition without stopping the currently running host.
+        def admin(req):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(str(directories["state"] / "remote-admin.sock"))
+                client.settimeout(8)
+                client.sendall(json.dumps(req).encode() + b"\n")
+                with client.makefile("rb") as reader:
+                    return json.loads(reader.readline())
+        toggled_off = admin({"type": "host_service", "enabled": False})["Ok"]
+        assert toggled_off["host_service"]["installed"] is False, toggled_off
+        assert not unit.exists() and sock.is_socket()
+        assert (directories["state"] / "mock-service-pid").read_text() == first
+        # Status still sees the running host and reports login service uninstalled.
+        status_after_off = admin({"type": "status"})["Ok"]
+        assert status_after_off["host_service"]["installed"] is False, status_after_off
+        toggled_on = admin({"type": "host_service", "enabled": True})["Ok"]
+        assert toggled_on["host_service"]["installed"] is True, toggled_on
+        assert unit.is_file() and sock.is_socket()
+        assert (directories["state"] / "mock-service-pid").read_text() == first
         saved_unit = unit.read_text()
         command("uninstall")
         wait(lambda: not sock.exists())
