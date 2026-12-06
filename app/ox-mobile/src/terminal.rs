@@ -113,6 +113,7 @@ pub(crate) struct Terminal {
     sticky_alt: bool,
     pending_paste: Option<(String, bool)>,
     clipboard_request: Option<u64>,
+    allow_clipboard_reads: bool,
     theme: Option<ClientTheme>,
     focused: bool,
     program_title: Option<String>,
@@ -221,6 +222,7 @@ impl Terminal {
             sticky_alt: false,
             pending_paste: None,
             clipboard_request: None,
+            allow_clipboard_reads: false,
             theme: None,
             focused: false,
             program_title: None,
@@ -321,6 +323,7 @@ impl Terminal {
         self.sticky_alt = false;
         self.pending_paste = None;
         self.clipboard_request = None;
+        self.allow_clipboard_reads = false;
         self.program_title = None;
         self.notice = None;
         self.focused = false;
@@ -465,13 +468,13 @@ impl Terminal {
                 self.session = Some(session.id);
                 self.program_title = session.title;
             }
-            Event::Notice { notice } => self.notice(notice, cx),
+            Event::Notice { notice } => self.notice(notice, window, cx),
             Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => {}
         }
         cx.notify();
     }
 
-    fn notice(&mut self, notice: TerminalNotice, cx: &mut Context<Self>) {
+    fn notice(&mut self, notice: TerminalNotice, window: &Window, cx: &mut Context<Self>) {
         match notice {
             TerminalNotice::Bell => arcade::haptics::trigger(arcade::haptics::Haptic::Light),
             TerminalNotice::CopyUnavailable => {
@@ -484,7 +487,15 @@ impl Terminal {
             TerminalNotice::CommandOutput { text } | TerminalNotice::ClipboardWrite { text } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
             }
-            TerminalNotice::ClipboardRead { id } => self.clipboard_request = Some(id),
+            TerminalNotice::ClipboardRead { id } => {
+                self.clipboard_request = Some(id);
+                if self.allow_clipboard_reads
+                    && self.focus.is_focused(window)
+                    && window.is_window_active()
+                {
+                    self.clipboard_reply(true, cx);
+                }
+            }
             TerminalNotice::SearchResult { found } => {
                 self.notice = (!found).then(|| "No match in scrollback.".to_owned());
             }
@@ -1416,7 +1427,7 @@ impl Render for Terminal {
             .when(running && self.clipboard_request.is_some(), |view| {
                 view.child(
                     arcade::card(palette)
-                        .child("Allow this terminal program to read your clipboard?")
+                        .child("Clipboard contents may include passwords. Allow this terminal to read them?")
                         .child(
                             div()
                                 .flex()
@@ -1424,18 +1435,32 @@ impl Render for Terminal {
                                 .gap_2()
                                 .child(
                                     arcade::primary_keycap(
-                                        button("terminal-allow-clipboard", "Allow").min_h(px(48.)),
+                                        button("terminal-allow-clipboard", "Allow once").min_h(px(48.)),
                                         palette,
                                     )
                                     .on_click(
                                         cx.listener(|s, _, _, cx| s.clipboard_reply(true, cx)),
                                     ),
                                 )
+                                .child(button("terminal-trust-clipboard", "Allow for this connection").on_click(
+                                    cx.listener(|s, _, _, cx| {
+                                        s.allow_clipboard_reads = true;
+                                        s.clipboard_reply(true, cx);
+                                    }),
+                                ))
                                 .child(button("terminal-deny-clipboard", "Deny").on_click(
                                     cx.listener(|s, _, _, cx| s.clipboard_reply(false, cx)),
                                 )),
                         ),
                 )
+            })
+            .when(running && self.allow_clipboard_reads, |view| {
+                view.child(button("terminal-revoke-clipboard", "Ask before clipboard reads").on_click(
+                    cx.listener(|s, _, _, cx| {
+                        s.allow_clipboard_reads = false;
+                        cx.notify();
+                    }),
+                ))
             })
             .when(running && self.pending_paste.is_some(), |view| {
                 view.child(

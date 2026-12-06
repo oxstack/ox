@@ -68,6 +68,7 @@ struct Panel {
     size: Option<(u16, u16)>,
     pending_paste: Option<String>,
     clipboard_request: Option<u64>,
+    allow_clipboard_reads: bool,
     theme: Option<ClientTheme>,
     focused: Option<bool>,
     reporting_focus: Option<Task<()>>,
@@ -184,7 +185,12 @@ impl Panel {
             TerminalNotice::ClipboardWrite { text } if focused => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
             }
-            TerminalNotice::ClipboardRead { id } if focused => self.clipboard_request = Some(id),
+            TerminalNotice::ClipboardRead { id } if focused => {
+                self.clipboard_request = Some(id);
+                if self.allow_clipboard_reads {
+                    self.clipboard_reply(true, cx);
+                }
+            }
             TerminalNotice::ClipboardWrite { .. } | TerminalNotice::ClipboardRead { .. } => {}
             TerminalNotice::SearchResult { found } => {
                 self.status = if found {
@@ -425,20 +431,33 @@ impl Render for Panel {
             content = content.child(
                 col()
                     .gap_1()
-                    .child("Allow this terminal program to read your clipboard?")
+                    .child("Clipboard contents may include passwords. Allow this terminal to read them?")
                     .child(crate::kit::row().gap_2().children(
-                        [("Allow", true), ("Deny", false)].map(|(label, allow)| {
-                            button(
-                                p,
-                                label,
-                                label,
-                                allow,
-                                true,
-                                cx.listener(move |s, _, _, cx| s.clipboard_reply(allow, cx)),
-                            )
-                        }),
+                        [("Allow once", true, false), ("Allow for this connection", true, true), ("Deny", false, false)]
+                            .map(|(label, allow, remember)| {
+                                button(
+                                    p, label, label, allow && !remember, true,
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.allow_clipboard_reads = remember;
+                                        s.clipboard_reply(allow, cx);
+                                    }),
+                                )
+                            }),
                     )),
             );
+        }
+        if self.running && self.allow_clipboard_reads {
+            content = content.child(button(
+                p,
+                "terminal-revoke-clipboard",
+                "Ask before clipboard reads",
+                false,
+                true,
+                cx.listener(|s, _, _, cx| {
+                    s.allow_clipboard_reads = false;
+                    cx.notify();
+                }),
+            ));
         }
         if self.running && self.pending_paste.is_some() {
             content = content.child(paste_confirmation(
