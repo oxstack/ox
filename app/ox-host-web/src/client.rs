@@ -1210,7 +1210,7 @@ mod tests {
 #[cfg(any(test, feature = "fixture-transport"))]
 mod fixture_transport;
 #[cfg(feature = "fixture-transport")]
-pub use fixture_transport::enable as enable_fixture_transport;
+pub use fixture_transport::{enable as enable_fixture_transport, know_simulator_host};
 #[cfg(test)]
 mod fixture;
 

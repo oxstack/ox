@@ -67,6 +67,10 @@ features=()
 if [[ "$live_activity" == 1 ]]; then
   features=(--features live-activity)
 fi
+if [[ "${OX_PAIRED_TERMINAL_SMOKE:-0}" == 1 ]]; then
+  [[ "$platform" == iphonesimulator ]] || { echo "Paired terminal smoke requires a simulator." >&2; exit 2; }
+  features+=(--features paired-terminal-smoke)
+fi
 cargo rustc --locked -p ox-mobile --lib --profile ios --target "$target" \
   ${features[@]+"${features[@]}"} -- --print native-static-libs 2>&1 |
   tee "$out/build.log"

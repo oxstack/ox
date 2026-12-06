@@ -1,0 +1,218 @@
+"""Exercise a signed phone's live terminal in an already installed simulator app."""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+APP = HERE.parents[2]
+sys.path[:0] = [str(APP / "tests"), str(APP / "ox-host-web" / "tests")]
+from host_fixture import session_host
+from iroh_fixture import admin, admin_socket, invite, key_on, wait
+
+MARKER = "OX paired terminal "
+# Ghostty's default ANSI red, green, blue and cyan.
+RED, GREEN, BLUE, CYAN = [204, 102, 102], [181, 189, 104], [129, 162, 190], [138, 190, 183]
+
+
+def check_grid(grid, label):
+    def cell(text, foreground=None, background=None):
+        return {k: v for k, v in (("t", text), ("f", foreground), ("b", background)) if v}
+
+    expected = [[{} for _ in range(10)] for _ in range(6)]
+    expected[0][:3] = [cell(char, RED, BLUE) for char in "RED"]
+    expected[1][4:9] = [cell(char, GREEN) for char in "GREEN"]
+    expected[3][2:2 + len(label)] = [
+        cell(char, CYAN if label == "INPUT OK" else None) for char in label
+    ]
+    assert grid["size"][0] >= 6 and grid["size"][1] >= 10, grid["size"]
+    assert grid["rows"] == expected, f"{label} grid mismatch: {grid['rows']}"
+    assert grid["cursor"] == ([4, 6] if label == "READY" else [5, 8]), grid["cursor"]
+
+
+class Simulator:
+    def __init__(self, args, artifacts, config):
+        self.args = args
+        self.artifacts = artifacts
+        self.ios = args.device is not None
+        self.adb = [os.environ.get("ADB", "adb")]
+        self.simctl = ["xcrun", "simctl", "--set", args.device_set] if self.ios else None
+        self.stderr = artifacts / "app-stderr.log"
+        if self.ios:
+            self.container = Path(self.command(
+                self.simctl, "get_app_container", args.device, args.bundle, "data"
+            ).strip())
+            for index in range(2):
+                self.input_file(index).unlink(missing_ok=True)
+            self.stderr.write_bytes(b"")
+            stdout = artifacts / "app-stdout.log"
+            stdout.write_bytes(b"")
+            self.launch([
+                *self.simctl, "launch", "--terminate-running-process",
+                f"--stdout={stdout}", f"--stderr={self.stderr}", args.device,
+                args.bundle, "--paired-terminal-smoke", config,
+            ])
+        else:
+            self.command(self.adb, "shell", "run-as dev.ox.mobile rm -f "
+                         "files/terminal-smoke-input-0 files/terminal-smoke-input-1")
+            self.launch([
+                *self.adb, "shell", "am start -S -W -n dev.ox.mobile/dev.gpui.mobile.GpuiInputActivity"
+                " --es ox-paired-terminal-smoke " + shlex.quote(config),
+            ], status="Status: ok")
+            self.pid = wait(lambda: self.command(
+                self.adb, "shell", "pidof dev.ox.mobile || true"
+            ).strip())
+
+    @staticmethod
+    def command(prefix, *args):
+        return subprocess.check_output([*prefix, *args], text=True, timeout=15)
+
+    def launch(self, command, status=None):
+        # The command includes a one-use pairing code. Avoid echoing argv.
+        try:
+            reply = subprocess.check_output(command, text=True, timeout=45)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise RuntimeError("Could not launch the paired terminal probe") from None
+        if status and status not in reply:
+            raise RuntimeError("The paired terminal activity did not start")
+
+    def log(self):
+        if self.ios:
+            return self.stderr.read_text(errors="replace")
+        return self.command(self.adb, "logcat", "-d", f"--pid={self.pid}")
+
+    def checkpoint(self, label):
+        def marker():
+            for line in self.log().splitlines():
+                if MARKER not in line:
+                    continue
+                message = line.split(MARKER, 1)[1]
+                if message.startswith("failed"):
+                    raise AssertionError(message)
+                if label == "exit" and message == "exit 0":
+                    return True
+                if message.startswith("grid "):
+                    grid = json.loads(message[5:])
+                    if grid["label"] == label:
+                        return grid
+            return None
+
+        try:
+            return wait(marker, seconds=50)
+        except AssertionError as error:
+            raise AssertionError(f"{label}: {error}") from error
+
+    def screenshot(self, name):
+        png = self.artifacts / f"{name}.png"
+        if self.ios:
+            subprocess.run([*self.simctl, "io", self.args.device, "screenshot", png],
+                           check=True, timeout=20)
+        else:
+            with png.open("wb") as screenshot:
+                subprocess.run([*self.adb, "exec-out", "screencap", "-p"],
+                               stdout=screenshot, check=True, timeout=15)
+        with png.open("rb") as screenshot:
+            assert screenshot.read(8) == b"\x89PNG\r\n\x1a\n", f"Invalid screenshot {png}"
+
+    def input_file(self, index):
+        return (self.container / "Library/Application Support/ox-mobile"
+                / f"terminal-smoke-input-{index}")
+
+    def input(self, index):
+        if self.ios:
+            self.input_file(index).touch()
+        else:
+            self.command(self.adb, "shell", "run-as", "dev.ox.mobile", "touch",
+                         f"files/terminal-smoke-input-{index}")
+
+    def diagnostics(self):
+        try:
+            if not self.ios:
+                self.stderr.write_text(self.log())
+            self.screenshot("final")
+        except (OSError, AssertionError, subprocess.SubprocessError) as error:
+            print(f"Could not collect final app diagnostics: {error}", file=sys.stderr)
+
+    def close(self):
+        if self.ios:
+            command = [*self.simctl, "terminate", self.args.device, self.args.bundle]
+        else:
+            command = [*self.adb, "shell", "am", "force-stop", "dev.ox.mobile"]
+        try:
+            subprocess.run(command, timeout=15, check=False, capture_output=True)
+        except subprocess.TimeoutExpired:
+            print("Timed out stopping the paired terminal app", file=sys.stderr)
+
+
+def run(args):
+    artifacts = args.artifacts.resolve()
+    artifacts.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ox-paired-terminal-") as tmp, ExitStack() as stack:
+        root = Path(tmp).resolve()
+        home = root / "home"
+        home.mkdir()
+        shell = root / "terminal-shell"
+        shell.write_text("#!/bin/sh\nexec " + shlex.join([
+            str(Path(sys.executable).resolve()), str(HERE / "terminal_smoke.py")
+        ]) + "\n")
+        shell.chmod(0o700)
+        # The production HostShell launches this fixture in a real PTY.
+        env = {
+            "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "SHELL": str(shell),
+            "PATH": os.defpath, "XDG_STATE_HOME": str(root / "state"),
+            "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
+            "OX_NO_BACKGROUND_UPDATE": "1",
+        }
+        host_log = stack.enter_context((artifacts / "host.log").open("wb"))
+        process = stack.enter_context(session_host(args.host.resolve(), root, env, host_log))
+        state = Path(env["OX_HOST_STATE_DIR"])
+        wait(lambda: admin_socket(state).exists())
+        origin, address = key_on(state)
+        sockets = address.split("@", 1)[1].split(",")
+        loopback = next((sock for sock in sockets if sock.startswith("127.0.0.1:")), None)
+        assert loopback, f"The host reported no IPv4 loopback socket: {sockets}"
+        port = int(loopback.rsplit(":", 1)[1])
+        invitation = invite(state, terminal=True)
+        config = json.dumps(dict(origin=origin, port=port, code=invitation["short_code"]),
+                            separators=(",", ":"))
+        simulator = Simulator(args, artifacts, config)
+        try:
+            for index, (label, name) in enumerate([("READY", "ready"), ("INPUT OK", "input-ok")]):
+                grid = simulator.checkpoint(label)
+                (artifacts / f"{name}.json").write_text(json.dumps(grid, indent=2) + "\n")
+                simulator.screenshot(name)
+                check_grid(grid, label)
+                simulator.input(index)
+            simulator.checkpoint("exit")
+            assert process.poll() is None, "Disposable host exited during the smoke"
+            devices = admin(state, {"type": "status"})["devices"]
+            device, = devices
+            assert device["class"] == "phone", device["class"]
+            admin(state, {"type": "revoke", "id": device["id"]})
+        finally:
+            try:
+                simulator.diagnostics()
+            finally:
+                simulator.close()
+    print("PASS signed mobile pairing, live terminal grids, native view input and PTY exit 0")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", type=Path)
+    parser.add_argument("artifacts", type=Path)
+    parser.add_argument("--device")
+    parser.add_argument("--device-set")
+    parser.add_argument("--bundle")
+    args = parser.parse_args()
+    if any((args.device, args.device_set, args.bundle)) and not all(
+        (args.device, args.device_set, args.bundle)
+    ):
+        parser.error("iOS requires --device, --device-set and --bundle together")
+    run(args)

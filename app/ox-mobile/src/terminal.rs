@@ -207,6 +207,24 @@ impl Terminal {
         }
     }
 
+    #[cfg(feature = "paired-terminal-smoke")]
+    pub(crate) fn smoke_grid(&self) -> Option<&Grid> {
+        self.grid.as_ref()
+    }
+
+    #[cfg(feature = "paired-terminal-smoke")]
+    pub(crate) fn smoke_outcome(&self) -> Option<Result<(), String>> {
+        match self.phase {
+            Phase::Exited(Some(0)) => Some(Ok(())),
+            Phase::Exited(status) => Some(Err(format!("terminal exited with {status:?}"))),
+            Phase::Closed | Phase::Failed => Some(Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| self.status().0.to_string()))),
+            _ => None,
+        }
+    }
+
     pub(crate) fn title(&self) -> &'static str {
         match self.request {
             OpenTerminal::NativeSession { .. } => "Session terminal",

@@ -177,3 +177,9 @@ wait_for "the terminal grid to paint" 30 grid_painted \
   || diagnose "The Android emulator did not paint the terminal grid."
 timeout 15 "$adb" exec-out screencap -p > "$artifacts/terminal-grid.png" \
   || diagnose "Capturing the terminal grid failed."
+
+# These checks also support ordinary local app builds without the CI feature.
+if [[ -n "${3:-}" ]]; then
+  ADB="$adb" python3 "$(dirname "$0")/tests/fixtures/paired_terminal.py" \
+    "$3" "$artifacts/paired-terminal"
+fi

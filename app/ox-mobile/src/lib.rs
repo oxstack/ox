@@ -76,6 +76,14 @@ mod native_pairing;
 mod native_transcript;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod new_thread_route;
+#[cfg(all(
+    feature = "paired-terminal-smoke",
+    any(
+        all(target_os = "ios", target_abi = "sim"),
+        all(target_os = "android", debug_assertions)
+    )
+))]
+mod paired_terminal_smoke;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod pairing_open;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -120,6 +128,14 @@ mod terminal;
     all(target_os = "android", debug_assertions)
 ))]
 mod terminal_grid_smoke;
+#[cfg(all(
+    feature = "paired-terminal-smoke",
+    any(
+        all(target_os = "ios", not(target_abi = "sim")),
+        all(target_os = "android", not(debug_assertions))
+    )
+))]
+compile_error!("paired-terminal-smoke is for simulator and debug builds only");
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[path = "../../common/terminal_view.rs"]
 mod terminal_grid_view;
@@ -240,6 +256,17 @@ fn launch(cx: &mut App) {
         ))]
         if terminal_grid_smoke::requested() {
             let app = cx.new(|_| terminal_grid_smoke::TerminalGridSmoke::new());
+            return cx.new(|cx| Root::new(app, window, cx));
+        }
+        #[cfg(all(
+            feature = "paired-terminal-smoke",
+            any(
+                all(target_os = "ios", target_abi = "sim"),
+                all(target_os = "android", debug_assertions)
+            )
+        ))]
+        if let Some(config) = paired_terminal_smoke::requested() {
+            let app = cx.new(|cx| paired_terminal_smoke::Smoke::new(config, window, cx));
             return cx.new(|cx| Root::new(app, window, cx));
         }
         let app = cx.new(|cx| mobile::Mobile::new(window, cx));

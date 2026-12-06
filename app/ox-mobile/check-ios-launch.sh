@@ -157,3 +157,12 @@ if ((${#failed[@]})); then
   exit 1
 fi
 echo 'OX Mobile reached pairing, checked Keychain, laid out the native editor, opened Settings, presented the approval notice, verified OX Arcade gallery screens, and drew a 1,000-level tree within the stack margin.'
+
+# These checks also support ordinary local app builds without the CI feature.
+if [[ -n "${3:-}" ]]; then
+  if ! python3 "$(dirname "$0")/tests/fixtures/paired_terminal.py" "$3" "$artifacts/paired-terminal" \
+    --device "$device" --device-set "$device_set" --bundle "$bundle"; then
+    collect_crash_reports paired-terminal
+    exit 1
+  fi
+fi

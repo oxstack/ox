@@ -70,6 +70,15 @@ if [[ "${OX_ANDROID_FCM_ADAPTER:-0}" == 1 ]]; then
     # the Firebase adapter and its JNI symbols out of the library.
     cargo_args+=(--features android-fcm)
 fi
+smoke_java=()
+smoke_resources=()
+if [[ "${OX_PAIRED_TERMINAL_SMOKE:-0}" == 1 ]]; then
+    [[ "$profile" == debug ]] || { echo "Paired terminal smoke requires a debug APK." >&2; exit 2; }
+    cargo_args+=(--features paired-terminal-smoke)
+    smoke_java=(tests/fixtures/PairedTerminalInput.java)
+    # The runner signals the checkpoints with adb run-as in app-private storage.
+    smoke_resources=(--debug-mode)
+fi
 cargo "${cargo_args[@]}"
 if [[ "${OX_ANDROID_NATIVE_ONLY:-0}" == 1 ]]; then
     # The Firebase pilot stages this library in the Gradle project instead of
@@ -93,13 +102,14 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/co
     android/java/dev/ox/mobile/OXImagePickerActivity.java \
     android/java/dev/ox/mobile/OXQrScanner.java android/java/dev/ox/mobile/OXQrScannerActivity.java \
     android/java/dev/ox/mobile/OXDevicePrompt.java android/java/dev/ox/mobile/OXDevicePromptActivity.java \
-    android/java/dev/ox/mobile/NativePairing.java android/java/dev/ox/mobile/NativeTranscript.java
+    android/java/dev/ox/mobile/NativePairing.java android/java/dev/ox/mobile/NativeTranscript.java \
+    "${smoke_java[@]}"
 jar cf "$work/glue.jar" -C "$work/classes" .
 "$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
 "$tools/aapt2" link "$work/res.zip" --manifest android/AndroidManifest.xml -I "$android_jar" \
     --min-sdk-version 28 --target-sdk-version 36 --version-code "$version_code" --version-name "$version_name" \
-    -o "$work/resources.apk"
+    "${smoke_resources[@]}" -o "$work/resources.apk"
 cp "$work/dex/classes.dex" "$work/apk/"
 cp "$out/$profile/libox_mobile.so" "$work/apk/lib/$abi/"
 cp "$android_app/assets/fonts/NotoColorEmoji.ttf" "$work/apk/assets/fonts/"
