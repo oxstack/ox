@@ -33,8 +33,12 @@ pub(crate) const ALPN: &[u8] = b"ox/host/1";
 pub const LOGIN: &str = "ox-iroh";
 const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 const CONNECT: Duration = Duration::from_secs(12);
-/// How a host names the relay gate in its address record: `ox-gate=<origin>`.
-pub(crate) const GATE_PREFIX: &str = "ox-gate=";
+/// Give a previously paired host time to answer before asking its relay gate
+/// for admission. The first signed request has the same deadline as the dial.
+const ADMISSION_DELAY: Duration = Duration::from_secs(1);
+/// iroh 1.6 decodes TXT attributes by splitting at every '='. Keep the
+/// published user-data value free of a second delimiter.
+pub(crate) const GATE_PREFIX: &str = "ox-gate:";
 /// A device admits itself at a host's gate at most this often per host.
 const SELF_ADMIT_EVERY: Duration = Duration::from_secs(10 * 60);
 const GATE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -405,10 +409,35 @@ async fn watch_for_wake() {
 /// The gate origin in a host's address record, when its value is an HTTPS
 /// origin on a DNS name. Anything else is ignored.
 pub(crate) fn gate_from_user_data(data: &str) -> Option<String> {
-    let value = data
-        .split_ascii_whitespace()
-        .find_map(|word| word.strip_prefix(GATE_PREFIX))?;
+    let value = data.split_ascii_whitespace().find_map(|word| {
+        word.strip_prefix(GATE_PREFIX)
+            .or_else(|| word.strip_prefix("ox-gate="))
+    })?;
     crate::relay::origin(value)
+}
+
+/// Older hosts publish `user-data=ox-gate=<origin>`. When iroh returns only
+/// `ox-gate`, read the same host's TXT record before its value was truncated.
+/// This also preserves operator-configured gates on hosts awaiting an update.
+async fn legacy_gate(endpoint: &Endpoint, host: EndpointId) -> Option<String> {
+    use iroh::dns::{N0_DNS_ENDPOINT_ORIGIN_PROD, N0_DNS_ENDPOINT_ORIGIN_STAGING};
+    let domain = if iroh::endpoint::force_staging_infra() {
+        N0_DNS_ENDPOINT_ORIGIN_STAGING
+    } else {
+        N0_DNS_ENDPOINT_ORIGIN_PROD
+    };
+    let name = format!("_iroh.{}.{domain}", host.to_z32());
+    let mut records = endpoint
+        .dns_resolver()
+        .ok()?
+        .lookup_txt(name, GATE_TIMEOUT)
+        .await
+        .ok()?;
+    records.find_map(|record| gate_from_txt(&record.to_string()))
+}
+
+fn gate_from_txt(record: &str) -> Option<String> {
+    gate_from_user_data(record.strip_prefix("user-data=")?)
 }
 
 /// The body of a self-admission at a relay gate: signed by this endpoint's
@@ -423,7 +452,7 @@ pub(crate) fn pairing_request(key: &iroh::SecretKey, issued_at: i64) -> serde_js
 
 /// When the host names a relay gate, ask it to admit this endpoint for a few
 /// minutes, so it can reach a host whose relay admits only known keys. Done
-/// before a first pairing, and once after a failed connection. Returns
+/// during first pairing and when a paired host is slow to connect. Returns
 /// whether the gate admitted it.
 async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
     use futures_util::StreamExt as _;
@@ -444,11 +473,16 @@ async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
     let gate = tokio::time::timeout(GATE_TIMEOUT, async {
         while let Some(item) = found.next().await {
             if let Ok(Ok(item)) = item
-                && let Some(gate) = item
-                    .user_data()
-                    .and_then(|data| gate_from_user_data(data.as_ref()))
+                && let Some(data) = item.user_data()
             {
-                return Some(gate);
+                if let Some(gate) = gate_from_user_data(data.as_ref()) {
+                    return Some(gate);
+                }
+                if data.as_ref() == "ox-gate"
+                    && let Some(gate) = legacy_gate(endpoint, host).await
+                {
+                    return Some(gate);
+                }
             }
         }
         None
@@ -652,41 +686,33 @@ async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> 
         if let Some(connection) = live(id) {
             return Ok(connection);
         }
-        let connection = if first_contact {
-            // A new device asks the gate and dials at once. Most hosts name
-            // no gate, and then the dial has lost no time. The admission is
-            // a task of its own: it finishes even when the dial wins.
-            let mut admitting = tokio::spawn(admit_self(endpoint, id));
-            let first = dial();
-            tokio::pin!(first);
-            tokio::select! {
-                dialed = &mut first => match dialed {
-                    Ok(connection) => connection,
-                    Err(e) => {
-                        if !admitting.await.unwrap_or(false) {
-                            return Err(e);
-                        }
-                        dial().await?
-                    }
-                },
-                // The relay knows this key now: start over on it.
-                admitted = &mut admitting => if admitted.unwrap_or(false) {
-                    dial().await?
-                } else {
-                    first.await?
-                },
+        let admission = async {
+            if !first_contact {
+                tokio::time::sleep(ADMISSION_DELAY).await;
             }
-        } else {
-            match dial().await {
+            // Once started, finish the admission even if a direct path wins.
+            tokio::spawn(admit_self(endpoint, id))
+                .await
+                .unwrap_or(false)
+        };
+        let first = dial();
+        tokio::pin!(admission, first);
+        let connection = tokio::select! {
+            biased;
+            admitted = &mut admission => if admitted {
+                dial().await?
+            } else {
+                first.await?
+            },
+            dialed = &mut first => match dialed {
                 Ok(connection) => connection,
-                // A relay that admits only known keys may not know this one yet.
                 Err(e) => {
-                    if !admit_self(endpoint, id).await {
+                    if !admission.await {
                         return Err(e);
                     }
                     dial().await?
                 }
-            }
+            },
         };
         LIVE.lock()
             .unwrap()
@@ -1125,6 +1151,27 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&path, b"{\"key\":\"short\"}").unwrap();
         assert!(load_or_create_key(&path).is_err());
+    }
+
+    #[test]
+    fn recover_an_older_hosts_gate_from_its_original_txt_record() {
+        let key = iroh::SecretKey::from_bytes(&[2; 32]);
+        let records = [
+            "relay=https://relay.example/",
+            "user-data=ox-gate=https://gate.example:8443",
+        ];
+        let name = format!("_iroh.{}.dns.iroh.link.", key.public().to_z32());
+        let decoded =
+            iroh::endpoint_info::EndpointInfo::from_txt_lookup(name, records.iter()).unwrap();
+        let data = decoded.user_data().unwrap().as_ref();
+        let gate = if data == "ox-gate" {
+            records.iter().find_map(|record| gate_from_txt(record))
+        } else {
+            gate_from_user_data(data)
+        };
+        assert_eq!(gate.as_deref(), Some("https://gate.example:8443"));
+        assert!(gate_from_txt("relay=ox-gate=https://unrelated.example").is_none());
+        assert!(gate_from_txt("user-data=ox-gate=https://gate.example/private").is_none());
     }
 
     #[test]
