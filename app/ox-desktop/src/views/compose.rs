@@ -263,15 +263,7 @@ impl Workbench {
         let enabled = enabled && !discovering;
         let send = submit_label(discovering, term, is_command, busy, running, antigravity);
         let effective = store.applied_access(key);
-        let mode = if let Some(id) = key {
-            effective.or_else(|| {
-                store
-                    .session_mark(id, "resume_access")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-            })
-        } else {
-            effective.or_else(|| store.next_access())
-        };
+        let mode = store.displayed_access(key);
         let granted = key
             .and_then(|id| store.session_mark(id, "yolo_grant"))
             .is_some_and(|v| v == true);
@@ -285,14 +277,29 @@ impl Workbench {
             }
             (Some(_), None) if granted => "YOLO allowed for workers".to_owned(),
             (_, Some(m)) => permission_value(m),
-            _ => default_permission(
+            (Some(id), None)
+                if self.route.runtime == ox_desk_core::runtime::Runtime::Claude
+                    && store.is_ended(id)
+                    && store.starting_ceiling().is_none() =>
+            {
+                "Claude Code default".to_owned()
+            }
+            (Some(_), None) => "Permissions unknown".to_owned(),
+            (None, None) => default_permission(
                 self.route.runtime,
                 cx.try_global::<crate::preferences::behavior::Active>()
                     .map(|a| a.0)
                     .unwrap_or_default(),
             ),
         };
-        let access_hint = if key.is_none() {
+        let queued_access = key.and_then(|id| store.queued_access(id));
+        let after_turn = key.is_some_and(|id| store.can_queue_access(id));
+        let access_hint = if let Some(mode) = queued_access {
+            format!(
+                "Permissions: {value}. Next turn: {}",
+                permission_value(mode)
+            )
+        } else if key.is_none() {
             format!("Permissions for the next thread: {value}")
         } else {
             format!("Permissions: {value}")
@@ -310,10 +317,10 @@ impl Workbench {
         }
         let owner = selected.clone();
         let view = cx.weak_entity();
-        let presets = key
-            .and_then(|id| store.session_mark(id, "access_choices"))
-            .and_then(|choices| serde_json::from_value::<Vec<Access>>(choices.clone()).ok())
-            .unwrap_or_else(|| Access::choices(self.route.runtime).to_vec());
+        let presets = key.map_or_else(
+            || Access::choices(self.route.runtime).to_vec(),
+            |id| store.session_access_choices(id),
+        );
         // The grant menu (and its Revoke) follows the grant, not the current mode, so a
         // grant stays visible and revocable after the session drops back to Default.
         let grant_offer =
@@ -329,12 +336,15 @@ impl Workbench {
         )
         .tooltip(access_hint)
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+            if after_turn {
+                menu = menu.item(PopupMenuItem::label("Changes apply after this turn"));
+            }
             for &preset in &presets {
                 let id = owner.clone();
                 let view = view.clone();
                 menu = menu.item(
                     crate::kit::menu_item(preset.label())
-                        .checked(mode == Some(preset))
+                        .checked(queued_access.or(mode) == Some(preset))
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |s, cx| {
                                 if s.store.as_ref().and_then(|s| s.selected()) == id.as_deref() {

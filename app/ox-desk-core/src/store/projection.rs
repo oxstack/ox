@@ -388,6 +388,9 @@ impl Store {
             }
             if r.parent_thread_id.is_none() && self.can_change_access(id) {
                 caps.push("access".into());
+                if self.can_queue_access(id) {
+                    caps.push("queue_access".into());
+                }
             }
             if self.can_manage_thread(id) {
                 caps.push("fork".into());
@@ -416,7 +419,7 @@ impl Store {
                 "idle"
             }
         };
-        let resume_access = self.resume_access.get(id).copied().or_else(|| {
+        let resume_access = self.claude_resume_access(id).or_else(|| {
             (self.is_session_scoped()
                 && self.moved_history.contains_key(id)
                 && !self.has_live_session(id))
@@ -425,7 +428,7 @@ impl Store {
         });
         let detail = json!({"row":r,"worker":r.worker,"unread":r.unread,"order":r.activity_order.to_string(),"generated":r.generated_title,
             "owned":t.is_some(),"native_live":self.is_native_live(id).then(||self.native_app()),"changing":self.changing_options(id),"terminal":self.in_terminal(id),"sending":self.sending(Some(id)),
-            "route":self.thread_route(Some(id)),"options":t.map(|_|self.options(Some(id))),"access":self.applied_access(Some(id)),"resume_access":resume_access,"restored_draft":self.restored_drafts.get(id).and_then(|restores| restores.last()),"command_caps":((self.is_session_scoped() || self.is_antigravity()) && t.is_some()).then(||composer_schema(self.command_caps(Some(id))))});
+            "route":self.thread_route(Some(id)),"options":t.map(|_|self.options(Some(id))),"access":self.applied_access(Some(id)),"queued_access":self.queued_access(id),"resume_access":resume_access,"requested_resume_access":self.requested_resume_access.get(id),"restored_draft":self.restored_drafts.get(id).and_then(|restores| restores.last()),"command_caps":((self.is_session_scoped() || self.is_antigravity()) && t.is_some()).then(||composer_schema(self.command_caps(Some(id))))});
         let mut detail = detail;
         if let Some(restores) = self.restored_drafts.get(id).filter(|r| r.len() > 1) {
             detail["restored_drafts"] = json!(restores);

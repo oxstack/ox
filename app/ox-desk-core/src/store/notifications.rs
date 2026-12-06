@@ -16,8 +16,19 @@ impl Store {
         } else if self.is_session_scoped() {
             self.claude_applied_access(id)
         } else {
-            self.transcript(id?).and_then(|t| t.access())
+            let id = id?;
+            self.transcript(id)
+                .filter(|t| t.ready || !self.ended_threads.contains(id))
+                .and_then(|t| t.access())
         }
+    }
+    /// The mode to show for this conversation or new draft. Editability is
+    /// independent of the mode, and a session has its own resume selection.
+    pub fn displayed_access(&self, id: Option<&str>) -> Option<crate::runtime::Access> {
+        self.applied_access(id).or_else(|| match id {
+            Some(id) => self.claude_resume_access(id),
+            None => self.next_access(),
+        })
     }
     /// The level this session grants a worker or handoff target. A Codex
     /// thread's comes from its effective settings and may exist for a
@@ -85,8 +96,17 @@ impl Store {
     pub fn claude_resume_access(&self, id: &str) -> Option<crate::runtime::Access> {
         self.remote()
             .and_then(|remote| remote.resume_access.get(id).copied())
+            .or_else(|| self.requested_resume_access.get(id).copied())
             .or_else(|| self.resume_access.get(id).copied())
     }
+
+    pub fn restore_requested_resume_access(&mut self, id: &str, access: crate::runtime::Access) {
+        if crate::runtime::Access::choices(self.profile.route.runtime).contains(&access) {
+            self.requested_resume_access.insert(id.into(), access);
+            self.changed.transcript(id);
+        }
+    }
+
     pub(super) fn routine_resume_access(&self, id: &str) -> Option<crate::runtime::Access> {
         matches!(
             self.resume_senders.get(id),
@@ -155,7 +175,15 @@ impl Store {
                 .map(|level| level.preset(self.profile.route.runtime)),
             self.next_preset,
         )
-        .or_else(|| self.remote().is_none().then(|| self.start_mode()).flatten())
+        .or_else(|| {
+            if self.remote().is_some() {
+                None
+            } else if self.review_yolo_resumes {
+                Some(crate::modes::Level::Yolo.preset(self.profile.route.runtime))
+            } else {
+                self.start_mode()
+            }
+        })
     }
     /// An incoming move uses this host's settings and its own optional mode
     /// selection. It must not consume a preset chosen for an unrelated draft.
@@ -175,32 +203,120 @@ impl Store {
         }
         self.next_preset = (access != crate::codex::access::Access::Configured).then_some(access);
     }
+    pub fn queued_access(&self, id: &str) -> Option<crate::runtime::Access> {
+        if self.remote().is_some() {
+            return serde_json::from_value(self.session_mark(id, "queued_access")?.clone()).ok();
+        }
+        self.queued_access.get(id).copied()
+    }
+
+    pub fn can_queue_access(&self, id: &str) -> bool {
+        if let Some(remote) = self.remote() {
+            return remote.can(id, "queue_access");
+        }
+        self.state == Connection::Ready
+            && self.has_live_session(id)
+            && !self.moving_threads.contains(id)
+            && !self.in_terminal(id)
+            && !self.is_native_live(id)
+            && self
+                .transcript(id)
+                .is_some_and(|t| t.ready && t.verified && t.active_turn().is_some())
+            && (!self.is_antigravity() || !self.antigravity_access_choices(id).is_empty())
+    }
+
+    pub fn session_access_choices(&self, id: &str) -> Vec<crate::runtime::Access> {
+        let runtime = self.profile.route.runtime;
+        if runtime == crate::runtime::Runtime::Antigravity {
+            if self.remote().is_some() {
+                return self.host_access_choices(id).unwrap_or_default().to_vec();
+            }
+            return self.antigravity_access_choices(id);
+        }
+        crate::runtime::Access::choices(runtime).to_vec()
+    }
+
     pub fn can_change_access(&self, id: &str) -> bool {
         if let Some(remote) = self.remote() {
             return remote.can(id, "access");
         }
-        if self.is_antigravity() {
-            return self.can_send(Some(id))
+        self.can_queue_access(id) || self.can_apply_access(id)
+    }
+
+    pub(super) fn can_apply_access(&self, id: &str) -> bool {
+        if self.is_opencode() {
+            return self.opencode_can_send(Some(id)) && !self.access_in_flight(id);
+        }
+        if self.can_configure_saved_antigravity(id) || self.can_configure_saved_codex(id) {
+            return true;
+        }
+        let ready = self.ready_to_send_runtime(Some(id));
+        if self.is_antigravity() && self.antigravity_access_choices(id).is_empty() {
+            return false;
+        }
+        (ready
+            && (!self.sending(Some(id))
+                || (self.resume_held(id) && self.resume_sends.contains(id)))
+            || self.can_configure_saved_claude(id))
+            && self
+                .transcript(id)
+                .is_some_and(|t| t.active_turn().is_none())
+            && !self
+                .asks
+                .iter()
+                .any(|a| !a.reply_as_message && a.thread.as_deref() == Some(id))
+            && !self.access_in_flight(id)
+    }
+
+    fn can_configure_saved_codex(&self, id: &str) -> bool {
+        self.profile.route.runtime == crate::runtime::Runtime::Codex && self.can_resume_send(id)
+    }
+
+    pub(super) fn access_blocks_send(&self, id: &str) -> bool {
+        self.access_in_flight(id)
+            || (self.queued_access.contains_key(id)
                 && self
                     .transcript(id)
-                    .is_some_and(|t| t.active_turn().is_none())
-                && !self.antigravity_access_choices(id).is_empty();
-        }
-        if self.is_opencode() {
-            return self.can_send(Some(id));
-        }
-        (self.can_send(Some(id))
-            || self.can_configure_saved_claude(id)
-            || (self.resume_held(id)
-                && self.resume_sends.contains(id)
-                && self.ready_to_send(Some(id))))
-            && self.transcripts[id].active_turn().is_none()
-            && !self.asks.iter().any(|a| a.thread.as_deref() == Some(id))
-            && !self
-                .pending
-                .values()
-                .any(|(_, p)| matches!(p,super::Pending::Access(t) if t==id))
+                    .is_none_or(|t| t.active_turn().is_none()))
     }
+
+    fn access_in_flight(&self, id: &str) -> bool {
+        if self.is_opencode() {
+            return self.opencode_changing_access(id);
+        }
+        self.pending.values().any(
+            |(_, request)| matches!(request, super::Pending::Access { thread, .. } if thread == id),
+        )
+    }
+
+    pub(super) fn flush_access_changes(&mut self) {
+        let ready: Vec<_> = self
+            .queued_access
+            .keys()
+            .filter(|id| {
+                matches!(self.state, Connection::Closed(_))
+                    || !self.has_live_session(id)
+                    || self.can_apply_access(id)
+            })
+            .cloned()
+            .collect();
+        for id in ready {
+            let preset = self.queued_access.remove(&id).expect("queued mode");
+            self.changed.transcript(&id);
+            let result = if self.state == Connection::Ready && self.has_live_session(&id) {
+                self.apply_access(&id, preset)
+            } else {
+                Err(io::Error::other(
+                    "The session closed before its permissions could change.",
+                ))
+            };
+            if let Err(error) = result {
+                self.notice = Some(error.to_string());
+                self.changed.mark(Changed::NOTICE);
+            }
+        }
+    }
+
     /// Whether the host advertised choosing the mode of the next conversation.
     /// The scope advertises `access` beside `start`; a local store can always
     /// choose one for its own draft.
@@ -214,12 +330,35 @@ impl Store {
         if self.remote().is_some() {
             return self.forward(crate::actions::Action::SetAccess(id.into(), preset));
         }
-        if !self.can_change_access(id)
-            || !crate::runtime::Access::choices(self.profile.route.runtime).contains(&preset)
-        {
+        if !self.session_access_choices(id).contains(&preset) {
+            return Err(io::Error::other(
+                "Permissions cannot be changed to that mode for this thread",
+            ));
+        }
+        if self.can_queue_access(id) {
+            if self.applied_access(Some(id)) == Some(preset) {
+                self.queued_access.remove(id);
+            } else {
+                self.queued_access.insert(id.to_owned(), preset);
+            }
+            self.changed.transcript(id);
+            return Ok(());
+        }
+        if !self.can_apply_access(id) {
             return Err(io::Error::other(
                 "Permissions cannot be changed for this thread right now",
             ));
+        }
+        if self.queued_access.remove(id).is_some() {
+            self.changed.transcript(id);
+        }
+        self.apply_access(id, preset)
+    }
+
+    fn apply_access(&mut self, id: &str, preset: crate::runtime::Access) -> io::Result<()> {
+        if self.can_configure_saved_codex(id) {
+            self.restore_requested_resume_access(id, preset);
+            return Ok(());
         }
         if self.is_antigravity() {
             return self.antigravity_set_access(id, preset);
@@ -238,12 +377,24 @@ impl Store {
             }
             return self.claude_mode(id, preset);
         }
+        self.request_codex_access(id, preset, None)
+    }
+
+    pub(super) fn request_codex_access(
+        &mut self,
+        id: &str,
+        preset: crate::runtime::Access,
+        follow_up: Option<super::compose::Submit>,
+    ) -> io::Result<()> {
         self.request(
             crate::codex::request::Call::Access {
                 thread: id.into(),
                 preset,
             },
-            super::Pending::Access(id.into()),
+            super::Pending::Access {
+                thread: id.into(),
+                follow_up: follow_up.map(Box::new),
+            },
         )
     }
     pub(super) fn notification(&mut self, notice: Notification) -> io::Result<()> {
