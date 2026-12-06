@@ -12,9 +12,9 @@ use crate::{
     remote,
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
-    relative, rgb,
+    AnyElement, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, relative, rgb,
 };
 use gpui_component::{ActiveTheme as _, button::ButtonVariants as _};
 use ox_desk_core::file_links::{FileLink, LinkTarget, classify};

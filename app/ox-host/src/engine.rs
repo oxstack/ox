@@ -1541,17 +1541,19 @@ impl Engine {
                         message: "This project is not available on this host.".into(),
                     }
                 } else {
-                    let codex_home =
-                        std::env::var_os("CODEX_HOME")
-                            .map(PathBuf::from)
-                            .or_else(|| {
-                                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
-                            });
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let codex_home = std::env::var_os("CODEX_HOME")
+                        .map(PathBuf::from)
+                        .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+                    let allow_outside =
+                        crate::workspace_files::allow_outside_workspace(codex_home.as_deref());
                     match crate::workspace_files::read(
                         &project,
                         &path,
                         &self.state_dir,
                         codex_home.as_deref(),
+                        home.as_deref(),
+                        allow_outside,
                     ) {
                         Ok(file) => Server::WorkspaceFile { id: key, file },
                         Err(message) => Server::Error {

@@ -1,8 +1,11 @@
 //! Bounded, read-only workspace file preview for paired remote clients.
 //!
-//! Reads are strictly confined to a known project directory and its linked Git
-//! worktrees, after canonicalization, and never expose OX secret files or
-//! special filesystem nodes (FIFOs, sockets, devices).
+//! By default, reads are confined to a known project directory and its linked
+//! Git worktrees after canonicalization. The host operator can lift the
+//! workspace containment boundary with `[host] allow_outside_workspace_preview
+//! = true` in `codeox.toml` or `OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW=1`. OX
+//! credential/state files and special filesystem nodes (FIFOs, sockets,
+//! devices) are never readable remotely.
 use ox_desk_core::{file_links::percent_decode_utf8, host_protocol::WorkspaceFile};
 use std::{
     fs::{self, File},
@@ -15,26 +18,55 @@ pub(crate) const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 /// Maximum sorted directory entries returned in one directory preview.
 const MAX_DIRECTORY_ENTRIES: usize = 200;
 
+/// Whether the host operator opted into previewing files outside the thread's
+/// workspace (via `OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW=1` or `[host]
+/// allow_outside_workspace_preview = true` in `codeox.toml`).
+pub(crate) fn allow_outside_workspace(codex_home: Option<&Path>) -> bool {
+    if std::env::var("OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    {
+        return true;
+    }
+    allow_outside_in_config(codex_home)
+}
+
+fn allow_outside_in_config(codex_home: Option<&Path>) -> bool {
+    let Some(dir) = codex_home else {
+        return false;
+    };
+    let Ok(Some(doc)) = crate::worker_placement::read_document(&dir.join("codeox.toml")) else {
+        return false;
+    };
+    doc.get("host")
+        .and_then(|host| host.get("allow_outside_workspace_preview"))
+        .and_then(toml_edit::Item::as_bool)
+        .unwrap_or(false)
+}
+
 /// Read a bounded preview of `path` within `project` (or one of its linked Git
-/// worktrees), excluding `state_dir` and OX secret files.
+/// worktrees, or anywhere on the host when `allow_outside` is true), excluding
+/// `state_dir` and OX secret files.
 pub(crate) fn read(
     project: &Path,
     path: &Path,
     state_dir: &Path,
     codex_home: Option<&Path>,
+    home: Option<&Path>,
+    allow_outside: bool,
 ) -> Result<WorkspaceFile, String> {
     if !project.is_absolute() {
         return Err("Workspace root must be an absolute path.".into());
     }
     let canonical_project = fs::canonicalize(project)
         .map_err(|_| "This project folder is no longer available on the host.".to_owned())?;
-    let candidate = resolve_candidate(&canonical_project, path)?;
+    let candidate = resolve_candidate(&canonical_project, path, home)?;
     let canonical = fs::canonicalize(&candidate)
         .map_err(|_| "File not found in this workspace on the host.".to_owned())?;
 
-    if !within_workspace(&canonical_project, &canonical) {
+    if !allow_outside && !within_workspace(&canonical_project, &canonical) {
         return Err(
-            "This path is outside the thread's workspace and cannot be previewed remotely. Copy the path to open it on the host."
+            "This path is outside the thread's workspace. Set [host] allow_outside_workspace_preview = true in codeox.toml (or OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW=1 on the host) to preview files outside the workspace, or copy the path."
                 .into(),
         );
     }
@@ -126,18 +158,32 @@ pub(crate) fn read(
     })
 }
 
-fn resolve_candidate(canonical_project: &Path, requested: &Path) -> Result<PathBuf, String> {
+fn resolve_candidate(
+    canonical_project: &Path,
+    requested: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
     if requested.as_os_str().is_empty() {
         return Err("File path is empty.".into());
     }
-    let join = |p: &Path| {
-        if p.is_absolute() {
+    let join = |p: &Path| -> Result<PathBuf, String> {
+        if let Ok(rest) = p.strip_prefix("~") {
+            let home = home.ok_or_else(|| {
+                "Home directory is not set on this host to expand a ~/ path.".to_owned()
+            })?;
+            return Ok(if rest.as_os_str().is_empty() {
+                home.to_path_buf()
+            } else {
+                home.join(rest)
+            });
+        }
+        Ok(if p.is_absolute() {
             p.to_path_buf()
         } else {
             canonical_project.join(p)
-        }
+        })
     };
-    let primary = join(requested);
+    let primary = join(requested)?;
     if primary.exists() {
         return Ok(primary);
     }
@@ -146,7 +192,7 @@ fn resolve_candidate(canonical_project: &Path, requested: &Path) -> Result<PathB
         && let Some(decoded) = percent_decode_utf8(raw)
         && !decoded.contains('\0')
     {
-        let fallback = join(Path::new(&decoded));
+        let fallback = join(Path::new(&decoded))?;
         if fallback.exists() {
             return Ok(fallback);
         }
@@ -229,36 +275,38 @@ fn git_worktree_roots(canonical_project: &Path) -> Vec<PathBuf> {
     roots
 }
 
-fn find_git_common_dir(start: &Path) -> Option<PathBuf> {
-    for dir in start.ancestors() {
-        let dot_git = dir.join(".git");
-        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
-            continue;
+/// Check only `canonical_project/.git` (never walk up into ancestor directories
+/// such as `$HOME` or `/tmp`) and require a `HEAD` file so empty `.git` folders
+/// are never treated as repository roots.
+fn find_git_common_dir(canonical_project: &Path) -> Option<PathBuf> {
+    let dot_git = canonical_project.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        let canon = fs::canonicalize(&dot_git).ok()?;
+        return canon.join("HEAD").is_file().then_some(canon);
+    }
+    if meta.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let gitdir_raw = content.trim().strip_prefix("gitdir:")?.trim();
+        let gitdir = if Path::new(gitdir_raw).is_absolute() {
+            PathBuf::from(gitdir_raw)
+        } else {
+            canonical_project.join(gitdir_raw)
         };
-        if meta.is_dir() {
-            return fs::canonicalize(&dot_git).ok();
-        }
-        if meta.is_file() {
-            let content = fs::read_to_string(&dot_git).ok()?;
-            let gitdir_raw = content.trim().strip_prefix("gitdir:")?.trim();
-            let gitdir = if Path::new(gitdir_raw).is_absolute() {
-                PathBuf::from(gitdir_raw)
+        let gitdir = fs::canonicalize(gitdir).ok()?;
+        let commondir_file = gitdir.join("commondir");
+        let common = if let Ok(common_raw) = fs::read_to_string(&commondir_file) {
+            let common_raw = common_raw.trim();
+            let path = if Path::new(common_raw).is_absolute() {
+                PathBuf::from(common_raw)
             } else {
-                dir.join(gitdir_raw)
+                gitdir.join(common_raw)
             };
-            let gitdir = fs::canonicalize(gitdir).ok()?;
-            let commondir_file = gitdir.join("commondir");
-            if let Ok(common_raw) = fs::read_to_string(&commondir_file) {
-                let common_raw = common_raw.trim();
-                let common = if Path::new(common_raw).is_absolute() {
-                    PathBuf::from(common_raw)
-                } else {
-                    gitdir.join(common_raw)
-                };
-                return fs::canonicalize(common).ok();
-            }
-            return Some(gitdir);
-        }
+            fs::canonicalize(path).ok()?
+        } else {
+            gitdir
+        };
+        return common.join("HEAD").is_file().then_some(common);
     }
     None
 }
@@ -304,7 +352,7 @@ mod tests {
         let plan = docs.join("routines.md");
         fs::write(&plan, "# Routines\nHello\n").unwrap();
 
-        let file = read(root.path(), &plan, state.path(), None).unwrap();
+        let file = read(root.path(), &plan, state.path(), None, None, false).unwrap();
         assert_eq!(file.content.as_deref(), Some("# Routines\nHello\n"));
         assert!(!file.truncated);
         assert!(!file.is_binary);
@@ -315,13 +363,37 @@ mod tests {
             Path::new("docs/routines.md"),
             state.path(),
             None,
+            None,
+            false,
         )
         .unwrap();
         assert_eq!(rel.path, file.path);
 
-        let dir = read(root.path(), &docs, state.path(), None).unwrap();
+        let dir = read(root.path(), &docs, state.path(), None, None, false).unwrap();
         assert!(dir.is_directory);
         assert_eq!(dir.content.as_deref(), Some("routines.md"));
+    }
+
+    #[test]
+    fn expands_home_relative_paths_on_the_owning_host() {
+        let home = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let project = home.path().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let notes = project.join("notes.md");
+        fs::write(&notes, "home relative\n").unwrap();
+
+        let got = read(
+            &project,
+            Path::new("~/repo/notes.md"),
+            state.path(),
+            None,
+            Some(home.path()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(got.path, notes.canonicalize().unwrap());
+        assert_eq!(got.content.as_deref(), Some("home relative\n"));
     }
 
     #[test]
@@ -338,16 +410,43 @@ mod tests {
         let escape_link = root.path().join("escape.txt");
         symlink(&outside_file, &escape_link).unwrap();
 
-        assert!(read(root.path(), &outside_file, &state, Some(&codex)).is_err());
-        assert!(read(root.path(), &escape_link, &state, Some(&codex)).is_err());
+        assert!(
+            read(
+                root.path(),
+                &outside_file,
+                &state,
+                Some(&codex),
+                None,
+                false
+            )
+            .is_err()
+        );
+        assert!(read(root.path(), &escape_link, &state, Some(&codex), None, false).is_err());
+
+        fs::write(
+            codex.join("codeox.toml"),
+            "[host]\nallow_outside_workspace_preview = true\n",
+        )
+        .unwrap();
+        assert!(allow_outside_in_config(Some(&codex)));
+        let allowed = read(
+            root.path(),
+            &outside_file,
+            &state,
+            Some(&codex),
+            None,
+            allow_outside_in_config(Some(&codex)),
+        )
+        .unwrap();
+        assert_eq!(allowed.content.as_deref(), Some("top secret"));
 
         let host_key = state.join("iroh-key.json");
         fs::write(&host_key, "{}").unwrap();
-        assert!(read(root.path(), &host_key, &state, Some(&codex)).is_err());
+        assert!(read(root.path(), &host_key, &state, Some(&codex), None, true).is_err());
 
         let api_keys = codex.join("ox-api-keys.json");
         fs::write(&api_keys, "{}").unwrap();
-        assert!(read(root.path(), &api_keys, &state, Some(&codex)).is_err());
+        assert!(read(root.path(), &api_keys, &state, Some(&codex), None, true).is_err());
     }
 
     #[test]
@@ -359,6 +458,7 @@ mod tests {
         let wt_meta = main_repo.join(".git/worktrees/wt-483");
         fs::create_dir_all(&wt_meta).unwrap();
         fs::create_dir_all(&linked_wt).unwrap();
+        fs::write(main_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
 
         let wt_dot_git = linked_wt.join(".git");
         fs::write(&wt_dot_git, format!("gitdir: {}\n", wt_meta.display())).unwrap();
@@ -373,14 +473,21 @@ mod tests {
         fs::write(&target, "Worktree plan\n").unwrap();
 
         // Reading a file in the linked worktree from the main repo project succeeds.
-        let from_main = read(&main_repo, &target, state.path(), None).unwrap();
+        let from_main = read(&main_repo, &target, state.path(), None, None, false).unwrap();
         assert_eq!(from_main.content.as_deref(), Some("Worktree plan\n"));
 
         // And reading a file in the main repo from the linked worktree succeeds.
         let main_file = main_repo.join("README.md");
         fs::write(&main_file, "Main readme\n").unwrap();
-        let from_wt = read(&linked_wt, &main_file, state.path(), None).unwrap();
+        let from_wt = read(&linked_wt, &main_file, state.path(), None, None, false).unwrap();
         assert_eq!(from_wt.content.as_deref(), Some("Main readme\n"));
+
+        // An ancestor .git directory must never widen containment to sibling folders.
+        let nested = main_repo.join("packages/sub");
+        let sibling = main_repo.join("sibling.txt");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(&sibling, "sibling\n").unwrap();
+        assert!(read(&nested, &sibling, state.path(), None, None, false).is_err());
     }
 
     #[test]
@@ -389,7 +496,7 @@ mod tests {
         let state = TempDir::new().unwrap();
         let bin = root.path().join("image.bin");
         fs::write(&bin, b"\x89PNG\r\n\x1a\n\0\0\0").unwrap();
-        let got = read(root.path(), &bin, state.path(), None).unwrap();
+        let got = read(root.path(), &bin, state.path(), None, None, false).unwrap();
         assert!(got.is_binary);
         assert!(got.content.is_none());
 
@@ -398,7 +505,7 @@ mod tests {
         let mut data = vec![b'a'; MAX_PREVIEW_BYTES - 1];
         data.extend_from_slice("étail".as_bytes());
         fs::write(&big, &data).unwrap();
-        let got = read(root.path(), &big, state.path(), None).unwrap();
+        let got = read(root.path(), &big, state.path(), None, None, false).unwrap();
         assert!(!got.is_binary);
         assert!(got.truncated);
         assert_eq!(got.content.as_ref().unwrap().len(), MAX_PREVIEW_BYTES - 1);
