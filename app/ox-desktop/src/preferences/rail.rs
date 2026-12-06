@@ -59,15 +59,9 @@ pub(super) fn nav_rail_item(
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     let (id, label) = (id.into(), label.into());
-    let button = Button::new(id.clone())
-        .ghost()
-        .label(label.clone())
-        .w_full()
-        .h(px(SEGMENTED_HEIGHT))
+    crate::kit::nav_row(id, label.clone(), SEGMENTED_HEIGHT, enabled, click)
         .px(px(SPACE_S + 2.))
-        .justify_start()
         .flex_shrink_0()
-        .rounded(px(CONTROL_RADIUS))
         .border_l_2()
         .border_color(if selected {
             Hsla::from(rgb(p.accent))
@@ -77,11 +71,14 @@ pub(super) fn nav_rail_item(
         .when_some(segmented_background(p, selected), |b, bg| b.bg(bg))
         .text_color(rgb(if selected { p.fg } else { p.muted }))
         .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
-        .accessibility_label(label.clone())
-        .disabled(!enabled)
-        .tab_stop(enabled)
-        .on_click(click);
-    crate::platform::layout_probe::mark(button, &id, &label, enabled)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_size(p.text(Step::Ui))
+                .child(label),
+        )
 }
 
 /// One entry in the fixed Settings rail, with words that find it in the filter.

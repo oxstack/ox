@@ -314,6 +314,7 @@ impl Host {
             .when(scoped, |d| {
                 d.child(
                     row()
+                        .flex_wrap()
                         .justify_between()
                         .child(crate::kit::toolbar_button(
                             p,
@@ -328,33 +329,40 @@ impl Host {
             .child(
                 row()
                     .gap(px(SPACE_XS))
+                    .flex_wrap()
                     .justify_between()
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(p.text(Step::Ui) * 4.)
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(p.text(Step::Ui) * 1.25)
                             .child(title.clone()),
                     )
-                    .child(self.navigator_tools(p, cx))
                     .child(
-                        crate::kit::button(
-                            p,
-                            "new-session",
-                            new_label,
-                            true,
-                            scoped || pane_ready || scratch_ready,
-                            cx.listener(|s, _, w, cx| s.start_navigator_thread(w, cx)),
-                        )
-                        .tooltip(if scoped && !needs_folder {
-                            format!("New thread in {title}")
-                        } else if needs_folder {
-                            "Choose a folder for this project".to_owned()
-                        } else {
-                            "New thread on this host".to_owned()
-                        }),
+                        row()
+                            .gap(px(SPACE_XS))
+                            .child(self.navigator_tools(p, cx))
+                            .child(
+                                crate::kit::button(
+                                    p,
+                                    "new-session",
+                                    new_label,
+                                    true,
+                                    scoped || pane_ready || scratch_ready,
+                                    cx.listener(|s, _, w, cx| s.start_navigator_thread(w, cx)),
+                                )
+                                .tooltip(
+                                    if scoped && !needs_folder {
+                                        format!("New thread in {title}")
+                                    } else if needs_folder {
+                                        "Choose a folder for this project".to_owned()
+                                    } else {
+                                        "New thread on this host".to_owned()
+                                    },
+                                ),
+                            ),
                     ),
             )
     }

@@ -254,10 +254,11 @@ pub fn micro_label(p: Palette, text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
-/// A text input on the control grid: 32 px tall with the control radius.
+/// A text input on the control grid that grows with the native editor at large text sizes.
 pub fn input(editor: &gpui::Entity<gpui_component::input::InputState>) -> gpui::Div {
     gpui::div()
-        .h(px(CONTROL_HEIGHT))
+        .min_h(px(CONTROL_HEIGHT))
+        .flex_shrink_0()
         .rounded(px(CONTROL_RADIUS))
         .overflow_hidden()
         .child(gpui_component::input::Input::new(editor))

@@ -1054,11 +1054,6 @@ impl Host {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let settings_label = if self.preferences.is_some() {
-            "Back to thread"
-        } else {
-            "Settings"
-        };
         let pane = self.panes[self.active].downgrade();
         let usage = gpui_component::popover::Popover::new("sidebar-usage")
             .anchor(Anchor::BottomLeft)
@@ -1077,18 +1072,23 @@ impl Host {
         let running = self.running.clone();
         row()
             .flex_shrink_0()
-            .h(px(44.))
+            .flex_wrap()
             .px(px(crate::kit::GUTTER))
+            .py(px(SPACE_S))
             .gap(px(SPACE_XS))
             .child(
                 crate::kit::toolbar_button(
                     p,
                     "settings",
-                    settings_label,
+                    "Settings",
                     true,
                     cx.listener(|s, _, w, cx| s.show_settings(w, cx)),
                 )
-                .when(self.preferences.is_some(), |b| b.text_color(rgb(p.accent))),
+                .when(self.preferences.is_some(), |b| {
+                    b.bg(rgb(p.raised))
+                        .text_color(rgb(p.accent))
+                        .tooltip("Back to thread")
+                }),
             )
             .child(crate::kit::icon(
                 p,
@@ -3410,19 +3410,23 @@ impl Host {
                         );
                         Self::navigator_section(p, width, "Activity")
                             .child(
-                                crate::kit::nav_row(id, label, 24., true, toggle)
+                                crate::kit::nav_row(id, label.clone(), 24., true, toggle)
                                     .w_auto()
                                     .max_w(width * 0.58)
+                                    .flex_shrink_1()
                                     .min_w_0()
+                                    .tooltip(label)
                                     .child(
-                                        div()
-                                            .truncate()
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(SPACE_XS))
                                             .text_size(p.text(Step::Meta))
                                             .text_color(rgb(p.muted))
-                                            .child(format!(
-                                                "{title}  {count}  {}",
+                                            .child(div().min_w_0().truncate().child(title))
+                                            .child(div().flex_shrink_0().child(format!(
+                                                "{count} {}",
                                                 if *folded { "▸" } else { "▾" }
-                                            )),
+                                            ))),
                                     ),
                             )
                             .into_any_element()
@@ -4408,6 +4412,7 @@ impl Host {
                 row()
                     .px(gutter)
                     .pt(px(SPACE_XS))
+                    .flex_wrap()
                     .justify_between()
                     .when(self.navigator.project.is_none(), |row| {
                         row.child(self.grouping_control(p, cx))
