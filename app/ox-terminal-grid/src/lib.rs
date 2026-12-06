@@ -1,6 +1,31 @@
 //! Owned terminal viewport shared by the VT engine and remote clients.
 use serde::{Deserialize, Serialize};
 
+/// Defaults sent by the client before launch and when its appearance changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientTheme {
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+    pub cursor: [u8; 3],
+    pub ansi: [[u8; 3]; 16],
+}
+
+impl ClientTheme {
+    pub fn palette(self) -> [[u8; 3]; 256] {
+        let mut palette = [[0; 3]; 256];
+        palette[..16].copy_from_slice(&self.ansi);
+
+        const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        for (index, color) in palette[16..232].iter_mut().enumerate() {
+            *color = [LEVELS[index / 36], LEVELS[index / 6 % 6], LEVELS[index % 6]];
+        }
+        for (index, color) in palette[232..].iter_mut().enumerate() {
+            *color = [8 + index as u8 * 10; 3];
+        }
+        palette
+    }
+}
+
 /// An owned viewport. It remains valid as the terminal writes, resizes or scrolls.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grid {
