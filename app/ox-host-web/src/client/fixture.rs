@@ -215,6 +215,13 @@ fn native_desktop() {
             serde_json::from_str::<Control>(&running).unwrap(),
             Control::Running { running: true }
         ));
+        let Message::Text(session) = frame(&mut socket).await else {
+            panic!("expected terminal session information");
+        };
+        assert!(matches!(
+            serde_json::from_str::<Control>(&session).unwrap(),
+            Control::Session { .. }
+        ));
         let Message::Binary(initial) = frame(&mut socket).await else {
             panic!("expected initial terminal viewport");
         };
