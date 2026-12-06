@@ -1536,37 +1536,60 @@ impl Engine {
                 if key.is_empty() || key.len() > 256 {
                     return Err(io::Error::other("Invalid workspace file request ID"));
                 }
-                let known =
-                    crate::projects::known(&self.config, &self.state_dir, self.scope_projects());
-                let frame = if !known.contains(&project) {
-                    Server::Error {
-                        id: Some(key),
-                        message: "This project is not available on this host.".into(),
-                    }
-                } else {
-                    let home = std::env::var_os("HOME").map(PathBuf::from);
-                    let codex_home = std::env::var_os("CODEX_HOME")
-                        .map(PathBuf::from)
-                        .or_else(|| home.as_ref().map(|h| h.join(".codex")));
-                    let allow_outside =
-                        crate::workspace_files::allow_outside_workspace(codex_home.as_deref());
-                    match crate::workspace_files::read(
-                        &project,
-                        &path,
-                        literal_path.as_deref(),
-                        &self.state_dir,
-                        codex_home.as_deref(),
-                        home.as_deref(),
-                        allow_outside,
-                    ) {
-                        Ok(file) => Server::WorkspaceFile { id: key, file },
-                        Err(message) => Server::Error {
-                            id: Some(key),
-                            message,
+                // Workspace file and directory reads touch the filesystem (and
+                // potentially slow mounts or large directories), so run them off
+                // the single engine loop to keep live sessions and approvals responsive.
+                let config = self.config.clone();
+                let state_dir = self.state_dir.clone();
+                let scopes = self.scope_projects();
+                let tx = self.tx.clone();
+                let err_key = key.clone();
+                let spawn = thread::Builder::new()
+                    .name("ox-workspace-file".into())
+                    .spawn(move || {
+                        let known = crate::projects::known(&config, &state_dir, scopes);
+                        let frame = if !known.contains(&project) {
+                            Server::Error {
+                                id: Some(key),
+                                message: "This project is not available on this host.".into(),
+                            }
+                        } else {
+                            let home = std::env::var_os("HOME").map(PathBuf::from);
+                            let codex_home = std::env::var_os("CODEX_HOME")
+                                .map(PathBuf::from)
+                                .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+                            let allow_outside = crate::workspace_files::allow_outside_workspace(
+                                codex_home.as_deref(),
+                            );
+                            match crate::workspace_files::read(
+                                &project,
+                                &path,
+                                literal_path.as_deref(),
+                                &state_dir,
+                                codex_home.as_deref(),
+                                home.as_deref(),
+                                allow_outside,
+                            ) {
+                                Ok(file) => Server::WorkspaceFile { id: key, file },
+                                Err(message) => Server::Error {
+                                    id: Some(key),
+                                    message,
+                                },
+                            }
+                        };
+                        // `Discovered` delivers any finished reply to its client.
+                        let _ = tx.send(Message::Discovered(id, Box::new(frame)));
+                    });
+                if let Err(err) = spawn {
+                    return self.reply(
+                        id,
+                        Server::Error {
+                            id: Some(err_key),
+                            message: format!("Could not start workspace file preview: {err}"),
                         },
-                    }
-                };
-                self.reply(id, frame)
+                    );
+                }
+                Ok(())
             }
             Client::RoutineDevice {
                 id: key,
@@ -13070,13 +13093,50 @@ mod tests {
         let refused_project = ask(Client::ReadWorkspaceFile {
             id: "r3".into(),
             project: root.clone(),
-            path: plan,
+            path: plan.clone(),
             literal_path: None,
         });
         assert!(
             matches!(&refused_project, Server::Error { id: Some(id), .. } if id == "r3"),
             "{refused_project:?}"
         );
+
+        // Pipelined preview + engine requests both resolve cleanly when file reads run off-loop.
+        mailbox
+            .send(Message::Request(
+                1,
+                Box::new(Client::ReadWorkspaceFile {
+                    id: "r4".into(),
+                    project: project.clone(),
+                    path: plan.parent().unwrap().to_path_buf(),
+                    literal_path: None,
+                }),
+            ))
+            .unwrap();
+        mailbox
+            .send(Message::Request(
+                1,
+                Box::new(Client::NewScratch { id: "s2".into() }),
+            ))
+            .unwrap();
+        let mut saw_dir = false;
+        let mut saw_scratch = false;
+        for _ in 0..2 {
+            let reply = serde_json::from_slice::<Server>(
+                &frames.recv_timeout(WAIT).expect("pipelined reply"),
+            )
+            .unwrap();
+            match reply {
+                Server::WorkspaceFile { id, file } if id == "r4" => {
+                    assert!(file.is_directory);
+                    assert_eq!(file.content.as_deref(), Some("routines.md"));
+                    saw_dir = true;
+                }
+                Server::Scratch { id, .. } if id == "s2" => saw_scratch = true,
+                other => panic!("unexpected pipelined reply: {other:?}"),
+            }
+        }
+        assert!(saw_dir && saw_scratch);
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
