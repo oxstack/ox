@@ -261,6 +261,19 @@ def run(root, host, ox, claude):
             thread = opened["thread"]
             first = phone.until(ask)
             assert first["thread"] == thread and first["token"]
+
+            def mode_changed(value):
+                return lambda frame: any(c.get("session", {}).get("id") == thread
+                                         and c["session"]["detail"].get("access") == value
+                                         for c in frame.get("changes", []))
+
+            phone.act(scope, "queue-plan", {"set_access": [thread, "plan"]})
+            phone.until(lambda f: f.get("id") == "queue-plan" and f["type"] == "ack")
+            phone.open(None)
+            frame = phone.until(lambda f: f["type"] == "snapshot")
+            detail = next(row["detail"] for row in frame["scopes"][0]["sessions"] if row["id"] == thread)
+            assert detail["access"] != "plan" and detail["queued_access"] == "plan", detail
+            assert any(a["id"] == first["id"] for a in frame["scopes"][0]["asks"])
             # Disconnect the creator while a stock approval is outstanding.
             desktop.close()
             rival = Client(env["OX_HOST_SOCKET"])
@@ -298,6 +311,13 @@ def run(root, host, ox, claude):
             replay.until(lambda f: (n:=change(f,"notification")) and n["event"]=="finished")
             assert (project / "approved.txt").read_text().strip()=="accepted"
             (project / "approved.txt").unlink()
+            replay.open(scope)
+            replay.until(lambda f: mode_changed("plan")(f) or any(
+                r["id"] == thread and r["detail"].get("access") == "plan"
+                for unit in f.get("scopes", []) for r in unit["sessions"]
+            ))
+            replay.act(scope, "restore-default", {"set_access": [thread, "default"]})
+            replay.until(mode_changed("default"))
             replay.act(scope,"next",{"send_text":[thread,"APPROVAL interrupted"]})
             old = replay.until(ask)
             # The durable cursor and retired approvals survive abrupt host death.
@@ -321,8 +341,21 @@ def run(root, host, ox, claude):
             restored.until(lambda f:f["type"]=="snapshot")
             restored.act(scope,"stale",{"answer_ask":[old["id"],0]},old["token"])
             restored.until(lambda f:f["type"]=="error" and f["id"]=="stale" and "earlier runtime" in f["message"])
-            restored.close()
             assert not (project/"approved.txt").exists()
+            policy = Path(env["OX_HOST_STATE_DIR"]) / "host-mode-policy.json"
+            policy.write_text(json.dumps("yolo_asks_every_time"))
+            restored.act(scope, "review-new-lead", {"send_text": [None, "APPROVAL reviewed lead"]})
+            review = restored.until(ask)
+            assert review["thread"] is None and "Open this session in YOLO" in review["title"], review
+            assert not (project/"approved.txt").exists()
+            restored.act(scope, "approve-lead", {"answer_ask": [review["id"], 0]}, review["token"])
+            lead = restored.until(lambda f: f.get("id") == "review-new-lead" and f["type"] == "opened")["thread"]
+            result = restored.until(lambda f: bool(ask(f)) or ((n := change(f, "notification"))
+                                    and n["thread"] == lead and n["event"] == "finished"))
+            assert not ask(result), result
+            assert (project/"approved.txt").read_text().strip() == "accepted"
+            policy.unlink()
+            restored.close()
         worker_cases(root,stack,host_path,env,log)
     print("Stock Claude: desktop disconnect, two-device approval race, cursor replay, SIGKILL recovery, stale approval refusal passed.")
 

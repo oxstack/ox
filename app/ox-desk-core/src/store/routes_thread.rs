@@ -79,11 +79,17 @@ impl Store {
     }
     pub fn options(&self, thread: Option<&str>) -> Options {
         if let Some(r) = self.remote() {
-            return thread
-                .and_then(|id| r.options.get(id))
-                .or(self.next_options.as_ref())
-                .cloned()
-                .unwrap_or_default();
+            return match thread {
+                Some(id) => r.options.get(id).cloned().unwrap_or_else(|| Options {
+                    model: self
+                        .catalog
+                        .get(id)
+                        .and_then(|row| row.model.clone())
+                        .unwrap_or_default(),
+                    ..Options::default()
+                }),
+                None => self.next_options.clone().unwrap_or_default(),
+            };
         }
         if self.is_opencode()
             && let Billing::Api(alias) = &self.profile.route.billing
@@ -102,16 +108,21 @@ impl Store {
             caps.model.clone_from(alias);
         }
 
-        match thread.and_then(|id| self.transcript(id)) {
-            Some(t) => Options {
-                model: thread
-                    .and_then(|id| self.resume_models.get(id))
-                    .cloned()
-                    .or_else(|| t.model.clone())
-                    .unwrap_or(caps.model),
-                effort: t.effort.clone(),
-                tier: t.tier.clone(),
-            },
+        match thread {
+            Some(id) => {
+                let transcript = self.transcript(id);
+                Options {
+                    model: self
+                        .resume_models
+                        .get(id)
+                        .cloned()
+                        .or_else(|| transcript.and_then(|t| t.model.clone()))
+                        .or_else(|| self.catalog.get(id).and_then(|row| row.model.clone()))
+                        .unwrap_or(caps.model),
+                    effort: transcript.and_then(|t| t.effort.clone()),
+                    tier: transcript.and_then(|t| t.tier.clone()),
+                }
+            }
             None => self.next_options.clone().unwrap_or(Options {
                 model: caps.model,
                 effort: None,

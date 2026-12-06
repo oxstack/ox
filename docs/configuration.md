@@ -947,6 +947,10 @@ Open **Start worker** on desktop or in the web UI. **Same as parent** is the def
 
 A new worker link starts with launches, memory sync and session moves on. The receiving host turns any of them off per link under **Worker host links**, or with `ox host memory-sync <device> off` and `ox host moves <device> off`. `ox host memory-sync` exchanges non-`local_only` memories with links that allow it. Links paired before these grants defaulted to on keep their saved setting, and a re-paired link keeps what the receiver turned off.
 
+For a new lead conversation, **YOLO asks every time** proposes YOLO and waits
+for you to approve before sending the first message. You can choose the offered
+lower mode at the prompt, or set a lower mode in the draft before sending.
+
 **Maximum worker mode** on the incoming link caps the parent’s permission. With **Follow interface**, a link that allows YOLO lets a YOLO parent start a remote YOLO worker directly. **YOLO asks every time** requires approval on the receiving host. The other host starting modes set the worker’s starting mode within its allowed permission. A lower request from the parent still applies.
 
 A hosted parent can answer eligible remote worker requests with `answer_ox_worker`. Its current permission, the receiving link’s ceiling and the worker’s permission govern approvals. Either host can leave requests to the operator, and the sending project’s worker approval rules still apply.
