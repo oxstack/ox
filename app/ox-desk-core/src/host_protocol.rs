@@ -222,6 +222,14 @@ pub enum Client {
     NewScratch {
         id: String,
     },
+    /// Read a bounded preview of a file or directory inside a known project or one of
+    /// its git worktrees. Send only to a host that lists `WORKSPACE_FILES`. Answered by
+    /// `Server::WorkspaceFile` or `Server::Error { id: Some(id) }`.
+    ReadWorkspaceFile {
+        id: String,
+        project: PathBuf,
+        path: PathBuf,
+    },
     /// The parent-agent tools of such a gateway.
     WorkerCall {
         id: String,
@@ -411,6 +419,9 @@ pub const PROJECTS_REPAIR: &str = "projects_repair";
 
 /// Hosts that accept `Client::NewScratch`.
 pub const SCRATCH: &str = "scratch_threads";
+
+/// Hosts that accept `Client::ReadWorkspaceFile`.
+pub const WORKSPACE_FILES: &str = "workspace_files";
 
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";
@@ -723,11 +734,39 @@ pub enum Server {
         id: String,
         path: PathBuf,
     },
+    /// A bounded read-only preview of a workspace file or directory. Answers
+    /// `Client::ReadWorkspaceFile`.
+    WorkspaceFile {
+        id: String,
+        file: WorkspaceFile,
+    },
     Error {
         id: Option<String>,
         message: String,
     },
 }
+/// A bounded, read-only preview of a file or directory inside a workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkspaceFile {
+    /// Canonical path on the owning host.
+    pub path: PathBuf,
+    /// UTF-8 text content for text files, or newline-joined sorted names for directories.
+    /// `None` when `is_binary` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Whether `content` was truncated at the host's preview budget.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Total file size in bytes (or total entry count for directories).
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub is_directory: bool,
+    #[serde(default)]
+    pub is_binary: bool,
+}
+
 /// One live process the host runs for a project and billing route.
 ///
 /// A Claude process serves one thread. A Codex app-server serves a scope and lists

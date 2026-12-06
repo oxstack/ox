@@ -948,6 +948,7 @@ impl Engine {
                     wire::PROJECT_WORKER_RULES,
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
+                    wire::WORKSPACE_FILES,
                     wire::NEW_THREAD_ROUTE,
                     wire::LIVE_ACTIVITY_STATUS,
                     "host_status",
@@ -1521,6 +1522,45 @@ impl Engine {
                         id: Some(key),
                         message,
                     },
+                };
+                self.reply(id, frame)
+            }
+            Client::ReadWorkspaceFile {
+                id: key,
+                project,
+                path,
+            } => {
+                if key.is_empty() || key.len() > 256 {
+                    return Err(io::Error::other("Invalid workspace file request ID"));
+                }
+                let known =
+                    crate::projects::known(&self.config, &self.state_dir, self.scope_projects());
+                let frame = if !known.contains(&project) {
+                    Server::Error {
+                        id: Some(key),
+                        message: "This project is not available on this host.".into(),
+                    }
+                } else {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let codex_home = std::env::var_os("CODEX_HOME")
+                        .map(PathBuf::from)
+                        .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+                    let allow_outside =
+                        crate::workspace_files::allow_outside_workspace(codex_home.as_deref());
+                    match crate::workspace_files::read(
+                        &project,
+                        &path,
+                        &self.state_dir,
+                        codex_home.as_deref(),
+                        home.as_deref(),
+                        allow_outside,
+                    ) {
+                        Ok(file) => Server::WorkspaceFile { id: key, file },
+                        Err(message) => Server::Error {
+                            id: Some(key),
+                            message,
+                        },
+                    }
                 };
                 self.reply(id, frame)
             }
@@ -12903,6 +12943,98 @@ mod tests {
         );
         assert!(list(&ask).projects.is_empty());
         assert!(ox.is_dir() && scratch.is_dir());
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn workspace_file_preview_reads_known_workspace_files_and_refuses_outside_paths() {
+        const WAIT: Duration = Duration::from_secs(20);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let outside = root.join("outside.txt");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&outside, "outside secret").unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: root.join("desktop"),
+        };
+        let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
+        let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
+        engine.scratch_root = Some(root.join("threads"));
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let host = std::thread::spawn(move || engine.serve(rx));
+        let ask = |client: Client| {
+            mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+            serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("a reply")).unwrap()
+        };
+
+        let Server::Hello { capabilities, .. } = ask(Client::Hello {
+            version: wire::VERSION,
+        }) else {
+            panic!("hello");
+        };
+        assert!(capabilities.iter().any(|c| c == wire::WORKSPACE_FILES));
+
+        let Server::Scratch { path: project, .. } = ask(Client::NewScratch { id: "s1".into() })
+        else {
+            panic!("scratch");
+        };
+        let plan = project.join("docs/routines.md");
+        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+        std::fs::write(&plan, "# Revised plan\nLine 2\n").unwrap();
+
+        let reply = ask(Client::ReadWorkspaceFile {
+            id: "r1".into(),
+            project: project.clone(),
+            path: plan.clone(),
+        });
+        match reply {
+            Server::WorkspaceFile { id, file } => {
+                assert_eq!(id, "r1");
+                assert_eq!(file.path, plan.canonicalize().unwrap());
+                assert_eq!(file.content.as_deref(), Some("# Revised plan\nLine 2\n"));
+                assert!(!file.is_binary && !file.is_directory && !file.truncated);
+            }
+            other => panic!("expected WorkspaceFile, got {other:?}"),
+        }
+
+        let refused_outside = ask(Client::ReadWorkspaceFile {
+            id: "r2".into(),
+            project: project.clone(),
+            path: outside,
+        });
+        assert!(
+            matches!(&refused_outside, Server::Error { id: Some(id), .. } if id == "r2"),
+            "{refused_outside:?}"
+        );
+
+        let refused_project = ask(Client::ReadWorkspaceFile {
+            id: "r3".into(),
+            project: root.clone(),
+            path: plan,
+        });
+        assert!(
+            matches!(&refused_project, Server::Error { id: Some(id), .. } if id == "r3"),
+            "{refused_project:?}"
+        );
+
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
     }

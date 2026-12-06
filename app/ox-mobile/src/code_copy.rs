@@ -303,7 +303,7 @@ mod gpui_impl {
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-pub(crate) use gpui_impl::copy_pill;
+pub(crate) use gpui_impl::{copy_pill, copy_text, state};
 
 #[cfg(test)]
 mod tests {

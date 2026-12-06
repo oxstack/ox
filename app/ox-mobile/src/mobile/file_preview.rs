@@ -1,0 +1,461 @@
+//! Mobile conversation link activation and workspace file preview sheet.
+//!
+//! External web links open in the system browser (using `url_launcher` on
+//! Android where GPUI's built-in `open_url` is a no-op, and UIKit on iOS).
+//! Workspace file links open a read-only OX Arcade sheet backed by the paired
+//! host's `ReadWorkspaceFile` frame, with Copy path always available.
+use super::{Mobile, Screen, button, column};
+use crate::{
+    arcade::{self, Palette, Tone, mix},
+    code_copy::{self, CopyState},
+    file_preview::{LoadState, PAGE_LINES, ViewMode, bounded_line, format_bytes},
+    remote,
+};
+use gpui::{
+    AnyElement, AppContext as _, ClickEvent, Context, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px, relative, rgb,
+};
+use gpui_component::{
+    ActiveTheme as _, Selectable as _, button::ButtonVariants as _, text::TextView,
+};
+use ox_desk_core::file_links::{FileLink, LinkTarget, classify};
+use std::path::Path;
+
+fn open_external_url(cx: &mut gpui::App, url: &str) {
+    #[cfg(target_os = "android")]
+    if gpui_mobile::packages::url_launcher::launch_url(url).is_ok_and(|opened| opened) {
+        return;
+    }
+    cx.open_url(url);
+}
+
+impl Mobile {
+    pub(super) fn close_file_preview(&mut self, cx: &mut Context<Self>) {
+        self.file_preview_task = None;
+        if self.file_preview.close() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn activate_markdown_link(
+        &mut self,
+        href: &str,
+        cwd: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match classify(href, cwd) {
+            LinkTarget::External(url) => open_external_url(cx, &url),
+            LinkTarget::Fragment(_) | LinkTarget::Unsupported => {}
+            LinkTarget::File(file) => self.open_file_preview(file, window, cx),
+        }
+    }
+
+    fn open_file_preview(&mut self, file: FileLink, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        // Only one inline sheet is open at a time so the composer stays tucked away cleanly.
+        self.conversation_tools_open = false;
+        self.session_actions.close();
+        self.access_picker.close();
+
+        let Some(client) = self.client.clone() else {
+            self.file_preview_task = None;
+            self.file_preview.fail_immediately(
+                file,
+                "Reconnect to this host to preview this file. You can still copy the path.",
+            );
+            cx.notify();
+            return;
+        };
+        let Some(project) = self.scope.as_ref().map(|scope| scope.project.clone()) else {
+            self.file_preview_task = None;
+            self.file_preview.fail_immediately(
+                file,
+                "Open a workspace conversation to preview files from this host. You can still copy the path.",
+            );
+            cx.notify();
+            return;
+        };
+
+        let request_path = file.path.clone();
+        let generation = self.file_preview.begin(file);
+        self.file_preview_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    remote::read_workspace_file(client, project, request_path)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.file_preview.finish(generation, result) {
+                    app.file_preview_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn file_preview_sheet(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.screen != Screen::Conversation {
+            return None;
+        }
+        let preview = self.file_preview.current()?;
+        let p = Palette::get(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let title = preview.link.file_name();
+        let location = preview.link.location_label();
+        let path_text = preview.path.display().to_string();
+        let eyebrow = match &preview.state {
+            LoadState::Loaded(file) if file.is_directory => "WORKSPACE FOLDER",
+            _ => "WORKSPACE FILE",
+        };
+
+        let path_key = format!("mobile-file-path:{}:{}", self.origin, preview.generation);
+        let path_copy_state = code_copy::state(&path_key);
+        let path_label = match path_copy_state {
+            CopyState::Idle => "Copy path",
+            CopyState::Copied => "Copied ✓",
+            CopyState::Failed => "Copy failed",
+        };
+        let copy_path_value = path_text.clone();
+        let path_key_click = path_key.clone();
+
+        let copy_content = match &preview.state {
+            LoadState::Loaded(file) => file
+                .content
+                .as_ref()
+                .filter(|content| !content.is_empty())
+                .cloned(),
+            _ => None,
+        };
+        let content_key = format!("mobile-file-content:{}:{}", self.origin, preview.generation);
+        let content_copy_state = code_copy::state(&content_key);
+        let content_label = match content_copy_state {
+            CopyState::Idle => "Copy contents",
+            CopyState::Copied => "Copied ✓",
+            CopyState::Failed => "Copy failed",
+        };
+
+        let is_markdown = preview.is_markdown_file();
+        let view_mode = preview.view_mode;
+
+        let mut card =
+            arcade::card(p)
+                .id("file-preview-sheet")
+                .border_color(rgb(p.line_strong))
+                .max_h(relative(0.82))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(arcade::eyebrow(p, Tone::Accent, eyebrow, cx))
+                        .child(button("file-preview-close", "Close").ghost().on_click(
+                            cx.listener(|app, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.close_file_preview(cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.fg))
+                                .child(title),
+                        )
+                        .when_some(location, |row, loc| {
+                            row.child(arcade::status_pill(p, Tone::Accent, loc, cx))
+                        }),
+                )
+                .child(
+                    arcade::mono_well(p, cx)
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(path_text),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .when(is_markdown, |row| {
+                            row.child(
+                                button("file-preview-mode-rendered", "Rendered")
+                                    .selected(view_mode == ViewMode::Rendered)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.file_preview.set_mode(ViewMode::Rendered) {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                button("file-preview-mode-source", "Source")
+                                    .selected(view_mode == ViewMode::Source)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.file_preview.set_mode(ViewMode::Source) {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(button("file-preview-copy-path", path_label).on_click(
+                            move |_, _, cx| {
+                                code_copy::copy_text(path_key_click.clone(), &copy_path_value, cx);
+                            },
+                        ))
+                        .when_some(copy_content, |row, text| {
+                            let key = content_key.clone();
+                            row.child(button("file-preview-copy-content", content_label).on_click(
+                                move |_, _, cx| {
+                                    code_copy::copy_text(key.clone(), &text, cx);
+                                },
+                            ))
+                        }),
+                );
+
+        card = match &preview.state {
+            LoadState::Loading => card.child(
+                div()
+                    .py_2()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child("Reading file from host…"),
+            ),
+            LoadState::Error(message) => card.child(arcade::banner(
+                p,
+                Tone::Warning,
+                "UNAVAILABLE",
+                message.clone(),
+                cx,
+            )),
+            LoadState::Loaded(file) if file.is_binary => card.child(arcade::banner(
+                p,
+                Tone::Muted,
+                "BINARY FILE",
+                format!(
+                    "Binary file ({}). Copy the path to open it on the host.",
+                    format_bytes(file.total_bytes)
+                ),
+                cx,
+            )),
+            LoadState::Loaded(file) if file.is_directory => {
+                let entries: Vec<&str> = file
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .lines()
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                let dir_path = file.path.clone();
+                let mut list = arcade::mono_well(p, cx).gap(px(4.));
+                if entries.is_empty() {
+                    list = list.child(div().text_color(rgb(p.muted)).child("Empty folder."));
+                } else {
+                    for (index, entry) in entries.iter().enumerate() {
+                        let clean_name = entry.trim_end_matches('/');
+                        let child_path = dir_path.join(clean_name);
+                        let label = (*entry).to_owned();
+                        list = list.child(
+                            button(("mobile-file-dir-entry", index), label)
+                                .ghost()
+                                .w_full()
+                                .justify_start()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.open_file_preview(
+                                        FileLink::from_exact_path(child_path.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                }
+                card.child(
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .child(list)
+                        .when(file.truncated, |col| {
+                            col.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+                                "Showing the first 200 of {} entries.",
+                                file.total_bytes
+                            )))
+                        }),
+                )
+            }
+            LoadState::Loaded(file) if view_mode == ViewMode::Rendered => {
+                let text = file.content.clone().unwrap_or_default();
+                let base_dir = file
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .or_else(|| self.scope.as_ref().map(|scope| scope.project.clone()))
+                    .unwrap_or_default();
+                let app_weak = cx.weak_entity();
+                let rendered = TextView::markdown(
+                    SharedString::from(format!("mobile-file-preview-{}", preview.generation)),
+                    text,
+                )
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .on_link_click(move |url, event, window, cx| {
+                    let activate = match event {
+                        ClickEvent::Mouse(click) => {
+                            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                        }
+                        ClickEvent::Keyboard(_) => true,
+                        ClickEvent::Touch(click) => !click.long_press,
+                    };
+                    if !activate {
+                        return;
+                    }
+                    let _ = app_weak.update(cx, |app, cx| {
+                        app.activate_markdown_link(url.as_ref(), &base_dir, window, cx);
+                    });
+                });
+                card.child(
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p_3()
+                                .rounded(px(arcade::CONTROL_RADIUS))
+                                .bg(rgb(p.nav))
+                                .border_1()
+                                .border_color(rgb(p.line))
+                                .child(rendered),
+                        )
+                        .when(file.truncated, |col| {
+                            col.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+                                "Showing the first 256.0 KB of {}.",
+                                format_bytes(file.total_bytes)
+                            )))
+                        }),
+                )
+            }
+            LoadState::Loaded(file) => {
+                let text = file.content.as_deref().unwrap_or("");
+                let all_lines: Vec<&str> = text.lines().collect();
+                let total_lines = all_lines.len();
+                let start = preview.window_start.min(total_lines);
+                let end = (start + preview.window_len).min(total_lines);
+                let target_line = preview.link.line.as_ref();
+                let show_numbers = !file.is_directory;
+
+                let mut well = arcade::mono_well(p, cx).gap(px(2.)).text_xs();
+                if all_lines.is_empty() {
+                    well = well.child(div().text_color(rgb(p.muted)).child(if file.is_directory {
+                        "Empty folder."
+                    } else {
+                        "Empty file."
+                    }));
+                } else {
+                    for (offset, line) in all_lines[start..end].iter().enumerate() {
+                        let line_no = start + offset + 1;
+                        let highlighted = show_numbers
+                            && target_line.is_some_and(|range| range.contains(line_no));
+                        let mut line_row = div()
+                            .flex()
+                            .flex_row()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .px(px(4.))
+                            .when(highlighted, |r| r.bg(rgb(mix(p.nav, p.accent, 18))));
+                        if show_numbers {
+                            line_row = line_row.child(
+                                div()
+                                    .w(px(34.))
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_color(rgb(if highlighted { p.accent } else { p.muted }))
+                                    .child(format!("{line_no:>4}")),
+                            );
+                        }
+                        line_row = line_row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(p.fg))
+                                .child(bounded_line(line)),
+                        );
+                        well = well.child(line_row);
+                    }
+                }
+
+                let has_earlier = start > 0;
+                let has_more = end < total_lines;
+                let remaining = total_lines.saturating_sub(end);
+                card.child(
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .when(has_earlier, |col| {
+                            col.child(
+                                button("file-preview-earlier", "Show earlier lines")
+                                    .ghost()
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.file_preview.show_earlier() {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(well)
+                        .when(has_more, |col| {
+                            col.child(
+                                button(
+                                    "file-preview-more",
+                                    format!("Show {} more lines", remaining.min(PAGE_LINES)),
+                                )
+                                .ghost()
+                                .on_click(cx.listener(
+                                    |app, _, _, cx| {
+                                        if app.file_preview.show_more() {
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
+                        })
+                        .when(file.truncated, |col| {
+                            col.child(div().text_xs().text_color(rgb(p.muted)).child(
+                                if file.is_directory {
+                                    format!(
+                                        "Showing the first 200 of {} entries.",
+                                        file.total_bytes
+                                    )
+                                } else {
+                                    format!(
+                                        "Showing the first 256.0 KB of {}.",
+                                        format_bytes(file.total_bytes)
+                                    )
+                                },
+                            ))
+                        }),
+                )
+            }
+        };
+
+        Some(card.into_any_element())
+    }
+}
