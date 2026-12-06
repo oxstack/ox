@@ -1,7 +1,7 @@
 //! Native paired client of a host's remote API, reached by the host's key.
 use crate::devices::{ClientIdentity, platform};
 use crate::terminal_protocol::{
-    Control, Event, Input, MAX_OUTPUT_BYTES, Offers, OpenTerminal, TERMINAL_PROTOCOLS,
+    ClientTheme, Control, Event, Input, MAX_OUTPUT_BYTES, Offers, OpenTerminal, TERMINAL_PROTOCOLS,
     VersionedOpenTerminal, WireViewport,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -951,8 +951,17 @@ impl PairedClient {
         &self,
         request: OpenTerminal,
     ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
+        self.terminal_with_theme(request, None).await
+    }
+
+    pub async fn terminal_with_theme(
+        &self,
+        request: OpenTerminal,
+        theme: Option<ClientTheme>,
+    ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
         let request = serde_json::to_string(&VersionedOpenTerminal {
             protocols: Offers::local(),
+            theme,
             request,
         })?;
         let proof = self.proof("terminal", Some(&request)).await?;
@@ -984,8 +993,16 @@ impl PairedClient {
     /// [`PairedClient::terminal`] already has. Commands with a preview wait
     /// for [`Operator::run`].
     pub async fn operator(&self, request: OpenTerminal) -> io::Result<Operator> {
+        self.operator_with_theme(request, None).await
+    }
+
+    pub async fn operator_with_theme(
+        &self,
+        request: OpenTerminal,
+        theme: Option<ClientTheme>,
+    ) -> io::Result<Operator> {
         let review = !request.is_shell() && !matches!(request, OpenTerminal::Attach { .. });
-        let (input, events) = self.terminal(request).await?;
+        let (input, events) = self.terminal_with_theme(request, theme).await?;
         Ok(Operator::with_review(input, events, review))
     }
 
@@ -1238,8 +1255,18 @@ pub async fn local_terminal(
     state_dir: &std::path::Path,
     request: OpenTerminal,
 ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
+    local_terminal_with_theme(state_dir, request, None).await
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub async fn local_terminal_with_theme(
+    state_dir: &std::path::Path,
+    request: OpenTerminal,
+    theme: Option<ClientTheme>,
+) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
     let request = serde_json::to_string(&VersionedOpenTerminal {
         protocols: Offers::local(),
+        theme,
         request,
     })?;
     let mut conn = tokio::net::UnixStream::connect(crate::admin::socket_path(state_dir)).await?;
@@ -1340,6 +1367,7 @@ where
                             Control::Exit { exit } => Event::Exit { exit },
                             Control::Session { session } => Event::Session { session },
                             Control::Sessions { sessions } => Event::Sessions { sessions },
+                            Control::Notice { notice } => Event::Notice { notice },
                             Control::Closed { closed } => Event::Closed { closed },
                             Control::Unknown => Event::Unknown(serde::de::IgnoredAny),
                             Control::Selected { .. } => break,

@@ -128,6 +128,15 @@ impl Operator {
     }
 
     /// End the PTY explicitly and continue receiving until the host reports its exit.
+    /// Send a bounded UI operation for an active terminal.
+    pub fn operate(&self, input: Input) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if !input.fits_frame() {
+            return Err(refused("Terminal input exceeds the operator frame size."));
+        }
+        self.input.try_send(input).map_err(queue_error)
+    }
+
     pub fn close(&self) -> io::Result<()> {
         self.input.try_send(Input::Close).map_err(queue_error)
     }

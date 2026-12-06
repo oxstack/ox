@@ -167,7 +167,7 @@ def stop_continuity(host_state, root, env, harness, thread, project, route, stac
 
 
 def terminal_continuity(host_state, root, env, harness, thread, project, route, stack):
-    """Preview, run and disconnect the exact stock thread from a signed client, then continue it."""
+    """Preview, run, reattach and close the exact stock thread, then continue it."""
     if not thread:
         raise AssertionError("Expected an exact thread")
     state_dir, root, reach = paired_host(host_state, root, stack, terminal=True)

@@ -1351,9 +1351,45 @@ fn native_continuity_terminal() {
         }
     }
     witness("screen");
-    // The phone's Disconnect closes the operator socket: the host kills and
-    // reaps the PTY, then resumes the same thread for the host's own turn.
+    // Disconnect leaves the PTY and its native lease with the host. Attach to
+    // the exact session before explicitly closing it to return the lease.
     drop(operator);
+    let sessions = rt.block_on(client.list_terminals()).unwrap();
+    let session = sessions
+        .into_iter()
+        .find(|session| {
+            session.matches(&OpenTerminal::NativeSession {
+                scope: scope.clone(),
+                thread: thread.clone(),
+            })
+        })
+        .expect("the native session stays listed after disconnect");
+    let resumed = rt
+        .block_on(client.operator(OpenTerminal::Attach {
+            session: session.id,
+        }))
+        .unwrap();
+    let mut running = false;
+    let mut session = false;
+    loop {
+        match rt.block_on(resumed.next()) {
+            Some(Event::Running { running: true }) => running = true,
+            Some(Event::Session { .. }) => session = true,
+            Some(Event::Viewport(_)) if running && session => break,
+            Some(Event::Error { error }) => panic!("could not reattach native terminal: {error}"),
+            Some(_) => {}
+            None => panic!("the operator socket ended before reattaching"),
+        }
+    }
+    resumed.close().unwrap();
+    loop {
+        match rt.block_on(resumed.next()) {
+            Some(Event::Exit { .. }) => break,
+            Some(Event::Error { error }) => panic!("the terminal failed to close: {error}"),
+            Some(_) => {}
+            None => panic!("the operator socket ended before the PTY was reaped"),
+        }
+    }
     // The host's TerminalText releases the stock process: this same stream
     // loses the thread's send capability, then regains it only after the
     // returned lease has resumed the thread and reloaded its history.

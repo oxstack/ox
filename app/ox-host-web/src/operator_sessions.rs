@@ -5,7 +5,7 @@ use ox_pty::{Outcome, Screen, Terminal};
 use ox_terminal_grid::{Grid, RowDelta, ViewportUpdate};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 use tokio::sync::watch;
 
@@ -16,8 +16,11 @@ pub(super) struct Session {
     pub(super) info: Option<TerminalSession>,
     pub(super) pty: Mutex<Option<Arc<Terminal>>>,
     pub(super) input: Arc<tokio::sync::Mutex<()>>,
+    pub(super) interrupted_paste: Mutex<Option<Vec<u8>>>,
+    pub(super) scrolled: AtomicBool,
     pub(super) screen: Arc<Mutex<Screen>>,
     pub(super) changed: watch::Sender<()>,
+    pub(super) effects: super::effects::Effects,
     viewport: Mutex<Viewport>,
 }
 
@@ -31,9 +34,12 @@ impl Session {
             info,
             pty: Mutex::new(Some(Arc::new(pty))),
             input: Arc::default(),
+            interrupted_paste: Mutex::default(),
+            scrolled: AtomicBool::default(),
             screen,
             changed: watch::channel(()).0,
             viewport: Mutex::default(),
+            effects: Default::default(),
         }
     }
 
@@ -83,6 +89,12 @@ impl Session {
             .grid
             .as_ref()
             .is_some_and(|grid| grid.contents().contains(text))
+    }
+
+    pub(super) fn info(&self) -> Option<TerminalSession> {
+        let mut info = self.info.clone()?;
+        (info.working_directory, info.title) = self.effects.location();
+        Some(info)
     }
 
     fn running(&self) -> bool {
@@ -208,7 +220,7 @@ impl Registry {
             .unwrap()
             .values()
             .filter(|session| session.running())
-            .filter_map(|session| session.info.clone())
+            .filter_map(|session| session.info())
             .collect()
     }
 

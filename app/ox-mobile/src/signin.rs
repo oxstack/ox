@@ -338,6 +338,7 @@ impl Mobile {
                 Event::Session { .. }
                 | Event::Sessions { .. }
                 | Event::Closed { .. }
+                | Event::Notice { .. }
                 | Event::Unknown(_) => false,
             }
         };

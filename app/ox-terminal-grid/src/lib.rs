@@ -54,7 +54,7 @@ pub struct GridPresentation {
     pub mouse_tracking: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct Row {
     pub cells: Vec<Cell>,
     #[serde(default, rename = "w", skip_serializing_if = "is_false")]
@@ -63,7 +63,7 @@ pub struct Row {
     pub prompt: PromptMark,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Hash)]
 pub enum CellWidth {
     #[default]
     #[serde(rename = "s")]
@@ -92,7 +92,7 @@ impl CursorShape {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptMark {
     #[default]
@@ -107,7 +107,7 @@ impl PromptMark {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Underline {
     #[default]
@@ -126,7 +126,7 @@ impl Underline {
 }
 
 /// Compact field names and omitted defaults keep full viewport snapshots small.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct Cell {
     #[serde(default, rename = "t", skip_serializing_if = "String::is_empty")]
     pub text: String,

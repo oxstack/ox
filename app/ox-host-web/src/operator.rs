@@ -10,14 +10,20 @@ use axum::{
     response::Response,
 };
 use ox_desk_core::host_protocol::{Client, Server, VERSION};
-use ox_pty::{Terminal, TerminalCommand};
+use ox_pty::{
+    MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, ScrollOutcome, Terminal,
+    TerminalCommand, TerminalOptions, TerminalTheme,
+};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::Duration,
 };
 use tokio::{io::BufReader, net::UnixStream, sync::watch, time::timeout};
 
+#[path = "operator_effects.rs"]
+mod effects;
 #[path = "operator_sessions.rs"]
 mod sessions;
 pub(crate) use sessions::Registry;
@@ -56,6 +62,9 @@ struct Open {
 struct Request {
     #[serde(default)]
     protocols: Offers,
+    #[serde(rename = "version")]
+    _legacy_version: Option<u16>,
+    theme: Option<ClientTheme>,
     preset: Preset,
     project: Option<PathBuf>,
     scope: Option<ox_desk_core::host_protocol::Scope>,
@@ -66,6 +75,7 @@ struct Request {
 #[serde(rename_all = "kebab-case")]
 enum Preset {
     Shell,
+    ShellFrom,
     List,
     Attach,
     Close,
@@ -75,8 +85,9 @@ enum Preset {
     NativeSession,
 }
 use crate::terminal_protocol::{
-    Control, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, Offers, TerminalSession,
-    TerminalTarget, antigravity_login_url, claude_login_url, scroll_allowed, size_allowed,
+    ClientTheme, Control, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, Offers, Pointer,
+    PointerAction, PointerButton, TerminalNotice, TerminalSession, TerminalTarget,
+    antigravity_login_url, claude_login_url, scroll_allowed, size_allowed,
 };
 enum Transport {
     Paired(WebSocket),
@@ -133,6 +144,42 @@ impl Transport {
             .await,
             Ok(true)
         )
+    }
+}
+
+fn theme(client: ClientTheme) -> TerminalTheme {
+    TerminalTheme {
+        foreground: Some(client.foreground),
+        background: Some(client.background),
+        cursor: Some(client.cursor),
+        palette: Some(client.palette()),
+    }
+}
+
+fn pointer(event: Pointer, (rows, cols): (u16, u16)) -> MouseEvent {
+    MouseEvent {
+        action: match event.action {
+            PointerAction::Press => MouseAction::Press,
+            PointerAction::Release => MouseAction::Release,
+            PointerAction::Motion => MouseAction::Motion,
+        },
+        button: event.button.map(|button| match button {
+            PointerButton::Left => MouseButton::Left,
+            PointerButton::Middle => MouseButton::Middle,
+            PointerButton::Right => MouseButton::Right,
+        }),
+        position: MousePosition {
+            x: f32::from(event.column.min(cols.saturating_sub(1))) + 0.5,
+            y: f32::from(event.row.min(rows.saturating_sub(1))) + 0.5,
+            cell_size: [1, 1],
+        },
+        modifiers: MouseModifiers {
+            shift: event.shift,
+            control: event.control,
+            alt: event.alt,
+            platform: event.platform,
+        },
+        any_button_pressed: event.pressed,
     }
 }
 
@@ -260,12 +307,12 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         manage(&app, &grant, &mut ws, request, &mut revoked).await;
         return;
     }
-    if request.session.is_some() {
+    if request.session.is_some() && !matches!(request.preset, Preset::ShellFrom) {
         return;
     }
     let target = match request.preset {
         Preset::Shell if request.project.is_some() => Some(TerminalTarget::ProjectShell),
-        Preset::Shell => Some(TerminalTarget::HostShell),
+        Preset::Shell | Preset::ShellFrom => Some(TerminalTarget::HostShell),
         Preset::NativeSession => request
             .scope
             .clone()
@@ -273,7 +320,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             .map(|(scope, thread)| TerminalTarget::NativeSession { scope, thread }),
         _ => None,
     };
-    let interactive_shell = matches!(request.preset, Preset::Shell);
+    let interactive_shell = matches!(request.preset, Preset::Shell | Preset::ShellFrom);
     let mut lease = None;
     let login_matcher = match request.preset {
         Preset::AntigravityLogin => {
@@ -283,6 +330,25 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         _ => None,
     };
     let (cwd, mut cmd) = match request.preset {
+        Preset::ShellFrom => {
+            if request.project.is_some() || request.scope.is_some() || request.thread.is_some() {
+                return;
+            }
+            let Some(cwd) = request
+                .session
+                .as_deref()
+                .and_then(|id| app.terminals.get(id))
+                .and_then(|session| {
+                    let info = session.info()?;
+                    Some(info.working_directory.unwrap_or(info.cwd))
+                })
+            else {
+                ws.send_error("That terminal has ended or its directory is unavailable.")
+                    .await;
+                return;
+            };
+            (cwd, TerminalCommand::shell())
+        }
         Preset::NativeSession => {
             let (Some(scope), Some(thread), None) =
                 (request.scope, request.thread, request.project)
@@ -429,12 +495,22 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         id: crate::state::random(),
         cwd: cwd.clone(),
         target,
+        title: None,
+        working_directory: None,
     });
-    let started = if interactive_shell {
-        Terminal::start_shell(cwd, cmd, check, (24, 80))
-    } else {
-        Terminal::start_with_line_capture(cwd, cmd, check, (24, 80), login_matcher)
-    };
+    let (hooks, effects) = effects::hooks();
+    let started = Terminal::start_with_options(
+        cwd,
+        cmd,
+        check,
+        (24, 80),
+        TerminalOptions {
+            theme: request.theme.map(theme).unwrap_or_default(),
+            hooks,
+            line_matcher: login_matcher,
+            interactive_shell,
+        },
+    );
     let Ok((pty, screen, events)) = started else {
         ws.send_error("The host could not start the terminal process.")
             .await;
@@ -447,12 +523,34 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     let session = app
         .terminals
         .publish(Session::new(info, pty, screen), events, lease, activity);
+    let active_effects = session.effects.clone();
+    let effects_app = app.clone();
+    let _effects = tokio::spawn(async move {
+        active_effects.watch(&effects_app, effects).await;
+    });
     let updates = session.changed.subscribe();
     attach(&app, &grant, &mut ws, &session, updates, &mut revoked).await;
     if session.info.is_none() {
         // Login commands remain bound to their original operator connection.
         session.close();
     }
+}
+
+const PASTE_IDLE: Duration = Duration::from_secs(5);
+
+async fn recover_paste(session: &Session, pty: &Terminal) -> bool {
+    let recovery = session.interrupted_paste.lock().unwrap().take();
+    let Some(bytes) = recovery else {
+        return true;
+    };
+    if matches!(
+        timeout(PASTE_IDLE, pty.send_input_async(bytes.clone())).await,
+        Ok(true)
+    ) {
+        return true;
+    }
+    *session.interrupted_paste.lock().unwrap() = Some(bytes);
+    false
 }
 
 async fn attach(
@@ -464,17 +562,19 @@ async fn attach(
     revoked: &mut watch::Receiver<u64>,
 ) {
     let screen = &session.screen;
+    let attachment = session
+        .effects
+        .attach(grant.as_ref().map(|(device, _)| device.as_str()));
+    let mut notices = attachment.subscribe();
     let mut last = None;
     let mut sequence = 0u64;
     let mut announced_running = false;
     let mut viewport_changed = true;
-    let mut scrolled = false;
     let mut paste: Option<(
         ox_pty::Paste,
         tokio::time::Instant,
         tokio::sync::OwnedMutexGuard<()>,
     )> = None;
-    const PASTE_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
     loop {
         if !allowed(app, grant) {
             break;
@@ -489,14 +589,19 @@ async fn attach(
                     std::future::pending::<()>().await;
                 }
             }=>{
-                if let Some((state, _, _guard)) = paste.take() {
+                if let Some((state, _, _guard)) = paste.take() && !state.end().is_empty() {
+                    *session.interrupted_paste.lock().unwrap() = Some(state.end().to_vec());
                     let pty = session.pty.lock().unwrap().clone();
-                    if let Some(pty) = pty
-                        && !state.end().is_empty()
-                        && !matches!(timeout(PASTE_IDLE, pty.send_input_async(state.end().to_vec())).await, Ok(true))
-                    {
-                        break;
-                    }
+                    if let Some(pty) = pty { recover_paste(session, &pty).await; }
+                }
+            },
+            notice=notices.recv(), if announced_running=>{
+                if let Ok(notice) = notice
+                    && notice.recipient.is_none_or(|recipient| recipient == attachment.id)
+                    && allowed(app, grant)
+                    && !ws.send(Control::Notice { notice: notice.value }).await
+                {
+                    break;
                 }
             },
             msg=ws.recv()=>{
@@ -504,14 +609,23 @@ async fn attach(
                 if !allowed(app,grant){break;}
                 match msg {
                     Message::Text(s) => {
-                        let frame = serde_json::from_str::<Input>(&s);
+                        let mut frame = serde_json::from_str::<Input>(&s);
+                        if let Ok(Input::Scroll { rows }) = frame {
+                            let (height, width) = screen.lock().unwrap().size();
+                            frame = Ok(Input::ScrollAt { rows, pointer: Pointer {
+                                row: height / 2, column: width / 2, ..Pointer::default()
+                            } });
+                        }
                         let Some(pty) = session.pty.lock().unwrap().clone() else { continue; };
+                        if matches!(frame, Ok(Input::Close)) {
+                            session.close();
+                            continue;
+                        }
                         if !matches!(frame, Ok(Input::PasteChunk { first: false, .. }))
                             && let Some((state, _, _guard)) = paste.take()
                             && !state.end().is_empty()
-                            && !matches!(timeout(PASTE_IDLE, pty.send_input_async(state.end().to_vec())).await, Ok(true))
                         {
-                            break;
+                            *session.interrupted_paste.lock().unwrap() = Some(state.end().to_vec());
                         }
                         let mut input_guard = if paste.is_none() {
                             let guard = tokio::select! {
@@ -523,6 +637,12 @@ async fn attach(
                         } else {
                             None
                         };
+                        if input_guard.is_some() && !recover_paste(session, &pty).await {
+                            continue;
+                        }
+                        if !matches!(frame, Ok(Input::Theme { .. } | Input::Resync | Input::Focus { focused: false })) {
+                            attachment.activate();
+                        }
                         let finishing_paste = matches!(frame, Ok(Input::PasteChunk { last: true, .. }));
                         let bytes = match frame {
                             Ok(Input::Keys { text }) if text.len() <= MAX_KEY_BYTES => text.into_bytes(),
@@ -561,13 +681,70 @@ async fn attach(
                                 viewport_changed = true;
                                 continue;
                             }
-                            Ok(Input::Scroll { rows }) if scroll_allowed(rows) => {
-                                if screen.lock().unwrap().scroll_viewport(isize::from(rows)).is_err() { break; }
-                                scrolled = true;
+                            Ok(Input::ScrollAt { rows, pointer: event }) if scroll_allowed(rows) => {
+                                let routed = {
+                                    let mut screen = screen.lock().unwrap();
+                                    let event = pointer(event, screen.size());
+                                    screen.route_scroll(isize::from(rows), event.position, event.modifiers)
+                                };
+                                match routed {
+                                    Ok(ScrollOutcome::Input(bytes)) => bytes,
+                                    Ok(ScrollOutcome::Viewport) => {
+                                        session.scrolled.store(true, Ordering::Relaxed);
+                                        session.refresh();
+                                        viewport_changed = true;
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            Ok(Input::Mouse { pointer: event }) => {
+                                let mut screen = screen.lock().unwrap();
+                                let event = pointer(event, screen.size());
+                                let Ok(bytes) = screen.encode_mouse(event) else { break };
+                                bytes
+                            }
+                            Ok(Input::Focus { focused }) => {
+                                let Ok(bytes) = screen.lock().unwrap().encode_focus(focused) else { break };
+                                bytes
+                            }
+                            Ok(Input::Theme { theme: client }) => {
+                                if screen.lock().unwrap().set_theme(&theme(client)).is_err() { break; }
                                 session.refresh();
                                 viewport_changed = true;
                                 continue;
                             }
+                            Ok(Input::Find { query, backwards }) if query.len() <= MAX_KEY_BYTES => {
+                                let found = screen.lock().unwrap().find_history(&query, backwards).unwrap_or(false);
+                                if found {
+                                    session.scrolled.store(true, Ordering::Relaxed);
+                                    session.refresh();
+                                    viewport_changed = true;
+                                }
+                                if !ws.send(Control::Notice { notice: TerminalNotice::SearchResult { found } }).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Ok(Input::JumpPrompt { backwards }) => {
+                                if screen.lock().unwrap().jump_prompt(backwards).is_err() { break; }
+                                session.scrolled.store(true, Ordering::Relaxed);
+                                session.refresh();
+                                viewport_changed = true;
+                                continue;
+                            }
+                            Ok(Input::CopyCommandOutput { row, column }) => {
+                                let text = screen.lock().unwrap().command_output(row, column).ok().flatten();
+                                if let Some(text) = text
+                                    && text.len() <= MAX_OUTPUT_BYTES / 6
+                                    && !ws.send(Control::Notice { notice: TerminalNotice::ClipboardWrite { text } }).await
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Ok(Input::ClipboardReply { id, text }) =>
+                                session.effects.clipboard_reply(attachment.id, id, text.as_deref()),
                             Ok(Input::Close) => {
                                 session.close();
                                 continue;
@@ -578,9 +755,8 @@ async fn attach(
                             if finishing_paste { paste = None; }
                             continue;
                         }
-                        if scrolled {
+                        if session.scrolled.swap(false, Ordering::Relaxed) {
                             if screen.lock().unwrap().scroll_to_bottom().is_err() { break; }
-                            scrolled = false;
                             session.refresh();
                             viewport_changed = true;
                         }
@@ -618,8 +794,8 @@ async fn attach(
                 };
                 if !announced_running {
                     if !ws.send(Control::Running { running: true }).await { break; }
-                    if let Some(info) = &session.info
-                        && !ws.send(Control::Session { session: info.clone() }).await { break; }
+                    if let Some(info) = session.info()
+                        && !ws.send(Control::Session { session: info }).await { break; }
                     announced_running = true;
                 }
                 let frame = frame.encode();
@@ -645,12 +821,13 @@ async fn attach(
             }
         }
     }
-    if let Some((state, _, _guard)) = paste.take() {
+    if let Some((state, _, _guard)) = paste.take()
+        && !state.end().is_empty()
+    {
+        *session.interrupted_paste.lock().unwrap() = Some(state.end().to_vec());
         let pty = session.pty.lock().unwrap().clone();
-        if let Some(pty) = pty
-            && !state.end().is_empty()
-        {
-            let _ = timeout(PASTE_IDLE, pty.send_input_async(state.end().to_vec())).await;
+        if let Some(pty) = pty {
+            recover_paste(session, &pty).await;
         }
     }
 }
@@ -755,6 +932,7 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let open = serde_json::to_string(&VersionedOpenTerminal {
             protocols: Offers::local(),
+            theme: None,
             request: request.clone(),
         })
         .unwrap();
@@ -828,8 +1006,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn persistent_terminal_keeps_pty_and_snapshot_until_close_or_exit() {
+    fn app() -> (tempfile::TempDir, PathBuf, App) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().canonicalize().unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -845,6 +1022,50 @@ mod tests {
             push_relay: None,
             terminals: Registry::default(),
         };
+        (directory, path, app)
+    }
+
+    #[tokio::test]
+    async fn large_terminal_paste_has_one_bracket_pair_over_the_operator_socket() {
+        let (_directory, project, app) = app();
+        let (mut socket, _task) = connect(&app, OpenTerminal::Shell { project }).await;
+        session(&mut socket).await;
+        keys(
+            &mut socket,
+            concat!(
+                r"stty -echo; printf '\033[?2004hPASTE_READY\n'; ",
+                "IFS= read -r first; IFS= read -r second; IFS= read -r third; ",
+                r"printf 'RESULT:%s:%s:%s\n' ${#first} ${#second} ${#third}",
+                "\r"
+            ),
+        )
+        .await;
+        loop {
+            if let Event::Viewport(view) = event(&mut socket).await
+                && view
+                    .grid
+                    .contents()
+                    .lines()
+                    .any(|row| row.trim_end() == "PASTE_READY")
+                && view.grid.presentation.bracketed_paste
+            {
+                break;
+            }
+        }
+        socket
+            .0
+            .send_async(Input::Paste {
+                text: ["a".repeat(3500), "b".repeat(3500), "c".repeat(3500)].join("\n"),
+            })
+            .await
+            .unwrap();
+        keys(&mut socket, "\r").await;
+        wait_for_line(&mut socket, "RESULT:3506:3500:3506").await;
+    }
+
+    #[tokio::test]
+    async fn persistent_terminal_keeps_pty_and_snapshot_until_close_or_exit() {
+        let (_directory, path, app) = app();
         let project = OpenTerminal::Shell {
             project: path.clone(),
         };
@@ -862,7 +1083,10 @@ mod tests {
             .unwrap()
             .unwrap();
         std::fs::write(path.join("release"), "").unwrap();
-        assert_eq!(list(&app).await, [original.clone()]);
+        let listed = list(&app).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, original.id);
+        assert_eq!(listed[0].cwd, original.cwd);
         let detached = app.terminals.get(&original.id).unwrap();
         timeout(Duration::from_secs(5), async {
             let mut updates = detached.changed.subscribe();
@@ -880,7 +1104,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(session(&mut resumed).await, original);
+        assert_eq!(session(&mut resumed).await.id, original.id);
         let Event::Viewport(snapshot) = event(&mut resumed).await else {
             panic!("expected a snapshot on reattach");
         };

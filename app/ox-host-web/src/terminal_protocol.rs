@@ -1,5 +1,7 @@
 //! Reviewed actions and screen updates exchanged on the operator WebSocket.
-pub use ox_terminal_grid::{CellWidth, ClientTheme, Grid, Position, Row, Selection};
+pub use ox_terminal_grid::{
+    CellWidth, ClientTheme, CursorShape, Grid, Position, Row, Selection, Underline,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -18,13 +20,13 @@ pub(crate) use viewport_wire::{MAX_OUTPUT_BYTES, WireViewport};
 
 /// Negotiation is part of the request covered by the terminal proof.
 /// Keep each supported version's required codec here as new versions are added.
-pub(crate) const TERMINAL_PROTOCOLS: &[Selection] = &[Selection {
+pub(crate) const TERMINAL_PROTOCOLS: &[ProtocolSelection] = &[ProtocolSelection {
     version: 2,
     capability: "binary-viewport-delta",
 }];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Selection {
+pub(crate) struct ProtocolSelection {
     pub version: u16,
     pub capability: &'static str,
 }
@@ -50,7 +52,7 @@ impl Offers {
     }
 
     #[cfg(any(feature = "server", test))]
-    pub fn select(&self) -> Option<Selection> {
+    pub fn select(&self) -> Option<ProtocolSelection> {
         TERMINAL_PROTOCOLS
             .iter()
             .copied()
@@ -83,6 +85,18 @@ pub fn size_allowed(rows: u16, cols: u16) -> bool {
     (MIN_ROWS..=MAX_ROWS).contains(&rows) && (MIN_COLS..=MAX_COLS).contains(&cols)
 }
 
+pub fn hyperlink_url(candidate: &str) -> Option<String> {
+    if candidate.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url::Url::parse(candidate).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
+}
+
 /// Byte ranges and validated browser targets for URLs visible in a terminal frame.
 pub fn web_links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
     let mut links = Vec::new();
@@ -107,12 +121,8 @@ pub fn web_links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
                 candidate = prefix;
             }
         }
-        if let Ok(url) = url::Url::parse(candidate)
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-        {
-            links.push((start..start + candidate.len(), url.into()));
+        if let Some(url) = hyperlink_url(candidate) {
+            links.push((start..start + candidate.len(), url));
         }
     }
     links
@@ -269,6 +279,9 @@ pub enum OpenTerminal {
         thread: String,
     },
     List,
+    ShellFrom {
+        session: String,
+    },
     Attach {
         session: String,
     },
@@ -282,7 +295,10 @@ pub enum OpenTerminal {
 
 impl OpenTerminal {
     pub fn is_shell(&self) -> bool {
-        matches!(self, Self::Shell { .. } | Self::HostShell)
+        matches!(
+            self,
+            Self::Shell { .. } | Self::HostShell | Self::ShellFrom { .. }
+        )
     }
 
     pub fn login(runtime: ox_desk_core::runtime::Runtime) -> Option<Self> {
@@ -299,6 +315,8 @@ impl OpenTerminal {
 #[derive(Serialize)]
 pub(crate) struct VersionedOpenTerminal {
     pub protocols: Offers,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<ClientTheme>,
     #[serde(flatten)]
     pub request: OpenTerminal,
 }
@@ -328,6 +346,34 @@ pub enum Input {
     },
     Scroll {
         rows: i16,
+    },
+    ScrollAt {
+        rows: i16,
+        pointer: Pointer,
+    },
+    Mouse {
+        pointer: Pointer,
+    },
+    Focus {
+        focused: bool,
+    },
+    Theme {
+        theme: ClientTheme,
+    },
+    Find {
+        query: String,
+        backwards: bool,
+    },
+    JumpPrompt {
+        backwards: bool,
+    },
+    CopyCommandOutput {
+        row: u16,
+        column: u16,
+    },
+    ClipboardReply {
+        id: u64,
+        text: Option<String>,
     },
     Resync,
     Cancel,
@@ -365,6 +411,47 @@ pub(crate) fn paste_chunks(mut text: &str) -> impl Iterator<Item = Input> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Pointer {
+    pub row: u16,
+    pub column: u16,
+    pub action: PointerAction,
+    pub button: Option<PointerButton>,
+    pub pressed: bool,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub platform: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerAction {
+    Press,
+    Release,
+    #[default]
+    Motion,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalNotice {
+    Bell,
+    Title { title: String },
+    ClipboardWrite { text: String },
+    ClipboardRead { id: u64 },
+    SearchResult { found: bool },
+    Notification { title: String, body: String },
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalKey {
@@ -387,6 +474,10 @@ pub struct TerminalSession {
     pub id: String,
     pub cwd: PathBuf,
     pub target: TerminalTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<PathBuf>,
 }
 
 impl TerminalSession {
@@ -438,6 +529,9 @@ pub(crate) enum Control {
     Sessions {
         sessions: Vec<TerminalSession>,
     },
+    Notice {
+        notice: TerminalNotice,
+    },
     Closed {
         closed: bool,
     },
@@ -462,6 +556,7 @@ pub enum Event {
     Viewport(Viewport),
     Session { session: TerminalSession },
     Sessions { sessions: Vec<TerminalSession> },
+    Notice { notice: TerminalNotice },
     Closed { closed: bool },
 
     Error { error: String },
@@ -816,6 +911,7 @@ Paste code here if prompted > ";
     fn terminal_protocol_offers_are_part_of_the_signed_launch_payload() {
         let request = VersionedOpenTerminal {
             protocols: Offers::local(),
+            theme: None,
             request: OpenTerminal::HostShell,
         };
         assert_eq!(

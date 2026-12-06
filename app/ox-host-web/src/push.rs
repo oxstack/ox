@@ -1,3 +1,5 @@
+pub(crate) mod terminal;
+
 use crate::{
     admin::DeviceClass,
     bridge,

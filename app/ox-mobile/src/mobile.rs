@@ -4634,7 +4634,11 @@ impl Mobile {
             || store.state() != &Connection::Ready
             || store.selected() != Some(thread)
             || !matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude)
-            || !store.has_capability(thread, "send")
+            || !(store.has_capability(thread, "send")
+                || store
+                    .session_mark(thread, "terminal")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true))
             || store.sending(Some(thread))
             || store.has_capability(thread, "stop")
             || row.worker

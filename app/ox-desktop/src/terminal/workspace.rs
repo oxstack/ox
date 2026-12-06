@@ -32,6 +32,23 @@ fn open_workspace(
     title: String,
     cx: &mut App,
 ) -> Result<(), String> {
+    let embedded_host = host.clone();
+    let embedded_request = request.clone();
+    let embedded_title = title.clone();
+    if crate::app::queue_terminal(cx, move |window, cx| {
+        cx.new(|cx| {
+            Workspace::new(
+                embedded_host,
+                embedded_request,
+                embedded_title,
+                true,
+                window,
+                cx,
+            )
+        })
+    }) {
+        return Ok(());
+    }
     let bounds = Bounds::centered(None, size(px(800.), px(490.)), cx);
     cx.open_window(
         crate::chrome::window_options(
@@ -43,25 +60,7 @@ fn open_workspace(
         move |window, cx| {
             crate::appearance::observe_window(window);
             crate::chrome::observe_window(window);
-            let workspace = cx.new(|cx| {
-                let mut workspace = Workspace {
-                    title,
-                    host,
-                    request,
-                    tabs: Vec::new(),
-                    active: 0,
-                    split: None,
-                    available: Vec::new(),
-                    status: None,
-                    loading: false,
-                };
-                if workspace.persisted() {
-                    workspace.list(true, window, cx);
-                } else {
-                    workspace.add(workspace.request.clone(), window, cx);
-                }
-                workspace
-            });
+            let workspace = cx.new(|cx| Workspace::new(host, request, title, false, window, cx));
             cx.new(|cx| Root::new(workspace, window, cx))
         },
     )
@@ -69,7 +68,8 @@ fn open_workspace(
     Ok(())
 }
 
-struct Workspace {
+pub(crate) struct Workspace {
+    embedded: bool,
     title: String,
     host: Host,
     request: OpenTerminal,
@@ -82,6 +82,48 @@ struct Workspace {
 }
 
 impl Workspace {
+    fn new(
+        host: Host,
+        request: OpenTerminal,
+        title: String,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut workspace = Self {
+            embedded,
+            title,
+            host,
+            request,
+            tabs: Vec::new(),
+            active: 0,
+            split: None,
+            available: Vec::new(),
+            status: None,
+            loading: false,
+        };
+        if workspace.persisted() {
+            workspace.list(true, window, cx);
+        } else {
+            workspace.add(workspace.request.clone(), window, cx);
+        }
+        workspace
+    }
+
+    fn new_target(&self, cx: &App) -> OpenTerminal {
+        if let Some(id) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.read(cx).session.as_ref())
+        {
+            OpenTerminal::ShellFrom {
+                session: id.clone(),
+            }
+        } else {
+            self.request.clone()
+        }
+    }
+
     fn persisted(&self) -> bool {
         self.request.is_shell() || matches!(self.request, OpenTerminal::NativeSession { .. })
     }
@@ -111,7 +153,7 @@ impl Workspace {
                     Err(_) => {}
                 }
                 if initial && s.available.is_empty() {
-                    s.add(s.request.clone(), w, cx);
+                    s.add(s.new_target(cx), w, cx);
                 }
                 cx.notify();
             });
@@ -150,12 +192,18 @@ impl Workspace {
                 status: "Connecting…".into(),
                 size: None,
                 pending_paste: None,
+                clipboard_request: None,
+                theme: None,
+                focused: false,
+                title: None,
+                pointer: Default::default(),
                 split: false,
                 managed: self.persisted(),
             };
             panel.connect(host, request, cx);
             panel
         });
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
         self.tabs.push(panel);
         self.available.clear();
         self.select(self.tabs.len() - 1, window, cx);
@@ -186,11 +234,14 @@ impl Workspace {
     fn navigation(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         row()
             .flex_wrap()
-            .children(self.tabs.iter().enumerate().map(|(index, _)| {
+            .children(self.tabs.iter().enumerate().map(|(index, pane)| {
                 choice_button(
                     p,
                     ("terminal-tab", index),
-                    format!("Terminal {}", index + 1),
+                    pane.read(cx)
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("Terminal {}", index + 1)),
                     self.active == index,
                     true,
                     cx.listener(move |s, _, w, cx| s.select(index, w, cx)),
@@ -203,7 +254,7 @@ impl Workspace {
                     "New terminal",
                     false,
                     !self.loading,
-                    cx.listener(|s, _, w, cx| s.add(s.request.clone(), w, cx)),
+                    cx.listener(|s, _, w, cx| s.add(s.new_target(cx), w, cx)),
                 ))
             })
             .child(button(
@@ -241,7 +292,7 @@ impl Workspace {
                             if s.split.take().is_none() {
                                 let other = s.active;
                                 if s.tabs.len() == 1 {
-                                    s.add(s.request.clone(), w, cx);
+                                    s.add(s.new_target(cx), w, cx);
                                 } else {
                                     s.select((other + 1) % s.tabs.len(), w, cx);
                                 }
@@ -285,14 +336,16 @@ impl Render for Workspace {
             .size_full()
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
-            .child(crate::chrome::secondary_titlebar(
-                p,
-                "remote-terminal-titlebar",
-                self.title.clone(),
-                None,
-                window,
-                cx,
-            ))
+            .when(!self.embedded, |view| {
+                view.child(crate::chrome::secondary_titlebar(
+                    p,
+                    "remote-terminal-titlebar",
+                    self.title.clone(),
+                    None,
+                    window,
+                    cx,
+                ))
+            })
             .when(self.persisted(), |view| view.child(self.navigation(p, cx)))
             .children(self.status.as_ref().map(|status| small(p, status.clone())))
             .when(self.loading, |view| {
@@ -303,7 +356,14 @@ impl Render for Workspace {
                 button(
                     p,
                     ("attach-terminal", index),
-                    format!("Resume terminal {} · {}", index + 1, info.cwd.display()),
+                    format!(
+                        "Resume terminal {} · {}",
+                        index + 1,
+                        info.working_directory
+                            .as_ref()
+                            .unwrap_or(&info.cwd)
+                            .display()
+                    ),
                     false,
                     true,
                     cx.listener(move |s, _, w, cx| {

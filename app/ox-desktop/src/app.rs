@@ -62,7 +62,35 @@ pub fn try_draw<T: 'static, R>(
 pub(crate) struct ClientOnly(pub bool);
 impl Global for ClientOnly {}
 
+struct MainWorkspace(WeakEntity<Workspace>);
+impl Global for MainWorkspace {}
+
+type OpenTerminal =
+    Box<dyn FnOnce(&mut Window, &mut Context<Workspace>) -> Entity<crate::terminal::Workspace>>;
+
+pub(crate) fn queue_terminal(
+    cx: &mut App,
+    open: impl FnOnce(&mut Window, &mut Context<Workspace>) -> Entity<crate::terminal::Workspace>
+    + 'static,
+) -> bool {
+    let Some(workspace) = cx
+        .try_global::<MainWorkspace>()
+        .and_then(|main| main.0.upgrade())
+    else {
+        return false;
+    };
+    cx.defer(move |cx| {
+        workspace.update(cx, |s, cx| {
+            s.open_terminal = Some(Box::new(open));
+            cx.notify();
+        })
+    });
+    true
+}
+
 pub struct Workspace {
+    terminal: Option<Entity<crate::terminal::Workspace>>,
+    open_terminal: Option<OpenTerminal>,
     local: Option<Entity<Host>>,
     hosts: std::collections::HashMap<String, Entity<Host>>,
     active: Option<String>,
@@ -97,6 +125,8 @@ impl Workspace {
                 crate::workspace_state::read_preference("project-hosts.json").unwrap_or_default(),
             ));
         }
+        let owner = cx.weak_entity();
+        cx.set_global(MainWorkspace(owner));
         notifications::listen(w, cx);
         cx.observe_window_activation(w, |_, _, cx| cx.notify())
             .detach();
@@ -165,7 +195,7 @@ impl Workspace {
                 return;
             }
             let _ = owner.update(cx, |s, cx| {
-                if s.visible_host().is_some() || (!toggle && !s.searching) {
+                if s.terminal.is_some() || s.visible_host().is_some() || (!toggle && !s.searching) {
                     return;
                 }
                 if s.searching {
@@ -192,6 +222,8 @@ impl Workspace {
         })
         .detach();
         let mut workspace = Self {
+            terminal: None,
+            open_terminal: None,
             inventory: Default::default(),
             chooser: None,
             project_request: 0,
@@ -285,7 +317,8 @@ impl Workspace {
         .detach();
     }
     pub(crate) fn visible_host(&self) -> Option<&Entity<Host>> {
-        if self.chooser.is_some()
+        if self.terminal.is_some()
+            || self.chooser.is_some()
             || self.searching
             || self.settings.is_some()
             || self.page.is_some()
@@ -434,6 +467,36 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::platform::restore_probe::first_frame(window);
         crate::platform::layout_probe::begin_frame(window, "OX Desktop", || ());
+        if let Some(open) = self.open_terminal.take() {
+            self.terminal = Some(open(window, cx));
+        }
+        if let Some(terminal) = self.terminal.clone() {
+            let palette = Palette::get(cx);
+            let back = kit::button(
+                palette,
+                "terminal-back",
+                "Back to workbench",
+                false,
+                true,
+                cx.listener(|workspace, _, _, cx| {
+                    workspace.terminal = None;
+                    cx.notify();
+                }),
+            )
+            .into_any_element();
+            return kit::col()
+                .size_full()
+                .child(crate::chrome::secondary_titlebar(
+                    palette,
+                    "integrated-terminal-titlebar",
+                    "Terminal",
+                    Some(back),
+                    window,
+                    cx,
+                ))
+                .child(div().flex_1().min_h_0().child(terminal))
+                .into_any_element();
+        }
         if !cx.has_global::<FailedView>() {
             let p = Palette::get(cx);
             let active = self

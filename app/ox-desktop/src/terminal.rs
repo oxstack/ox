@@ -5,8 +5,10 @@ mod display;
 #[path = "../../common/terminal_input.rs"]
 mod input;
 mod remote;
+#[path = "../../common/terminal_theme.rs"]
+mod theme;
 use ox_pty as pty;
-pub(crate) use remote::{open as open_remote, open_local as open_host_shell};
+pub(crate) use remote::{Workspace, open as open_remote, open_local as open_host_shell};
 
 use crate::{
     appearance::Palette,
@@ -86,6 +88,7 @@ fn open_panel(
                     pending_paste: None,
                     scroll_remainder: 0.,
                     size: None,
+                    theme: None,
                 };
                 if shell {
                     panel.run(window, cx);
@@ -115,6 +118,7 @@ struct Panel {
     pending_paste: Option<String>,
     scroll_remainder: f32,
     size: Option<pty::Size>,
+    theme: Option<ox_host_web::terminal_protocol::ClientTheme>,
 }
 
 const FONT: &str = if cfg!(target_os = "macos") {
@@ -122,6 +126,21 @@ const FONT: &str = if cfg!(target_os = "macos") {
 } else {
     "monospace"
 };
+
+fn client_theme(palette: Palette) -> ox_host_web::terminal_protocol::ClientTheme {
+    theme::terminal_theme(
+        [
+            palette.fg,
+            palette.bg,
+            palette.accent,
+            palette.error,
+            palette.success,
+            palette.warning,
+            palette.muted,
+        ],
+        palette.light,
+    )
+}
 
 fn dimensions(viewport: Size<Pixels>, cells: Size<Pixels>) -> pty::Size {
     (
@@ -195,6 +214,9 @@ enum DisplayAction {
     Font,
     ApplyFont,
     Zoom(i8),
+    FindMatch(bool),
+    Prompt(bool),
+    CopyOutput,
 }
 
 impl DisplayAction {
@@ -223,6 +245,7 @@ impl DisplayAction {
                 focus.focus(window, cx);
             }
             Self::Zoom(delta) => display.zoom(delta),
+            Self::FindMatch(_) | Self::Prompt(_) | Self::CopyOutput => {}
         }
         cx.notify();
     }
@@ -234,6 +257,7 @@ fn terminal_toolbar(
     handle: impl Fn(DisplayAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let handle_font = handle.clone();
+    let handle_search = handle.clone();
     col()
         .gap_1()
         .child(
@@ -260,6 +284,21 @@ fn terminal_toolbar(
                     ("terminal-zoom-out", "Zoom out", DisplayAction::Zoom(-1)),
                     ("terminal-zoom-reset", "Reset zoom", DisplayAction::Zoom(0)),
                     ("terminal-zoom-in", "Zoom in", DisplayAction::Zoom(1)),
+                    (
+                        "terminal-prev-prompt",
+                        "Previous prompt",
+                        DisplayAction::Prompt(true),
+                    ),
+                    (
+                        "terminal-next-prompt",
+                        "Next prompt",
+                        DisplayAction::Prompt(false),
+                    ),
+                    (
+                        "terminal-copy-output",
+                        "Copy command output",
+                        DisplayAction::CopyOutput,
+                    ),
                 ]
                 .map(|(id, label, action)| {
                     let handle = handle.clone();
@@ -269,7 +308,16 @@ fn terminal_toolbar(
                 }),
             ),
         )
-        .children(display.search_field())
+        .children(display.search_field().map(|field| {
+            row().gap_1().child(field).children(
+                [("Previous match", true), ("Next match", false)].map(|(label, backwards)| {
+                    let handle = handle_search.clone();
+                    button(p, label, label, false, true, move |_, w, cx| {
+                        handle(DisplayAction::FindMatch(backwards), w, cx)
+                    })
+                }),
+            )
+        }))
         .children(display.font_field().map(|field| {
             col().gap_1().child(field).child(button(
                 p,
@@ -287,12 +335,15 @@ impl Panel {
         let Some(prepare) = self.prepare.take() else {
             return;
         };
-        let start = if self.shell {
-            pty::Terminal::start_shell
-        } else {
-            pty::Terminal::start
+        let selection = client_theme(Palette::get(cx));
+        let theme = pty::TerminalTheme {
+            foreground: Some(selection.foreground),
+            background: Some(selection.background),
+            cursor: Some(selection.cursor),
+            palette: Some(selection.palette()),
         };
-        match start(
+        self.theme = Some(selection);
+        match pty::Terminal::start_with_options(
             self.project.clone(),
             self.command.clone(),
             prepare,
@@ -300,6 +351,11 @@ impl Panel {
                 window.viewport_size(),
                 terminal_metrics(&self.display, Palette::get(cx), cx).2,
             ),
+            pty::TerminalOptions {
+                theme,
+                interactive_shell: self.shell,
+                ..Default::default()
+            },
         ) {
             Ok((terminal, screen, updates)) => {
                 if crate::platform::layout_probe::active() {
@@ -346,6 +402,38 @@ impl Panel {
             }
         }
         cx.notify();
+    }
+
+    fn display_action(
+        &mut self,
+        action: DisplayAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(screen) = &self.screen {
+            let mut screen = screen.lock().unwrap();
+            match action {
+                DisplayAction::FindMatch(backwards) => {
+                    if let Some(query) = self.display.query(cx) {
+                        let found = screen.find_history(&query, backwards).unwrap_or(false);
+                        self.status = (!found).then(|| "No match in scrollback.".into());
+                    }
+                }
+                DisplayAction::Prompt(backwards) => {
+                    let _ = screen.jump_prompt(backwards);
+                }
+                DisplayAction::CopyOutput => {
+                    if let Some(position) = self.display.selection_origin()
+                        && let Ok(Some(text)) =
+                            screen.command_output(position.row as u16, position.column as u16)
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+                _ => {}
+            }
+        }
+        action.apply(&mut self.display, &self.focus, window, cx);
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,6 +529,20 @@ impl Render for Panel {
             })
         });
         let p = Palette::get(cx);
+        let palette = client_theme(p);
+        if self.theme != Some(palette)
+            && let Some(screen) = &self.screen
+        {
+            let theme = pty::TerminalTheme {
+                foreground: Some(palette.foreground),
+                background: Some(palette.background),
+                cursor: Some(palette.cursor),
+                palette: Some(palette.palette()),
+            };
+            if screen.lock().unwrap().set_theme(&theme).is_ok() {
+                self.theme = Some(palette);
+            }
+        }
         let mut body = col()
             .id("terminal-panel")
             .size_full()
@@ -469,7 +571,7 @@ impl Render for Panel {
             );
             let entity = cx.entity();
             let toolbar = terminal_toolbar(p, &self.display, move |action, w, cx| {
-                entity.update(cx, |s, cx| action.apply(&mut s.display, &s.focus, w, cx));
+                entity.update(cx, |s, cx| s.display_action(action, w, cx));
             });
             let resize = cx.entity().downgrade();
             body = body
@@ -517,9 +619,31 @@ impl Render for Panel {
                                     f32::from(e.delta.pixel_delta(cells.height).y)
                                         / f32::from(cells.height);
                                 let rows = s.scroll_remainder.trunc() as isize;
-                                if rows != 0 && screen.lock().unwrap().scroll_viewport(rows).is_ok()
+                                if rows == 0 {
+                                    return;
+                                }
+                                let mut screen = screen.lock().unwrap();
+                                let (height, width) = screen.size();
+                                let position = pty::MousePosition {
+                                    x: f32::from(width / 2),
+                                    y: f32::from(height / 2),
+                                    cell_size: [1, 1],
+                                };
+                                match screen.route_scroll(
+                                    rows.clamp(-100, 100),
+                                    position,
+                                    pty::MouseModifiers::default(),
+                                ) {
+                                    Ok(pty::ScrollOutcome::Viewport) => {}
+                                    Ok(pty::ScrollOutcome::Input(bytes)) => {
+                                        if let Some(terminal) = &s.terminal {
+                                            terminal.send(bytes);
+                                        }
+                                    }
+                                    Err(_) => return,
+                                }
                                 {
-                                    s.scroll_remainder -= rows as f32;
+                                    s.scroll_remainder -= rows.clamp(-100, 100) as f32;
                                     s.display.clear_selection();
                                     cx.notify();
                                 }

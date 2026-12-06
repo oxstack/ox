@@ -321,12 +321,24 @@ pub(crate) fn save_arcade_best_scores(
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn confirm_multiline_terminal_paste() -> bool {
-    store::load_confirm_multiline_terminal_paste().unwrap_or(false)
+    store::load_confirm_multiline_terminal_paste().unwrap_or(true)
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn save_confirm_multiline_terminal_paste(enabled: bool) -> std::io::Result<()> {
     store::save_confirm_multiline_terminal_paste(enabled)
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn terminal_font() -> Option<String> {
+    store::load_terminal_font()
+        .ok()
+        .filter(|font| !font.is_empty())
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_terminal_font(font: &str) -> std::io::Result<()> {
+    store::save_terminal_font(font)
 }
 
 #[cfg(target_os = "ios")]
@@ -352,7 +364,7 @@ mod store {
 
     fn read(key: &'static str) -> io::Result<String> {
         let key = CString::new(key).map_err(io::Error::other)?;
-        let mut value = [0 as c_char; 32];
+        let mut value = [0 as c_char; 256];
         let length =
             unsafe { ox_ios_preference_read(key.as_ptr(), value.as_mut_ptr(), value.len()) };
         if length == 0 {
@@ -401,8 +413,16 @@ mod store {
         write(ENTER_KEY, key.key())
     }
 
+    pub(super) fn load_terminal_font() -> io::Result<String> {
+        read("OXPhoneTerminalFont")
+    }
+
+    pub(super) fn save_terminal_font(font: &str) -> io::Result<()> {
+        write("OXPhoneTerminalFont", font)
+    }
+
     pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {
-        Ok(read("OXPhoneConfirmMultilineTerminalPaste")? == "true")
+        Ok(read("OXPhoneConfirmMultilineTerminalPaste")? != "false")
     }
 
     pub(super) fn save_confirm_multiline_terminal_paste(enabled: bool) -> io::Result<()> {
@@ -502,8 +522,16 @@ mod store {
         ox_desk_core::state_file::write_json(&path(ENTER_KEY_FILE)?, &key.key())
     }
 
+    pub(super) fn load_terminal_font() -> io::Result<String> {
+        read("phone-terminal-font.json")
+    }
+
+    pub(super) fn save_terminal_font(font: &str) -> io::Result<()> {
+        ox_desk_core::state_file::write_json(&path("phone-terminal-font.json")?, &font)
+    }
+
     pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {
-        Ok(read("phone-confirm-terminal-paste.json")? == "true")
+        Ok(read("phone-confirm-terminal-paste.json")? != "false")
     }
 
     pub(super) fn save_confirm_multiline_terminal_paste(enabled: bool) -> io::Result<()> {

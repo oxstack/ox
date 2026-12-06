@@ -170,7 +170,8 @@ impl Smoke {
         Some(format!(
             "grid {}",
             serde_json::json!({
-                "label": label, "size": grid.size, "cursor": grid.cursor, "rows": rows
+                "label": label, "size": grid.size, "cursor": grid.cursor, "rows": rows,
+                "background": grid.presentation.background
             })
         ))
     }

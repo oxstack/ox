@@ -931,17 +931,19 @@ environment either way. `AppAttest.m` and `src/relay_vouch.rs` are the client;
 
 ## Open a terminal
 
-Tap **Host terminal** in Host settings to open the host's configured shell in
-its home folder. **Project terminal** opens it in the project. Tap **Keyboard**
-to type directly into the running terminal. Return, arrows, Tab and Ctrl+C
-go to the running program. Use **Close** or **Back** to end the terminal.
+Tap **Host terminal** to start the host’s configured shell or resume a
+running terminal. **Project terminal** opens it in the project. Tap
+**Keyboard** to type directly into the running program. The extra key row
+contains sticky Ctrl and Alt modifiers, navigation keys, and common shell
+symbols. The app asks before pasting multiple lines when bracketed paste is
+off. **Back** detaches and **Close terminal** ends the process.
 
-Touch and hold terminal text to select a word. Drag to extend the selection,
-then tap **Copy selection**. **Display options** offers **Select viewport**,
-zoom and a font family override for this terminal. Use **Find** to highlight
-exact text in the current viewport, and scroll to check earlier output using
-the same query.
-**Reconnect** opens a new one.
+Touch and hold terminal text, drag to extend the selection, then tap
+**Copy selection**. Pinch to zoom or change the font in **Display options**.
+Use **Find** to search the host’s scrollback. When the shell emits prompt
+marks, use **Previous prompt**, **Next prompt**, or select part of a command’s
+output and tap **Copy command output**. **New shell here** opens another
+terminal in the working directory reported by the current shell.
 
 Enter `/terminal` in an idle conversation to continue it in the stock client.
 Review the command and working directory, then tap **Run** to hand off the
@@ -951,7 +953,7 @@ The paired device needs terminal access. Enable it with
 `ox host terminal <device> on` or pair with `ox host pair --terminal`.
 The Ghostty terminal adjusts to the phone's available space, including when
 the keyboard opens. Swipe to view scrollback. Typing returns to the live
-screen. Update the host and phone together for the new terminal protocol.
+screen. The first upgrade from the earlier terminal protocol requires updating the host and phone once. Later versions negotiate their common terminal capabilities.
 
 On iPhone, set a device passcode in iOS Settings and enable **Require Face ID
 or passcode for terminal** in OX.
@@ -962,33 +964,18 @@ checks the phone's terminal grant.
 
 ### Paired terminal simulator smoke
 
-Pair the simulator app with a test host that has terminal access. Use the
-normal mobile terminal entry point and run
-`python3 /absolute/path/to/app/ox-mobile/tests/fixtures/terminal_smoke.py` in
-the host terminal. Use a viewport of at least 9 columns and 6 rows. The script
-needs Python 3 on the host and runs inside the terminal's PTY.
+The unsigned mobile CI jobs build a simulator-only app with
+`OX_PAIRED_TERMINAL_SMOKE=1` and launch a disposable host. The production
+pairing and operator clients open a real PTY. The test checks indexed colors,
+grid cells and cursor placement at two checkpoints, submits input through
+the native text path, and verifies the process exit. Both launch scripts
+preserve screenshots and logs as artifacts.
 
-1. Wait for `READY` at row 4, column 3. In the terminal view, check red
-   `RED` on a blue background at (1, 1), green `GREEN` at (2, 5), and the
-   visible cursor at (5, 7). Coordinates are one-based (row, column).
-2. Focus the terminal view, type `ox7`, and press Enter through the mobile
-   input path. The script matches the received bytes with PTY echo disabled.
-   Check cyan `INPUT OK` at (4, 3) and the cursor at (6, 9).
-3. Type `q` in the terminal view to finish. The fixture exits zero only
-   after both input steps. Each step has a 60-second deadline.
-
-The simulator follow-up should start this command in a real paired terminal
-and drive those checkpoints through the rendered view. On Android, reuse
-the emulator and installed APK from `check-android-relaunch.sh`. Use
-`adb shell input tap` to focus the view, `adb shell input text ox7` and
-`adb shell input keyevent KEYCODE_ENTER` for input, and
-`adb exec-out screencap -p` for a screenshot. On iOS, reuse the booted
-device and installed bundle in `check-ios-launch.sh`. Use a native UI test
-or an in-app probe that drives the terminal's view input handlers.
-`simctl launch` can select an app probe and `simctl io screenshot` captures
-the view. Assert the grid and cursor at both checkpoints and retain the
-screenshots and app logs on failure. Sending the bytes directly to the host
-would bypass the input path this smoke is intended to verify.
+For a manual check, run `python3 app/ox-mobile/tests/fixtures/terminal_smoke.py`
+inside a paired terminal on the host. The script requires a viewport of at
+least 10 columns and 6 rows. Check the colors and cursor at `READY`, type
+`ox7` and Return, then type `q` after `INPUT OK`. A zero exit means the
+program received both input steps through the PTY.
 
 ## Send selected keys to another host
 

@@ -7,9 +7,29 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use ox_host_web::terminal_protocol::{
-    CellWidth, Grid, Position, Row as GridRow, Selection, web_links,
+    CellWidth, CursorShape, Grid, Position, Row as GridRow, Selection, Underline, hyperlink_url,
+    web_links,
 };
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    rc::Rc,
+};
+
+struct TerminalFonts;
+impl gpui::Global for TerminalFonts {}
+
+fn load_terminal_symbols(cx: &mut App) {
+    if !cx.has_global::<TerminalFonts>() {
+        let bytes = include_bytes!("assets/SymbolsNerdFontMono-Regular.ttf");
+        let _ = cx
+            .text_system()
+            .add_fonts(vec![std::borrow::Cow::Borrowed(bytes)]);
+        cx.set_global(TerminalFonts);
+    }
+}
 
 pub(crate) fn cell_advance(cx: &App, font: &Font, font_size: Pixels) -> Pixels {
     cx.text_system()
@@ -22,6 +42,27 @@ fn color(value: Option<[u8; 3]>, default: u32) -> u32 {
     value.map_or(default, |[r, g, b]| u32::from_be_bytes([0, r, g, b]))
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn terminal_font() -> Option<String> {
+    crate::workspace_state::read_preference("terminal-font.json").ok()
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn save_terminal_font(font: &str) -> std::io::Result<()> {
+    let directory = ox_desk_core::desktop_behavior::directory()
+        .ok_or_else(|| std::io::Error::other("Desktop state directory unavailable"))?;
+    crate::workspace_state::write_json(&directory.join("terminal-font.json"), &font)
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use crate::preferences::{save_terminal_font, terminal_font};
+
+fn dim(foreground: u32, background: u32) -> u32 {
+    let mix =
+        |shift| (((foreground >> shift) & 255_u32) + ((background >> shift) & 255_u32)) / 2_u32;
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
 struct Cell {
     columns: Range<usize>,
     bytes: Range<usize>,
@@ -29,6 +70,13 @@ struct Cell {
     background: u32,
     bold: bool,
     italic: bool,
+    underline: Underline,
+    underline_color: u32,
+    strikethrough: bool,
+    overline: bool,
+    invisible: bool,
+    blink: bool,
+    link: Option<String>,
     shape: RefCell<Option<Rc<ShapedLine>>>,
 }
 
@@ -39,9 +87,16 @@ struct Link {
 
 struct Row {
     source: GridRow,
+    hash: u64,
     cursor: Option<u16>,
     text: String,
     cells: Vec<Cell>,
+}
+
+fn row_hash(row: &GridRow) -> u64 {
+    let mut hash = DefaultHasher::new();
+    row.hash(&mut hash);
+    hash.finish()
 }
 
 impl Row {
@@ -51,7 +106,7 @@ impl Row {
         [foreground, background, accent]: [u32; 3],
     ) -> Self {
         let mut text = String::new();
-        let mut cells = Vec::with_capacity(source.cells.len());
+        let mut cells = Vec::<Cell>::with_capacity(source.cells.len());
         for (x, cell) in source.cells.iter().enumerate() {
             if cell.width == CellWidth::Continuation {
                 continue;
@@ -71,6 +126,9 @@ impl Row {
                 fg = background;
                 bg = accent;
             }
+            if cell.faint {
+                fg = dim(fg, bg);
+            }
             let start = text.len();
             if cell.width != CellWidth::WrapSpacer {
                 text.push_str(if cell.text.is_empty() {
@@ -86,11 +144,19 @@ impl Row {
                 background: bg,
                 bold: cell.bold,
                 italic: cell.italic,
+                underline: cell.underline,
+                underline_color: color(cell.underline_color, fg),
+                strikethrough: cell.strikethrough,
+                overline: cell.overline,
+                invisible: cell.invisible,
+                blink: cell.blink,
+                link: cell.hyperlink.as_deref().and_then(hyperlink_url),
                 shape: RefCell::default(),
             });
         }
         Self {
             source: source.clone(),
+            hash: row_hash(source),
             cursor,
             text,
             cells,
@@ -149,9 +215,18 @@ pub(crate) struct Display {
     search: Option<Entity<InputState>>,
     font_field: Option<Entity<InputState>>,
     font_family: Option<SharedString>,
+    pointer: Option<PointerHandler>,
+    blink_timer: Rc<std::cell::Cell<bool>>,
 }
 
+pub(crate) type PointerHandler = Rc<dyn Fn(ox_host_web::terminal_protocol::Pointer, &mut App)>;
+
 impl Display {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub(crate) fn set_pointer(&mut self, callback: Option<PointerHandler>) {
+        self.pointer = callback;
+    }
+
     pub(crate) fn font_size(&self, base: Pixels) -> Pixels {
         base * 1.1_f32.powi(i32::from(self.zoom))
     }
@@ -174,6 +249,7 @@ impl Display {
                     .filter(|name| !name.trim().is_empty())
                     .map(|name| name.trim().to_owned().into())
             })
+            .or_else(|| terminal_font().map(Into::into))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| default.into());
         let mut font = gpui::font(family);
@@ -197,6 +273,7 @@ impl Display {
             .font_family
             .clone()
             .or_else(|| std::env::var("OX_TERMINAL_FONT").ok().map(Into::into))
+            .or_else(|| terminal_font().map(Into::into))
             .unwrap_or_default();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -211,7 +288,11 @@ impl Display {
         if let Some(input) = self.font_field.take() {
             // An empty override selects the platform default, including when
             // the terminal was launched with a configured environment value.
-            self.font_family = Some(input.read(cx).value().trim().to_owned().into());
+            let value = input.read(cx).value();
+            let family = value.trim();
+            let family = &family[..family.floor_char_boundary(240)];
+            self.font_family = Some(family.into());
+            let _ = save_terminal_font(family);
         }
     }
 
@@ -301,6 +382,17 @@ impl Display {
         self.search = Some(input);
     }
 
+    pub(crate) fn query(&self, cx: &App) -> Option<SharedString> {
+        self.search
+            .as_ref()
+            .map(|field| field.read(cx).value())
+            .filter(|text| !text.is_empty())
+    }
+
+    pub(crate) fn selection_origin(&self) -> Option<Position> {
+        self.gesture.borrow().selection.map(|selection| selection.0)
+    }
+
     pub(crate) fn search_field(&self) -> Option<Input> {
         self.search.as_ref().map(Input::new)
     }
@@ -340,10 +432,14 @@ impl Display {
         for (y, source) in grid.rows.iter().enumerate() {
             let cursor = grid
                 .cursor
+                .filter(|_| {
+                    grid.presentation.cursor_shape == CursorShape::Block
+                        && (!grid.presentation.cursor_blink || flash_on())
+                })
                 .filter(|(row, _)| usize::from(*row) == y)
                 .map(|(_, col)| col);
             match self.rows.get_mut(y) {
-                Some(row) if row.source == *source && row.cursor == cursor => {}
+                Some(row) if row.hash == row_hash(source) && row.cursor == cursor => {}
                 Some(row) => *row = Rc::new(Row::new(source, cursor, colors)),
                 None => self.rows.push(Rc::new(Row::new(source, cursor, colors))),
             }
@@ -357,9 +453,30 @@ impl Display {
         font: Font,
         font_size: Pixels,
         cell_size: Size<Pixels>,
-        cx: &Context<V>,
+        cx: &mut Context<V>,
     ) -> impl IntoElement + use<V> {
-        self.prepare(grid, colors, &font, font_size, cell_size);
+        load_terminal_symbols(cx);
+        let [foreground, background, accent] = colors;
+        let colors = [
+            color(grid.presentation.foreground, foreground),
+            color(grid.presentation.background, background),
+            accent,
+        ];
+        let mut cursor_colors = colors;
+        cursor_colors[2] = color(grid.presentation.cursor_color, accent);
+        self.prepare(grid, cursor_colors, &font, font_size, cell_size);
+        let cursor = grid
+            .cursor
+            .filter(|_| {
+                grid.presentation.cursor_shape != CursorShape::Block
+                    && (!grid.presentation.cursor_blink || flash_on())
+            })
+            .map(|(row, col)| (row, col, grid.presentation.cursor_shape, cursor_colors[2]));
+        let blinking = grid.presentation.cursor_blink && grid.cursor.is_some()
+            || grid
+                .rows
+                .iter()
+                .any(|row| row.cells.iter().any(|cell| cell.blink));
         let query = self
             .search
             .as_ref()
@@ -378,6 +495,9 @@ impl Display {
             cell_size,
             usize::from(grid.size.1),
             gesture,
+            cursor,
+            blinking.then(|| self.blink_timer.clone()),
+            self.pointer.clone(),
             move |cx| cx.notify(entity.entity_id()),
         )
     }
@@ -416,7 +536,7 @@ fn annotations(rows: &[Rc<Row>], query: &str) -> (Vec<Vec<Link>>, RowMatches) {
             let end = offset + row.text.len();
             next_link += links[next_link..].partition_point(|(range, _)| range.end <= offset);
             next_match += matches[next_match..].partition_point(|range| range.end <= offset);
-            let link_targets = links[next_link..]
+            let mut link_targets: Vec<_> = links[next_link..]
                 .iter()
                 .take_while(|(range, _)| range.start < end)
                 .filter_map(|(range, url)| {
@@ -426,6 +546,27 @@ fn annotations(rows: &[Rc<Row>], query: &str) -> (Vec<Vec<Link>>, RowMatches) {
                     })
                 })
                 .collect();
+            let mut explicit: Vec<Link> = Vec::new();
+            for cell in &row.cells {
+                if let Some(url) = &cell.link {
+                    if let Some(last) = explicit.last_mut().filter(|last| {
+                        last.url.as_str() == url && last.columns.end == cell.columns.start
+                    }) {
+                        last.columns.end = cell.columns.end;
+                    } else {
+                        explicit.push(Link {
+                            columns: cell.columns.clone(),
+                            url: url.as_str().into(),
+                        });
+                    }
+                }
+            }
+            link_targets.retain(|link| {
+                !explicit.iter().any(|other| {
+                    other.columns.start < link.columns.end && link.columns.start < other.columns.end
+                })
+            });
+            link_targets.extend(explicit);
             let highlights = matches[next_match..]
                 .iter()
                 .take_while(|range| range.start < end)
@@ -509,6 +650,85 @@ fn paint_box(
     }
 }
 
+fn flash_on() -> bool {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    (START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+        / 500)
+        .is_multiple_of(2)
+}
+
+fn decorations(cell: &Cell, rect: Bounds<Pixels>, window: &mut gpui::Window) {
+    let bottom = rect.origin.y + rect.size.height - px(2.);
+    let ink = rgb(cell.underline_color);
+    let line = |y, window: &mut gpui::Window| {
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(rect.origin.x, y),
+                size: size(rect.size.width, px(1.)),
+            },
+            ink,
+        ));
+    };
+    match cell.underline {
+        Underline::None => {}
+        Underline::Single => line(bottom, window),
+        Underline::Double => {
+            line(bottom, window);
+            line(bottom - px(2.), window);
+        }
+        Underline::Curly => window.paint_underline(
+            point(rect.origin.x, bottom),
+            rect.size.width,
+            &UnderlineStyle {
+                thickness: px(1.),
+                color: Some(ink.into()),
+                wavy: true,
+            },
+        ),
+        Underline::Dotted | Underline::Dashed => {
+            let length = if cell.underline == Underline::Dotted {
+                px(1.)
+            } else {
+                px(3.)
+            };
+            let mut x = rect.origin.x;
+            let right = rect.origin.x + rect.size.width;
+            while x < right {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(x, bottom),
+                        size: size(length.min(right - x), px(1.)),
+                    },
+                    ink,
+                ));
+                x += length + px(2.);
+            }
+        }
+    }
+    let fg = rgb(cell.foreground);
+    if cell.strikethrough {
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(rect.origin.x, rect.origin.y + rect.size.height * 0.53),
+                size: size(rect.size.width, px(1.)),
+            },
+            fg,
+        ));
+    }
+    if cell.overline {
+        window.paint_quad(fill(
+            Bounds {
+                origin: rect.origin,
+                size: size(rect.size.width, px(1.)),
+            },
+            fg,
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_grid(
     rows: Vec<Rc<Row>>,
@@ -520,6 +740,9 @@ fn render_grid(
     cell_size: Size<Pixels>,
     cols: usize,
     gesture: Rc<RefCell<Gesture>>,
+    cursor: Option<(u16, u16, CursorShape, u32)>,
+    blink_timer: Option<Rc<std::cell::Cell<bool>>>,
+    pointer: Option<PointerHandler>,
     notify: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
     let mut view = div()
@@ -560,6 +783,20 @@ fn render_grid(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, cx| {
                 let mask = window.content_mask().bounds;
+                if let Some(timer) = &blink_timer
+                    && window.is_window_active()
+                    && !timer.replace(true)
+                {
+                    let (timer, notify) = (timer.clone(), notify.clone());
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(500))
+                            .await;
+                        timer.set(false);
+                        cx.update(|cx| notify(cx));
+                    })
+                    .detach();
+                }
                 register_selection(
                     bounds,
                     hitbox,
@@ -567,6 +804,7 @@ fn render_grid(
                     &rows,
                     gesture.clone(),
                     notify.clone(),
+                    pointer.clone(),
                     window,
                 );
                 let selection = gesture.borrow().selection;
@@ -619,12 +857,16 @@ fn render_grid(
                     }
 
                     for cell in &row.cells {
-                        let glyph = &row.text[cell.bytes.clone()];
-                        if glyph.is_empty() || glyph == " " {
+                        if cell.invisible || cell.blink && !flash_on() {
                             continue;
                         }
+                        let glyph = &row.text[cell.bytes.clone()];
                         let rect = cell_bounds(cell_size, y, &cell.columns) + bounds.origin;
                         if !rect.intersects(&mask) {
+                            continue;
+                        }
+                        decorations(cell, rect, window);
+                        if glyph.is_empty() || glyph == " " {
                             continue;
                         }
                         if !cell.bold
@@ -678,6 +920,35 @@ fn render_grid(
                         );
                     }
 
+                    if let Some((row, col, shape, color)) =
+                        cursor.filter(|(row, _, _, _)| usize::from(*row) == y)
+                    {
+                        let col = usize::from(col);
+                        let rect = cell_bounds(cell_size, usize::from(row), &(col..col + 1))
+                            + bounds.origin;
+                        let thickness = px(2.);
+                        let right = rect.origin.x + rect.size.width - px(1.);
+                        let bottom = rect.origin.y + rect.size.height - px(1.);
+                        let mut stroke = |origin, size| {
+                            window.paint_quad(fill(Bounds { origin, size }, rgb(color)))
+                        };
+                        match shape {
+                            CursorShape::Bar => {
+                                stroke(rect.origin, size(thickness, rect.size.height))
+                            }
+                            CursorShape::Underline => stroke(
+                                point(rect.origin.x, bottom - px(1.)),
+                                size(rect.size.width, thickness),
+                            ),
+                            CursorShape::HollowBlock => {
+                                stroke(rect.origin, size(rect.size.width, px(1.)));
+                                stroke(rect.origin, size(px(1.), rect.size.height));
+                                stroke(point(right, rect.origin.y), size(px(1.), rect.size.height));
+                                stroke(point(rect.origin.x, bottom), size(rect.size.width, px(1.)));
+                            }
+                            CursorShape::Block => {}
+                        }
+                    }
                     for link in &links[y] {
                         let rect = cell_bounds(cell_size, y, &link.columns);
                         window.paint_underline(
@@ -700,6 +971,37 @@ fn render_grid(
     )
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn mouse_pointer(
+    position: Position,
+    modifiers: gpui::Modifiers,
+    button: Option<gpui::MouseButton>,
+    action: ox_host_web::terminal_protocol::PointerAction,
+) -> ox_host_web::terminal_protocol::Pointer {
+    use ox_host_web::terminal_protocol::{Pointer, PointerButton};
+    Pointer {
+        row: position.row as u16,
+        column: position.column as u16,
+        action,
+        button: button.and_then(|button| match button {
+            gpui::MouseButton::Left => Some(PointerButton::Left),
+            gpui::MouseButton::Middle => Some(PointerButton::Middle),
+            gpui::MouseButton::Right => Some(PointerButton::Right),
+            _ => None,
+        }),
+        pressed: button.is_some()
+            && !matches!(
+                action,
+                ox_host_web::terminal_protocol::PointerAction::Release
+            ),
+        shift: modifiers.shift,
+        control: modifiers.control,
+        alt: modifiers.alt,
+        platform: modifiers.platform,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn register_selection(
     bounds: Bounds<Pixels>,
     hitbox: gpui::Hitbox,
@@ -707,6 +1009,7 @@ fn register_selection(
     rows: &[Rc<Row>],
     gesture: Rc<RefCell<Gesture>>,
     notify: Rc<impl Fn(&mut App) + 'static>,
+    pointer: Option<PointerHandler>,
     window: &mut gpui::Window,
 ) {
     let row_count = rows.len();
@@ -726,24 +1029,58 @@ fn register_selection(
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        let down = pointer.clone();
+        let motion = pointer.clone();
+        let up = pointer;
         let start = gesture.clone();
         let repaint = notify.clone();
+        let down_hitbox = hitbox.clone();
+        let motion_hitbox = hitbox.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture
-                || event.button != MouseButton::Left
-                || !hitbox.is_hovered(window)
-            {
+            if phase != DispatchPhase::Capture || !down_hitbox.is_hovered(window) {
+                return;
+            }
+            let target = position(event.position);
+            if let Some(handle) = down.as_ref().filter(|_| !event.modifiers.shift) {
+                handle(
+                    mouse_pointer(
+                        target,
+                        event.modifiers,
+                        Some(event.button),
+                        ox_host_web::terminal_protocol::PointerAction::Press,
+                    ),
+                    cx,
+                );
+                return;
+            }
+            if event.button != MouseButton::Left {
                 return;
             }
             let mut gesture = start.borrow_mut();
-            let target = position(event.position);
             gesture.anchor = Some(Selection(target, target));
             gesture.selection = None;
             gesture.suppress_link = false;
             repaint(cx);
         });
         let drag = gesture.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && motion_hitbox.is_hovered(window)
+                && let Some(handle) = motion
+                    .as_ref()
+                    .filter(|_| !event.modifiers.shift && drag.borrow().anchor.is_none())
+            {
+                handle(
+                    mouse_pointer(
+                        position(event.position),
+                        event.modifiers,
+                        event.pressed_button,
+                        ox_host_web::terminal_protocol::PointerAction::Motion,
+                    ),
+                    cx,
+                );
+                return;
+            }
             if phase != DispatchPhase::Capture || event.pressed_button != Some(MouseButton::Left) {
                 return;
             }
@@ -757,8 +1094,25 @@ fn register_selection(
                 }
             }
         });
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
-            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            if hitbox.is_hovered(window)
+                && gesture.borrow().anchor.is_none()
+                && let Some(handle) = up.as_ref().filter(|_| !event.modifiers.shift)
+            {
+                handle(
+                    mouse_pointer(
+                        position(event.position),
+                        event.modifiers,
+                        Some(event.button),
+                        ox_host_web::terminal_protocol::PointerAction::Release,
+                    ),
+                    cx,
+                );
+            }
+            if event.button == MouseButton::Left {
                 gesture.borrow_mut().anchor = None;
             }
         });
@@ -767,6 +1121,7 @@ fn register_selection(
     {
         use gpui::{LongPressEvent, TouchPhase};
         let rows = rows.to_vec();
+        let _ = pointer;
         window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
@@ -931,7 +1286,8 @@ mod tests {
             ]
         );
         let (_, matches) = annotations(&display.rows, "界👩‍💻é");
-        assert_eq!(matches, [vec![3..7], vec![0..1]]);
+        assert!(matches!(matches[0].as_slice(), [range] if range == &(3..7)));
+        assert!(matches!(matches[1].as_slice(), [range] if range == &(0..1)));
         let selection = Selection(
             Position { row: 1, column: 0 },
             Position { row: 0, column: 4 },

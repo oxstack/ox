@@ -17,19 +17,25 @@ from host_fixture import session_host
 from iroh_fixture import admin, admin_socket, invite, key_on, wait
 
 MARKER = "OX paired terminal "
-# Ghostty's default ANSI red, green, blue and cyan.
-RED, GREEN, BLUE, CYAN = [204, 102, 102], [181, 189, 104], [129, 162, 190], [138, 190, 183]
+# Compare the indexed ANSI output against the OX theme the phone sent.
+THEMES = {
+    (0xFF, 0xFF, 0xFF): ([0xA8, 0x2F, 0x35], [0x21, 0x67, 0x47], [0x23, 0x4B, 0xBB], [0, 0x63, 0x64]),
+    (0x12, 0x13, 0x1F): ([0xF3, 0xA5, 0x98], [0x92, 0xD9, 0xBC], [0x89, 0xA9, 0xFA], [0x87, 0xD8, 0xDF]),
+}
 
 
 def check_grid(grid, label):
     def cell(text, foreground=None, background=None):
         return {k: v for k, v in (("t", text), ("f", foreground), ("b", background)) if v}
 
+    background = tuple(grid["background"])
+    assert background in THEMES, f"Unexpected terminal background {background}"
+    red, green, blue, cyan = THEMES[background]
     expected = [[{} for _ in range(10)] for _ in range(6)]
-    expected[0][:3] = [cell(char, RED, BLUE) for char in "RED"]
-    expected[1][4:9] = [cell(char, GREEN) for char in "GREEN"]
+    expected[0][:3] = [cell(char, red, blue) for char in "RED"]
+    expected[1][4:9] = [cell(char, green) for char in "GREEN"]
     expected[3][2:2 + len(label)] = [
-        cell(char, CYAN if label == "INPUT OK" else None) for char in label
+        cell(char, cyan if label == "INPUT OK" else None) for char in label
     ]
     assert grid["size"][0] >= 6 and grid["size"][1] >= 10, grid["size"]
     assert grid["rows"] == expected, f"{label} grid mismatch: {grid['rows']}"
