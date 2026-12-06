@@ -769,7 +769,7 @@ impl Store {
             self.transmit(submit)
         }
     }
-    fn transmit(&mut self, mut submit: Submit) -> io::Result<()> {
+    pub(super) fn transmit(&mut self, mut submit: Submit) -> io::Result<()> {
         let id = submit.owner.as_deref().expect("opened thread");
         let t = &self.transcripts[id];
         if !t.ready
@@ -944,19 +944,18 @@ impl Store {
     }
 
     fn cancel_tracked_codex_input(&mut self, thread: &str) {
-        if !self
+        let tracked = self
             .drafts
             .get(&Some(thread.to_owned()))
             .is_some_and(|draft| {
                 matches!(draft.delivery, InputDelivery::Waiting)
                     || matches!(draft.sent, Some(SentInput::Question(..)))
-            })
-        {
-            return;
-        }
+            });
         let submission = self.pending.iter().find_map(|(&seq, (_, pending))| {
-            matches!(pending, Pending::Compose(op @ (Operation::Send(_) | Operation::Account(_)))
-                if op.thread() == Some(thread))
+            (matches!(pending, Pending::Access { thread: id, follow_up: Some(_) } if id == thread)
+                || (tracked
+                    && matches!(pending, Pending::Compose(op @ (Operation::Send(_) | Operation::Account(_)))
+                        if op.thread() == Some(thread))))
             .then_some(seq)
         });
         if let Some(seq) = submission
@@ -1190,7 +1189,7 @@ impl Store {
                     && s.command.is_none()
                     && s.worker_notice.is_none()
                     && matches!(self.drafts[&s.owner].sent, Some(SentInput::Draft(..)))
-                    && self.ready_to_send(Some(id))
+                    && self.ready_to_send_runtime(Some(id))
                 {
                     if !can_start_turn(id) {
                         self.compose_failed(
@@ -1200,6 +1199,13 @@ impl Store {
                         return Ok(());
                     }
                     s.expected_turn = None;
+                    if let Some(preset) = self.queued_access.remove(id) {
+                        // Keep the authorized input with the settings request, so
+                        // the next turn inherits the mode after Codex accepts it.
+                        let id = id.to_owned();
+                        self.changed.transcript(&id);
+                        return self.request_codex_access(&id, preset, Some(s));
+                    }
                 }
                 self.transmit(s)
             }
@@ -1420,7 +1426,7 @@ mod tests {
             store
                 .pending
                 .values()
-                .all(|(_, p)| !matches!(p, Pending::Access(_)))
+                .all(|(_, p)| !matches!(p, Pending::Access { .. }))
         );
         store.set_access(&id, Access::ReadOnly).unwrap();
         assert_eq!(store.queued_access(&id), None);
@@ -1439,7 +1445,7 @@ mod tests {
             store
                 .pending
                 .values()
-                .any(|(_, p)| matches!(p, Pending::Access(thread) if thread == &id))
+                .any(|(_, p)| matches!(p, Pending::Access { thread, .. } if thread == &id))
         );
         assert!(!store.can_send(Some(&id)));
         assert_eq!(store.applied_ceiling(Some(&id)), Some(Level::Read));
@@ -1737,8 +1743,7 @@ mod tests {
         }
     }
 
-    fn steer_during_turn_completion(owner: &str) -> Store {
-        use crate::codex::activity::{Activity, Change};
+    fn pending_subscription_steer(owner: &str) -> Store {
         let mut store = ready();
         let thread = store.transcripts.entry(owner.into()).or_default();
         thread.ready = true;
@@ -1753,6 +1758,11 @@ mod tests {
             Pending::Compose(Operation::Account(s)) if s.expected_turn.as_deref() == Some("finishing")
         ));
 
+        store
+    }
+
+    fn finish_steered_turn(store: &mut Store, owner: &str) {
+        use crate::codex::activity::{Activity, Change};
         store.apply(LinkEvent::Frame(Frame::Activity(Activity {
             thread: owner.into(),
             turn: "finishing".into(),
@@ -1761,6 +1771,11 @@ mod tests {
                 interrupted: false,
             },
         })));
+    }
+
+    fn steer_during_turn_completion(owner: &str) -> Store {
+        let mut store = pending_subscription_steer(owner);
+        finish_steered_turn(&mut store, owner);
         store
     }
 
@@ -1800,6 +1815,44 @@ mod tests {
             Some("follow-up")
         );
         assert_eq!(store.notice(), None);
+    }
+
+    #[test]
+    fn an_accepted_follow_up_waits_for_queued_permissions() {
+        use crate::codex::reply::TurnStatus;
+        use crate::runtime::Access;
+
+        let owner = "waiting-for-permissions";
+        let mut store = pending_subscription_steer(owner);
+        let account_request = store.seq;
+        store.set_access(owner, Access::Yolo).unwrap();
+        finish_steered_turn(&mut store, owner);
+        store.apply(subscription_account_reply(account_request));
+
+        assert!(matches!(
+            &store.pending[&store.seq].1,
+            Pending::Access { thread, follow_up: Some(_) } if thread == owner
+        ));
+        assert_eq!(store.take_codex_input_delivery(owner), None);
+        let permissions_request = store.seq;
+        store.apply(LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(permissions_request),
+            result: Ok(Reply::Acknowledged),
+        }));
+
+        assert_eq!(store.seq, permissions_request + 1);
+        assert!(matches!(
+            &store.pending[&store.seq].1,
+            Pending::Compose(Operation::Send(s)) if s.expected_turn.is_none()
+        ));
+        store.apply(LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(store.seq),
+            result: Ok(Reply::Turn(TurnStatus {
+                id: "follow-up".into(),
+                status: "inProgress".into(),
+            })),
+        }));
+        assert_eq!(store.take_codex_input_delivery(owner), Some(Ok(())));
     }
 
     #[test]

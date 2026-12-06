@@ -68,7 +68,10 @@ enum Pending {
     ThreadOp(thread_ops::PendingOp),
     PaletteSearch(u64),
     Mention(u64),
-    Access(String),
+    Access {
+        thread: String,
+        follow_up: Option<Box<compose::Submit>>,
+    },
     Compose(compose::Operation),
     Initialize,
     Account,
@@ -660,11 +663,15 @@ impl Store {
             Pending::Compose(op) => self.compose_failed(op, message),
             Pending::RefreshAccount => (),
             Pending::Initialize | Pending::Account => self.state = Connection::Closed(message),
-            Pending::Access(id) => {
-                if let Some(announced) = self.held_yolo_resumes.get_mut(&id) {
+            Pending::Access { thread, follow_up } => {
+                if let Some(announced) = self.held_yolo_resumes.get_mut(&thread) {
                     *announced = false;
                 }
-                self.transcripts.entry(id).or_default().error = Some(message);
+                if let Some(submit) = follow_up {
+                    self.compose_failed(compose::Operation::Send(*submit), message);
+                } else {
+                    self.transcripts.entry(thread).or_default().error = Some(message);
+                }
             }
             Pending::Resume(id) | Pending::ResumeFullHistory(id)
                 if message.contains(Self::WRITER_LOCK) =>
@@ -711,7 +718,7 @@ impl Store {
             | Pending::Descendants(_) => self.changed.mark(Changed::THREADS),
             Pending::Options(id, _)
             | Pending::LeaveForMove(id)
-            | Pending::Access(id)
+            | Pending::Access { thread: id, .. }
             | Pending::Read(id)
             | Pending::Resume(id)
             | Pending::History(id)
@@ -850,7 +857,23 @@ impl Store {
                         self.discovered(discovery, page)?
                     }
                     (Pending::Discover(stage), reply) => self.discovery_reply(stage, reply)?,
-                    (Pending::Access(_), Reply::Acknowledged) => (),
+                    (
+                        Pending::Access {
+                            thread,
+                            follow_up: Some(submit),
+                        },
+                        Reply::Acknowledged,
+                    ) => {
+                        if can_start_turn(&thread) {
+                            self.transmit(*submit)?;
+                        } else {
+                            self.compose_failed(
+                                compose::Operation::Send(*submit),
+                                "The next turn is reserved for the host move.".into(),
+                            );
+                        }
+                    }
+                    (Pending::Access { .. }, Reply::Acknowledged) => (),
                     (Pending::Options(id, options), Reply::Acknowledged) => {
                         self.apply_options(&id, options)
                     }

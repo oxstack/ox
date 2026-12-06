@@ -284,9 +284,9 @@ impl Store {
         if self.is_opencode() {
             return self.opencode_changing_access(id);
         }
-        self.pending
-            .values()
-            .any(|(_, request)| matches!(request, super::Pending::Access(thread) if thread == id))
+        self.pending.values().any(
+            |(_, request)| matches!(request, super::Pending::Access { thread, .. } if thread == id),
+        )
     }
 
     pub(super) fn flush_access_changes(&mut self) {
@@ -377,12 +377,24 @@ impl Store {
             }
             return self.claude_mode(id, preset);
         }
+        self.request_codex_access(id, preset, None)
+    }
+
+    pub(super) fn request_codex_access(
+        &mut self,
+        id: &str,
+        preset: crate::runtime::Access,
+        follow_up: Option<super::compose::Submit>,
+    ) -> io::Result<()> {
         self.request(
             crate::codex::request::Call::Access {
                 thread: id.into(),
                 preset,
             },
-            super::Pending::Access(id.into()),
+            super::Pending::Access {
+                thread: id.into(),
+                follow_up: follow_up.map(Box::new),
+            },
         )
     }
     pub(super) fn notification(&mut self, notice: Notification) -> io::Result<()> {
