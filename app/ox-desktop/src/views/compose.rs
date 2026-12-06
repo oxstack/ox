@@ -277,6 +277,13 @@ impl Workbench {
             }
             (Some(_), None) if granted => "YOLO allowed for workers".to_owned(),
             (_, Some(m)) => permission_value(m),
+            (Some(id), None)
+                if self.route.runtime == ox_desk_core::runtime::Runtime::Claude
+                    && store.is_ended(id)
+                    && store.starting_ceiling().is_none() =>
+            {
+                "Claude Code default".to_owned()
+            }
             (Some(_), None) => "Permissions unknown".to_owned(),
             (None, None) => default_permission(
                 self.route.runtime,
