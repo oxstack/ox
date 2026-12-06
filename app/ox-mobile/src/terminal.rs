@@ -128,7 +128,9 @@ impl Terminal {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        let blur = cx.on_focus_out(&focus, window, |_, _, _, cx| {
+        let blur = cx.on_focus_out(&focus, window, |_terminal, _, _, cx| {
+            #[cfg(target_os = "android")]
+            crate::android_ime::clear_terminal_focus(&_terminal.focus);
             gpui_mobile::hide_keyboard();
             cx.notify();
         });
@@ -152,6 +154,14 @@ impl Terminal {
         };
         terminal.open(window, cx);
         terminal
+    }
+
+    fn focus_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        #[cfg(target_os = "android")]
+        if self.focus.is_focused(window) {
+            crate::android_ime::set_terminal_focus(&self.focus);
+        }
     }
 
     pub(crate) fn title(&self) -> &'static str {
@@ -252,7 +262,7 @@ impl Terminal {
             Event::Running { running: true } => {
                 self.review = None;
                 self.phase = Phase::Running;
-                self.focus.focus(window, cx);
+                self.focus_keyboard(window, cx);
             }
             Event::Running { running: false } => {}
             Event::Viewport(viewport) => {
@@ -567,7 +577,7 @@ impl Terminal {
                     if dismiss {
                         crate::mobile::Mobile::dismiss_keyboard(window, cx);
                     } else {
-                        terminal.focus.focus(window, cx);
+                        terminal.focus_keyboard(window, cx);
                         gpui_mobile::show_keyboard();
                     }
                     cx.notify();
@@ -597,6 +607,13 @@ impl Terminal {
                     .child(arcade::eyebrow(palette, Tone::Accent, "COMMAND", cx))
                     .child(review.command),
             )
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        crate::android_ime::clear_terminal_focus(&self.focus);
     }
 }
 

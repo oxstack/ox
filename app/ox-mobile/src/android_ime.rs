@@ -11,6 +11,35 @@ use std::sync::Mutex;
 use jni::objects::JValue;
 use jni::{jni_sig, jni_str};
 
+// Both Android package variants use the same IME proxy. Read the focus owner
+// when Android creates the connection so an Activity recreation gets it too.
+static TERMINAL_FOCUS: Mutex<Option<gpui::FocusHandle>> = Mutex::new(None);
+
+pub(crate) fn set_terminal_focus(focus: &gpui::FocusHandle) {
+    *TERMINAL_FOCUS.lock().expect("terminal focus lock") = Some(focus.clone());
+}
+
+pub(crate) fn clear_terminal_focus(focus: &gpui::FocusHandle) {
+    let mut current = TERMINAL_FOCUS.lock().expect("terminal focus lock");
+    if current.as_ref() == Some(focus) {
+        *current = None;
+    }
+}
+
+/// Called by the Android IME proxy on the UI thread.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_oxTerminalFocused(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) -> jni::sys::jboolean {
+    jni::sys::jboolean::from(
+        TERMINAL_FOCUS
+            .lock()
+            .expect("terminal focus lock")
+            .is_some(),
+    )
+}
+
 struct Insets {
     bottom: i32,
     listener: Option<flume::Sender<i32>>,

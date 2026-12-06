@@ -78,11 +78,12 @@ if [[ "${OX_ANDROID_NATIVE_ONLY:-0}" == 1 ]]; then
 fi
 gpui_dir="$(android/gpui-mobile-dir.sh "$target")"
 android_app="$gpui_dir/example/android/gradle/app/src/main"
-java="$android_app/java/dev/gpui/mobile"
 out="$CARGO_TARGET_DIR/$target"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/$abi" "$work/apk/assets/fonts"
+sh android/stage-gpui-java.sh "$gpui_dir" "$work/java"
+java="$work/java/dev/gpui/mobile"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
     android/java/dev/ox/mobile/OxTextScale.java \
     android/java/dev/ox/mobile/OxHaptics.java \

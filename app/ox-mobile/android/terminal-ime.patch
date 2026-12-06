@@ -1,0 +1,20 @@
+--- GpuiInputActivity.java
++++ GpuiInputActivity.java
+@@ -130,3 +130,5 @@
+         @Override public boolean onKeyPreIme(int code, KeyEvent event) {
+-            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
++            // Let Android dismiss the terminal IME without synthesizing Escape.
++            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP
++                    && !oxTerminalFocused()) {
+                 nativeIme(session, 4, "", 0, 0);
+@@ -139,2 +141,6 @@
+             if (connection == null) return null;
++            if (oxTerminalFocused()) {
++                info.inputType = (info.inputType & ~InputType.TYPE_TEXT_FLAG_AUTO_CORRECT)
++                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
++            }
+             final long connectionSession = session;
+@@ -228,2 +234,3 @@
+     private static native void nativeIme(long session, int kind, String text, int start, int end);
++    private static native boolean oxTerminalFocused();
+ }
