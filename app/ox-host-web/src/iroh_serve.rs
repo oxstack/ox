@@ -16,10 +16,7 @@ use iroh::{
 use std::{
     collections::VecDeque,
     io,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{sync::Semaphore, task::JoinHandle, task::JoinSet};
@@ -56,6 +53,10 @@ impl Default for Limits {
         }
     }
 }
+/// How long a handshake may hold its place. iroh gives up on a connection
+/// that has been silent for 30 seconds; a handshake that works takes a few
+/// round trips.
+const HANDSHAKE_TIME: Duration = Duration::from_secs(15);
 /// What a connection the host closes is told.
 const BUSY: u32 = 1;
 const UNPAIRED: u32 = 2;
@@ -125,7 +126,7 @@ struct Remote {
     paired: Arc<Semaphore>,
     /// Unpaired connections, oldest first.
     unpaired: Arc<Mutex<VecDeque<Connection>>>,
-    handshakes: Arc<AtomicUsize>,
+    handshakes: Arc<Handshakes>,
 }
 impl std::fmt::Debug for Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -135,17 +136,37 @@ impl std::fmt::Debug for Remote {
     }
 }
 
-/// Counts one handshake until it is dropped.
-struct Counted(Arc<AtomicUsize>);
-impl Counted {
-    fn new(count: &Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Ordering::Relaxed);
-        Self(count.clone())
+/// Places for handshakes in progress. A place is taken when a connection
+/// is admitted, before any work is done for it, and given back when its
+/// handshake ends. One that never gets that far, because the peer stalled
+/// before naming a protocol, gives its place back when the time is up.
+#[derive(Default)]
+struct Handshakes(Mutex<VecDeque<Instant>>);
+impl Handshakes {
+    /// Take a place if one is free. Each lasts at most `time`.
+    fn reserve(&self, places: usize, time: Duration) -> bool {
+        let now = Instant::now();
+        let mut held = self.0.lock().unwrap();
+        while held.front().is_some_and(|until| *until <= now) {
+            held.pop_front();
+        }
+        if held.len() >= places {
+            return false;
+        }
+        held.push_back(now + time);
+        true
+    }
+    /// A handshake ended: the place that would lapse first is free again.
+    fn release(&self) {
+        self.0.lock().unwrap().pop_front();
     }
 }
-impl Drop for Counted {
+
+/// Gives a handshake's place back when dropped.
+struct Reserved(Arc<Handshakes>);
+impl Drop for Reserved {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.release();
     }
 }
 
@@ -217,7 +238,7 @@ impl Remote {
 
 impl ProtocolHandler for Remote {
     async fn on_accepting(&self, accepting: Accepting) -> Result<Connection, AcceptError> {
-        let _handshake = Counted::new(&self.handshakes);
+        let _handshake = Reserved(self.handshakes.clone());
         Ok(accepting.await?)
     }
 
@@ -306,7 +327,7 @@ pub(crate) async fn start_with(app: App, limits: Limits) -> io::Result<(String, 
     let home = setting
         .is_some()
         .then(|| tokio::spawn(crate::relay::manage(endpoint.clone(), dir, start)));
-    let handshakes = Arc::new(AtomicUsize::new(0));
+    let handshakes = Arc::new(Handshakes::default());
     let remote = Remote {
         router: super::iroh_router(app.clone()),
         app,
@@ -318,13 +339,39 @@ pub(crate) async fn start_with(app: App, limits: Limits) -> io::Result<(String, 
     let router = Router::builder(endpoint)
         // Refused before any handshake work is done for it.
         .incoming_filter(Arc::new(move |_| {
-            if handshakes.load(Ordering::Relaxed) >= limits.handshakes {
-                IncomingFilterOutcome::Reject
-            } else {
+            if handshakes.reserve(limits.handshakes, HANDSHAKE_TIME) {
                 IncomingFilterOutcome::Accept
+            } else {
+                IncomingFilterOutcome::Reject
             }
         }))
         .accept(iroh_link::ALPN, remote)
         .spawn();
     Ok((origin, Listener { router, home }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshakes_take_a_place_and_give_it_back_when_they_end_or_stall() {
+        let handshakes = Handshakes::default();
+        let time = Duration::from_millis(40);
+        assert!(handshakes.reserve(2, time) && handshakes.reserve(2, time));
+        // A burst cannot pass the limit: the place is taken on admission.
+        assert!(!handshakes.reserve(2, time));
+        // One ended.
+        handshakes.release();
+        assert!(handshakes.reserve(2, time));
+        assert!(!handshakes.reserve(2, time));
+        // The rest stalled before the handler ever saw them.
+        std::thread::sleep(time * 2);
+        assert!(handshakes.reserve(2, time) && handshakes.reserve(2, time));
+        // Giving back more than was taken leaves nothing owed.
+        for _ in 0..4 {
+            handshakes.release();
+        }
+        assert!(handshakes.reserve(1, time));
+    }
 }
