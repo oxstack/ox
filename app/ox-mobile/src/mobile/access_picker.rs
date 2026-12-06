@@ -109,23 +109,18 @@ fn capability(store: &Store, target: Target, thread: Option<&str>) -> Capability
     }
 }
 
-/// The mode the host confirmed for this target.
-fn confirmed(store: &Store, target: Target, thread: Option<&str>) -> Option<Access> {
-    match target {
-        Target::Session => thread.and_then(|id| store.applied_access(Some(id))),
-        Target::Next => store.applied_access(None),
+fn conversation_target(store: &Store, owner: Option<&str>) -> Option<Target> {
+    match owner {
+        Some(_) => Some(Target::Session),
+        None => store.can_change_next_access().then_some(Target::Next),
     }
 }
 
-/// What the host says the target will use: a confirmed mode first, then the
-/// mode planned for a start or resume, exactly as the web picker shows it.
 fn current(store: &Store, target: Target, thread: Option<&str>) -> Option<Access> {
-    confirmed(store, target, thread).or_else(|| match target {
-        // A saved Claude session has no applied mode until it resumes. The host
-        // still publishes the mode it will resume in.
-        Target::Session => thread.and_then(|id| store.claude_resume_access(id)),
-        Target::Next => store.next_access(),
-    })
+    match target {
+        Target::Session => store.displayed_access(Some(thread?)),
+        Target::Next => store.displayed_access(None),
+    }
 }
 
 /// Apply any fixed host starting policy to a new conversation.
@@ -342,17 +337,9 @@ impl Mobile {
         }
         let store = self.store()?;
         let owner = self.owner();
-        let session = owner.is_some_and(|id| store.can_change_access(id));
-        let next = store.can_change_next_access();
+        let target = conversation_target(store, owner)?;
         let open = self.access_picker.belongs_to(owner);
-        if !open && !session && !next {
-            return None;
-        }
-        let active_mode = if session {
-            current(store, Target::Session, owner)
-        } else {
-            current(store, Target::Next, None)
-        };
+        let active_mode = current(store, target, owner);
         let is_yolo = active_mode.is_some_and(Access::bypasses_permissions);
         let label = if open {
             "Close"
@@ -465,7 +452,13 @@ impl Mobile {
                             } else {
                                 Tone::Accent
                             },
-                            current.map_or("Host default", Access::label),
+                            current.map_or(
+                                match target {
+                                    Target::Session => "Mode unknown",
+                                    Target::Next => "Host default",
+                                },
+                                Access::label,
+                            ),
                             cx,
                         )),
                 ),
@@ -475,7 +468,16 @@ impl Mobile {
                 p,
                 Tone::Warning,
                 "UNAVAILABLE",
-                capability.reason(target),
+                if target == Target::Session
+                    && capability.ready
+                    && thread
+                        .as_deref()
+                        .is_some_and(|id| store.thread_busy(id) || store.has_capability(id, "stop"))
+                {
+                    "Finish or stop this turn to change its permissions."
+                } else {
+                    capability.reason(target)
+                },
                 cx,
             ));
         }
@@ -630,32 +632,20 @@ impl Mobile {
             return;
         };
         let owner = self.owner().map(str::to_owned);
-        let (session, next) = match self.store() {
-            Some(store) => (
-                owner.as_ref().is_some_and(|id| store.can_change_access(id)),
-                store.can_change_next_access(),
-            ),
-            None => return,
-        };
         if self.access_picker.belongs_to(owner.as_deref()) {
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             self.access_picker.close();
-        } else if session || next {
+        } else if let Some(target) = self
+            .store()
+            .and_then(|store| conversation_target(store, owner.as_deref()))
+        {
             window.blur(cx);
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             // Only one inline sheet is open at a time. The message draft stays
             // in the store while either sheet covers the composer.
             self.conversation_tools_open = false;
             self.session_actions.close();
-            self.access_picker.toggle(
-                scope,
-                owner,
-                if session {
-                    Target::Session
-                } else {
-                    Target::Next
-                },
-            );
+            self.access_picker.toggle(scope, owner, target);
         }
         cx.notify();
     }
@@ -905,6 +895,34 @@ mod tests {
             "a live session mode cannot confirm the next draft"
         );
         assert!(!wait_applied(&next, None, None, Some(Access::Plan)));
+    }
+
+    #[test]
+    fn a_busy_conversation_opens_its_own_permissions() {
+        let runtime = Runtime::Codex;
+        let mut store = remote(runtime);
+        let mut busy = session(
+            "busy",
+            json!({"row": {"id": "busy"}, "access": "read_only"}),
+        );
+        busy.status = "needs_input".into();
+        busy.capabilities = vec!["stop".into()];
+        apply_with_detail(
+            &mut store,
+            runtime,
+            json!({"next_access": "yolo"}),
+            vec![busy],
+        );
+
+        let target = conversation_target(&store, Some("busy")).unwrap();
+        assert!(target == Target::Session);
+        assert_eq!(
+            current(&store, target, Some("busy")),
+            Some(Access::ReadOnly)
+        );
+        assert!(!capability(&store, target, Some("busy")).offered);
+        assert_eq!(current(&store, Target::Next, None), Some(Access::Yolo));
+        assert!(conversation_target(&store, None) == Some(Target::Next));
     }
 
     #[test]

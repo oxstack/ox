@@ -263,15 +263,7 @@ impl Workbench {
         let enabled = enabled && !discovering;
         let send = submit_label(discovering, term, is_command, busy, running, antigravity);
         let effective = store.applied_access(key);
-        let mode = if let Some(id) = key {
-            effective.or_else(|| {
-                store
-                    .session_mark(id, "resume_access")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-            })
-        } else {
-            effective.or_else(|| store.next_access())
-        };
+        let mode = store.displayed_access(key);
         let granted = key
             .and_then(|id| store.session_mark(id, "yolo_grant"))
             .is_some_and(|v| v == true);
@@ -285,7 +277,8 @@ impl Workbench {
             }
             (Some(_), None) if granted => "YOLO allowed for workers".to_owned(),
             (_, Some(m)) => permission_value(m),
-            _ => default_permission(
+            (Some(_), None) => "Permissions unknown".to_owned(),
+            (None, None) => default_permission(
                 self.route.runtime,
                 cx.try_global::<crate::preferences::behavior::Active>()
                     .map(|a| a.0)

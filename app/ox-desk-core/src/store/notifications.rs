@@ -19,6 +19,14 @@ impl Store {
             self.transcript(id?).and_then(|t| t.access())
         }
     }
+    /// The mode to show for this conversation or new draft. Editability is
+    /// independent of the mode, and a session has its own resume selection.
+    pub fn displayed_access(&self, id: Option<&str>) -> Option<crate::runtime::Access> {
+        self.applied_access(id).or_else(|| match id {
+            Some(id) => self.claude_resume_access(id),
+            None => self.next_access(),
+        })
+    }
     /// The level this session grants a worker or handoff target. A Codex
     /// thread's comes from its effective settings and may exist for a
     /// configured mode; elsewhere only a confirmed preset grants one.
