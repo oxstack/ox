@@ -80,7 +80,8 @@ Intervals use elapsed hours on a fixed grid starting at the Unix epoch, so
 daylight saving changes leave the spacing intact. An hourly routine runs on
 the hour. Saving or resuming a routine starts with the next slot. After a
 sleep or restart, the owner either catches up once or skips missed slots,
-according to the existing setting.
+according to the existing setting. Interval routines appear on clients that
+support interval schedules.
 
 ## Publish an event
 

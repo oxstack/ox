@@ -10,7 +10,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub const IDLE_UPDATE: &str = "idle_update";
 pub const LOCAL_OPENCODE_AVAILABLE: &str = "local_opencode_available";
-pub const VERSION: u32 = 4;
+pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
+pub const VERSION: u32 = ROUTINE_INTERVAL_VERSION;
 pub const MIN_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
 /// From this version a client applies a suffix to a command's output and a page
