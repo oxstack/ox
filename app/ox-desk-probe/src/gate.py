@@ -115,13 +115,14 @@ class Fixture:
         self.proc = None
         self.sequence = 0
         self.pointer = None
+        self.keyboard = None
         if args.wayland:
             self.pointer = subprocess.Popen([probe, "wayland-pointer"], stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, text=True, bufsize=1)
             output = next(o for o in json.loads(self.sway("-t", "get_outputs")) if o["active"])
             self.output = output["rect"]
 
-    def start(self, threads, items, smoke=False, real_settings=False, routes=False, restore=False, claude=False, remote=False):
+    def start(self, threads, items, smoke=False, real_settings=False, routes=False, restore=False, claude=False, remote=False, project_name=None):
         self.stop()
         previous = self.env if restore else {}
         if real_settings:
@@ -175,9 +176,20 @@ class Fixture:
         cmd = [self.app, "--desk-stats"]
         if smoke:
             cmd.append("--desk-exit-after-first-frame")
+        if args.wayland:
+            # Sway's current keyboard can disappear when a one-shot wtype exits.
+            # Reestablish a keyboard with a keymap before the new window binds its seat.
+            def keyboards():
+                return sum(d["type"] == "keyboard" for d in json.loads(self.sway("-t", "get_inputs")))
+            before = keyboards()
+            self.keyboard = subprocess.Popen(["wtype", "-k", "Shift_L", "-s", "600000"])
+            wait(lambda: keyboards() > before)
         start = time.monotonic_ns()
         self.host = session_host(self.host_binary, stage, self.env, self.log)
         self.host_process = self.host.__enter__()
+        if project_name:
+            subprocess.run([self.host_binary, "project", "create", project_name, self.project],
+                           env=self.env, stdout=self.log, stderr=self.log, check=True)
         self.proc = subprocess.Popen([*cmd, self.project], env=self.env, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True)
         if smoke:
@@ -346,10 +358,17 @@ class Fixture:
         return next((c for c in self.stats().get("layout", [])
                      if label in (c["id"], c["label"]) and c["enabled"]), None)
 
-    def search_pos(self):
-        """Centre of the sidebar's thread search field in window pixels, from the layout probe."""
-        c = self.control("thread-search")
+    def control_pos(self, label):
+        c = self.control(label)
         return (c["x"] + c["w"] // 2, c["y"] + c["h"] // 2) if c else None
+
+    def search_pos(self):
+        return self.control_pos("thread-search")
+
+    def thread_pos(self, index):
+        """Locate the row after layout since search, selection and live activity can move it."""
+        ident = f"thread-{self.project}-false-desk-{index:04}"
+        return self.wait_for(ident, lambda: self.control_pos(ident))
 
     def press(self, label):
         """Click a marked control inside the app (no OS pointer), so it works on X11 and Wayland."""
@@ -399,6 +418,10 @@ class Fixture:
         if self.proc and self.proc.stdout:
             self.proc.stdout.close()
         self.proc = None
+        if self.keyboard is not None:
+            self.keyboard.terminate()
+            self.keyboard.wait(timeout=5)
+            self.keyboard = None
 
     def stop(self):
         self.stop_app()
@@ -463,8 +486,7 @@ class Fixture:
     def click(self, pos):
         self.x("mousemove", "--window", self.window, *pos, "click", 1)
 
-    def words(self, scale=1):
-        shot = str(self.root / "view.png")
+    def capture(self, shot):
         if args.wayland:
             self.rect = self.geometry()
             r = self.rect
@@ -472,13 +494,19 @@ class Fixture:
                            check=True, timeout=5)
         else:
             subprocess.run(["import", "-window", self.window, shot], check=True, timeout=5)
+    def words(self, scale=1):
+        shot = str(self.root / "view.png")
+        self.capture(shot)
         if scale != 1:
             scaled = str(self.root / "ocr.png")
             resize = shutil.which("magick") or "convert"
             subprocess.run([resize, shot, "-resize", f"{100*scale}%", scaled], check=True, timeout=5)
             shot = scaled
+        # OCR is only used for unmarked display text. Parallel OCR starves the
+        # measured application on busy machines and can time out on one screenshot.
         data = subprocess.check_output(["tesseract", shot, "stdout", "--psm", "11", "tsv"],
-                                       stderr=subprocess.DEVNULL, text=True, timeout=5)
+                                       stderr=subprocess.DEVNULL, text=True, timeout=5,
+                                       env={**os.environ, "OMP_THREAD_LIMIT": "1"})
         words = {}
         for line in data.splitlines()[1:]:
             p = line.split("\t")
@@ -533,8 +561,6 @@ def idle(f):
 
 
 def memory(f):
-    positions = wait(lambda: words if "0000" in (words := f.words()) else None)
-    first = positions["0000"]
     search = f.wait_for("the thread search field", f.search_pos)
     for i in range(30):
         f.click(search)
@@ -542,13 +568,9 @@ def memory(f):
         f.x("type", f"{i:04}")
         wait(lambda: any(e["id"] == f"{i:04}" for e in f.events("query")))
         wait(lambda: f.stats()["catalog_len"] == 1)
-        # Search replaces the sole result in place as each response arrives.
-        def opened():
-            if any(e["id"] == f"desk-{i:04}" for e in f.events("history-reply")):
-                return True
-            f.click(first)
-            return False
-        wait(opened)
+        f.click(f.thread_pos(i))
+        wait(lambda: f.stats()["selected_thread"] == f"desk-{i:04}" and
+             any(e["id"] == f"desk-{i:04}" for e in f.events("history-reply")))
     usage = f.sample()
     rss = usage["app"]["rss_kib"] + usage["host"]["rss_kib"]
     record("G5", rss <= limits["gui_rss_mib"] * 1024, opened_threads=30, rss_bytes=rss * 1024,
@@ -556,8 +578,7 @@ def memory(f):
 
 
 def scroll_catalog(f):
-    positions = wait(lambda: words if "0000" in (words := f.words()) else None)
-    f.x("mousemove", "--window", f.window, *positions["0000"])
+    f.x("mousemove", "--window", f.window, *f.thread_pos(0))
     f.stats(reset=True)
     # Scroll to the end within the original 150-second budget, and record how
     # long it took. It takes under 30 seconds since the host sends a new page
@@ -611,21 +632,9 @@ def hidden(f):
 
 
 def streaming(f):
-    positions = wait(lambda: words if "0000" in (words := f.words()) else None)
-    def thread_pos(i):
-        # Each uniform thread row has the same height. OCR can read a run of zeroes as letters.
-        if f"{i:04}" in positions:
-            return positions[f"{i:04}"]
-        # Fall back to the list's observed row centers, ordered vertically.
-        raise ValueError(f"Thread {i:04} missing from window: {list(positions)}")
-
     before = f.stats()
-    def select_first():
-        if f.events("history-reply"):
-            return True
-        f.click(thread_pos(0))
-        return False
-    wait(select_first)
+    f.click(f.thread_pos(0))
+    wait(lambda: any(e["id"] == "desk-0000" for e in f.events("history-reply")))
     wait(lambda: f.stats()["tail_ns"] > 0)
     after = f.stats()
     if "G8" in selected:
@@ -637,8 +646,10 @@ def streaming(f):
                rows_built=after["rows"]-before["rows"], history_items=2000)
     if "G7" in selected:
         for i in range(1, 4):
-            f.click(thread_pos(i))
-            wait(lambda: len(f.events("history-reply")) == i+1)
+            f.click(f.thread_pos(i))
+            wait(lambda: f.stats()["selected_thread"] == f"desk-{i:04}"
+                 and len(replies := f.events("history-reply")) == i + 1
+                 and replies[-1]["id"] == f"desk-{i:04}")
         start = f.stats(reset=True)
         f.admin("stream")
         wait(lambda: f.events("stream-start"))
@@ -666,7 +677,7 @@ def streaming(f):
         # must do work in proportion to what arrived, not to everything printed so far.
         # G7 streamed into four threads, which reorders the sidebar: read the row again.
         if f.stats()["selected_thread"] != "desk-0000":
-            f.click(wait(lambda: f.words().get("0000")))
+            f.click(f.thread_pos(0))
             wait(lambda: f.stats()["selected_thread"] == "desk-0000")
         tick = os.sysconf("SC_CLK_TCK")
         start, usage = f.stats(reset=True), f.sample()
@@ -709,8 +720,7 @@ def streaming(f):
 
 
 def navigate(f):
-    first = wait(lambda: f.words().get("0000"))
-    f.click(first)
+    f.click(f.thread_pos(0))
     wait(lambda: f.stats()["selected_thread"] == "desk-0000")
     for key, target in [("Down", 1), ("End", 29), ("Up", 28), ("Home", 0)]:
         f.x("key", key)
@@ -719,8 +729,7 @@ def navigate(f):
 
 
 def recovery(f):
-    pos = wait(lambda: f.words().get("0000"))
-    f.click(pos)
+    f.click(f.thread_pos(0))
     wait(lambda: f.events("history-reply") and f.stats()["tail_ns"] > 0)
     f.press("composer")
     f.x("type", "preserve this draft")
@@ -748,8 +757,10 @@ def recovery(f):
 
 
 def reuse(f):
-    words = wait(lambda: w if "0000" in (w := f.words()) else None)
-    first = words["0000"]
+    # Home starts scratch threads. This gate measures reuse within a single checkout.
+    project = f.wait_for("the registered fixture project", lambda: f.control("Open project Gate project"))
+    f.press(project["id"])
+    f.wait_for("the scoped project view", lambda: f.control("navigator-home"))
     wait(lambda: f.stats()["discovery_pending"] == 0 and len(f.events("spawn")) == 1)
     before_open = len(f.events("spawn")) + len(f.events("helper"))
     f.agent("fixture-model")
@@ -761,8 +772,15 @@ def reuse(f):
     f.agent("codex")
     f.wait_for("the codex pane to be active again", lambda: f.stats()["pane"] == 0)
     base = len(f.events("spawn")) + len(f.events("helper"))
+    prefix = f"thread-{f.project}-false-"
     for i in range(20):
-        f.click(first)
+        current = f.stats()["selected_thread"]
+        def other_row():
+            return next((c["id"] for c in f.stats()["layout"] if c["id"].startswith(prefix)
+                         and c["id"].removeprefix(prefix) != current and c["enabled"]), None)
+        target_row = f.wait_for("an existing session in this checkout", other_row)
+        f.press(target_row)
+        f.wait_for("the selected session", lambda: f.stats()["selected_thread"] == target_row.removeprefix(prefix))
         f.press("new-session")
         f.wait_for("composer", lambda: f.control("composer"))
         f.press("composer")
@@ -813,7 +831,7 @@ def saved_layout(f):
     for target in (1, 0):
         f.agent("fixture-model" if target else "codex")
         wait(lambda: f.stats()["pane"] == target and f.stats()["connected"])
-    f.click(wait(lambda: f.words().get("0000")))
+    f.click(f.thread_pos(0))
     selected = wait(lambda: f.stats()["selected_thread"])
     file = Path(f.env["XDG_STATE_HOME"]) / "ox/desktop/layout.json"
 
@@ -846,7 +864,7 @@ def saved_layout(f):
     f.project.mkdir()
     f.start(30, 1, routes=True, restore=True)
     assert f.stats()["selected_thread"] is None
-    f.click(wait(lambda: f.words().get("0001")))
+    f.click(f.thread_pos(1))
     other_selected = wait(lambda: f.stats()["selected_thread"])
     wait(lambda: any(p["project"] == str(f.project) and p.get("selection") and
                      p["selection"]["id"] == other_selected for p in snapshot()["panes"]))
@@ -952,7 +970,7 @@ def restored_thread(f):
 def remote_access(f):
     # The GUI talks to the real packaged host, which answers on its own key.
     f.press("settings")
-    f.click(wait(lambda: f.words().get("remote")))
+    f.press("Remote access")
     # The page's buttons are pressed by name: OCR cannot read the light text
     # on the primary pairing button. A button appears once the page has loaded.
     def press(label):
@@ -1252,7 +1270,7 @@ def run():
                 recovery(f)
             if "G9" in selected:
                 f.stop()
-                f.start(30, 1, routes=True)
+                f.start(30, 1, routes=True, project_name="Gate project")
                 reuse(f)
             if "layout" in selected:
                 f.stop()
@@ -1276,6 +1294,11 @@ def run():
                 f.stop()
                 claude_gate(f)
         except Exception:
+            if f.proc and f.proc.poll() is None and hasattr(f, "window"):
+                try:
+                    f.capture(f.root / "view.png")
+                except (OSError, subprocess.SubprocessError):
+                    pass
             if (f.root / "view.png").exists():
                 shutil.copy2(f.root / "view.png", args.out.with_suffix(".png"))
             f.log.flush()
