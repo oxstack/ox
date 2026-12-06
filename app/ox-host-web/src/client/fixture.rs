@@ -150,6 +150,26 @@ fn native_desktop() {
         settings(json!({"action":"host_mode_policy","set":"follow_interface"}));
     }
     let home = PathBuf::from(env::var_os("HOME").unwrap());
+    rt.block_on(async {
+        let request = serde_json::to_string(&OpenTerminal::HostShell).unwrap();
+        let proof = client.proof("terminal", Some(&request)).await.unwrap();
+        let mut socket = client
+            .websocket("operator", json!({ "proof": proof, "request": request }))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = frame else {
+            panic!("expected an error for the old terminal protocol");
+        };
+        assert!(matches!(
+            serde_json::from_str::<Event>(&text).unwrap(),
+            Event::Error { error } if error.contains("terminal protocol versions")
+        ));
+    });
     let home_operator = rt
         .block_on(client.operator(OpenTerminal::HostShell))
         .unwrap();

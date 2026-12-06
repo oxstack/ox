@@ -971,8 +971,14 @@ impl PairedClient {
                 Ok::<(), io::Error>(())
             };
             let receive = async {
+                let mut started = false;
                 while let Some(frame) = incoming.next().await {
-                    match frame.map_err(io::Error::other)? {
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(_) if !started => break,
+                        Err(error) => return Err(io::Error::other(error)),
+                    };
+                    match frame {
                         Message::Text(text) => {
                             let event = serde_json::from_str(&text)?;
                             if matches!(&event, Event::Viewport(frame) if !frame.valid()) {
@@ -981,11 +987,22 @@ impl PairedClient {
                                     "Invalid terminal viewport",
                                 ));
                             }
+                            started |= matches!(
+                                event,
+                                Event::Review { .. } | Event::Running { .. } | Event::Error { .. }
+                            );
                             updates.send_async(event).await.map_err(io::Error::other)?;
                         }
                         Message::Ping(_) | Message::Pong(_) => (),
                         _ => break,
                     }
+                }
+                if !started {
+                    let _ = updates
+                        .send_async(Event::Error {
+                            error: "The host closed the terminal before startup. Check that OX on the host and this device are both up to date.".into(),
+                        })
+                        .await;
                 }
                 Ok::<(), io::Error>(())
             };

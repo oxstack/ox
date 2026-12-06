@@ -2,6 +2,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -48,6 +49,19 @@ class FetchVerified(unittest.TestCase):
 
     def test_a_matching_download_is_written(self):
         self.assertEqual(self.fetch("https://a.example/good").returncode, 0)
+        self.assertEqual(self.output.read_bytes(), GOOD)
+
+    def test_verification_works_with_sha256sum_without_gnu_options(self):
+        tool = self.root / "bin" / "sha256sum"
+        tool.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, sys\n"
+            "if len(sys.argv) != 1: sys.exit(1)\n"
+            "print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), ' -')\n"
+        )
+        tool.chmod(0o755)
+        result = self.fetch("https://a.example/good")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), GOOD)
 
     def test_a_source_that_fails_or_serves_other_bytes_is_passed_over(self):

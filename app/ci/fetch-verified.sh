@@ -47,11 +47,11 @@ esac
 matches() {
     [ -f "$1" ] || return 1
     if command -v sha256sum >/dev/null 2>&1; then
-        echo "$sha256  $1" | sha256sum --check --strict --status
+        actual=$(sha256sum < "$1") || return 1
     else
         actual=$(shasum -a 256 < "$1") || return 1
-        [ "${actual%% *}" = "$sha256" ]
     fi
+    [ "${actual%% *}" = "$sha256" ]
 }
 
 partial="$output.partial"
