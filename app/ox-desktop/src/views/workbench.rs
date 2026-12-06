@@ -1,6 +1,6 @@
 //! A workbench owns the visible state for one project and billing route.
 use crate::appearance::Step;
-use crate::kit::{SPACE_S, SPACE_XS};
+use crate::kit::{SPACE_L, SPACE_M, SPACE_S, SPACE_XS};
 use crate::platform::HostLink;
 #[cfg(test)]
 use crate::platform::open_store;
@@ -178,11 +178,11 @@ impl HeaderState {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Live => "LIVE",
-            Self::NeedsYou => "NEEDS YOU",
-            Self::Connecting => "CONNECTING",
-            Self::Idle => "IDLE",
-            Self::Ended => "ENDED",
+            Self::Live => "Live",
+            Self::NeedsYou => "Needs you",
+            Self::Connecting => "Connecting",
+            Self::Idle => "Idle",
+            Self::Ended => "Ended",
         }
     }
 
@@ -197,25 +197,13 @@ impl HeaderState {
     }
 }
 
-fn header_pill(p: Palette, state: HeaderState) -> Div {
+fn header_status(p: Palette, state: HeaderState) -> Div {
     let color = state.color(p);
     row()
         .flex_shrink_0()
-        .gap(px(4.))
-        .h(px(18.))
-        .px(px(6.))
-        .rounded(px(3.))
-        .border_1()
-        .border_color(rgb(crate::appearance::mix(p.panel, color, 45)))
-        .bg(rgb(crate::appearance::mix(p.panel, color, 16)))
-        .child(div().size(px(5.)).rounded(px(1.)).bg(rgb(color)))
-        .child(
-            div()
-                .font_family(crate::appearance::LABEL_FONT)
-                .text_size(p.text(Step::Label) * 0.84)
-                .text_color(rgb(color))
-                .child(state.label()),
-        )
+        .gap(px(SPACE_XS))
+        .child(div().size(px(5.)).bg(rgb(color)))
+        .child(crate::small(p, state.label()).text_color(rgb(color)))
 }
 
 fn current_activity(
@@ -1646,9 +1634,9 @@ impl Workbench {
         };
         // The title, virtual transcript and dock share the same available measure.
         let gutter = if detail_width < px(480.) {
-            px(8.)
+            px(SPACE_M)
         } else {
-            px(16.)
+            px(24.)
         };
         let measure = px(760.);
         let composer = self.composer((detail_width - gutter * 2.).min(measure), window, cx);
@@ -1741,46 +1729,55 @@ impl Workbench {
         ));
         let location = format!("{project} / {host}");
         let location_detail = format!("{} · {scope}", self.project.display());
-        let leaf = title.clone().unwrap_or_else(|| "New session".into());
+        let leaf = title.clone().or_else(|| {
+            self.store
+                .as_ref()?
+                .selected()
+                .map(|_| "Conversation".to_owned())
+        });
         let breadcrumb = col()
             .flex_1()
             .min_w_0()
-            .gap_1()
-            .child(
-                div()
-                    .id("conversation-location")
-                    .min_w_0()
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(location_detail.clone())
-                            .build(window, cx)
-                    })
-                    .child(crate::platform::layout_probe::mark_element(
-                        crate::small(p, location).truncate(),
-                        &"session-host-route".into(),
-                        &scope,
-                        false,
-                    )),
-            )
+            .gap(px(SPACE_XS))
             .child(
                 row()
                     .min_w_0()
-                    .gap(px(SPACE_S))
+                    .gap(px(SPACE_M))
                     .child(
                         div()
-                            .id("current-thread-title")
+                            .id("conversation-location")
                             .min_w_0()
-                            .truncate()
-                            .text_size(p.text(Step::Title))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if window_active { p.fg } else { p.muted }))
-                            .child(leaf.clone())
                             .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(leaf.clone())
+                                gpui_component::tooltip::Tooltip::new(location_detail.clone())
                                     .build(window, cx)
-                            }),
+                            })
+                            .child(crate::platform::layout_probe::mark_element(
+                                crate::small(p, location).truncate(),
+                                &"session-host-route".into(),
+                                &scope,
+                                false,
+                            )),
                     )
-                    .child(header_pill(p, header_state)),
+                    .when(header_state != HeaderState::Idle, |line| {
+                        line.child(header_status(p, header_state))
+                    }),
             )
+            .when_some(leaf, |crumb, leaf| {
+                crumb.child(
+                    div()
+                        .id("current-thread-title")
+                        .min_w_0()
+                        .truncate()
+                        .text_size(p.text(Step::Body) * 1.5)
+                        .line_height(p.text(Step::Body) * 2.)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if window_active { p.fg } else { p.muted }))
+                        .child(leaf.clone())
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(leaf.clone()).build(window, cx)
+                        }),
+                )
+            })
             .when_some(
                 self.store.as_ref().and_then(|store| {
                     serde_json::from_value::<ox_desk_core::memory::Attachment>(
@@ -1869,7 +1866,8 @@ impl Workbench {
                         col()
                             .w_full()
                             .max_w(measure)
-                            .py(px(SPACE_S))
+                            .pt(px(if ready { SPACE_S } else { SPACE_L }))
+                            .pb(px(if ready { SPACE_S } else { SPACE_M }))
                             .gap(px(SPACE_XS))
                             .border_b_1()
                             .border_color(rgb(p.line))

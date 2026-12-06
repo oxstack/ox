@@ -189,6 +189,15 @@ impl Workbench {
                 .remote()
                 .map_or("This computer", |host| host.name.as_str())
         });
+        let directory = ask
+            .command
+            .as_ref()
+            .and_then(|approval| approval.cwd.as_ref())
+            .unwrap_or(&store.profile().project);
+        let project = directory
+            .file_name()
+            .unwrap_or(directory.as_os_str())
+            .to_string_lossy();
         let mut heading = row()
             .gap_2()
             .flex_shrink_0()
@@ -198,11 +207,7 @@ impl Workbench {
                     .text_color(rgb(p.warning))
                     .flex_shrink_0(),
             )
-            .child(
-                small(p, format!("{host} · {}", route.runtime.name()))
-                    .min_w_0()
-                    .truncate(),
-            );
+            .child(small(p, format!("{host} / {project}")).min_w_0().truncate());
         if asks.len() > 1 {
             let next = asks[(index + 1) % asks.len()].id.clone();
             heading = heading.child(crate::kit::toolbar_button(
@@ -223,11 +228,6 @@ impl Workbench {
                 .child(ask.title().to_owned()),
         );
         let raw = (!code.is_empty()).then(|| code.join("\n"));
-        let directory = ask
-            .command
-            .as_ref()
-            .and_then(|approval| approval.cwd.as_ref())
-            .unwrap_or(&store.profile().project);
         for (i, text) in code.into_iter().enumerate() {
             body = body.child(code_block(p, ("ask-code", i), text));
         }
@@ -238,7 +238,11 @@ impl Workbench {
                 .gap_1()
                 .child(small(
                     p,
-                    format!("{} · {} · {}", title, directory.display(), route.label(),),
+                    if ask.thread.as_deref() == store.selected() {
+                        format!("Requested by {} · {}", route.label(), directory.display())
+                    } else {
+                        format!("{} · {} · {}", title, route.label(), directory.display())
+                    },
                 ))
                 .when_some(raw, |line, raw| {
                     let host = self.link.remote().map(|host| &host.id);
@@ -483,7 +487,10 @@ impl Workbench {
         let sheet = crate::kit::inline_sheet(p, "ask-sheet")
             .track_focus(&self.approval_focus)
             .relative()
-            .pl_3()
+            .gap(px(crate::kit::SPACE_S))
+            .px(px(crate::kit::SPACE_M))
+            .py(px(crate::kit::SPACE_S))
+            .pl(px(crate::kit::SPACE_L))
             .child(
                 div()
                     .absolute()

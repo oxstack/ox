@@ -5,7 +5,7 @@ use super::workbench::Workbench;
 use crate::{
     appearance::Palette,
     col,
-    kit::{button, row},
+    kit::{SPACE_L, SPACE_M, SPACE_S, button, row},
     small,
 };
 use gpui::{prelude::FluentBuilder, *};
@@ -443,7 +443,6 @@ impl Workbench {
         let Some(store) = &self.store else {
             return div().into_any_element();
         };
-        let runtime = store.runtime_name();
         let Some(t) = store.transcript(id) else {
             return div().into_any_element();
         };
@@ -585,39 +584,56 @@ impl Workbench {
                             text = shown;
                         }
                         frame
-                            .pt_3()
-                            .pb_2()
+                            .pt(px(SPACE_L))
+                            .pb(px(SPACE_M))
+                            .gap(px(SPACE_S))
                             .child(
                                 small(p, "You")
+                                    .text_size(p.text(Step::Ui))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.fg)),
                             )
                             .children(carried)
                             .child(markdown(id, key, text, p))
                     }
-                    Item::AgentMessage { text, is_update } => frame
-                        .pt_2()
-                        .child(
-                            small(p, if *is_update { "Progress" } else { runtime })
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .when(!*is_update, |label| label.text_color(rgb(p.accent))),
-                        )
-                        .child(view.message(
-                            id,
-                            key,
-                            entry.revision,
-                            text,
-                            (self.link.remote().is_none() && t.active_turn().is_none()).then(
-                                || {
-                                    store
-                                        .catalog_row(id)
-                                        .map(|r| &r.cwd)
-                                        .unwrap_or(&self.project)
-                                        .clone()
-                                },
-                            ),
-                            cx,
-                        )),
+                    Item::AgentMessage { text, is_update } => {
+                        let byline = if *is_update {
+                            small(p, "Progress")
+                        } else {
+                            let route = store.thread_route(Some(id));
+                            let sprite = crate::activity::cartridge_for_route(&route);
+                            row()
+                                .gap(px(SPACE_S))
+                                .child(crate::activity::cartridge(p, sprite, true))
+                                .child(
+                                    small(p, route.runtime.name())
+                                        .text_size(p.text(Step::Ui))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.accent)),
+                                )
+                        };
+                        frame
+                            .pt(px(if *is_update { SPACE_S } else { SPACE_M }))
+                            .pb(px(if *is_update { SPACE_S } else { SPACE_L }))
+                            .gap(px(SPACE_S))
+                            .child(byline)
+                            .child(view.message(
+                                id,
+                                key,
+                                entry.revision,
+                                text,
+                                (self.link.remote().is_none() && t.active_turn().is_none()).then(
+                                    || {
+                                        store
+                                            .catalog_row(id)
+                                            .map(|r| &r.cwd)
+                                            .unwrap_or(&self.project)
+                                            .clone()
+                                    },
+                                ),
+                                cx,
+                            ))
+                    }
                     Item::Plan { text } => {
                         frame
                             .child(small(p, "Plan"))

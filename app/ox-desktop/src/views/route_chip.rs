@@ -411,19 +411,25 @@ impl Workbench {
                 .model_picker
                 .as_ref()
                 .filter(|p| p.owner.as_deref() == owner && p.kind == kind);
-            let mut chip = div().child(
-                crate::kit::chip(
-                    p,
-                    ("model-setting", index),
-                    name,
-                    value,
-                    opened.is_some(),
-                    enabled,
-                    cx.listener(move |s, _, w, cx| s.open_model_picker(kind, w, cx)),
-                )
-                .max_w((width - px(120.)).clamp(px(84.), px(400.)))
-                .tooltip(label),
-            );
+            let id = ("model-setting", index);
+            let open = cx.listener(move |s, _, w, cx| s.open_model_picker(kind, w, cx));
+            let control = if kind == Kind::Model {
+                crate::kit::chip(p, id, "", value, opened.is_some(), enabled, open)
+                    .max_w((width - px(128.)).clamp(px(84.), px(300.)))
+            } else {
+                // The selected route and permissions lead. Tuning controls keep their direct
+                // entry points and only take extra space for an explicit choice.
+                let caption = if value == "Default" {
+                    name.to_owned()
+                } else {
+                    format!("{name} · {value}")
+                };
+                crate::kit::toolbar_button(p, id, caption, enabled, open)
+                    .h(px(crate::kit::CHIP_HEIGHT))
+                    .px(px(crate::kit::SPACE_XS))
+                    .text_size(p.text(crate::appearance::Step::Meta))
+            };
+            let mut chip = div().min_w_0().child(control.tooltip(label));
             if let Some(picker) = opened {
                 let caps = store.command_caps(owner);
                 let mut panel = col()
