@@ -374,7 +374,7 @@ impl Render for Panel {
             ));
         }
         if self.managed && self.running {
-            content = content.child(danger_button(
+            content = content.child(crate::kit::row().child(danger_button(
                 p,
                 "close-terminal",
                 "Close terminal",
@@ -385,9 +385,11 @@ impl Render for Panel {
                     }
                     cx.notify();
                 }),
-            ));
+            )));
         }
-        if let Some(title) = &self.title {
+        if !self.managed
+            && let Some(title) = &self.title
+        {
             content = content.child(small(p, title.clone()));
         }
         if self.clipboard_request.is_some() {

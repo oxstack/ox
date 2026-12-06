@@ -812,6 +812,7 @@ fn render_grid(
                     pointer.clone(),
                     window,
                 );
+                window.paint_quad(fill(bounds, rgb(background)));
                 let selection = gesture.borrow().selection;
                 let mut shaped = HashMap::new();
                 for (y, row) in rows.iter().enumerate() {
