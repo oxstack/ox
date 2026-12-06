@@ -34,6 +34,7 @@ pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Resu
                     preview: None,
                     running: false,
                     screen: String::new(),
+                    application_cursor: false,
                     status: format!("Connecting to {}", host.name),
                     size: None,
                 };
@@ -53,6 +54,7 @@ struct Panel {
     preview: Option<String>,
     running: bool,
     screen: String,
+    application_cursor: bool,
     status: String,
     size: Option<(u16, u16)>,
 }
@@ -90,7 +92,14 @@ impl Panel {
                                 s.running = running;
                                 s.status.clear();
                             }
-                            Event::Screen { screen, .. } => s.screen = screen,
+                            Event::Screen {
+                                screen,
+                                application_cursor,
+                                ..
+                            } => {
+                                s.screen = screen;
+                                s.application_cursor = application_cursor;
+                            }
                             Event::Error { error } => s.status = error,
                             Event::Exit { exit } => {
                                 s.status = exit.map_or_else(
@@ -140,7 +149,7 @@ impl Panel {
                         .replace('\n', "\r")
                 })
             } else {
-                key_bytes(k, false).and_then(|v| String::from_utf8(v).ok())
+                key_bytes(k, self.application_cursor).and_then(|v| String::from_utf8(v).ok())
             };
         if let Some(text) = text {
             let mut tail = text.as_str();
@@ -220,7 +229,11 @@ impl Render for Panel {
                         .font_family(FONT)
                         .text_size(px(13.))
                         .line_height(px(18.))
-                        .child(self.screen.clone()),
+                        .child(super::display::linked_text(
+                            "remote-terminal-screen",
+                            self.screen.clone(),
+                            p,
+                        )),
                 ),
             )
     }

@@ -82,25 +82,25 @@ fn wait_lines(path: &Path, n: usize) -> Vec<Value> {
 }
 #[test]
 fn stock_version_and_billing_are_checked_before_user_input() {
-    for (version, billing, account, expected_login) in [
+    for (version, billing, account, diagnostic) in [
         (
             minimum(),
             Billing::Subscription,
             // A key in the environment is not fixed by signing in: no sign-in prompt.
             json!({"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}),
-            false,
+            "ANTHROPIC_API_KEY",
         ),
         (
             minimum(),
             Billing::Subscription,
             json!({"apiProvider":"firstParty"}),
-            true,
+            "could not verify the subscription",
         ),
         (
             minimum(),
             Billing::Api("fixture/demo".into()),
             json!({"apiProvider":"firstParty","subscriptionType":"Claude Max"}),
-            false,
+            "saved OX API key",
         ),
     ] {
         let temp = TempDir::new().unwrap();
@@ -112,10 +112,10 @@ fn stock_version_and_billing_are_checked_before_user_input() {
             Session::New(FIRST.into()),
             "default",
         );
-        if expected_login {
-            assert!(matches!(next(&rx), Event::SignInRequired));
-        }
-        assert!(matches!(next(&rx), Event::Closed { .. }));
+        let Event::Closed { reason } = next(&rx) else {
+            panic!("expected the startup to close with a diagnostic");
+        };
+        assert!(reason.contains(diagnostic), "{reason}");
         assert!(
             link.send_user(SECOND, vec![json!({"type":"text","text":"unsent"})])
                 .is_err()
@@ -539,6 +539,7 @@ fn a_refused_first_turn_can_retry_its_reserved_id_after_sign_in() {
     let root = TempDir::new().unwrap();
     let project = root.path().canonicalize().unwrap();
     let exe = fixture(&project, minimum(), json!({"apiProvider":"firstParty"}));
+    fs::write(project.join("require-sign-in"), "").unwrap();
     let profiles = Profiles {
         subscription: project.join("stock"),
         api: project.join("api"),
@@ -557,6 +558,7 @@ fn a_refused_first_turn_can_retry_its_reserved_id_after_sign_in() {
     }
     assert_eq!(store.draft(Some(&owner)), "Keep my first turn");
     assert_eq!(wait_lines(&project.join("wire"), 1).len(), 1);
+    fs::remove_file(project.join("require-sign-in")).unwrap();
     fixture(
         &project,
         minimum(),

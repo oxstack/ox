@@ -677,13 +677,28 @@ fn streamed_claude_subscription_checks_stock_and_owns_routing_settings() {
         "--input-format",
         "stream-json",
     ];
-    for bad in [
+    let signed_out = run(
         r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
+        &stream,
+    );
+    assert!(!signed_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&signed_out.stderr)
+            .contains("no Claude subscription sign-in found")
+    );
+    assert!(!capture.0.join("run-args").exists());
+    for bad in [
+        r#"{"startupPrompt":"Change auto-compaction to 400k?"}"#,
         r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}"#,
         r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"bedrock"}"#,
         r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"apiKeyHelper"}"#,
     ] {
-        assert!(!run(bad, &stream).status.success());
+        let rejected = run(bad, &stream);
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("did not confirm a Claude subscription")
+        );
         assert!(!capture.0.join("run-args").exists());
     }
     let good = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#;
