@@ -212,3 +212,37 @@ unsafe extern "C" {
     ) -> ResultCode;
     pub(super) fn ghostty_key_event_set_utf8(event: Handle, utf8: Utf8) -> ResultCode;
 }
+
+#[repr(C)]
+pub(super) struct GridRef {
+    pub node: Handle,
+    pub x: u16,
+    pub y: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct PointCoordinate {
+    pub x: u16,
+    pub y: u32,
+}
+
+#[repr(C)]
+pub(super) union PointValue {
+    pub coordinate: PointCoordinate,
+    pub padding: [u64; 2],
+}
+
+#[repr(C)]
+pub(super) struct Point {
+    pub tag: c_int,
+    pub value: PointValue,
+}
+
+unsafe extern "C" {
+    pub(super) fn ghostty_terminal_grid_ref(
+        terminal: Handle,
+        point: Point,
+        out: *mut GridRef,
+    ) -> ResultCode;
+}

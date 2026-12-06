@@ -2,13 +2,16 @@ use super::{Engine, checked, ffi::*};
 use std::{
     ffi::{c_int, c_void},
     io,
-    ptr::{from_mut, null, null_mut},
+    ptr::{from_mut, from_ref, null, null_mut},
     slice,
 };
 
 const DATA_SCROLLBAR: c_int = 9;
 const SCROLL_TO_ROW: c_int = 3;
 const SCROLL_BY_PROMPT: c_int = 4;
+const POINT_VIEWPORT: c_int = 1;
+const FORMAT_UNWRAP: c_int = 2;
+const FORMAT_SELECTION: c_int = 4;
 
 #[repr(C)]
 #[derive(Default)]
@@ -18,7 +21,20 @@ struct Scrollbar {
     len: u64,
 }
 
+#[repr(C)]
+struct Selection {
+    start: GridRef,
+    end: GridRef,
+    rectangle: bool,
+}
+
 unsafe extern "C" {
+    fn ghostty_terminal_select_output(
+        terminal: Handle,
+        cell: *const GridRef,
+        selection: *mut Selection,
+    ) -> ResultCode;
+    fn ghostty_formatter_set(formatter: Handle, option: c_int, value: *const c_void) -> ResultCode;
     fn ghostty_formatter_terminal_new(
         allocator: *const c_void,
         formatter: *mut Handle,
@@ -35,6 +51,29 @@ unsafe extern "C" {
 }
 
 struct Formatter(Handle);
+
+impl Formatter {
+    fn new(engine: &Engine) -> io::Result<Self> {
+        let mut formatter = Self(null_mut());
+        // SAFETY: The terminal outlives the formatter. Calls are serialized.
+        checked("history formatter", unsafe {
+            ghostty_formatter_terminal_new(null(), &mut formatter.0, engine.terminal)
+        })?;
+        Ok(formatter)
+    }
+
+    fn text(&self) -> io::Result<Text> {
+        let mut content = Text {
+            bytes: null_mut(),
+            len: 0,
+        };
+        // SAFETY: These out-pointers name writable storage of the declared types.
+        checked("history text", unsafe {
+            ghostty_formatter_format_alloc(self.0, null(), &mut content.bytes, &mut content.len)
+        })?;
+        Ok(content)
+    }
+}
 
 impl Drop for Formatter {
     fn drop(&mut self) {
@@ -89,6 +128,57 @@ impl Engine {
         })
     }
 
+    pub(crate) fn command_output(&self, row: u16, column: u16) -> io::Result<Option<String>> {
+        let (rows, columns) = self.size();
+        if row >= rows || column >= columns {
+            return Ok(None);
+        }
+        let mut point = Point {
+            tag: POINT_VIEWPORT,
+            value: PointValue { padding: [0; 2] },
+        };
+        point.value.coordinate = PointCoordinate {
+            x: column,
+            y: row.into(),
+        };
+        let empty = || GridRef {
+            node: null_mut(),
+            x: 0,
+            y: 0,
+        };
+        let mut cell = empty();
+        let mut selection = Selection {
+            start: empty(),
+            end: empty(),
+            rectangle: false,
+        };
+
+        // SAFETY: The cell and selection are used under the screen lock and the
+        // terminal remains immutable while the selection references its grid.
+        unsafe {
+            checked(
+                "command point",
+                ghostty_terminal_grid_ref(self.terminal, point, &mut cell),
+            )?;
+            let result = ghostty_terminal_select_output(self.terminal, &cell, &mut selection);
+            if result == NO_VALUE {
+                return Ok(None);
+            }
+            checked("command output", result)?;
+            let formatter = Formatter::new(self)?;
+            checked(
+                "command range",
+                ghostty_formatter_set(formatter.0, FORMAT_SELECTION, from_ref(&selection).cast()),
+            )?;
+            checked(
+                "command wrapping",
+                ghostty_formatter_set(formatter.0, FORMAT_UNWRAP, from_ref(&true).cast()),
+            )?;
+            let text = formatter.text()?;
+            Ok(Some(String::from_utf8_lossy(text.as_slice()).into_owned()))
+        }
+    }
+
     /// Find the next physical row containing the query and move the viewport there.
     /// Repeating a search wraps around the active screen and its history.
     pub(crate) fn find_history(&mut self, query: &str, backwards: bool) -> io::Result<bool> {
@@ -104,25 +194,8 @@ impl Engine {
                 from_mut(&mut scrollbar).cast(),
             )
         })?;
-        let mut formatter = Formatter(null_mut());
-        // SAFETY: The terminal outlives the formatter, and all calls are serialized.
-        checked("history formatter", unsafe {
-            ghostty_formatter_terminal_new(null(), &mut formatter.0, self.terminal)
-        })?;
-        let mut content = Text {
-            bytes: null_mut(),
-            len: 0,
-        };
         // The default format preserves one text line per physical grid row.
-        // SAFETY: These out-pointers name writable storage of the declared types.
-        checked("history text", unsafe {
-            ghostty_formatter_format_alloc(
-                formatter.0,
-                null(),
-                &mut content.bytes,
-                &mut content.len,
-            )
-        })?;
+        let content = Formatter::new(self)?.text()?;
         let text = std::str::from_utf8(content.as_slice()).map_err(io::Error::other)?;
         let current = self.history_match.as_ref().filter(|cursor| {
             cursor.query == query
@@ -193,6 +266,19 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_copy_excludes_the_prompt_and_preserves_output() {
+        let mut engine = Engine::new((8, 30)).unwrap();
+        engine.process(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo first\r\n\x1b]133;C\x07first\r\nsecond\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        );
+        assert_eq!(
+            engine.command_output(1, 0).unwrap().as_deref(),
+            Some("first\nsecond")
+        );
+        assert_eq!(engine.command_output(0, 0).unwrap(), None);
+    }
 
     #[test]
     fn finds_rows_in_scrollback_and_wraps_in_both_directions() {

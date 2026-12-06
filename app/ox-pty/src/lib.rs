@@ -95,6 +95,10 @@ impl Screen {
         self.engine.scroll(Some(delta))
     }
 
+    pub fn command_output(&self, row: u16, column: u16) -> io::Result<Option<String>> {
+        self.engine.command_output(row, column)
+    }
+
     pub fn jump_prompt(&mut self, backwards: bool) -> io::Result<()> {
         self.engine.jump_prompt(backwards)
     }
