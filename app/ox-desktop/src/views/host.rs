@@ -4005,11 +4005,11 @@ impl Host {
         }
         let inline = !compact && self.sidebar_visible;
         let shown = inline || self.drawer_open;
-        let owns_top_chrome = !self
+        let owns_top_chrome = self
             .workspace
             .as_ref()
             .and_then(WeakEntity::upgrade)
-            .is_some_and(|ws| ws.read(cx).owns_top_chrome(cx));
+            .is_none();
         let pane_top_chrome = owns_top_chrome && inline;
         if let Some(preferences) = &self.preferences
             && preferences.read(cx).top_chrome != pane_top_chrome

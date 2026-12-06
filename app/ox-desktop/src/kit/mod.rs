@@ -1,5 +1,5 @@
 //! Shared keyboard-accessible controls for the workspace and preferences.
-use crate::appearance::{AccentColor, LABEL_FONT, Palette, Step};
+use crate::appearance::{AccentColor, Palette, Step};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, ElementId, InteractiveElement, IntoElement,
@@ -244,12 +244,11 @@ pub fn caret(p: Palette) -> gpui::Div {
         .child("▾")
 }
 
-/// A tiny pixel-font caps label ("PROJECT", "AGENT") in the quiet text tier.
+/// Functional labels inherit the system face and scale alongside the controls they describe.
 pub fn micro_label(p: Palette, text: impl Into<SharedString>) -> gpui::Div {
     gpui::div()
         .flex_shrink_0()
-        .font_family(LABEL_FONT)
-        .text_size(p.text(Step::Label) * 0.84)
+        .text_size(p.text(Step::Label))
         .text_color(rgb(p.quiet()))
         .child(text.into())
 }
@@ -289,6 +288,18 @@ pub fn row() -> gpui::Div {
 pub fn col() -> gpui::Div {
     gpui::div().flex().flex_col()
 }
+/// Reading width shared by fleet screens and their controls. At tiled widths the
+/// column fills the available pane, keeping a gutter on both edges.
+pub fn page_column() -> gpui::Div {
+    col()
+        .mx_auto()
+        .w_full()
+        .max_w(px(820.))
+        .px(px(SPACE_L))
+        .py(px(SPACE_L))
+        .gap(px(SPACE_M))
+}
+
 pub fn small(p: Palette, label: impl Into<SharedString>) -> gpui::Div {
     gpui::div()
         .text_size(p.text(Step::Meta))
@@ -824,8 +835,7 @@ impl ListRow {
                 .bg(rgb(bg))
                 .border_1()
                 .border_color(rgb(border))
-                .font_family(LABEL_FONT)
-                .text_size(p.text(Step::Label) * 0.85)
+                .text_size(p.text(Step::Label))
                 .text_color(rgb(ink))
                 .hover(move |d| d.bg(rgb(hover_bg)))
                 .tooltip(move |window, cx| {
@@ -849,8 +859,7 @@ impl ListRow {
                 .bg(rgb(crate::appearance::mix(p.nav, p.panel, 65)))
                 .border_1()
                 .border_color(rgb(p.line))
-                .font_family(LABEL_FONT)
-                .text_size(p.text(Step::Label) * 0.8)
+                .text_size(p.text(Step::Label))
                 .text_color(rgb(p.quiet()))
                 .child(kind.badge())
         });
@@ -924,8 +933,7 @@ impl ListRow {
                 d.child(
                     gpui::div()
                         .flex_shrink_0()
-                        .font_family(LABEL_FONT)
-                        .text_size(p.text(Step::Label) * 0.9)
+                        .text_size(p.text(Step::Label))
                         .text_color(rgb(p.accent))
                         .child("★"),
                 )
@@ -940,8 +948,7 @@ impl ListRow {
                         .py(px(1.))
                         .rounded(px(2.))
                         .bg(rgb(p.surface()))
-                        .font_family(LABEL_FONT)
-                        .text_size(p.text(Step::Label) * 0.85)
+                        .text_size(p.text(Step::Label))
                         .text_color(rgb(p.quiet()))
                         .child(tag),
                 )
@@ -962,7 +969,6 @@ impl ListRow {
                         .min_w(px(22.))
                         .flex()
                         .justify_end()
-                        .font_family(LABEL_FONT)
                         .text_size(p.text(Step::Label))
                         .text_color(rgb(p.quiet()))
                         .child(self.age),

@@ -969,17 +969,28 @@ impl super::Workspace {
         rows
     }
     pub(super) fn fleet_view(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::{appearance::Palette, kit};
+        use crate::{
+            appearance::{Palette, Step},
+            kit,
+        };
         let p = Palette::get(cx);
-        let mut panel = kit::col()
+        let rows = self.page_rows(page, cx);
+        let title = if page == Page::Inbox {
+            "Inbox"
+        } else {
+            "All sessions"
+        };
+        let mut panel = kit::page_column()
             .id("fleet-sessions")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .gap_2()
-            .p_3()
+            .child(
+                div()
+                    .text_size(p.text(Step::Title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
             .child(gpui_component::input::Input::new(&self.filter));
-        let rows = self.page_rows(page, cx);
         if rows.is_empty() {
             let raw = self.filter.read(cx).value().to_lowercase();
             let msg = if self.loading_results(&Query::parse(&raw), cx) {
@@ -990,19 +1001,49 @@ impl super::Workspace {
                 "No matching sessions."
             };
             panel = panel.child(kit::small(p, msg));
-        }
-        for (index, row) in rows.into_iter().enumerate() {
+        } else {
+            // Keep the search input stationary. Only visible entries allocate controls or
+            // register hit targets, including for a large fleet on a tiled display.
+            let row_height = f32::from(p.text(Step::Ui)) + f32::from(p.text(Step::Meta)) + 24.;
             panel = panel.child(
-                kit::col()
-                    .child(kit::button(
-                        p,
-                        ("fleet-result", index),
-                        row.title,
-                        false,
-                        row.online,
-                        cx.listener(move |s, _, w, cx| s.open_destination(&row.target, w, cx)),
-                    ))
-                    .child(kit::small(p, row.context)),
+                uniform_list(
+                    "fleet-session-results",
+                    rows.len(),
+                    cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|index| {
+                                let row = &rows[index];
+                                let target = row.target.clone();
+                                kit::nav_row(
+                                    ("fleet-result", index),
+                                    format!("{} · {}", row.title, row.context),
+                                    row_height,
+                                    row.online,
+                                    cx.listener(move |s, _, w, cx| {
+                                        s.open_destination(&target, w, cx)
+                                    }),
+                                )
+                                .child(
+                                    kit::col()
+                                        .min_w_0()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(p.text(Step::Ui))
+                                                .text_color(rgb(p.fg))
+                                                .child(row.title.clone()),
+                                        )
+                                        .child(kit::small(p, row.context.clone()).truncate()),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h_0(),
             );
         }
         panel
