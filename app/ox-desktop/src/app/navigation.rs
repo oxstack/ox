@@ -15,7 +15,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn show_fleet_page(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub(super) fn show_fleet_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.chooser = None;
         self.searching = false;
         self.search_return = None;

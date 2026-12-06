@@ -4206,14 +4206,7 @@ impl Host {
                 .unwrap_or_default();
             cabinet.update(cx, |c, cx| c.sync_turn_status(status, cx));
         }
-        let sidebar_header = if !owns_top_chrome && !compact {
-            row()
-                .px(gutter)
-                .justify_end()
-                .children(hide_sidebar_button)
-                .child(self.palette_button(cx))
-                .into_any_element()
-        } else if let Some(leading) = sidebar_leading {
+        let sidebar_header = if let Some(leading) = sidebar_leading {
             // Continuous edge-to-edge Living Sky with native traffic lights (macOS) or
             // left-side Linux CSD buttons floating cleanly in the upper 40 px drag band.
             col()

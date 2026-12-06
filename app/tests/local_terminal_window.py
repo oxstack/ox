@@ -60,10 +60,31 @@ def run(gui, root):
         window.press("new-terminal", "OX Desktop")
         window.wait(lambda s: (t := terminal(s)) is not None and t["running"],
                     "a new shell to start from the exited tab")
+        window.press("split-terminal")
+        window.control("Unsplit")
+        window.wait(lambda s: (t := terminal(s)) is not None and t["running"],
+                    "the new split to start its shell")
+        window.text("echo $$ > active-split")
+        window.key("Return")
+        active = project / "active-split"
+        window.wait(lambda _: active.is_file() and active.read_text().strip(),
+                    "the new split to receive keyboard input")
         window.press("terminal-back", "OX Desktop")
         window.wait(lambda s: terminal(s) is None, "the workbench to return")
+        window.key("ctrl+k")
+        window.text("Open project terminal")
+        window.word("terminal")
+        window.key("Return")
+        window.control("Unsplit")
+        window.wait(lambda s: (t := terminal(s)) is not None and t["running"],
+                    "the split to reconnect to its host")
+        window.text("echo $$ > returned-split")
+        window.key("Return")
+        returned = project / "returned-split"
+        window.wait(lambda _: returned.is_file() and returned.read_text() == active.read_text(),
+                    "the same active shell to receive input after the mode flip")
         assert app.poll() is None
-        print("Local GPUI terminal: main-window palette, interactive PTY, project cwd, exit status and detach passed.")
+        print("Local GPUI terminal: main-window palette, interactive PTY, project cwd, exit status, detach and split restoration passed.")
 
 
 if __name__ == "__main__":

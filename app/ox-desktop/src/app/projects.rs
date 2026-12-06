@@ -123,22 +123,12 @@ fn preferred(
 }
 impl Workspace {
     pub(crate) fn browse_from_navigator(&mut self, projects: bool, cx: &mut Context<Self>) {
-        self.chooser = None;
-        self.searching = false;
-        self.search_return = None;
-        self.settings = None;
-        self.page = Some(if projects {
+        let page = if projects {
             super::fleet::Page::Projects
         } else {
             super::fleet::Page::Sessions
-        });
-        self.ensure_library(None, cx);
-        if projects {
-            for host in self.inventory.values() {
-                host.update(cx, |h, cx| h.refresh_defined(cx));
-            }
-        }
-        cx.notify();
+        };
+        self.show_fleet_page(page, cx);
     }
 
     fn project_key(&self, loc: &Checkout, cx: &App) -> Option<ProjectKey> {
