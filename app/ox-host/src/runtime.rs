@@ -165,6 +165,13 @@ impl RuntimeConfig {
                         }
                     }
             })
+            // OpenCode runs on OX API models only, and only where it is installed.
+            .chain(
+                models
+                    .iter()
+                    .filter(|_| self.installed(Runtime::OpenCode))
+                    .map(|alias| Runtime::OpenCode.route(Some(alias.clone()))),
+            )
             .collect();
         Ok(Prepared {
             alias: models,
@@ -520,16 +527,45 @@ else: sys.exit("unsupported")
     }
 
     #[test]
+    fn an_installed_opencode_is_a_route_for_each_api_model_and_never_a_subscription() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path());
+        let bin = dir.path().join("opencode-bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("opencode"), "").unwrap();
+        std::fs::set_permissions(bin.join("opencode"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        // Listing asks only whether the executable is there. It never runs it.
+        config.path = std::env::join_paths(
+            std::iter::once(bin).chain(std::env::split_paths(&config.path.clone())),
+        )
+        .unwrap();
+        let routes = config.prepare().unwrap().routes;
+        let stock = Runtime::OpenCode.route(Some(STOCK.into()));
+        assert!(routes.contains(&stock), "{routes:?}");
+        let opencode = |r: &&Route| r.runtime == Runtime::OpenCode;
+        assert!(routes.iter().filter(opencode).all(|r| r.is_api()));
+        assert_eq!(
+            routes.iter().filter(opencode).count(),
+            routes
+                .iter()
+                .filter(|r| r.runtime == Runtime::Codex && r.is_api())
+                .count()
+        );
+    }
+
+    #[test]
     fn cold_discovery_only_host_lists_no_routes_first_then_both_runtimes_without_stars() {
         let dir = tempfile::tempdir().unwrap();
         let config = discovery_only(dir.path());
         // The first Hello can only be empty: nothing starred, no subscription, empty cache.
         // The fixture runs with the system `python3`, so its path holds whatever else
-        // is installed there. A developer's own `agy` adds the Google account route,
-        // which is not the subject here.
+        // is installed there. A developer's own `agy` adds the Google account route and
+        // their own `opencode` its API routes, which are not the subject here.
         let listed = || {
             let mut routes = config.prepare().unwrap().routes;
-            routes.retain(|r| r.runtime != Runtime::Antigravity);
+            routes.retain(|r| !matches!(r.runtime, Runtime::Antigravity | Runtime::OpenCode));
             routes
         };
         let first = listed();

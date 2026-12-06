@@ -286,7 +286,7 @@ impl WorkerStart {
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             return None;
         }
-        let usage = "Use /worker [@host] codex[:<model>] [--mode <mode>] [--placement <rule>] [--goal] <task> or /worker [@host] claude[:<model>] [--mode <mode>] [--placement <rule>] [--workflow] <task>.";
+        let usage = "Use /worker [@host] codex[:<model>] [--mode <mode>] [--placement <rule>] [--goal] <task>, /worker [@host] claude[:<model>] [--mode <mode>] [--placement <rule>] [--workflow] <task> or /worker [@host] opencode:<model> [--mode <mode>] [--placement <rule>] <task>.";
         let rest = rest.trim_start();
         let (host, rest) = match rest.strip_prefix('@') {
             Some(named) => {
@@ -310,6 +310,7 @@ impl WorkerStart {
             "codex" => Runtime::Codex,
             "claude" => Runtime::Claude,
             "antigravity" => Runtime::Antigravity,
+            "opencode" => Runtime::OpenCode,
             _ => return Some(Err(usage.into())),
         };
         let mut task = words.next().unwrap_or("").trim_start();
@@ -365,8 +366,11 @@ impl WorkerStart {
     }
     /// The checks the standalone OX gateway applies, shared by every launcher.
     pub fn validate(&self) -> Result<(), String> {
-        if self.runtime == Runtime::OpenCode {
-            return Err("Hosted OpenCode does not accept worker launches.".into());
+        if self.runtime == Runtime::OpenCode && self.model.is_none() {
+            return Err(
+                "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
+                    .into(),
+            );
         }
         if !self.runtime.supports_workers() {
             return Err(

@@ -26,6 +26,12 @@ pub(crate) fn active_parents(store: &Store, hint: Option<&str>) -> Vec<String> {
             None => r.id.clone(),
         })
         .collect();
+    // A session being ended may still have a tool call in flight. Until stock
+    // confirms the end, it stays a possible caller, so a call is not
+    // attributed to another session in that window.
+    if hint.is_none() {
+        found.extend(store.opencode_ending());
+    }
     found.sort();
     found.dedup();
     found

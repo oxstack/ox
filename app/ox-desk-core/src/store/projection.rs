@@ -285,7 +285,7 @@ impl Store {
         let mut caps = Vec::new();
         if self.is_opencode() {
             return if self.can_send(None) {
-                vec!["start".into()]
+                vec!["start".into(), "access".into()]
             } else {
                 caps
             };

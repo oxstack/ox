@@ -700,7 +700,7 @@ impl Host {
         let picker = cx.new(|cx| {
             ModelPicker::new(self.link.clone(), entries, window, cx)
                 .with_runtime(runtime)
-                .with_local_opencode(project, cx)
+                .with_host_opencode(project, cx)
                 .with_route_catalog(&self.models, cx)
         });
         let subscription = cx.subscribe_in(

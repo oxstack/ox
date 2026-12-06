@@ -16,11 +16,11 @@ impl std::ops::Deref for Active {
 }
 /// "Same as terminal" plus every native preset of `runtime`, as start-mode choices.
 fn start_choices(runtime: Runtime, b: Behavior) -> Vec<(&'static str, Behavior)> {
-    if runtime == Runtime::OpenCode {
-        return Vec::new();
-    }
     let with = |start: Option<Access>| match runtime {
-        Runtime::OpenCode => b,
+        Runtime::OpenCode => Behavior {
+            opencode_start: start,
+            ..b
+        },
         Runtime::Claude => Behavior {
             claude_start: start,
             ..b
@@ -35,13 +35,21 @@ fn start_choices(runtime: Runtime, b: Behavior) -> Vec<(&'static str, Behavior)>
         },
     };
     std::iter::once(("Same as terminal", with(None)))
-        .chain(Access::choices(runtime).iter().map(|&mode| {
-            let label = match mode {
-                Access::Default => "Ask before edits",
-                other => other.label(),
-            };
-            (label, with(Some(mode)))
-        }))
+        .chain(
+            Access::choices(runtime)
+                .iter()
+                .filter(|&&mode| {
+                    // OpenCode's own default is what "Same as terminal" already keeps.
+                    !(runtime == Runtime::OpenCode && mode == Access::Default)
+                })
+                .map(|&mode| {
+                    let label = match mode {
+                        Access::Default => "Ask before edits",
+                        other => other.label(),
+                    };
+                    (label, with(Some(mode)))
+                }),
+        )
         .collect()
 }
 impl Preferences {
@@ -215,11 +223,18 @@ impl Preferences {
                 p,
                 cx,
             ))
+            .child(self.preference_choices(
+                "New OpenCode sessions",
+                &start_choices(Runtime::OpenCode, b),
+                b,
+                p,
+                cx,
+            ))
             .child(
                 div()
                     .text_size(p.text(Step::Meta))
                     .text_color(rgb(p.muted))
-                    .child("Same as terminal uses the agent’s own permissions. A mode you pick in the composer applies to that one session."),
+                    .child("Same as terminal uses the agent’s own permissions. A mode you pick in the composer applies to that one session. Workers and handoffs inherit a session’s mode only when OX set it, so choose one here for sessions you want to inherit from."),
             )
             .child(self.preference_choices(
                 "Worker requests",

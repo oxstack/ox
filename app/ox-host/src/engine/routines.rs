@@ -661,6 +661,21 @@ impl Engine {
                 _ => {}
             }
             let thread = entry.run.thread.as_deref();
+            // An OpenCode session takes input only once the route has opened it,
+            // as after a restart. Open the lead and wait for it.
+            if let Some(thread) = thread
+                && scope.route.runtime == Runtime::OpenCode
+                && !live.store.has_live_session(thread)
+            {
+                if now.saturating_sub(attempt.started_at) > 60 {
+                    return self.fail_routine(entry, "The lead did not open.".into(), true);
+                }
+                let store = &mut self.running.get_mut(&scope).expect("live scope").store;
+                if let Err(error) = store.dispatch(Action::SelectThread(thread.to_owned())) {
+                    return self.fail_routine(entry, error.to_string(), true);
+                }
+                return Ok(());
+            }
             if let Some(thread) = thread {
                 if live.store.thread_busy(thread)
                     || !live.store.draft(Some(thread)).is_empty()

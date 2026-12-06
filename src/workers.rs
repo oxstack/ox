@@ -28,7 +28,7 @@ use crate::provider::{CodeoxConfig, RelayError, SavedKeys};
 use crate::{App, Mode, RelayBody};
 
 const TOKEN_ENV: &str = "OX_WORKER_SESSION";
-const SERVER: &str = "ox_workers";
+pub(crate) const SERVER: &str = "ox_workers";
 const MAX_CALL_BYTES: usize = 128 * 1024;
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
@@ -1530,7 +1530,7 @@ fn tools() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "runtime": {"enum": ["codex", "claude"]},
+                        "runtime": {"enum": ["codex", "claude", "opencode"], "description": "opencode needs the OX session host, an installed OpenCode on the target host, mode session and a model alias; it has no subscription."},
                         "mode": {"enum": ["session", "goal", "workflow"], "description": "session: background coding session on either runtime. goal: Codex only; task becomes the Codex goal objective, at most 4,000 characters. workflow: Claude Code only; the job fails if the Workflow tool is not used."},
                         "model": {"type": "string", "description": "Exact ox API model alias, billed by its provider. Leave out to use the selected runtime’s subscription."},
                         "billing": {"enum": ["api", "subscription"], "description": "Who pays. api: the provider of model. subscription: the user's ChatGPT or Claude subscription for the selected runtime. Optional: a model means api, none means subscription. A conflicting model is refused."},
@@ -1914,6 +1914,24 @@ mod tests {
             .unwrap()["inputSchema"]["properties"];
         assert!(schema["subscription_model"].is_object());
         assert_eq!(schema["billing"]["enum"], json!(["api", "subscription"]));
+    }
+
+    #[test]
+    fn an_opencode_worker_names_an_api_model_and_is_sent_to_the_session_host() {
+        let start = |v: Value| serde_json::from_value::<jobs::Start>(v).unwrap();
+        let api = start(json!({"runtime":"opencode","mode":"session","task":"t","model":"alias"}));
+        assert_eq!(api.validate(), Ok(()));
+        let sent = api.host_start(&[]);
+        assert_eq!(sent["runtime"], "opencode");
+        assert_eq!(sent["model"], "alias");
+        for refused in [
+            json!({"runtime":"opencode","mode":"session","task":"t"}),
+            json!({"runtime":"opencode","mode":"goal","task":"t","model":"alias"}),
+            json!({"runtime":"opencode","mode":"workflow","task":"t","model":"alias"}),
+            json!({"runtime":"opencode","mode":"session","task":"t","model":"alias","subscription_model":"claude-fable-5-2"}),
+        ] {
+            assert!(start(refused.clone()).validate().is_err(), "{refused}");
+        }
     }
 
     #[test]

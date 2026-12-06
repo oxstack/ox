@@ -277,8 +277,7 @@ pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
 
 /// Reads the route a new thread starts on, as typed: `codex`, `claude` or
 /// `antigravity` (or `agy`), with `:ALIAS` for an OX API model where that runtime
-/// takes one. `route_text` writes it back. OpenCode is recognised only to say why it
-/// cannot be a default (`validate_thread_route`).
+/// takes one, or `opencode:ALIAS`, which always names one. `route_text` writes it back.
 pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
     use crate::runtime::Runtime;
     let (runtime, alias) = match text.trim().split_once(':') {
@@ -291,7 +290,7 @@ pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
         "opencode" => Runtime::OpenCode,
         _ => {
             return Err(format!(
-                "{text:?} is not a route. Use codex, claude, antigravity, codex:ALIAS or claude:ALIAS."
+                "{text:?} is not a route. Use codex, claude, antigravity, codex:ALIAS, claude:ALIAS or opencode:ALIAS."
             ));
         }
     };
@@ -301,14 +300,15 @@ pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
 }
 
 /// The routes a host can offer every client for a new thread: Antigravity uses its
-/// Google account and takes no API model, and an alias is a short line. OpenCode is
-/// never one: a host offers it only to OX Desktop on the same computer
-/// (`LOCAL_OPENCODE_AVAILABLE`) and never lists it among its routes, so as a shared
-/// default it would be unusable from the moment it was saved.
+/// Google account and takes no API model, OpenCode runs on an OX API model only, and
+/// an alias is a short line.
 pub fn validate_thread_route(route: &crate::runtime::Route) -> Result<(), String> {
     use crate::runtime::{Billing, Runtime};
     match (&route.billing, route.runtime) {
-        (_, Runtime::OpenCode) => Err("OpenCode threads are started from OX Desktop on the computer that runs them, so OpenCode cannot be the shared default for new threads.".into()),
+        (Billing::Subscription, Runtime::OpenCode) => Err(
+            "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
+                .into(),
+        ),
         (Billing::Api(_), Runtime::Antigravity) => {
             Err("Antigravity uses its own Google account and takes no API model.".into())
         }
@@ -357,6 +357,10 @@ mod tests {
             ),
             (" antigravity ", Runtime::Antigravity.route(None)),
             ("agy", Runtime::Antigravity.route(None)),
+            (
+                "opencode:sonnet",
+                Runtime::OpenCode.route(Some("sonnet".into())),
+            ),
         ] {
             let parsed = parse_thread_route(text).unwrap();
             assert_eq!(parsed, route, "{text}");
@@ -369,24 +373,19 @@ mod tests {
             "opencode",
             "codex:",
             "opencode: ",
-            "opencode:sonnet",
         ] {
             assert!(parse_thread_route(bad).is_err(), "{bad:?}");
         }
-        // No client can open an OpenCode thread from a shared default, whatever its billing.
-        for route in [
-            Runtime::OpenCode.route(Some("sonnet".into())),
-            Runtime::OpenCode.route(None),
+        // OpenCode has no subscription route.
+        for error in [
+            validate_thread_route(&Runtime::OpenCode.route(None)).unwrap_err(),
+            parse_thread_route("opencode").unwrap_err(),
         ] {
             assert_eq!(
-                validate_thread_route(&route).unwrap_err(),
-                "OpenCode threads are started from OX Desktop on the computer that runs them, so OpenCode cannot be the shared default for new threads."
+                error,
+                "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
             );
         }
-        assert_eq!(
-            parse_thread_route("opencode:sonnet").unwrap_err(),
-            "OpenCode threads are started from OX Desktop on the computer that runs them, so OpenCode cannot be the shared default for new threads."
-        );
         assert!(validate_thread_route(&Runtime::Codex.route(Some("a\nb".into()))).is_err());
         assert!(validate_thread_route(&Runtime::Codex.route(Some(" a".into()))).is_err());
         // Workers keep their own, narrower list.

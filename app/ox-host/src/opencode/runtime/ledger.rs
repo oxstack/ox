@@ -19,6 +19,10 @@ pub(super) struct Record {
     pub title: String,
     pub updated_at: i64,
     pub turn: Option<Turn>,
+    /// The OX preset whose rules the session carries. None follows the operator's
+    /// configuration, as every session did before presets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ox_desk_core::runtime::Access>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -153,6 +157,7 @@ mod tests {
             title: "first".into(),
             updated_at: 10,
             turn: None,
+            access: None,
         }
     }
 

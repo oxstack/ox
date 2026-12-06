@@ -358,13 +358,9 @@ fn native_alerts_follow_the_same_phone_scope_rule_as_a_tap_lookup() {
         runtime: Runtime::Claude,
         billing: Billing::Subscription,
     };
-    let opencode = Route {
-        runtime: Runtime::OpenCode,
-        billing: Billing::Subscription,
-    };
     let access = bridge::Access::for_phone(
         [PathBuf::from("/p")].into_iter().collect(),
-        [claude.clone(), opencode.clone()].into_iter().collect(),
+        [claude.clone()].into_iter().collect(),
     );
     let token = "0a".repeat(16);
     let deliver = |scope: serde_json::Value| -> Vec<NativeAsk> {
@@ -396,7 +392,15 @@ fn native_alerts_follow_the_same_phone_scope_rule_as_a_tap_lookup() {
         .len(),
         1
     );
-    // OpenCode is desktop-only even when it is advertised.
+    // OpenCode runs on an API route and is addressed like one.
+    assert_eq!(
+        deliver(
+            json!({"project": "/p", "route": {"runtime": "opencode", "billing": {"api": "sonnet"}}})
+        )
+        .len(),
+        1
+    );
+    // It has no subscription route, so a host never advertises one.
     assert!(
         deliver(
             json!({"project": "/p", "route": {"runtime": "opencode", "billing": "subscription"}})

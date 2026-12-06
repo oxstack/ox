@@ -55,6 +55,10 @@ pub struct Behavior {
     /// `None` uses Antigravity's configured default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_start: Option<Access>,
+    /// The preset a new OpenCode session starts in. `None` keeps OpenCode's own
+    /// permission rules, as `opencode` does in a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_start: Option<Access>,
 }
 impl Default for Behavior {
     fn default() -> Self {
@@ -73,6 +77,7 @@ impl Default for Behavior {
             claude_start: None,
             codex_start: None,
             antigravity_start: None,
+            opencode_start: None,
         }
     }
 }
@@ -120,7 +125,7 @@ pub fn start_mode(runtime: Runtime) -> Option<Access> {
         Runtime::Claude => behavior.claude_start,
         Runtime::Codex => behavior.codex_start,
         Runtime::Antigravity => behavior.antigravity_start,
-        Runtime::OpenCode => None,
+        Runtime::OpenCode => behavior.opencode_start,
     }?;
     Access::choices(runtime).contains(&chosen).then_some(chosen)
 }
@@ -146,6 +151,7 @@ fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> 
         (Runtime::Claude, next.claude_start),
         (Runtime::Codex, next.codex_start),
         (Runtime::Antigravity, next.antigravity_start),
+        (Runtime::OpenCode, next.opencode_start),
     ] {
         if start.is_some_and(|a| !Access::choices(runtime).contains(&a)) {
             return Err(io::Error::other(format!(
@@ -181,6 +187,9 @@ fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> 
     object.extend(fields);
     if next.antigravity_start.is_none() {
         object.remove("antigravity_start");
+    }
+    if next.opencode_start.is_none() {
+        object.remove("opencode_start");
     }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut temp, &doc)?;

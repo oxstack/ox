@@ -228,6 +228,7 @@ impl Store {
             return remote.await_new.is_some();
         }
         self.antigravity_opening()
+            || self.opencode_opening()
             || self.opening_claude_command()
             || self.pending.values().any(|(_, p)| {
                 matches!(p, Pending::Compose(compose::Operation::New(_)))

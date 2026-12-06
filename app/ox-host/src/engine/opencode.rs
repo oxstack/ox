@@ -13,7 +13,7 @@ use ox_desk_core::{
 };
 use ox_host::opencode::{
     Decision, Error, Owner, Profile,
-    runtime::{Phase, RouteRuntime},
+    runtime::{Begun, Phase, RouteRuntime},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -111,6 +111,7 @@ impl Worker<'_> {
                     .filter(|receipt| in_progress(receipt.phase))
                     .map(|_| *id)
             }));
+        (self.deliver)(Event::Writer(self.runtime.writer_group()));
         (self.deliver)(Event::Ready(
             rows.into_iter().map(|(_, row, _)| row).collect(),
         ));
@@ -163,7 +164,24 @@ impl Worker<'_> {
             Command::LoadOlder(id) => {
                 self.refresh(id.parse().map_err(|_| Error::UnknownSession)?, true)?
             }
-            Command::Send(id, text) => {
+            Command::Reserve(title, access) => {
+                let id = Uuid::new_v4();
+                let title: String = title.trim().chars().take(100).collect();
+                let title = if title.is_empty() {
+                    "Moved session"
+                } else {
+                    title.as_str()
+                };
+                self.runtime.create(owner, id, title, access)?;
+                self.refresh(id, false)?;
+                return Ok(Some(id.to_string()));
+            }
+            Command::Send {
+                id,
+                text,
+                access,
+                context,
+            } => {
                 let new = id.is_none();
                 let id = id
                     .as_deref()
@@ -172,7 +190,10 @@ impl Worker<'_> {
                     .map_err(|_| Error::UnknownSession)?
                     .unwrap_or_else(Uuid::new_v4);
                 if new {
-                    let title: String = text
+                    // A handoff's first turn is titled by its request, not the carried block.
+                    let request = ox_desk_core::handoff::split_claude_turn(&text)
+                        .map_or(text.as_str(), |(_, request)| request);
+                    let title: String = request
                         .lines()
                         .find(|line| !line.trim().is_empty())
                         .unwrap_or("New OpenCode session")
@@ -180,7 +201,7 @@ impl Worker<'_> {
                         .chars()
                         .take(100)
                         .collect();
-                    self.runtime.create(owner, id, &title)?;
+                    self.runtime.create(owner, id, &title, access)?;
                 }
                 let previous = self
                     .runtime
@@ -191,7 +212,19 @@ impl Worker<'_> {
                     (self.deliver)(Event::StreamLost);
                 }
                 self.observer.connect(&self.runtime, owner);
-                match self.runtime.send(owner, id, sequence, &text) {
+                let sent = match self
+                    .runtime
+                    .begin(owner, id, sequence, &text, context.as_deref())
+                {
+                    Ok(Begun::Ready(turn)) => {
+                        let _ = self.refresh(id, false);
+                        self.runtime
+                            .prompt(&self.owner, id, &turn, &text, context.as_deref())
+                    }
+                    Ok(Begun::Sent(receipt)) => Ok(receipt),
+                    Err(error) => Err(error),
+                };
+                match sent {
                     Ok(_) | Err(Error::AmbiguousSend) => {
                         self.active.insert(id);
                         // The controller fenced the native request on disk. A dropped
@@ -242,6 +275,28 @@ impl Worker<'_> {
                 let result = self.runtime.stop(owner, id, sequence);
                 self.refresh(id, false)?;
                 result?;
+            }
+            Command::SetAccess(id, access) => {
+                let id = id.parse().map_err(|_| Error::UnknownSession)?;
+                let result = self.runtime.set_access(owner, id, access);
+                self.refresh(id, false)?;
+                result?;
+            }
+            Command::End(id) => {
+                let id = id.parse().map_err(|_| Error::UnknownSession)?;
+                if let Some(receipt) = self
+                    .runtime
+                    .receipt(owner, id)?
+                    .filter(|receipt| in_progress(receipt.phase))
+                {
+                    let result = self.runtime.stop(owner, id, receipt.sequence);
+                    // Publish where the turn stopped before the session leaves.
+                    let _ = self.refresh(id, false);
+                    result?;
+                }
+                self.active.remove(&id);
+                self.cached.remove(&id);
+                self.runtime.close(id);
             }
         }
         Ok(None)

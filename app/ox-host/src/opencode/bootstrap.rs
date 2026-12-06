@@ -21,9 +21,16 @@ mod protocol;
 pub struct Hosted {
     pub adapter: Adapter,
     _process: Process,
+    /// Lets this route's sessions use the OX tools until the route closes.
+    _tools: Option<ox_desk_core::helper_identity::Credential>,
 }
 
 impl Hosted {
+    /// The private process group of the helper and the stock server it runs.
+    pub fn process_group(&self) -> u32 {
+        self._process.child.id()
+    }
+
     pub fn start(ox: &Path, profile: Profile, path: &OsStr) -> Result<Self> {
         if !ox.is_absolute() {
             return Err(Error::InvalidInput(
@@ -42,9 +49,16 @@ impl Hosted {
             .process_group(0)
             .spawn()?;
         let mut process = Process { child, control };
+        let credential = tools_credential(&profile)?;
         let request = protocol::Launch {
             profile: profile.root().to_owned(),
             model: profile.owner().billing_alias().to_owned(),
+            tools: credential
+                .as_ref()
+                .map(|(socket, credential)| protocol::Tools {
+                    socket: socket.into(),
+                    token: credential.environment().1.to_owned(),
+                }),
         };
         process.control.write_all(&protocol::frame(&request)?)?;
         let mut header = [0; 4];
@@ -56,8 +70,29 @@ impl Hosted {
         Ok(Self {
             adapter,
             _process: process,
+            _tools: credential.map(|(_, credential)| credential),
         })
     }
+}
+
+/// The OX tools reach the host through its lifetime socket, as an
+/// Antigravity session's do. A host started without one offers none.
+fn tools_credential(
+    profile: &Profile,
+) -> Result<Option<(String, ox_desk_core::helper_identity::Credential)>> {
+    let Some(socket) = std::env::var("OX_HOST_LIFETIME_SOCKET").ok() else {
+        return Ok(None);
+    };
+    let owner = profile.owner();
+    let scope = ox_desk_core::host_protocol::Scope {
+        project: owner.project().canonicalize()?,
+        route: ox_desk_core::runtime::Runtime::OpenCode
+            .route(Some(owner.billing_alias().to_owned())),
+    };
+    Ok(Some((
+        socket,
+        ox_desk_core::helper_identity::Credential::route(scope)?,
+    )))
 }
 
 struct Process {

@@ -28,9 +28,11 @@ impl Runtime {
     pub fn supports_api(self) -> bool {
         self != Self::Antigravity
     }
-    /// Antigravity's native account integration is for interactive work initiated by a user.
+    /// Whether a worker can run on this runtime, and its sessions can start and
+    /// manage workers with the OX tools. Antigravity's native account integration
+    /// is for interactive work initiated by a user.
     pub fn supports_workers(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::OpenCode)
     }
     pub fn route(self, alias: Option<String>) -> Route {
         Route {
@@ -39,7 +41,7 @@ impl Runtime {
         }
     }
     pub fn supports_session_moves(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::OpenCode)
     }
     pub fn executable(self) -> &'static str {
         match self {
@@ -171,7 +173,8 @@ impl Access {
                 Self::BypassPermissions,
             ],
             Runtime::Antigravity => &[Self::Default, Self::Plan, Self::AcceptEdits, Self::Yolo],
-            Runtime::OpenCode => &[],
+            // `Default` leaves the session to the operator's own OpenCode rules.
+            Runtime::OpenCode => &[Self::Default, Self::ReadOnly, Self::Workspace, Self::Yolo],
         }
     }
     pub fn bypasses_permissions(self) -> bool {

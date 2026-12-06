@@ -210,14 +210,7 @@ impl Link {
                     if let Frame::ControlReply(reply) = &frame
                         && reply.request_id == INIT_ID
                     {
-                        if let Err(error) = verify_initialization(reply, &billing) {
-                            if billing == Billing::Subscription
-                                && error.kind() == io::ErrorKind::PermissionDenied
-                            {
-                                output(Event::SignInRequired);
-                            }
-                            return Err(error);
-                        }
+                        verify_initialization(reply, &billing)?;
                         initialized.store(true, Ordering::Release);
                     }
                     if !initialized.load(Ordering::Acquire) {
@@ -424,10 +417,10 @@ fn verify_initialization(reply: &ControlReply, billing: &Billing) -> io::Result<
             ));
         }
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
             match billing {
                 Billing::Subscription => {
-                    "Claude Code is not signed in to a Claude subscription. Sign in, then press Reconnect."
+                    "Claude Code could not verify the subscription for this session. Open the project terminal and run ox claude --subscription to check for startup prompts."
                 }
                 Billing::Api(_) => {
                     "Claude Code is not using the saved OX API key for this model route. Press Reconnect, or choose another model route."
