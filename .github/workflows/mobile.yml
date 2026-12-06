@@ -59,6 +59,15 @@ jobs:
           persist-credentials: false
       - name: Test the App Store Connect helpers
         run: python3 -m unittest discover -s app/ox-mobile/tests -p 'test_testflight_*.py'
+      # Signing runs only on main, under macOS's /bin/bash 3.2. That bash reads
+      # quotes inside a here-document in $( ) as shell quotes, which bash 5
+      # does not, so parse every iPhone script with it on pull requests too.
+      - name: Parse the iPhone scripts with the macOS system bash
+        run: |
+          /bin/bash --version | head -n 1
+          for script in app/ox-mobile/sign-testflight.sh app/ox-mobile/build-testflight.sh app/ox-mobile/build.sh app/ox-mobile/check-ios-launch.sh; do
+            /bin/bash -n "$script"
+          done
       - name: Install Rust for iPhone
         run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios
       - name: Select the TestFlight package
