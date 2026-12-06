@@ -31,6 +31,14 @@ if args[0] == "bootout" or "--now" in args or "stop" in args:
 """
 
 
+def exited(pid):
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+
+
 def wait(predicate):
     until = time.monotonic() + 8
     while not predicate():
@@ -200,7 +208,7 @@ def run(ox, host, root):
         assert toggled_off["host_service"]["installed"] is False, toggled_off
         assert toggled_off["host_service"]["stopping"] is True, toggled_off
         assert not unit.exists()
-        wait(lambda: not sock.exists())
+        wait(lambda: not sock.exists() and exited(int(first)))
         assert not (directories["state"] / "mock-service-pid").exists()
         assert "stopped" in command("status").stdout
         # Re-installing brings the login service back; enabling over the admin
@@ -273,8 +281,10 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
     finally:
         if (directories["state"] / "mock-service-pid").exists():
             try:
-                os.kill(int((directories["state"] / "mock-service-pid").read_text()), signal.SIGTERM)
-            except ProcessLookupError:
+                pid = int((directories["state"] / "mock-service-pid").read_text())
+                os.kill(pid, signal.SIGTERM)
+                wait(lambda: exited(pid))
+            except (ProcessLookupError, AssertionError):
                 pass
 
 
