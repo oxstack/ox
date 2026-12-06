@@ -64,6 +64,24 @@ Weekly schedules number Monday as 1 and Sunday as 7. Calendar times are local
 to the selected IANA timezone. A repeated time fires once and a skipped local
 time fires at the first valid instant.
 
+## Run every few hours
+
+Choose **Every X hours** in the routine editor, or set the schedule in the CLI:
+
+```json
+{
+  "timezone": "UTC",
+  "time": {"kind": "interval", "hours": 1},
+  "skip_missed": false
+}
+```
+
+Intervals use elapsed hours on a fixed grid starting at the Unix epoch, so
+daylight saving changes leave the spacing intact. An hourly routine runs on
+the hour. Saving or resuming a routine starts with the next slot. After a
+sleep or restart, the owner either catches up once or skips missed slots,
+according to the existing setting.
+
 ## Publish an event
 
 Add an event subscription to a routine with a source and name. Optionally set
@@ -85,6 +103,43 @@ JSON
 Use the same source and event ID when retrying publication of the same event.
 If the routine belongs to a registered project, include its ID in the event's
 `project` field. The payload is input for the saved instruction.
+
+## Receive GitHub events
+
+On the routine's owner, run the webhook receiver under the same account as
+the OX host. Give it the registered project ID, the GitHub repository, and a
+loopback port. Put the shared webhook secret in a file readable by that
+account only.
+
+```sh
+OX_GITHUB_WEBHOOK_SECRET_FILE=/path/to/secret \
+  ox routine github-webhook PROJECT_ID OWNER/REPO 8090
+```
+
+Point an HTTPS reverse proxy at `http://127.0.0.1:8090`, then configure the
+repository webhook with its public `/github` URL, the same secret, and
+`application/json`. Select the events your routines need. The receiver
+verifies GitHub's signature, checks the configured repository, and publishes
+using the GitHub delivery ID so webhook redeliveries reuse the same routine
+occurrence. Keep the receiver running while GitHub needs to reach it.
+
+Set the routine event source to `github` and the name to `pull_request`,
+`pull_request_review`, `pull_request_review_thread`, `issue_comment` for PR
+comments, `check_run`, `workflow_run`, or `merge_group`. The GitHub payload
+is available to the routine and its filters. For example, a routine that
+wakes on failed check runs can use:
+
+```json
+{
+  "source": "github",
+  "name": "check_run",
+  "matches": {"action": "completed", "/check_run/conclusion": "failure"}
+}
+```
+
+A routine can also keep its interval schedule. GitHub sends updates when
+activity occurs. The interval can check conditions that become true as time
+passes, such as a PR reaching six hours without a push.
 
 ## Use an agent or linked owner
 

@@ -61,6 +61,9 @@ pub struct RoutineSchedule {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoutineTime {
+    Interval {
+        hours: u32,
+    },
     Once {
         date: String,
         hour: u8,

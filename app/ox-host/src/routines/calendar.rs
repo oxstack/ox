@@ -14,6 +14,10 @@ impl Calendar {
             .parse()
             .map_err(|_| "Enter an IANA timezone, such as Europe/Oslo.")?;
         let (hour, minute) = match &schedule.time {
+            RoutineTime::Interval { hours: 0 } => {
+                return Err("Enter a positive number of hours.".into());
+            }
+            RoutineTime::Interval { .. } => (0, 0),
             RoutineTime::Once { date, hour, minute } => {
                 parse_date(date)?;
                 (*hour, *minute)
@@ -48,6 +52,11 @@ impl Calendar {
     }
 
     fn nearest(&self, reference: i64, future: bool) -> Option<i64> {
+        if let RoutineTime::Interval { hours } = self.time {
+            let period = i64::from(hours) * 3600;
+            let slot = reference.div_euclid(period);
+            return (slot + i64::from(future)).checked_mul(period);
+        }
         let eligible = |time: &i64| (*time > reference) == future;
         if let RoutineTime::Once { date, .. } = &self.time {
             return self.on(parse_date(date).ok()?).filter(eligible);
@@ -75,6 +84,7 @@ impl Calendar {
 
     fn on(&self, date: NaiveDate) -> Option<i64> {
         let (hour, minute) = match &self.time {
+            RoutineTime::Interval { .. } => return None,
             RoutineTime::Once { hour, minute, .. } | RoutineTime::Daily { hour, minute } => {
                 (*hour, *minute)
             }
@@ -109,6 +119,23 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339(value)
             .unwrap()
             .timestamp()
+    }
+
+    #[test]
+    fn intervals_repeat_in_elapsed_hours_across_clock_changes() {
+        let mut schedule = RoutineSchedule {
+            timezone: "Europe/Oslo".into(),
+            skip_missed: false,
+            time: RoutineTime::Interval { hours: 2 },
+        };
+        let calendar = Calendar::new(&schedule).unwrap();
+        let slot = unix("2026-03-29T00:00:00Z");
+        assert_eq!(calendar.next(slot - 1), Some(slot));
+        assert_eq!(calendar.next(slot), Some(slot + 7200));
+        assert_eq!(calendar.latest(slot + 7199), Some(slot));
+        assert_eq!(calendar.latest(slot + 7200), Some(slot + 7200));
+        schedule.time = RoutineTime::Interval { hours: 0 };
+        assert!(Calendar::new(&schedule).is_err());
     }
 
     #[test]

@@ -77,8 +77,13 @@ fn schedule_schema() -> Value {
         "properties":{
             "timezone":{"type":"string","description":"IANA timezone, such as Europe/Oslo."},
             "skip_missed":{"type":"boolean","description":"Skip missed times instead of catching up the latest one."},
-            "time":{"type":"object","required":["kind","hour","minute"],"properties":{
-                "kind":{"enum":["once","daily","weekly"]},
+            "time":{"type":"object","required":["kind"],
+                "oneOf":[
+                    {"required":["hours"],"properties":{"kind":{"const":"interval"}}},
+                    {"required":["hour","minute"],"properties":{"kind":{"enum":["once","daily","weekly"]}}}
+                ],"properties":{
+                "kind":{"enum":["once","daily","weekly","interval"]},
+                "hours":{"type":"integer","minimum":1,"maximum":u32::MAX},
                 "hour":{"type":"integer","minimum":0,"maximum":23},
                 "minute":{"type":"integer","minimum":0,"maximum":59},
                 "date":{"type":"string","description":"YYYY-MM-DD for a one-time schedule."},

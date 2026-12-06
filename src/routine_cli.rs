@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{self, Read};
 
+mod github;
+
 const USAGE: &str = "Usage: ox routine [--host HOST] [--json] COMMAND
 
   list [--project ID]          List routines, optionally in a registered project
@@ -20,6 +22,8 @@ const USAGE: &str = "Usage: ox routine [--host HOST] [--json] COMMAND
   recover RUN                 Continue from a checkpoint on the backup route
   preview                     Preview a calendar schedule from JSON on stdin
   emit                        Publish a structured event from JSON on stdin
+  github-webhook PROJECT OWNER/REPO PORT
+                              Receive signed GitHub events on loopback
 
 Reuse the definition returned by inspect for an edit. Keep its current revision
 so the host can detect concurrent changes. Review any outstanding actions
@@ -63,6 +67,12 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
     if command.is_empty() {
         print_usage();
         return Ok(0);
+    }
+    if command[0] == "github-webhook" {
+        if host.is_some() {
+            return Err("Run the GitHub webhook receiver on the routine owner.".into());
+        }
+        return github::serve(&command).await;
     }
     let json_input = matches!(command.as_slice(), ["create" | "edit" | "emit" | "preview"]);
     let input = if json_input {
