@@ -23,7 +23,7 @@ pub(crate) struct PeerEndpoint(pub String);
 pub(crate) struct Listener {
     endpoint: Endpoint,
     task: JoinHandle<()>,
-    /// Keeps the configured relay as home, with a fallback.
+    /// Keeps the chosen relay as home, with a fallback.
     home: Option<JoinHandle<()>>,
 }
 impl Listener {
@@ -82,30 +82,28 @@ pub(crate) async fn start(app: App) -> io::Result<(String, Listener)> {
     let origin = iroh_link::origin_of(key.public());
     // Tests stay on the machine whatever the setting.
     // An unreadable setting must not take remote access down with it.
-    let relay = if iroh_link::stays_local() {
+    let setting = if iroh_link::stays_local() {
         None
     } else {
-        crate::relay::Config::load(&dir).unwrap_or_else(|e| {
+        Some(crate::relay::Setting::load(&dir).unwrap_or_else(|e| {
             eprintln!("ox-host: ignoring the relay setting: {e}");
-            None
-        })
+            crate::relay::Setting::Public
+        }))
     };
     let mut builder = iroh_link::builder()
         .secret_key(key)
         .alpns(vec![iroh_link::ALPN.to_vec()]);
-    if let Some(config) = &relay {
-        builder = builder.relay_mode(crate::relay::relay_mode(Some(config)));
-        if let Some(data) = config.user_data() {
+    let start = setting.as_ref().and_then(crate::relay::home);
+    if let Some(setting) = &setting {
+        builder = builder.relay_mode(crate::relay::relay_mode(start.as_ref()));
+        if let Some(data) = setting.user_data() {
             builder = builder.user_data_for_address_lookup(data);
         }
     }
     let endpoint = builder.bind().await.map_err(io::Error::other)?;
-    let home = relay.map(|config| {
-        tokio::spawn(crate::relay::keep_home(
-            endpoint.clone(),
-            config.relay_url(),
-        ))
-    });
+    let home = setting
+        .is_some()
+        .then(|| tokio::spawn(crate::relay::manage(endpoint.clone(), dir, start)));
     let router = super::iroh_router(app);
     let accepting = endpoint.clone();
     let task = tokio::spawn(async move {
@@ -121,6 +119,8 @@ pub(crate) async fn start(app: App) -> io::Result<(String, Listener)> {
                 let Ok(connection) = incoming.await else {
                     return;
                 };
+                // The peer may just have vouched for this host at the gate.
+                crate::relay::peer_connected();
                 let router = router.layer(axum::Extension(PeerEndpoint(
                     connection.remote_id().to_string(),
                 )));
