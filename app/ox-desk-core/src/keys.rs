@@ -33,7 +33,7 @@ keys![
     (
         "mod-n",
         Command::New,
-        "Start a new thread on the current project and billing route"
+        "Start a thread in the open project hub or the current conversation’s project"
     ),
     (
         "mod-alt-down",

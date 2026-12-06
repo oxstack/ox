@@ -122,7 +122,7 @@ class Fixture:
             output = next(o for o in json.loads(self.sway("-t", "get_outputs")) if o["active"])
             self.output = output["rect"]
 
-    def start(self, threads, items, smoke=False, real_settings=False, routes=False, restore=False, claude=False, remote=False, project_name=None):
+    def start(self, threads, items, smoke=False, real_settings=False, routes=False, restore=False, claude=False, remote=False, project_name=None, control=True):
         self.stop()
         previous = self.env if restore else {}
         if real_settings:
@@ -142,9 +142,11 @@ class Fixture:
         self.env.update(HOME=str(stage), CODEX_HOME=str(stage / ".codex"),
                         XDG_RUNTIME_DIR=str(stage), XDG_STATE_HOME=str(stage / "state"),
                         XDG_CONFIG_HOME=str(stage / "config"), XDG_SESSION_TYPE="x11",
-                        OX_DESK_STATS_SOCKET=self.sock, OX_DESK_SYNTH_CONTROL=self.control_socket,
+                        OX_DESK_STATS_SOCKET=self.sock,
                         OX_DESK_SYNTH_TRACE=str(self.trace), OX_DESK_SYNTH_THREADS=str(threads),
                         OX_DESK_SYNTH_ITEMS=str(items))
+        if control:
+            self.env["OX_DESK_SYNTH_CONTROL"] = self.control_socket
         if sys.platform == "darwin":
             # Keep the real WindowServer login session while isolating all desktop and agent state.
             self.env.update(HOME=os.environ["HOME"], XDG_DATA_HOME=str(stage / "data"),
@@ -466,7 +468,7 @@ class Fixture:
                     if repeat > 1:
                         time.sleep(.005)
             elif argv[0] == "key":
-                if argv[1] in ("ctrl+a", "ctrl+l", "ctrl+Return"):
+                if argv[1] in ("ctrl+a", "ctrl+l", "ctrl+n", "ctrl+Return"):
                     subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", argv[1].split("+")[1], "-m", "ctrl"], check=True)
                 elif argv[1] in ("Up", "Down", "Home", "End", "Return", "BackSpace"):
                     subprocess.run(["wtype", "-s", "120", "-k", argv[1]], check=True)
@@ -824,7 +826,7 @@ def reuse(f):
 
 
 def saved_layout(f):
-    f.start(30, 1, routes=True)
+    f.start(30, 1, routes=True, project_name="Layout project")
     # A new window creates only its selected route. Use the same billing picker
     # as the route-reuse gate to create both panes before saving their layout.
     f.wait_for("the thread search field", f.search_pos)
@@ -872,12 +874,31 @@ def saved_layout(f):
     for project, thread in [(first_project, selected), (other_project, other_selected)]:
         f.stop()
         f.project = project
-        f.start(30, 1, routes=True, restore=True)
+        # Each checkout starts a subscription process. This test drives the UI
+        # and needs neither process to bind the synthetic stream-control socket.
+        f.start(30, 1, routes=True, restore=True, control=False)
         wait(lambda: f.stats()["selected_thread"] == thread)
         if project == first_project:
             wait(lambda: snapshot()["sidebar_width"] == updated["sidebar_width"])
+
+    def new_draft_in(folder):
+        view = f.stats()
+        return view["project"] == str(folder) and view["connected"] and view["selected_thread"] is None
+
+    # Home keeps the shortcut in the active conversation's checkout.
+    f.x("key", "ctrl+n")
+    f.wait_for("a blank draft in the conversation's checkout", lambda: new_draft_in(other_project))
+    f.press(f"thread-{other_project}-false-{other_selected}")
+    f.wait_for("the other conversation", lambda: f.stats()["selected_thread"] == other_selected)
+
+    hub = f.wait_for("the first project's Home row", lambda: f.control("Open project Layout project"))
+    f.press(hub["id"])
+    f.wait_for("the project hub", lambda: f.control("navigator-home"))
+    assert f.stats()["selected_thread"] == other_selected
+    f.x("key", "ctrl+n")
+    f.wait_for("a blank draft in the hub's checkout", lambda: new_draft_in(first_project))
     record("layout", True, sidebar_width=restored["sidebar_width"], open_panes=panes,
-           selected_thread_restored=True, independent_projects_restored=True)
+           selected_thread_restored=True, independent_projects_restored=True, shortcut_used_hub=True)
 
 
 RESTORE_MARKS = ("first_frame_callback", "composer_ready", "transcript_visible", "thread_live")
