@@ -3,7 +3,7 @@
 //! Kept pure and platform-independent so host unit tests exercise link
 //! loading, stale-response filtering, line-window positioning, and pagination.
 use ox_desk_core::{
-    file_links::{FileLink, preview_window},
+    file_links::{FileLink, is_markdown_path, preview_window},
     host_protocol::WorkspaceFile,
 };
 use std::path::PathBuf;
@@ -12,6 +12,12 @@ use std::path::PathBuf;
 pub(crate) const PAGE_LINES: usize = 64;
 /// Maximum display bytes for one rendered line row so minified lines stay bounded.
 const MAX_LINE_DISPLAY_BYTES: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewMode {
+    Rendered,
+    Source,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LoadState {
@@ -26,8 +32,19 @@ pub(crate) struct OpenFilePreview {
     pub(crate) link: FileLink,
     pub(crate) path: PathBuf,
     pub(crate) state: LoadState,
+    pub(crate) view_mode: ViewMode,
     pub(crate) window_start: usize,
     pub(crate) window_len: usize,
+}
+
+impl OpenFilePreview {
+    pub(crate) fn is_markdown_file(&self) -> bool {
+        matches!(
+            &self.state,
+            LoadState::Loaded(file)
+                if !file.is_directory && !file.is_binary && is_markdown_path(&file.path)
+        )
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +71,7 @@ impl FilePreviewState {
             link,
             path,
             state: LoadState::Loading,
+            view_mode: ViewMode::Source,
             window_start: 0,
             window_len: PAGE_LINES,
         });
@@ -68,6 +86,7 @@ impl FilePreviewState {
             link,
             path,
             state: LoadState::Error(message.into()),
+            view_mode: ViewMode::Source,
             window_start: 0,
             window_len: PAGE_LINES,
         });
@@ -90,6 +109,15 @@ impl FilePreviewState {
                     .map_or(0, |text| text.lines().count());
                 let (start, end) = preview_window(total_lines, open.link.line.as_ref(), PAGE_LINES);
                 open.path = file.path.clone();
+                open.view_mode = if !file.is_directory
+                    && !file.is_binary
+                    && is_markdown_path(&file.path)
+                    && open.link.line.is_none()
+                {
+                    ViewMode::Rendered
+                } else {
+                    ViewMode::Source
+                };
                 open.window_start = start;
                 open.window_len = end.saturating_sub(start).max(PAGE_LINES);
                 open.state = LoadState::Loaded(file);
@@ -119,6 +147,17 @@ impl FilePreviewState {
             return false;
         };
         open.window_len = open.window_len.saturating_add(PAGE_LINES);
+        true
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: ViewMode) -> bool {
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        if open.view_mode == mode {
+            return false;
+        }
+        open.view_mode = mode;
         true
     }
 
@@ -196,12 +235,33 @@ mod tests {
             }),
         ));
         let open = state.current().unwrap();
+        assert_eq!(open.view_mode, ViewMode::Source);
+        assert!(!open.is_markdown_file());
         assert!(open.window_start <= 119);
         assert!(open.window_start + open.window_len >= 125);
         assert!(state.show_earlier());
         assert!(state.show_more());
         assert!(state.close());
         assert!(!state.is_open());
+
+        // Markdown files without a line target default to Rendered and can toggle to Source.
+        let gen3 = state.begin(sample_link("/repo/docs/routines.md"));
+        assert!(state.finish(
+            gen3,
+            Ok(WorkspaceFile {
+                path: PathBuf::from("/repo/docs/routines.md"),
+                content: Some("# Routines\nBody".into()),
+                truncated: false,
+                total_bytes: 15,
+                is_directory: false,
+                is_binary: false,
+            }),
+        ));
+        let md = state.current().unwrap();
+        assert!(md.is_markdown_file());
+        assert_eq!(md.view_mode, ViewMode::Rendered);
+        assert!(state.set_mode(ViewMode::Source));
+        assert_eq!(state.current().unwrap().view_mode, ViewMode::Source);
     }
 
     #[test]

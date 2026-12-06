@@ -8,12 +8,12 @@
 use super::Workbench;
 use crate::{
     appearance::{Palette, Step, mix},
-    kit::{SPACE_S, button, col, row, small},
+    kit::{SPACE_S, button, choice_button, col, row, small},
 };
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::{ActiveTheme, scroll::ScrollableElement};
+use gpui_component::{ActiveTheme, scroll::ScrollableElement, text::TextView};
 use ox_desk_core::{
-    file_links::{FileLink, LinkTarget, classify, preview_window},
+    file_links::{FileLink, LinkTarget, classify, is_markdown_path, preview_window},
     host_protocol::WorkspaceFile,
 };
 use std::{
@@ -25,6 +25,12 @@ use std::{
 const PAGE_LINES: usize = 80;
 const LOCAL_PREVIEW_BYTES: usize = 256 * 1024;
 const LOCAL_DIR_ENTRIES: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+    Rendered,
+    Source,
+}
 
 enum LoadState {
     Loading,
@@ -40,6 +46,7 @@ pub(super) struct FilePreview {
     is_local: bool,
     local_exists: bool,
     state: LoadState,
+    view_mode: ViewMode,
     window_start: usize,
     window_len: usize,
     _task: Option<Task<()>>,
@@ -53,9 +60,26 @@ impl FilePreview {
             .map_or(0, |text| text.lines().count());
         let (start, end) = preview_window(total_lines, self.link.line.as_ref(), PAGE_LINES);
         self.resolved_path = file.path.clone();
+        self.view_mode = if !file.is_directory
+            && !file.is_binary
+            && is_markdown_path(&file.path)
+            && self.link.line.is_none()
+        {
+            ViewMode::Rendered
+        } else {
+            ViewMode::Source
+        };
         self.window_start = start;
         self.window_len = end.saturating_sub(start).max(PAGE_LINES);
         self.state = LoadState::Loaded(file);
+    }
+
+    fn is_markdown_file(&self) -> bool {
+        matches!(
+            &self.state,
+            LoadState::Loaded(file)
+                if !file.is_directory && !file.is_binary && is_markdown_path(&file.path)
+        )
     }
 }
 
@@ -247,6 +271,7 @@ impl Workbench {
                     is_local: true,
                     local_exists: true,
                     state: LoadState::Loading,
+                    view_mode: ViewMode::Source,
                     window_start: 0,
                     window_len: PAGE_LINES,
                     _task: Some(task),
@@ -264,6 +289,7 @@ impl Workbench {
                 is_local: true,
                 local_exists: false,
                 state: LoadState::Error("File not found on this host.".into()),
+                view_mode: ViewMode::Source,
                 window_start: 0,
                 window_len: PAGE_LINES,
                 _task: None,
@@ -316,6 +342,7 @@ impl Workbench {
             is_local: false,
             local_exists: false,
             state: LoadState::Loading,
+            view_mode: ViewMode::Source,
             window_start: 0,
             window_len: PAGE_LINES,
             _task: Some(task),
@@ -439,6 +466,129 @@ impl Workbench {
                     format_bytes(file.total_bytes)
                 ))
                 .into_any_element(),
+            LoadState::Loaded(file) if file.is_directory => {
+                let entries: Vec<&str> = file
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .lines()
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                let dir_path = file.path.clone();
+                let mut list = col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(p.nav))
+                    .border_1()
+                    .border_color(rgb(p.line));
+                if entries.is_empty() {
+                    list = list.child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child("Empty folder."),
+                    );
+                } else {
+                    for (index, entry) in entries.iter().enumerate() {
+                        let clean_name = entry.trim_end_matches('/');
+                        let child_path = dir_path.join(clean_name);
+                        let label = (*entry).to_owned();
+                        list = list.child(
+                            button(
+                                p,
+                                ("file-preview-dir-entry", index),
+                                label,
+                                false,
+                                true,
+                                cx.listener(move |s, _, window, cx| {
+                                    s.open_file_link(
+                                        FileLink::from_exact_path(child_path.clone()),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .w_full()
+                            .justify_start(),
+                        );
+                    }
+                }
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(SPACE_S))
+                    .child(list)
+                    .when(file.truncated, |c| {
+                        c.child(small(
+                            p,
+                            format!(
+                                "Showing the first {LOCAL_DIR_ENTRIES} of {} entries.",
+                                file.total_bytes
+                            ),
+                        ))
+                    })
+                    .into_any_element()
+            }
+            LoadState::Loaded(file) if preview.view_mode == ViewMode::Rendered => {
+                let text = file.content.clone().unwrap_or_default();
+                let base_dir = file
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.project.clone());
+                let workbench = cx.weak_entity();
+                let rendered = TextView::markdown(
+                    SharedString::from(format!("desktop-file-preview-{}", preview.generation)),
+                    text,
+                )
+                .selectable(true)
+                .on_link_click(move |url, event, window, cx| {
+                    let activate = match event {
+                        ClickEvent::Mouse(click) => {
+                            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                        }
+                        ClickEvent::Keyboard(_) => true,
+                        ClickEvent::Touch(click) => !click.long_press,
+                    };
+                    if !activate {
+                        return;
+                    }
+                    let _ = workbench.update(cx, |s, cx| {
+                        s.activate_markdown_link(url.as_ref(), &base_dir, true, window, cx);
+                    });
+                });
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(SPACE_S))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(p.nav))
+                            .border_1()
+                            .border_color(rgb(p.line))
+                            .child(rendered),
+                    )
+                    .when(file.truncated, |c| {
+                        c.child(small(
+                            p,
+                            format!(
+                                "Showing the first {} of {}.",
+                                format_bytes(LOCAL_PREVIEW_BYTES as u64),
+                                format_bytes(file.total_bytes)
+                            ),
+                        ))
+                    })
+                    .into_any_element()
+            }
             LoadState::Loaded(file) => {
                 let text = file.content.as_deref().unwrap_or("");
                 let all_lines: Vec<&str> = text.lines().collect();
@@ -571,11 +721,41 @@ impl Workbench {
             (preview.is_local && preview.local_exists).then(|| preview.resolved_path.clone());
         let reveal_path = open_path.clone();
 
+        let is_markdown = preview.is_markdown_file();
+        let view_mode = preview.view_mode;
         let actions = row()
             .w_full()
             .flex_wrap()
             .items_center()
             .gap_2()
+            .when(is_markdown, |r| {
+                r.child(choice_button(
+                    p,
+                    "file-preview-mode-rendered",
+                    "Rendered",
+                    view_mode == ViewMode::Rendered,
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        if let Some(preview) = &mut s.file_preview {
+                            preview.view_mode = ViewMode::Rendered;
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(choice_button(
+                    p,
+                    "file-preview-mode-source",
+                    "Source",
+                    view_mode == ViewMode::Source,
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        if let Some(preview) = &mut s.file_preview {
+                            preview.view_mode = ViewMode::Source;
+                            cx.notify();
+                        }
+                    }),
+                ))
+            })
             .when_some(open_path, |r, path| {
                 r.child(button(
                     p,

@@ -1595,7 +1595,7 @@ impl Workbench {
         let launch = (!source_reserved)
             .then(|| self.launch_sheet(window.viewport_size().height * 0.6, cx))
             .flatten();
-        let file_preview = self.file_preview_sheet(window.viewport_size().height * 0.45, cx);
+        let file_preview = self.file_preview_sheet(window.viewport_size().height * 0.6, cx);
         let usage = self.usage_bar(cx);
         let review = asks.is_none().then(|| self.review_panel(cx)).flatten();
         let review_width = px(self.review_width as f32 + 5.);

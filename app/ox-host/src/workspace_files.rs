@@ -397,6 +397,28 @@ mod tests {
     }
 
     #[test]
+    fn resolves_parent_components_through_in_workspace_symlinks() {
+        let root = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let releases = root.path().join("releases");
+        let v2 = releases.join("v2");
+        fs::create_dir_all(&v2).unwrap();
+        fs::write(root.path().join("README.md"), "root readme\n").unwrap();
+        let target = releases.join("README.md");
+        fs::write(&target, "releases readme\n").unwrap();
+        symlink(&v2, root.path().join("current")).unwrap();
+
+        let ox_desk_core::file_links::LinkTarget::File(link) =
+            ox_desk_core::file_links::classify("current/../README.md", root.path())
+        else {
+            panic!("expected file link");
+        };
+        let got = read(root.path(), &link.path, state.path(), None, None, false).unwrap();
+        assert_eq!(got.path, target.canonicalize().unwrap());
+        assert_eq!(got.content.as_deref(), Some("releases readme\n"));
+    }
+
+    #[test]
     fn rejects_traversal_symlink_escape_and_ox_secrets() {
         let root = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();

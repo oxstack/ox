@@ -8,15 +8,17 @@ use super::{Mobile, Screen, button, column};
 use crate::{
     arcade::{self, Palette, Tone, mix},
     code_copy::{self, CopyState},
-    file_preview::{LoadState, PAGE_LINES, bounded_line, format_bytes},
+    file_preview::{LoadState, PAGE_LINES, ViewMode, bounded_line, format_bytes},
     remote,
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, relative, rgb,
+    AnyElement, AppContext as _, ClickEvent, Context, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px, relative, rgb,
 };
-use gpui_component::{ActiveTheme as _, button::ButtonVariants as _};
+use gpui_component::{
+    ActiveTheme as _, Selectable as _, button::ButtonVariants as _, text::TextView,
+};
 use ox_desk_core::file_links::{FileLink, LinkTarget, classify};
 use std::path::Path;
 
@@ -137,11 +139,14 @@ impl Mobile {
             CopyState::Failed => "Copy failed",
         };
 
+        let is_markdown = preview.is_markdown_file();
+        let view_mode = preview.view_mode;
+
         let mut card =
             arcade::card(p)
                 .id("file-preview-sheet")
                 .border_color(rgb(p.line_strong))
-                .max_h(relative(0.72))
+                .max_h(relative(0.82))
                 .overflow_y_scroll()
                 .child(
                     div()
@@ -188,6 +193,26 @@ impl Mobile {
                         .flex()
                         .flex_wrap()
                         .gap_2()
+                        .when(is_markdown, |row| {
+                            row.child(
+                                button("file-preview-mode-rendered", "Rendered")
+                                    .selected(view_mode == ViewMode::Rendered)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.file_preview.set_mode(ViewMode::Rendered) {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                button("file-preview-mode-source", "Source")
+                                    .selected(view_mode == ViewMode::Source)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.file_preview.set_mode(ViewMode::Source) {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
                         .child(button("file-preview-copy-path", path_label).on_click(
                             move |_, _, cx| {
                                 code_copy::copy_text(path_key_click.clone(), &copy_path_value, cx);
@@ -228,6 +253,105 @@ impl Mobile {
                 ),
                 cx,
             )),
+            LoadState::Loaded(file) if file.is_directory => {
+                let entries: Vec<&str> = file
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .lines()
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                let dir_path = file.path.clone();
+                let mut list = arcade::mono_well(p, cx).gap(px(4.));
+                if entries.is_empty() {
+                    list = list.child(div().text_color(rgb(p.muted)).child("Empty folder."));
+                } else {
+                    for (index, entry) in entries.iter().enumerate() {
+                        let clean_name = entry.trim_end_matches('/');
+                        let child_path = dir_path.join(clean_name);
+                        let label = (*entry).to_owned();
+                        list = list.child(
+                            button(("mobile-file-dir-entry", index), label)
+                                .ghost()
+                                .w_full()
+                                .justify_start()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.open_file_preview(
+                                        FileLink::from_exact_path(child_path.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                }
+                card.child(
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .child(list)
+                        .when(file.truncated, |col| {
+                            col.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+                                "Showing the first 200 of {} entries.",
+                                file.total_bytes
+                            )))
+                        }),
+                )
+            }
+            LoadState::Loaded(file) if view_mode == ViewMode::Rendered => {
+                let text = file.content.clone().unwrap_or_default();
+                let base_dir = file
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .or_else(|| self.scope.as_ref().map(|scope| scope.project.clone()))
+                    .unwrap_or_default();
+                let app_weak = cx.weak_entity();
+                let rendered = TextView::markdown(
+                    SharedString::from(format!("mobile-file-preview-{}", preview.generation)),
+                    text,
+                )
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .on_link_click(move |url, event, window, cx| {
+                    let activate = match event {
+                        ClickEvent::Mouse(click) => {
+                            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                        }
+                        ClickEvent::Keyboard(_) => true,
+                        ClickEvent::Touch(click) => !click.long_press,
+                    };
+                    if !activate {
+                        return;
+                    }
+                    let _ = app_weak.update(cx, |app, cx| {
+                        app.activate_markdown_link(url.as_ref(), &base_dir, window, cx);
+                    });
+                });
+                card.child(
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p_3()
+                                .rounded(px(arcade::CONTROL_RADIUS))
+                                .bg(rgb(p.nav))
+                                .border_1()
+                                .border_color(rgb(p.line))
+                                .child(rendered),
+                        )
+                        .when(file.truncated, |col| {
+                            col.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+                                "Showing the first 256.0 KB of {}.",
+                                format_bytes(file.total_bytes)
+                            )))
+                        }),
+                )
+            }
             LoadState::Loaded(file) => {
                 let text = file.content.as_deref().unwrap_or("");
                 let all_lines: Vec<&str> = text.lines().collect();

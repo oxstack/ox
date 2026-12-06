@@ -56,6 +56,21 @@ pub struct FileLink {
 }
 
 impl FileLink {
+    /// Construct a file link for an already-known filesystem path without
+    /// re-parsing fragments, `:line` suffixes, or percent-escapes.
+    pub fn from_exact_path(path: PathBuf) -> Self {
+        let raw = path.display().to_string();
+        Self {
+            raw,
+            path,
+            literal_path: None,
+            decoded_path: None,
+            line: None,
+            anchor: None,
+            tilde: false,
+        }
+    }
+
     /// Display filename (or full path if there is no final component).
     pub fn file_name(&self) -> String {
         self.path
@@ -438,19 +453,24 @@ fn parse_positive_usize(text: &str) -> Option<usize> {
     (value > 0).then_some(value)
 }
 
-/// Lexically normalize `.` and `..` components without hitting the filesystem.
+/// Whether a path has a Markdown file extension (`.md`, `.markdown`, `.mdx`).
+pub fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("markdown")
+                || ext.eq_ignore_ascii_case("mdx")
+        })
+}
+
+/// Remove redundant `.` components while preserving `..` so symlinked parent
+/// segments resolve accurately on the owning host's filesystem.
 pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir) => {}
-                _ => out.push(component),
-            },
             other => out.push(other),
         }
     }
@@ -629,7 +649,7 @@ mod tests {
             })
         );
 
-        let rel = classify("./docs/../docs/design/routines.md#overview", &cwd());
+        let rel = classify("./docs/design/routines.md#overview", &cwd());
         let LinkTarget::File(file) = rel else {
             panic!("expected file link, got {rel:?}");
         };
@@ -639,6 +659,17 @@ mod tests {
         );
         assert_eq!(file.anchor.as_deref(), Some("overview"));
         assert_eq!(file.location_label().as_deref(), Some("#overview"));
+        assert!(is_markdown_path(&file.path));
+
+        // Preserve `..` segments until filesystem resolution so symlinks work accurately.
+        let parent_ref = classify("current/../README.md", &cwd());
+        let LinkTarget::File(parent_file) = parent_ref else {
+            panic!("expected file link, got {parent_ref:?}");
+        };
+        assert_eq!(
+            parent_file.path,
+            PathBuf::from("/home/user/work/ox-wt/current/../README.md")
+        );
     }
 
     #[test]
