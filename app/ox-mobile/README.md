@@ -952,6 +952,36 @@ device lock for terminal** in OX. Phone protection verifies the device owner
 before each open or reconnect and before changing the setting. The host still
 checks the phone's terminal grant.
 
+### Paired terminal simulator smoke
+
+Pair the simulator app with a test host that has terminal access. Use the
+normal mobile terminal entry point and run
+`python3 /absolute/path/to/app/ox-mobile/tests/fixtures/terminal_smoke.py` in
+the host terminal. Use a viewport of at least 9 columns and 6 rows. The script
+needs Python 3 on the host and runs inside the terminal's PTY.
+
+1. Wait for `READY` at row 4, column 3. In the terminal view, check red
+   `RED` on a blue background at (1, 1), green `GREEN` at (2, 5), and the
+   visible cursor at (5, 7). Coordinates are one-based (row, column).
+2. Focus the terminal view, type `ox7`, and press Enter through the mobile
+   input path. The script matches the received bytes with PTY echo disabled.
+   Check cyan `INPUT OK` at (4, 3) and the cursor at (6, 9).
+3. Type `q` in the terminal view to finish. The fixture exits zero only
+   after both input steps. Each step has a 60-second deadline.
+
+The simulator follow-up should start this command in a real paired terminal
+and drive those checkpoints through the rendered view. On Android, reuse
+the emulator and installed APK from `check-android-relaunch.sh`. Use
+`adb shell input tap` to focus the view, `adb shell input text ox7` and
+`adb shell input keyevent KEYCODE_ENTER` for input, and
+`adb exec-out screencap -p` for a screenshot. On iOS, reuse the booted
+device and installed bundle in `check-ios-launch.sh`. Use a native UI test
+or an in-app probe that drives the terminal's view input handlers.
+`simctl launch` can select an app probe and `simctl io screenshot` captures
+the view. Assert the grid and cursor at both checkpoints and retain the
+screenshots and app logs on failure. Sending the bytes directly to the host
+would bypass the input path this smoke is intended to verify.
+
 ## Send selected keys to another host
 
 Run `ox host pair` on the destination and copy its full pairing link. On the phone,
