@@ -78,6 +78,7 @@ impl Render for TerminalGridSmoke {
                 font,
                 font_size,
                 size(width, font_size * 1.35),
+                palette.motion,
                 cx,
             ))
             .child(
