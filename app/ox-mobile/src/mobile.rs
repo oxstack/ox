@@ -11604,6 +11604,15 @@ impl Mobile {
                 )
             })
             .when(!has_transcript, |view| {
+                let player = if owner.is_none() {
+                    self.catalog.next_player()
+                } else {
+                    None
+                };
+                let ready = player.map_or_else(
+                    || "READY".to_owned(),
+                    |player| format!("READY · PLAYER {player}"),
+                );
                 view.child(
                     div()
                         .flex()
@@ -11618,12 +11627,7 @@ impl Mobile {
                                 .items_center()
                                 .gap(px(6.))
                                 .child(self.lobby_ox.clone())
-                                .child(arcade::eyebrow(
-                                    palette,
-                                    Tone::Accent,
-                                    "READY · PLAYER 1",
-                                    cx,
-                                ))
+                                .child(arcade::eyebrow(palette, Tone::Accent, ready, cx))
                                 .when_some(project_label, |stage, folder| {
                                     stage.child(
                                         div()
