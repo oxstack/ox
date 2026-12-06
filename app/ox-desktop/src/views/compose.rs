@@ -160,7 +160,8 @@ impl Workbench {
         let Some(store) = &self.store else {
             return col();
         };
-        let model_controls = self.model_controls(width, cx);
+        let mut model_controls = self.model_controls(width, cx).into_iter();
+        let model = model_controls.next();
         let selected = store.selected().map(str::to_owned);
         let key = selected.as_deref();
         let show_attach = self.can_pick_files(store, key);
@@ -190,11 +191,8 @@ impl Workbench {
                 .is_some_and(|id| store.origin(id).is_some())
             {
                 "Send an instruction to this worker…".to_owned()
-            } else if store.profile().route.runtime == Runtime::OpenCode {
-                "Message OpenCode…".to_owned()
             } else {
-                // The model and route show in the chips below; the placeholder teaches.
-                "Ask anything · @ files · / commands".to_owned()
+                format!("Message {}…", store.profile().route.runtime.name())
             };
             let editor = cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -439,6 +437,7 @@ impl Workbench {
             enabled,
             cx.listener(move |s, _, window, cx| s.send_input(send_owner.as_deref(), window, cx)),
         )
+        .size(px(crate::kit::CONTROL_HEIGHT))
         .when(enabled, |b| b.primary())
         .when(enabled, |b| {
             b.border_b(px(crate::kit::KEYCAP_BEVEL))
@@ -467,13 +466,19 @@ impl Workbench {
             .is_some_and(|(id, paths)| *id == selected && !paths.is_empty());
         col()
             .flex_shrink_0()
-            .gap(px(crate::kit::SPACE_M))
+            .gap(px(crate::kit::SPACE_S))
             .pt(px(crate::kit::SPACE_M))
-            .pb(px(crate::kit::SPACE_M))
             .px(px(crate::kit::SPACE_M))
+            .pb(px(crate::kit::SPACE_S))
             .rounded(px(crate::kit::OVERLAY_RADIUS))
             .border_1()
-            .border_color(rgb(if hovering_files { p.accent } else { p.line }))
+            .border_color(rgb(if hovering_files {
+                p.accent
+            } else if editor.read(cx).focus_handle(cx).is_focused(window) {
+                crate::appearance::mix(p.line_strong, p.accent, 55)
+            } else {
+                p.line_strong
+            }))
             .bg(rgb(if hovering_files { p.raised } else { p.panel }))
             .when(hovering_files, |panel| {
                 panel.child(
@@ -484,7 +489,7 @@ impl Workbench {
                                 .font_family(crate::appearance::LABEL_FONT)
                                 .text_size(p.text(Step::Label))
                                 .text_color(rgb(p.accent))
-                                .child("DROP FILES · INSERT CARTRIDGE"),
+                                .child("DROP FILES"),
                         )
                         .child(
                             div()
@@ -583,17 +588,20 @@ impl Workbench {
                             .flex_wrap()
                             .items_center()
                             .gap(px(crate::kit::SPACE_XS))
-                            // Chip text lines up with the textarea's text inset.
-                            .pl(px(2.))
                             .when(show_attach, |r| r.child(attach_button))
-                            .children(model_controls)
+                            .children(model)
                             .child(access)
                             .when(effective.is_some_and(Access::bypasses_permissions), |r| {
                                 r.child(match &self.fire {
                                     Some(fire) => fire.clone().into_any_element(),
                                     None => crate::activity::flame(p, 0).into_any_element(),
                                 })
-                            }),
+                            })
+                            .when(
+                                !model_controls.as_slice().is_empty() && width >= px(540.),
+                                |r| r.child(div().flex_1()),
+                            )
+                            .children(model_controls),
                     )
                     .child(
                         row()

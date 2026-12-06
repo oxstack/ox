@@ -1,5 +1,4 @@
 use super::Palette;
-use crate::appearance::Step;
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
 use ox_desk_core::settings_protocol::model::{
@@ -318,14 +317,6 @@ impl Fields {
             if !specs.iter().any(|s| s.key == spec.key) {
                 continue;
             }
-            let mut row = div().flex().items_center().gap_3().child(
-                div()
-                    .w(px(162.))
-                    .flex_shrink_0()
-                    .text_size(p.text(Step::Ui))
-                    .text_color(rgb(p.muted))
-                    .child(spec.label),
-            );
             if let Choices(options) = spec.kind {
                 let mut choices = div().flex().flex_wrap().gap_1();
                 for option in options.iter().copied() {
@@ -360,25 +351,21 @@ impl Fields {
                         }),
                     ));
                 }
-                row = row.child(choices);
-                if let Some(help) = help(spec.key) {
-                    row = row.child(
-                        div()
-                            .min_w_0()
-                            .text_size(p.text(Step::Label))
-                            .text_color(rgb(p.muted))
-                            .child(help),
-                    );
-                }
+                let field = crate::kit::col().gap_1().child(choices);
+                rows = rows.child(super::layout::field(
+                    p,
+                    spec.label,
+                    field.when_some(help(spec.key), |field, help| {
+                        field.child(crate::kit::small(p, help))
+                    }),
+                ));
             } else {
-                row = row.child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(super::rail::form_input(editor, disabled)),
-                );
+                rows = rows.child(super::layout::field(
+                    p,
+                    spec.label,
+                    super::rail::form_input(editor, disabled),
+                ));
             }
-            rows = rows.child(row);
         }
         rows
     }

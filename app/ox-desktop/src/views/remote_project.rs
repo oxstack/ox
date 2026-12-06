@@ -164,38 +164,52 @@ impl Render for Picker {
             .p_4()
             .gap_2();
         if let Some(page) = &self.listing {
-            panel = panel.child(small(
-                p,
-                format!("{} · {}", self.host.name, page.path.display()),
-            ));
+            panel = panel
+                .child(crate::preferences::layout::heading(
+                    p,
+                    self.host.name.clone(),
+                ))
+                .child(small(p, page.path.display().to_string()));
+            let mut actions = crate::kit::row().flex_wrap().gap(px(crate::kit::SPACE_S));
             if let Some(parent) = page.parent.clone() {
-                panel = panel.child(button(
+                actions = actions.child(crate::kit::toolbar_button(
                     p,
                     "folder-parent",
                     "Up one folder",
-                    false,
                     !self.busy,
                     cx.listener(move |s, _, _, cx| s.browse(Some(parent.clone()), false, cx)),
                 ));
             }
-            panel = panel.child(button(
+            panel = panel.child(actions.child(button(
                 p,
                 "open-folder",
                 "Open this folder",
                 true,
                 !self.busy,
                 cx.listener(|s, _, w, cx| s.choose(w, cx)),
-            ));
+            )));
             for (i, name) in page.folders.iter().enumerate() {
                 let path = page.path.join(name);
-                panel = panel.child(button(
-                    p,
-                    ("folder", i),
-                    name.clone(),
-                    false,
-                    !self.busy,
-                    cx.listener(move |s, _, _, cx| s.browse(Some(path.clone()), false, cx)),
-                ));
+                panel = panel.child(
+                    crate::kit::nav_row(
+                        ("folder", i),
+                        name.clone(),
+                        crate::kit::ROW_HEIGHT,
+                        !self.busy,
+                        cx.listener(move |s, _, _, cx| s.browse(Some(path.clone()), false, cx)),
+                    )
+                    .child(
+                        crate::kit::row()
+                            .w_full()
+                            .gap(px(crate::kit::SPACE_S))
+                            .child(
+                                gpui_component::Icon::new(gpui_component::IconName::Folder)
+                                    .size(px(16.)),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                            .child(crate::kit::small(p, "›")),
+                    ),
+                );
             }
             if page.more {
                 let path = page.path.clone();

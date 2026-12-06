@@ -17,7 +17,13 @@ impl Host {
         match key {
             Command::Palette => unreachable!("handled in the key interceptor"),
             Command::Settings => self.show_settings(window, cx),
-            Command::New if self.preferences.is_none() => self.request_active_draft(window, cx),
+            Command::New if self.preferences.is_none() => {
+                if self.navigator.project.is_some() {
+                    self.start_navigator_thread(window, cx);
+                } else {
+                    self.request_active_draft(window, cx);
+                }
+            }
             Command::Sidebar => self.toggle_sidebar(window, cx),
             _ if self.preferences.is_some() => return false,
             Command::Previous | Command::Next if !self.fleet_tree.native => return false,

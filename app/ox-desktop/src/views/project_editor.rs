@@ -542,14 +542,22 @@ impl Render for Editor {
             .p_4()
             .gap_2()
             .child(small(p, format!("On {}", self.target.host_name)))
-            .child(input(&self.name))
-            .child(input(&self.repository));
+            .child(crate::preferences::layout::field(
+                p,
+                "Project name",
+                input(&self.name),
+            ))
+            .child(crate::preferences::layout::field(
+                p,
+                "Repository",
+                input(&self.repository),
+            ));
         if let Some(project) = &self.session.project
             && let Some(repo) = &project.repository
         {
             panel = panel.child(small(p, format!("Repository · {repo}")));
         }
-        panel = panel.child(div().pt_2().child("Folders"));
+        panel = panel.child(crate::preferences::layout::section(p, "Folders"));
         if self.session.folders.is_empty() {
             panel = panel.child(small(p, "Add the folders this project covers."));
         }

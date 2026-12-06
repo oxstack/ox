@@ -370,14 +370,7 @@ impl Library {
         } else {
             "Edit routine"
         };
-        let mut body = col()
-            .id("routine-editor")
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .overflow_y_scroll()
-            .gap_4()
-            .p_4();
+        let mut body = crate::preferences::layout::measure().gap_4();
         body = body.child(
             col()
                 .gap_2()
@@ -576,15 +569,26 @@ impl Library {
             .min_h_0()
             .child(
                 row()
+                    .flex_wrap()
+                    .gap_2()
                     .justify_between()
                     .px_4()
                     .py_2()
                     .border_b_1()
                     .border_color(rgb(p.line))
                     .child(div().text_size(p.text(Step::Title)).child(title))
-                    .child(small(p, self.target.name.clone())),
+                    .child(small(p, format!("Host · {}", self.target.name))),
             )
-            .child(body)
+            .child(
+                col()
+                    .id("routine-editor")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .child(body),
+            )
             .child(
                 row()
                     .gap_2()

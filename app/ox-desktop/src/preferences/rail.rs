@@ -59,15 +59,9 @@ pub(super) fn nav_rail_item(
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     let (id, label) = (id.into(), label.into());
-    let button = Button::new(id.clone())
-        .ghost()
-        .label(label.clone())
-        .w_full()
-        .h(px(SEGMENTED_HEIGHT))
+    crate::kit::nav_row(id, label.clone(), SEGMENTED_HEIGHT, enabled, click)
         .px(px(SPACE_S + 2.))
-        .justify_start()
         .flex_shrink_0()
-        .rounded(px(CONTROL_RADIUS))
         .border_l_2()
         .border_color(if selected {
             Hsla::from(rgb(p.accent))
@@ -77,11 +71,14 @@ pub(super) fn nav_rail_item(
         .when_some(segmented_background(p, selected), |b, bg| b.bg(bg))
         .text_color(rgb(if selected { p.fg } else { p.muted }))
         .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
-        .accessibility_label(label.clone())
-        .disabled(!enabled)
-        .tab_stop(enabled)
-        .on_click(click);
-    crate::platform::layout_probe::mark(button, &id, &label, enabled)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_size(p.text(Step::Ui))
+                .child(label),
+        )
 }
 
 /// One entry in the fixed Settings rail, with words that find it in the filter.
@@ -185,11 +182,59 @@ pub(super) fn page_title(page: Page) -> &'static str {
         .map_or("Settings", |entry| entry.title)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchField {
+    Font,
+    PairPhone,
+    Startup,
+    DefaultRoute,
+}
+
+impl SearchField {
+    pub(super) const ALL: [Self; 4] = [
+        Self::Font,
+        Self::PairPhone,
+        Self::Startup,
+        Self::DefaultRoute,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Font => "Text size",
+            Self::PairPhone => "Pair a device",
+            Self::Startup => "Start at login",
+            Self::DefaultRoute => "Default model",
+        }
+    }
+
+    pub(super) fn page(self) -> Page {
+        match self {
+            Self::Font => Page::Behavior,
+            Self::PairPhone => Page::Remote,
+            Self::Startup => Page::Hosts,
+            Self::DefaultRoute => Page::NewThreads,
+        }
+    }
+
+    pub(super) fn matches(self, filter: &str) -> bool {
+        let keywords = match self {
+            Self::Font => "text size font larger smaller",
+            Self::PairPhone => "pair phone device scan qr code",
+            Self::Startup => "start at login background host launch boot automatically",
+            Self::DefaultRoute => "default model route new thread",
+        };
+        !filter.trim().is_empty()
+            && filter
+                .split_whitespace()
+                .all(|word| keywords.contains(word))
+    }
+}
+
 fn rail_matches(item: RailEntry, filter: &str) -> bool {
-    let filter = filter.trim().to_lowercase();
-    filter.is_empty()
-        || item.title.to_lowercase().contains(&filter)
-        || item.keywords.contains(&filter)
+    let title = item.title.to_lowercase();
+    filter
+        .split_whitespace()
+        .all(|word| title.contains(word) || item.keywords.contains(word))
 }
 
 /// The rail groups that survive the filter. The active page stays reachable even
@@ -309,6 +354,29 @@ mod tests {
             .map(|(group, _)| *group)
             .collect::<Vec<_>>()
             .join(" | ")
+    }
+
+    #[test]
+    fn task_language_finds_the_field_and_its_settings_page() {
+        use super::SearchField;
+        for (query, field, page) in [
+            ("font", SearchField::Font, Page::Behavior),
+            ("pair phone", SearchField::PairPhone, Page::Remote),
+            ("start at login", SearchField::Startup, Page::Hosts),
+            ("default model", SearchField::DefaultRoute, Page::NewThreads),
+        ] {
+            assert_eq!(
+                SearchField::ALL
+                    .into_iter()
+                    .filter(|f| f.matches(query))
+                    .count(),
+                1
+            );
+            assert!(field.matches(query));
+            assert_eq!(field.page(), page);
+        }
+        assert!(!SearchField::Font.matches(""));
+        assert!(!SearchField::PairPhone.matches("pair worker"));
     }
 
     #[test]

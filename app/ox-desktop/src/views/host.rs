@@ -7,6 +7,7 @@ mod discovery;
 use discovery::{Discovery, Location, Scope};
 pub(super) use discovery::{ParentLink, WorkerIndex, WorkerRow};
 pub(crate) mod layout;
+mod navigator;
 mod palette;
 mod shortcuts;
 use super::model_picker::{self, ModelPicker, ModelPickerEvent};
@@ -31,6 +32,8 @@ use std::{collections::HashSet, ops::Range, path::PathBuf, time::Instant};
 
 #[derive(Clone)]
 enum CatalogEntry {
+    NavigatorHeading(&'static str),
+    ProjectShortcut(navigator::ProjectShortcut),
     /// Top `★ Pinned` section header.
     Pinned {
         count: usize,
@@ -80,6 +83,7 @@ enum CatalogEntry {
     },
     /// A day group header: its thread count and whether it is folded.
     Day {
+        starts_activity: bool,
         day: Option<chrono::NaiveDate>,
         count: usize,
         folded: bool,
@@ -231,6 +235,7 @@ pub struct Host {
     running: Entity<Running>,
     list_focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
+    navigator: navigator::Navigator,
     choose_route: Option<(PathBuf, ThreadRow)>,
     stats: bool,
     list_rows: u64,
@@ -320,7 +325,7 @@ impl Host {
             cx.notify();
         })
         .detach();
-        let filter = crate::kit::field("", "Search threads…", false, window, cx);
+        let filter = crate::kit::field("", "Search sessions", false, window, cx);
         cx.subscribe(
             &filter,
             |s, field, event: &gpui_component::input::InputEvent, cx| {
@@ -389,6 +394,7 @@ impl Host {
             running: cx.new(|_| Running::new(link)),
             list_focus: cx.focus_handle().tab_stop(true),
             list_scroll: Default::default(),
+            navigator: Default::default(),
             choose_route: None,
             stats,
             message,
@@ -600,6 +606,7 @@ impl Host {
             "windows": windows, "layout": layout, "settings": settings,
             "saved_sessions":self.discovery.rows.len(),"discovery_pending":self.discovery.pending,
             "connected":active.is_some_and(|s|s.state()==&Connection::Ready),
+            "project": self.panes[self.active].read(cx).project,
             "pane": self.active, "selected_thread": active.and_then(|s|s.selected()), "catalog_len": active.map_or(0, |s|s.threads().len()),
             "selected_requests":active.map_or(0, |s|s.asks().iter().filter(|a|a.thread.as_deref()==s.selected()).count()),
             "selected_parent":active.and_then(|s|s.catalog_row(s.selected()?)).and_then(|r|r.parent_thread_id.as_deref()),
@@ -1047,11 +1054,6 @@ impl Host {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let settings_label = if self.preferences.is_some() {
-            "Back to thread"
-        } else {
-            "Settings"
-        };
         let pane = self.panes[self.active].downgrade();
         let usage = gpui_component::popover::Popover::new("sidebar-usage")
             .anchor(Anchor::BottomLeft)
@@ -1070,19 +1072,23 @@ impl Host {
         let running = self.running.clone();
         row()
             .flex_shrink_0()
-            .h(px(44.))
+            .flex_wrap()
             .px(px(crate::kit::GUTTER))
+            .py(px(SPACE_S))
             .gap(px(SPACE_XS))
             .child(
-                crate::kit::icon(
+                crate::kit::toolbar_button(
                     p,
                     "settings",
-                    gpui_component::IconName::Settings,
-                    settings_label,
+                    "Settings",
                     true,
                     cx.listener(|s, _, w, cx| s.show_settings(w, cx)),
                 )
-                .when(self.preferences.is_some(), |b| b.text_color(rgb(p.accent))),
+                .when(self.preferences.is_some(), |b| {
+                    b.bg(rgb(p.raised))
+                        .text_color(rgb(p.accent))
+                        .tooltip("Back to thread")
+                }),
             )
             .child(crate::kit::icon(
                 p,
@@ -2924,6 +2930,14 @@ impl Host {
             self.catalog.get(range.clone()).unwrap_or_default().to_vec();
         for entry in entries {
             let (loc, depth, is_last_child, timestamp, result, in_finished_shelf) = match &entry {
+                CatalogEntry::NavigatorHeading(label) => {
+                    rows.push(Self::navigator_section(p, width, label).into_any_element());
+                    continue;
+                }
+                CatalogEntry::ProjectShortcut(project) => {
+                    rows.push(self.project_shortcut_row(project, p, width, cx));
+                    continue;
+                }
                 CatalogEntry::Thread {
                     loc,
                     ordinal,
@@ -3308,133 +3322,7 @@ impl Host {
                     running,
                     waiting,
                 } => {
-                    let host = cx.weak_entity();
-                    let (menu_id, menu_folders) = (id.clone(), folders.clone());
-                    let (proj_pinned, proj_color) = (*pinned, *color);
-                    let active_folder = (folders.iter())
-                        .any(|f| ox_desk_core::projects::contains(f, &active_project))
-                        .then(|| active_project.clone());
-                    let menu: crate::kit::RowMenuBuilder =
-                        std::rc::Rc::new(move |mut menu, window, cx| {
-                            let new_in = active_folder
-                                .clone()
-                                .unwrap_or_else(|| menu_folders[0].clone());
-                            let h = host.clone();
-                            menu = menu.item(
-                                crate::kit::menu_item("New session in project").on_click(
-                                    move |_, window, cx| {
-                                        let _ = h.update(cx, |s, cx| {
-                                            let route = s.recent.route(&new_in);
-                                            s.request_project_draft(
-                                                new_in.clone(),
-                                                route,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                ),
-                            );
-                            let (h, pid) = (host.clone(), menu_id.clone());
-                            menu = menu.item(
-                                crate::kit::menu_item(if proj_pinned {
-                                    "Unpin project"
-                                } else {
-                                    "Pin project"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let _ = h.update(cx, |s, cx| {
-                                        let edit = s
-                                            .discovery
-                                            .defined
-                                            .as_ref()
-                                            .and_then(|d| d.find(&pid))
-                                            .map(|p| crate::defined::pin(p, !proj_pinned));
-                                        if let Some(edit) = edit {
-                                            s.edit_defined(edit, cx);
-                                        }
-                                    });
-                                }),
-                            );
-                            let (h, pid) = (host.clone(), menu_id.clone());
-                            menu = menu.item(crate::kit::menu_item("Edit project…").on_click(
-                                move |_, _, cx| {
-                                    let _ = h.update(cx, |s, cx| {
-                                        let project = s
-                                            .discovery
-                                            .defined
-                                            .as_ref()
-                                            .and_then(|d| d.find(&pid))
-                                            .cloned();
-                                        if project.is_some() {
-                                            s.open_project_editor(project, Vec::new(), cx);
-                                        }
-                                    });
-                                },
-                            ));
-                            let (h, pid) = (host.clone(), menu_id.clone());
-                            menu = menu.item(crate::kit::menu_item("Routines").on_click(
-                                move |_, window, cx| {
-                                    let _ = h.update(cx, |s, cx| {
-                                        if let Some(project) = s
-                                            .discovery
-                                            .defined
-                                            .as_ref()
-                                            .and_then(|defined| defined.find(&pid))
-                                            .cloned()
-                                        {
-                                            s.open_routines(Some(project), window, cx);
-                                        }
-                                    });
-                                },
-                            ));
-                            let (h, pid, pf) =
-                                (host.clone(), menu_id.clone(), menu_folders.clone());
-                            menu =
-                                menu.submenu("Project colour", window, cx, move |mut sub, _, _| {
-                                    for choice in AccentColor::ALL
-                                        .into_iter()
-                                        .map(Some)
-                                        .chain(std::iter::once(None))
-                                    {
-                                        let (h, pid, pf) = (h.clone(), pid.clone(), pf.clone());
-                                        if choice.is_none() {
-                                            sub = sub.separator();
-                                        }
-                                        sub =
-                                            sub.item(
-                                                crate::kit::menu_item(
-                                                    choice.map_or("No colour", |c| c.label()),
-                                                )
-                                                .checked(proj_color == choice)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = h.update(cx, |s, cx| {
-                                                        s.sidebar
-                                                            .set_defined_color(&pid, &pf, choice);
-                                                        s.save_sidebar(cx);
-                                                    });
-                                                }),
-                                            );
-                                    }
-                                    sub
-                                });
-                            menu = menu.separator();
-                            for (label, delta) in
-                                [("Move project up", -1), ("Move project down", 1)]
-                            {
-                                let (h, pid) = (host.clone(), menu_id.clone());
-                                menu = menu.item(crate::kit::menu_item(label).on_click(
-                                    move |_, _, cx| {
-                                        let _ = h.update(cx, |s, cx| {
-                                            let ordered = s.ordered_defined();
-                                            s.sidebar.step_defined_order(&ordered, &pid, delta);
-                                            s.save_sidebar(cx);
-                                        });
-                                    },
-                                ));
-                            }
-                            menu
-                        });
+                    let menu = self.defined_project_menu(id, folders, *pinned, *color, cx);
                     let (toggle_id, toggle_folders) = (id.clone(), folders.clone());
                     rows.push(Self::render_section_header(
                         p,
@@ -3502,26 +3390,62 @@ impl Host {
                     ));
                     continue;
                 }
-                CatalogEntry::Day { day, count, folded } => {
+                CatalogEntry::Day {
+                    day,
+                    count,
+                    folded,
+                    starts_activity,
+                } => {
                     let day_val = *day;
                     let title = day_label(day_val, now.date_naive());
-                    rows.push(Self::render_section_header(
-                        p,
-                        width,
-                        SharedString::from(format!("day-{title}")),
-                        SharedString::from(title),
-                        *count,
-                        *folded,
-                        0,
-                        0,
-                        None,
-                        false,
-                        None,
-                        cx.listener(move |s, _, _, cx| {
-                            s.discovery.toggle_day(day_val);
-                            cx.notify();
-                        }),
-                    ));
+                    let id = SharedString::from(format!("day-{title}"));
+                    let toggle = cx.listener(move |s, _, _, cx| {
+                        s.discovery.toggle_day(day_val);
+                        cx.notify();
+                    });
+                    rows.push(if *starts_activity {
+                        let label = format!(
+                            "{title}, {count} {}",
+                            if *count == 1 { "thread" } else { "threads" }
+                        );
+                        Self::navigator_section(p, width, "Activity")
+                            .child(
+                                crate::kit::nav_row(id, label.clone(), 24., true, toggle)
+                                    .w_auto()
+                                    .max_w(width * 0.58)
+                                    .flex_shrink_1()
+                                    .min_w_0()
+                                    .tooltip(label)
+                                    .child(
+                                        row()
+                                            .min_w_0()
+                                            .gap(px(SPACE_XS))
+                                            .text_size(p.text(Step::Meta))
+                                            .text_color(rgb(p.muted))
+                                            .child(div().min_w_0().truncate().child(title))
+                                            .child(div().flex_shrink_0().child(format!(
+                                                "{count} {}",
+                                                if *folded { "▸" } else { "▾" }
+                                            ))),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        Self::render_section_header(
+                            p,
+                            width,
+                            id,
+                            title.into(),
+                            *count,
+                            *folded,
+                            0,
+                            0,
+                            None,
+                            false,
+                            None,
+                            toggle,
+                        )
+                    });
                     continue;
                 }
             };
@@ -3666,7 +3590,9 @@ impl Host {
                 status
             };
             let fold_key = (project.clone(), t.id.clone());
-            let folders = self.sidebar.grouping == GroupingMode::Folders && !in_finished_shelf;
+            let folders = self.navigator.project.is_none()
+                && self.sidebar.grouping == GroupingMode::Folders
+                && !in_finished_shelf;
             // Recent and Folders both nest workers under their lead with a fold toggle.
             let nested = !in_finished_shelf;
             let expanded = tree
@@ -3698,24 +3624,23 @@ impl Host {
             };
             let cartridge = if subordinate.is_some() {
                 activity::Cartridge::Worker
-            } else if api {
-                activity::Cartridge::Api
             } else {
-                match scope.runtime {
-                    Runtime::Codex => activity::Cartridge::Codex,
-                    Runtime::Claude => activity::Cartridge::Claude,
-                    Runtime::Antigravity => activity::Cartridge::Antigravity,
-                    Runtime::OpenCode => activity::Cartridge::Api,
-                }
+                activity::Cartridge::for_source(scope.runtime, api)
             };
-            let project_name = project
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let project_name = self
+                .defined_owner(&project)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| {
+                    project
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
             // Rows in the flat unassigned group name their folder in the secondary line and
             // tooltip, as a folder group's rows do. A tag would cut the title short.
-            let show_project_tag = pinned || thread_section.is_some() || !folders;
+            let show_project_tag = self.navigator.project.is_none()
+                && (pinned || thread_section.is_some() || !folders);
             let branch = tree
                 .as_ref()
                 .filter(|tree| nested && tree.children > 0)
@@ -3736,9 +3661,33 @@ impl Host {
                         })),
                     }
                 });
+            let search_detail = (!query_text.is_empty()).then(|| {
+                let path = project.to_string_lossy();
+                let route = route.as_ref().map_or_else(|| badge.clone(), |r| r.label());
+                let matched = |field: &str| {
+                    let field = field.to_lowercase();
+                    query_text
+                        .split_whitespace()
+                        .any(|word| field.contains(word))
+                };
+                if matched(&execution_host) {
+                    format!("{execution_host} · {project_name}")
+                } else if matched(&route) || matched(&t.model_provider) {
+                    format!("{route} · {}", t.model_provider)
+                } else if matched(&project_name) {
+                    project_name.clone()
+                } else if matched(&path) {
+                    path.into_owned()
+                } else if !matched(&display_title) && matched(&t.preview) {
+                    t.preview.split_whitespace().collect::<Vec<_>>().join(" ")
+                } else {
+                    format!("{project_name} · {execution_host}")
+                }
+            });
             let model = crate::kit::ListRow {
                 cartridge,
                 title: display_title,
+                search_detail,
                 route: {
                     let mut route = if depth == 0
                         && let Some(hint) = parent_hint
@@ -3765,6 +3714,8 @@ impl Host {
                     }
                     if t.worker {
                         route = format!("Worker on {execution_host} · {route}");
+                    } else if !query_text.is_empty() {
+                        route = format!("{route} · {execution_host}");
                     }
                     route
                 },
@@ -3942,6 +3893,168 @@ impl Render for Host {
 }
 
 impl Host {
+    fn checkout_controls(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.panes[self.active].read(cx);
+        let project = &pane.project;
+        // The AGENT picker shows and offers what the composer's model pill does.
+        let value = pane.store.as_ref().map_or_else(
+            || pane.route.label(),
+            |s| super::route_chip::route_value(s, s.selected()),
+        );
+        let host = cx.weak_entity();
+        let route = picker_row(p, "billing-route", "AGENT", value.clone())
+            .tooltip(format!("Agent and model · {value}"))
+            .on_click(move |_, window, cx| {
+                let _ = host.update(cx, |s, cx| s.open_agent_picker(window, cx));
+            });
+        let label = project
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let host = cx.weak_entity();
+        let projects: Vec<_> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(i, pane)| {
+                let pane = pane.read(cx);
+                (
+                    i,
+                    pane.project.display().to_string(),
+                    pane.route.label(),
+                    self.pane_waiting_count(pane),
+                )
+            })
+            .collect();
+        let recent: Vec<_> = self
+            .recent
+            .recent
+            .iter()
+            .filter(|r| {
+                !self
+                    .panes
+                    .iter()
+                    .any(|pane| pane.read(cx).project == r.project)
+            })
+            .map(|r| (r.project.clone(), self.recent.route(&r.project)))
+            .collect();
+        let picker = picker_row(p, "project-picker", "PROJECT", label)
+            .tooltip(project.display().to_string())
+            .dropdown_menu(move |mut menu, _, _| {
+                for (index, path, route, asks) in &projects {
+                    let index = *index;
+                    let host = host.clone();
+                    let label = if *asks > 0 {
+                        format!("{path} · {route} · {asks} waiting")
+                    } else {
+                        format!("{path} · {route}")
+                    };
+                    menu =
+                        menu.item(crate::kit::menu_item(label).on_click(move |_, window, cx| {
+                            let _ = host.update(cx, |s, cx| s.switch(index, window, cx));
+                        }));
+                }
+                for (directory, route) in &recent {
+                    let host = host.clone();
+                    let directory = directory.clone();
+                    let route = route.clone();
+                    menu = menu.item(
+                        crate::kit::menu_item(directory.display().to_string()).on_click(
+                            move |_, window, cx| {
+                                let _ = host.update(cx, |s, cx| {
+                                    let route = route.clone();
+                                    s.with_project_dir(
+                                        directory.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                        move |s, project, window, cx| {
+                                            s.open(project, route, window, cx)
+                                        },
+                                    );
+                                });
+                            },
+                        ),
+                    );
+                }
+                let host = host.clone();
+                menu.item(
+                    crate::kit::menu_item("Open project…").on_click(move |_, window, cx| {
+                        let _ = host.update(cx, |s, cx| s.pick_project(window, cx));
+                    }),
+                )
+            });
+        col()
+            .w(px(270.))
+            .gap(px(SPACE_S))
+            .children(self.defined_actions(p, px(0.), cx))
+            .child(picker)
+            .child(route)
+            .into_any_element()
+    }
+
+    /// The same clickable nameplate and lightweight sky as the standalone window.
+    /// Putting them in the host strip leaves the first sidebar row for Home and New.
+    pub(crate) fn workspace_brand(
+        &self,
+        p: Palette,
+        show_tools: bool,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.compact(w) || !self.sidebar_visible {
+            return None;
+        }
+        let hot = self.marquee_hot(cx);
+        Some(
+            row()
+                .relative()
+                .overflow_hidden()
+                .h(px(crate::chrome::TITLEBAR_HEIGHT - 2.))
+                .w(px(self.sidebar_width as f32 - 2. * crate::kit::GUTTER))
+                .flex_shrink_0()
+                .gap(px(SPACE_XS))
+                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .when(show_tools, |bar| {
+                    bar.child(
+                        div()
+                            .id("host-strip-marquee")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
+                            .child(activity::marquee(p, hot, true)),
+                    )
+                })
+                .when(!show_tools, |bar| {
+                    bar.child(activity::marquee(p, false, true))
+                })
+                .child(div().flex_1())
+                .when(show_tools, |bar| {
+                    bar.child(crate::kit::icon(
+                        p,
+                        "hide-sidebar",
+                        gpui_component::IconName::PanelLeftClose,
+                        "Hide sidebar",
+                        true,
+                        cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
+                    ))
+                    .child(self.palette_button(cx))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn marquee_hot(&self, cx: &App) -> bool {
+        self.marquee_egg.is_shimmering(std::time::Instant::now())
+            || self.panes[self.active]
+                .read(cx)
+                .store
+                .as_ref()
+                .and_then(|s| s.transcript(s.selected()?))
+                .and_then(|t| t.access())
+                .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+    }
+
     fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.remember_layout(window, cx);
         let p = Palette::get(cx);
@@ -3949,7 +4062,10 @@ impl Host {
             eprintln!("desk-stats {}", self.snapshot(window, cx));
         }
         self.index_catalog(cx);
-        if let Some(ws) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
+        if self.navigator.fleet
+            && self.navigator.project.is_none()
+            && let Some(ws) = self.workspace.as_ref().and_then(WeakEntity::upgrade)
+        {
             let ws = ws.read(cx);
             let filter = self.filter.read(cx).value();
             if self.fleet_tree.palette != Some(p)
@@ -3999,17 +4115,20 @@ impl Host {
                 };
             }
         }
+        if self.navigator.project.is_some() || !self.navigator.fleet {
+            self.fleet_tree = Default::default();
+        }
         let compact = self.compact(window);
         if !compact {
             self.close_drawer(window, cx);
         }
         let inline = !compact && self.sidebar_visible;
         let shown = inline || self.drawer_open;
-        let owns_top_chrome = !self
+        let owns_top_chrome = self
             .workspace
             .as_ref()
             .and_then(WeakEntity::upgrade)
-            .is_some_and(|ws| ws.read(cx).owns_top_chrome(cx));
+            .is_none();
         let pane_top_chrome = owns_top_chrome && inline;
         if let Some(preferences) = &self.preferences
             && preferences.read(cx).top_chrome != pane_top_chrome
@@ -4065,15 +4184,6 @@ impl Host {
             });
         }
         let pane = self.panes[self.active].read(cx);
-        let project = pane.project.clone();
-        let saved_route = pane.route.clone();
-        let current = saved_route.label();
-        let hot = pane
-            .store
-            .as_ref()
-            .and_then(|s| s.transcript(s.selected()?))
-            .and_then(|t| t.access())
-            .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions);
         let pane_ready = pane
             .store
             .as_ref()
@@ -4088,6 +4198,11 @@ impl Host {
             } else {
                 0
             };
+        let offline = self.link.remote().is_some()
+            && pane
+                .store
+                .as_ref()
+                .is_some_and(|store| matches!(store.state(), Connection::Closed(_)));
         let filtering = {
             let value = self.filter.read(cx).value().to_lowercase();
             let (status, text) = discovery::split_status_filter(&value);
@@ -4097,95 +4212,6 @@ impl Host {
             let running = self.running.read(cx);
             (running.process_count(), running.open)
         };
-        // The AGENT picker shows and offers what the composer's model pill does.
-        let value = pane.store.as_ref().map_or_else(
-            || current.clone(),
-            |s| super::route_chip::route_value(s, s.selected()),
-        );
-        let host = cx.weak_entity();
-        let route = picker_row(p, "billing-route", "AGENT", value.clone())
-            .tooltip(format!("Agent and model · {value}"))
-            .on_click(move |_, window, cx| {
-                let _ = host.update(cx, |s, cx| s.open_agent_picker(window, cx));
-            });
-        let label = project
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let host = cx.weak_entity();
-        let projects: Vec<_> = self
-            .panes
-            .iter()
-            .enumerate()
-            .map(|(i, pane)| {
-                let pane = pane.read(cx);
-                (
-                    i,
-                    pane.project.display().to_string(),
-                    pane.route.label(),
-                    self.pane_waiting_count(pane),
-                )
-            })
-            .collect();
-        let recent: Vec<_> = self
-            .recent
-            .recent
-            .iter()
-            .filter(|r| {
-                !self
-                    .panes
-                    .iter()
-                    .any(|pane| pane.read(cx).project == r.project)
-            })
-            .map(|r| (r.project.clone(), self.recent.route(&r.project)))
-            .collect();
-        let picker = picker_row(p, "project-picker", "PROJECT", label.clone())
-            .tooltip(project.display().to_string())
-            .dropdown_menu(move |mut menu, _, _| {
-                for (index, path, route, asks) in &projects {
-                    let index = *index;
-                    let host = host.clone();
-                    let label = if *asks > 0 {
-                        format!("{path} · {route} · {asks} waiting")
-                    } else {
-                        format!("{path} · {route}")
-                    };
-                    menu =
-                        menu.item(crate::kit::menu_item(label).on_click(move |_, window, cx| {
-                            let _ = host.update(cx, |s, cx| s.switch(index, window, cx));
-                        }));
-                }
-                for (directory, route) in &recent {
-                    let host = host.clone();
-                    let directory = directory.clone();
-                    let route = route.clone();
-                    menu = menu.item(
-                        crate::kit::menu_item(directory.display().to_string()).on_click(
-                            move |_, window, cx| {
-                                let _ = host.update(cx, |s, cx| {
-                                    let route = route.clone();
-                                    s.with_project_dir(
-                                        directory.clone(),
-                                        true,
-                                        window,
-                                        cx,
-                                        move |s, project, window, cx| {
-                                            s.open(project, route, window, cx)
-                                        },
-                                    );
-                                });
-                            },
-                        ),
-                    );
-                }
-                let host = host.clone();
-                menu.item(
-                    crate::kit::menu_item("Open project…").on_click(move |_, window, cx| {
-                        let _ = host.update(cx, |s, cx| s.pick_project(window, cx));
-                    }),
-                )
-            });
         let mut background = Vec::new();
         let mut background_waiting = 0;
         for (index, other) in self
@@ -4227,11 +4253,6 @@ impl Host {
         let sidebar_width =
             px(self.sidebar_width as f32).min(window.viewport_size().width - px(36.));
         let gutter = px(crate::kit::GUTTER);
-        let new_session_key = if cfg!(target_os = "macos") {
-            "⌘N"
-        } else {
-            "Ctrl N"
-        };
         let section_editor = match &self.sidebar_edit {
             Some(SidebarInlineEdit::NewSection { input, .. })
             | Some(SidebarInlineEdit::RenameSection { input, .. }) => Some(input.clone()),
@@ -4256,7 +4277,7 @@ impl Host {
         let sidebar_leading = owns_top_chrome
             .then(|| crate::chrome::leading_controls(p, window, cx))
             .flatten();
-        let marquee_hot = hot || self.marquee_egg.is_shimmering(std::time::Instant::now());
+        let marquee_hot = self.marquee_hot(cx);
         if let Some((cabinet, _)) = &self.cabinet {
             let status = self
                 .panes
@@ -4368,59 +4389,8 @@ impl Host {
             })
             // Signature header: the sky runs edge to edge, the OX mark and the borderless
             // command button sit on the keyline.
-            .child(sidebar_header)
-            .child(col().pt(px(SPACE_M)).px(gutter).child(picker).child(route))
-            .child(
-                div().pt(px(SPACE_M)).px(gutter).child(
-                    crate::kit::nav_row(
-                        "new-session",
-                        "New session",
-                        crate::kit::CONTROL_HEIGHT,
-                        pane_ready || scratch_ready,
-                        cx.listener(|s, _, window, cx| {
-                            s.close_drawer(window, cx);
-                            if s.panes[s.active]
-                                .read(cx)
-                                .store
-                                .as_ref()
-                                .is_some_and(|store| store.state() == &Connection::Ready)
-                            {
-                                s.request_active_draft(window, cx);
-                            } else {
-                                s.new_thread(window, cx);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .bg(rgb(p.surface()))
-                    .tooltip(format!("New session · {new_session_key}"))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(px(SPACE_S))
-                            .child(
-                                gpui_component::Icon::new(gpui_component::IconName::Plus)
-                                    .size(px(14.))
-                                    .text_color(rgb(p.muted)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(p.text(Step::Ui))
-                                    .text_color(rgb(p.fg))
-                                    .child("New session"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(crate::appearance::LABEL_FONT)
-                                    .text_size(p.text(Step::Label))
-                                    .text_color(rgb(p.quiet()))
-                                    .child(new_session_key),
-                            ),
-                    ),
-                ),
-            )
-            .children(self.defined_actions(p, gutter, cx))
+            .when(owns_top_chrome || compact, |bar| bar.child(sidebar_header))
+            .child(self.navigator_header(p, pane_ready, scratch_ready, cx))
             .child(
                 div().pt(px(SPACE_S)).px(gutter).child(
                     crate::platform::layout_probe::mark_element(
@@ -4437,18 +4407,28 @@ impl Host {
                     ),
                 ),
             )
+            .children(self.defined_notice(p, gutter, cx))
             .child(
-                div()
-                    .pt(px(SPACE_XS))
+                row()
                     .px(gutter)
-                    .child(self.filter_chips(p, cx)),
-            )
-            .child(
-                div()
                     .pt(px(SPACE_XS))
-                    .px(gutter)
-                    .child(self.grouping_control(p, cx)),
+                    .flex_wrap()
+                    .justify_between()
+                    .when(self.navigator.project.is_none(), |row| {
+                        row.child(self.grouping_control(p, cx))
+                    })
+                    .child(self.filter_control(p, cx)),
             )
+            .when(offline, |sidebar| {
+                sidebar.child(div().px(gutter).child(small(
+                    p,
+                    if count > 0 {
+                        "Host offline · Showing saved sessions"
+                    } else {
+                        "Host offline"
+                    },
+                )))
+            })
             .when_some(section_editor, |sidebar, input| {
                 sidebar.child(
                     row()
@@ -4574,10 +4554,26 @@ impl Host {
                                 )),
                         )
                     })
-                    .when(!(count == 0 && filtering), |d| {
+                    .when(count == 0 && !filtering, |d| {
+                        d.child(div().px(gutter).py(px(SPACE_M)).child(small(
+                            p,
+                            if self.discovery.pending > 0 {
+                                "Loading sessions…"
+                            } else if self.navigator.project.is_some() {
+                                "No sessions in this project yet."
+                            } else {
+                                "No sessions on this host yet."
+                            },
+                        )))
+                    })
+                    .when(count > 0, |d| {
                         d.child(
                             uniform_list(
-                                "project-threads",
+                                if self.navigator.project.is_some() {
+                                    "hub-threads"
+                                } else {
+                                    "project-threads"
+                                },
                                 count,
                                 cx.processor(move |s, range, _, cx| {
                                     crate::app::try_draw(cx, |cx| {
@@ -4592,6 +4588,7 @@ impl Host {
                         )
                     }),
             )
+            .child(self.navigator_footer(p, cx))
             .child(self.running.clone())
             .child(self.sidebar_footer(p, running_count, running_open, window, cx))
             .when_some(

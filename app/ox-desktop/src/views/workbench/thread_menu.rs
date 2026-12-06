@@ -77,7 +77,11 @@ impl Workbench {
             self.action(cx, Action::EndSession(id));
         }
     }
-    pub(super) fn thread_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn thread_menu(
+        &mut self,
+        has_tools: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let id = self.store.as_ref()?.selected()?.to_owned();
         let store = self.store.as_ref()?;
         let manage = store.can_manage_thread(&id);
@@ -134,6 +138,11 @@ impl Workbench {
         // Codex refuses Archive from a client that does not hold the thread.
         let archivable = edit_metadata && !store.is_native_live(&id);
         let can_generate = manage && store.can_generate_title(&id);
+        let tools_label = if self.session_tools_open {
+            "Hide session tools"
+        } else {
+            "Show session tools"
+        };
         Some(
             crate::kit::icon(
                 p,
@@ -144,6 +153,7 @@ impl Workbench {
                 |_, _, _| {},
             )
             .dropdown_menu(move |menu, _, _| {
+                let tools = view.clone();
                 let rename = view.clone();
                 let owner = id.clone();
                 let target = id.clone();
@@ -156,7 +166,13 @@ impl Workbench {
                 let end = view.clone();
                 let ended = id.clone();
                 let handoff = view.clone();
-                menu.when(edit_metadata, |menu| menu.item(
+                menu.when(has_tools, |menu| menu.item(crate::kit::menu_item(tools_label).on_click(move |_, _, cx| {
+                    let _ = tools.update(cx, |s, cx| {
+                        s.session_tools_open = !s.session_tools_open;
+                        cx.notify();
+                    });
+                })))
+                .when(edit_metadata, |menu| menu.item(
                     crate::kit::menu_item("Rename thread").on_click(move |_, window, cx| {
                         let _ = rename.update(cx, |s, cx| {
                             let Some(store) = &s.store else { return };

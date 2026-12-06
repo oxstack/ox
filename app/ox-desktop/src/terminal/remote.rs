@@ -408,8 +408,8 @@ impl Render for Panel {
                 }),
             ));
         }
-        if self.managed && self.running {
-            content = content.child(crate::kit::row().child(danger_button(
+        let close = (self.managed && self.running).then(|| {
+            danger_button(
                 p,
                 "close-terminal",
                 "Close terminal",
@@ -420,8 +420,9 @@ impl Render for Panel {
                     }
                     cx.notify();
                 }),
-            )));
-        }
+            )
+            .into_any_element()
+        });
         if !self.managed
             && let Some(title) = &self.title
         {
@@ -476,9 +477,16 @@ impl Render for Panel {
         let (font, font_size, cells) = terminal_metrics(&self.display, p, cx);
         if self.grid.is_some() {
             let entity = cx.entity();
-            content = content.child(terminal_toolbar(p, &self.display, move |action, w, cx| {
-                entity.update(cx, |s, cx| s.display_action(action, w, cx));
-            }));
+            content = content.child(terminal_toolbar(
+                p,
+                &self.display,
+                close,
+                move |action, w, cx| {
+                    entity.update(cx, |s, cx| s.display_action(action, w, cx));
+                },
+            ));
+        } else if let Some(close) = close {
+            content = content.child(crate::kit::row().child(close));
         }
         let resize = cx.entity().downgrade();
         col().size_full().child(

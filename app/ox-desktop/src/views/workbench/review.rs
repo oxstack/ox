@@ -121,20 +121,16 @@ impl Workbench {
         let p = Palette::get(cx);
         let open = self.review.open;
         Some(
-            crate::kit::icon(
+            crate::kit::toolbar_button(
                 p,
                 "toggle-review",
-                if open {
-                    gpui_component::IconName::PanelRightClose
-                } else {
-                    gpui_component::IconName::PanelRightOpen
-                },
                 "Changes & plan",
                 true,
                 cx.listener(|s, _, window, cx| {
                     s.toggle_review(window, cx);
                 }),
             )
+            .toggled(open)
             .when(open, |b| b.bg(rgb(p.hover)).text_color(rgb(p.fg)))
             .into_any_element(),
         )
@@ -237,8 +233,9 @@ impl Workbench {
     pub(super) fn review_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let body = self.review_body(cx)?;
         Some(
-            div()
+            col()
                 .size_full()
+                .bg(rgb(Palette::get(cx).panel))
                 .tab_group()
                 .on_key_down(|event, window, cx| {
                     if event.keystroke.key == "tab" {
@@ -250,6 +247,34 @@ impl Workbench {
                         window.prevent_default();
                         cx.stop_propagation();
                     }
+                })
+                .child({
+                    let p = Palette::get(cx);
+                    row()
+                        .flex_shrink_0()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(p.line))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Changes & plan"),
+                        )
+                        .child(
+                            crate::kit::icon_button(
+                                p,
+                                "close-review",
+                                "×",
+                                "Close changes and plan",
+                                cx.listener(|s, _, window, cx| s.toggle_review(window, cx)),
+                            )
+                            .when_some(self.review.close_button.as_ref(), |button, focus| {
+                                button.track_focus(focus)
+                            }),
+                        )
                 })
                 .child(body)
                 .into_any_element(),
@@ -267,28 +292,12 @@ impl Workbench {
         let mut pane = col()
             .id(SharedString::from(format!("turn-review-{owner}")))
             .overflow_y_scroll()
-            .h_full()
+            .flex_1()
+            .min_h_0()
             .min_w_0()
             .gap_3()
             .p_3()
-            .bg(rgb(p.panel))
-            .text_color(rgb(p.fg))
-            .border_l_1()
-            .border_color(rgb(p.line))
-            .child(
-                row().justify_between().child("Changes & plan").child(
-                    crate::kit::icon_button(
-                        p,
-                        "close-review",
-                        "×",
-                        "Close changes and plan",
-                        cx.listener(|s, _, window, cx| s.toggle_review(window, cx)),
-                    )
-                    .when_some(self.review.close_button.as_ref(), |button, focus| {
-                        button.track_focus(focus)
-                    }),
-                ),
-            );
+            .text_color(rgb(p.fg));
         let workers = self.review_workers(store, owner, p, cx);
         if transcript.has_older() {
             let id = owner.to_owned();

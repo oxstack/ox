@@ -6,6 +6,7 @@ pub mod behavior;
 mod forms;
 mod hosts;
 mod key_field;
+pub(crate) mod layout;
 mod memory;
 mod new_threads;
 mod weather;
@@ -85,6 +86,7 @@ pub struct Preferences {
     pub(crate) top_chrome: bool,
     link: platform::HostLink,
     hosts: Entity<hosts::Hosts>,
+    hosts_opened: bool,
     focus: FocusHandle,
     /// Escape closes Settings from any focused control, except a text field,
     /// and only while this Settings view's host is the one the workspace
@@ -99,6 +101,7 @@ pub struct Preferences {
     prefer_providers: bool,
     settings: Settings,
     rail_filter: Entity<InputState>,
+    search_target: Option<(rail::SearchField, ScrollAnchor)>,
     weather_coordinates: Entity<InputState>,
     local_error: Option<(String, &'static str)>,
     remote_behavior: Option<Result<behavior::Behavior, String>>,
@@ -150,7 +153,7 @@ impl Preferences {
             cx.notify()
         })
         .detach();
-        let rail_filter = forms::input("", "Filter settings…", window, cx);
+        let rail_filter = forms::input("", "Search settings…", window, cx);
         cx.subscribe(
             &rail_filter,
             |_, _, _: &gpui_component::input::InputEvent, cx| cx.notify(),
@@ -189,6 +192,7 @@ impl Preferences {
             top_chrome: false,
             link,
             hosts: cx.new(|cx| hosts::Hosts::new(window, cx)),
+            hosts_opened: false,
             focus,
             _key_interceptor: key_interceptor,
             advanced: None,
@@ -199,6 +203,7 @@ impl Preferences {
             prefer_providers: false,
             settings: Settings::default(),
             rail_filter,
+            search_target: None,
             weather_coordinates: forms::input("", "Latitude, longitude", window, cx),
             local_error: None,
             remote_behavior: None,
@@ -314,13 +319,15 @@ impl Preferences {
 
     fn goto(&mut self, page: Page, cx: &mut Context<Self>) {
         self.pending_page = None;
+        self.search_target = None;
         let page = if page == Page::Remote && self.link.remote().is_some() {
             Page::Hosts
         } else {
             page
         };
         self.remote = (page == Page::Remote).then(|| {
-            let view = cx.new(|cx| remote::Remote::new(self.project.clone(), cx));
+            let owner = cx.weak_entity();
+            let view = cx.new(|cx| remote::Remote::new(self.project.clone(), owner, cx));
             cx.subscribe(
                 &view,
                 |settings, owner, report: &ox_desk_core::error_report::ErrorReport, cx| {
@@ -338,8 +345,16 @@ impl Preferences {
         self.page = page;
         self.saved = false;
         if page == Page::Hosts {
-            self.hosts
-                .update(cx, |hosts, cx| hosts.refresh_local_service(cx));
+            let first_open = !std::mem::replace(&mut self.hosts_opened, true);
+            let host = self.link.remote().cloned().filter(|_| first_open);
+            self.hosts.update(cx, |hosts, cx| {
+                if let Some(host) = host {
+                    hosts.select(Some(host), cx);
+                } else {
+                    hosts.refresh_local_service(cx);
+                }
+                hosts.search_startup = None;
+            });
         }
         if page == Page::Accounts && self.link.remote().is_some() {
             self.refresh_remote_behavior(cx);
@@ -416,7 +431,10 @@ impl Preferences {
                 self.error = false
             }
             Err(e) => {
-                self.message = e;
+                self.message = self
+                    .link
+                    .remote()
+                    .map_or_else(|| e.clone(), |host| format!("{} · {e}", host.name));
                 self.error = true;
                 self.saved = false;
             }
@@ -614,7 +632,7 @@ impl Preferences {
                         // untouched draft save against a stale revision.
                         clear_conflict_for(&mut s.conflict, page);
                         s.install(data, Some(page), w, cx);
-                        if let Some(next) = after {
+                        if let Some(next) = after.filter(|_| s.page == page) {
                             s.credential_provider = provider;
                             s.goto(next, cx);
                         }
@@ -1332,6 +1350,18 @@ impl Preferences {
                     cx.listener(|s, _, _, cx| s.goto(Page::Providers, cx)),
                 )));
         }
+        let configured = self
+            .keys
+            .iter()
+            .filter(|key| key.credential.configured)
+            .count();
+        view = view.child(crate::kit::small(
+            p,
+            format!(
+                "{configured} configured destinations · {} saved keys",
+                self.keys.iter().filter(|key| key.credential.saved).count()
+            ),
+        ));
         for (i, k) in self.keys.iter().enumerate() {
             let c = &k.credential;
             let status = match (c.configured, c.environment, c.saved) {
@@ -1339,7 +1369,7 @@ impl Preferences {
                 (false, _, false) => "Inactive destination",
                 (_, true, true) => "Environment key overrides saved key",
                 (_, true, false) => "Using environment key",
-                (_, false, true) => "Saved locally",
+                (_, false, true) => "Saved on this host",
                 _ => "Key required",
             };
             let mut row = div().flex().items_center().flex_wrap().gap_2();
@@ -1350,7 +1380,7 @@ impl Preferences {
                         p,
                         ("key-save", i),
                         "Save key",
-                        true,
+                        false,
                         !self.saving,
                         cx.listener(move |s, _, w, cx| s.key(i, false, w, cx)),
                     ));
@@ -1407,7 +1437,10 @@ impl Preferences {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child("Starred models"),
+                    .child(layout::heading(
+                        p,
+                        format!("Starred models ({})", self.favorites.len()),
+                    )),
             )
             .child(
                 div()
@@ -1625,24 +1658,7 @@ fn favorites_request(revision: String, models: Vec<String>) -> Request {
 }
 
 fn input_row(label: &'static str, input: &Entity<InputState>, disabled: bool, p: Palette) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .child(
-            div()
-                .w(px(162.))
-                .flex_shrink_0()
-                .text_size(p.text(Step::Ui))
-                .text_color(rgb(p.muted))
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(rail::form_input(input, disabled)),
-        )
+    layout::field(p, label, rail::form_input(input, disabled))
 }
 impl Preferences {
     /// Test-facing state of the open settings page for the desk stats probe.
@@ -1667,6 +1683,55 @@ impl Render for Preferences {
 }
 
 impl Preferences {
+    fn anchor_for(&self, field: rail::SearchField) -> Option<ScrollAnchor> {
+        self.search_target
+            .as_ref()
+            .filter(|(target, _)| *target == field)
+            .map(|(_, anchor)| anchor.clone())
+    }
+
+    fn open_search_field(
+        &mut self,
+        field: rail::SearchField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_page(field.page(), window, cx);
+        let anchor = ScrollAnchor::for_handle(self.scroll.clone());
+        self.search_target = Some((field, anchor.clone()));
+        match field {
+            rail::SearchField::Startup => self.hosts.update(cx, |hosts, cx| {
+                hosts.search_startup = Some(anchor.clone());
+                cx.notify();
+            }),
+            rail::SearchField::PairPhone => {
+                if let Some(remote) = &self.remote {
+                    remote.update(cx, |view, cx| {
+                        view.search_pairing = Some((anchor.clone(), true));
+                        cx.notify();
+                    });
+                }
+            }
+            _ => {}
+        }
+        if field != rail::SearchField::PairPhone {
+            anchor.scroll_to(window, cx);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn scope_label(&self) -> String {
+        match self.page {
+            Page::Behavior | Page::Notifications => "On this desktop".into(),
+            Page::Memory => "On this computer · Project, host and global memory".into(),
+            _ => self.link.remote().map_or_else(
+                || "Host · This computer".into(),
+                |host| format!("Host · {}", host.name),
+            ),
+        }
+    }
+
     fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
         let radii = gpui_component::window_corner_radii(window, cx);
@@ -1674,7 +1739,10 @@ impl Preferences {
         let settings_title: SharedString = self
             .link
             .remote()
-            .map_or_else(|| "Settings".into(), |h| format!("Settings · {}", h.name))
+            .map_or_else(
+                || "Settings · This computer".into(),
+                |h| format!("Settings · {}", h.name),
+            )
             .into();
         let save_pill = settings_save_pill(p, self.saving && !self.initial_loading, self.saved);
         let top_bar = self.top_chrome.then(|| {
@@ -1714,14 +1782,17 @@ impl Preferences {
         });
         let mut header = div().flex().flex_col().gap_3();
         if !self.top_chrome {
-            let mut title_row = crate::kit::row().gap_3().child(crate::kit::button(
-                p,
-                "settings-back",
-                "← Back",
-                false,
-                true,
-                cx.listener(|_, _, _, cx| cx.emit(ClosePreferences)),
-            ));
+            let mut title_row = crate::kit::row()
+                .flex_wrap()
+                .gap_3()
+                .child(crate::kit::button(
+                    p,
+                    "settings-back",
+                    "← Back",
+                    false,
+                    true,
+                    cx.listener(|_, _, _, cx| cx.emit(ClosePreferences)),
+                ));
             title_row = title_row
                 .child(
                     div()
@@ -1782,6 +1853,20 @@ impl Preferences {
             .flex_1()
             .overflow_y_scrollbar()
             .pt_2();
+        for field in rail::SearchField::ALL {
+            if field.matches(&filter) && self.rail_page_available(field.page()) {
+                rail_list = rail_list.child(rail::nav_rail_item(
+                    p,
+                    SharedString::from(format!("settings-search-{}", field.label())),
+                    field.label(),
+                    self.search_target
+                        .as_ref()
+                        .is_some_and(|(target, _)| *target == field),
+                    true,
+                    cx.listener(move |s, _, w, cx| s.open_search_field(field, w, cx)),
+                ));
+            }
+        }
         for (group, items) in groups {
             rail_list = rail_list.child(rail_heading(p, group));
             for item in items {
@@ -1792,13 +1877,7 @@ impl Preferences {
                     item.page == self.page,
                     true,
                     cx.listener(move |s, _, w, cx| {
-                        if item.page == Page::Advanced {
-                            s.open_advanced(w, cx)
-                        } else if item.page == Page::Memory {
-                            s.open_memory(w, cx)
-                        } else {
-                            s.goto(item.page, cx)
-                        }
+                        s.open_page(item.page, w, cx);
                     }),
                 );
                 rail_list = rail_list.child(button.when(item.page == Page::Favorites, |button| {
@@ -1811,7 +1890,11 @@ impl Preferences {
             .flex_col()
             .flex_shrink_0()
             .gap_2()
-            .w(px(220.))
+            .w(px(if window.viewport_size().width < px(720.) {
+                178.
+            } else {
+                220.
+            }))
             .h_full()
             .border_r_1()
             .border_color(rgb(p.line))
@@ -1827,7 +1910,10 @@ impl Preferences {
                 Page::Remote => div().children(self.remote.clone()),
                 Page::Accounts => self.account_view(p, cx),
                 Page::Advanced => self.advanced_page(p, cx),
-                Page::Behavior => self.behavior_page(p, cx),
+                Page::Behavior => crate::kit::col()
+                    .gap_4()
+                    .child(layout::heading(p, "Appearance & input"))
+                    .child(self.behavior_page(p, cx)),
                 Page::Notifications => self.notification_page(p, cx),
                 Page::Sessions => self.sessions_page(p, cx),
                 Page::NewThreads => self.new_threads_page(p, cx),
@@ -1840,7 +1926,7 @@ impl Preferences {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(div().text_size(p.text(Step::Title)).child("Web search"));
+                        .child(layout::heading(p, "Web search"));
                     if let Some(registry) = &self.registry {
                         view = view
                             .child(registry.search.render(SEARCH, "brave", self.saving, p, cx))
@@ -1896,7 +1982,14 @@ impl Preferences {
             .min_h_0()
             .flex_1()
             .p_5()
-            .child(div().w_full().max_w(px(720.)).child(content));
+            .child(
+                layout::measure()
+                    .gap_3()
+                    .when(!self.initial_loading && self.page != Page::Hosts, |form| {
+                        form.child(crate::kit::small(p, self.scope_label()))
+                    })
+                    .child(content),
+            );
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {

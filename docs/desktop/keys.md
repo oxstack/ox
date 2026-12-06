@@ -5,7 +5,7 @@ Use these shortcuts in the active OX Desktop window. Request shortcuts act on th
 | Linux | macOS | Action |
 | --- | --- | --- |
 | Ctrl+K | Cmd+K | Open or close the command palette |
-| Ctrl+N | Cmd+N | Start a new thread on the current project and billing route |
+| Ctrl+N | Cmd+N | Start a thread in the open project hub or the current conversation’s project |
 | Ctrl+Alt+↓ | Cmd+Alt+↓ | Select the next thread in the project list |
 | Ctrl+Alt+↑ | Cmd+Alt+↑ | Select the previous thread in the project list |
 | Ctrl+F | Cmd+F | Find text in the current transcript |

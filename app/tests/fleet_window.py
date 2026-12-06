@@ -98,7 +98,6 @@ def check_fleet(harness, gui, root, project, env, stack, log, launch, command, k
         command("grim", str(shot))
         return command("tesseract", str(shot), "stdout", "--psm", "6").decode().casefold()
 
-    wait_for("the paired host toolbar", lambda: "manage hosts" in screen())
 
     def type_in_focused_field(text):
         def type_and_copy():
@@ -151,6 +150,8 @@ def check_fleet(harness, gui, root, project, env, stack, log, launch, command, k
         reply = probe_request("press " + row["id"])
         assert "error" not in reply, reply
 
+    wait_for("the labeled Hosts overview", lambda: control("manage-hosts", "Hosts"))
+    press_tree("show-fleet-tree", "Host tree")
     selected = root / "home/.local/state/ox/desktop/selected-host.json"
     host_id = (state / "host-id").read_text().strip()
     wait_for("Studio's policy and resources in the host header",
@@ -252,7 +253,7 @@ def check_fleet(harness, gui, root, project, env, stack, log, launch, command, k
     launch("wtype", "-k", "Shift_L", "-s", "180000")
     Path(env["OX_DESK_STATS_SOCKET"]).unlink(missing_ok=True)
     app = launch(harness, "--exact", "paired_fleet_window", "--ignored", "--nocapture")
-    wait_for("the restored workbench", lambda: "manage hosts" in screen())
+    wait_for("the restored workbench", lambda: control("manage-hosts", "Hosts"))
     choose("@studio inspect the remote navigation fixture", "inspect the remote navigation fixture")
     wait_for("the session header on Studio with its runtime and billing",
              lambda: control("session-host-route", "Studio · Codex · API · fixture/demo", False))
@@ -422,7 +423,8 @@ def check_fleet(harness, gui, root, project, env, stack, log, launch, command, k
     launch("wtype", "-k", "Shift_L", "-s", "180000")
     Path(env["OX_DESK_STATS_SOCKET"]).unlink(missing_ok=True)
     app = launch(harness, "--exact", "paired_fleet_window", "--ignored", "--nocapture")
-    wait_for("the local window after restart", lambda: "manage hosts" in screen())
+    wait_for("the local window after restart", lambda: control("manage-hosts", "Hosts"))
+    press_tree("show-fleet-tree", "Host tree")
     press_tree("tree-host", "Studio · collapsed")
     press_tree("tree-project", str(remote_project))
     wait_for("the offline thread after restarting the desktop",
@@ -430,7 +432,7 @@ def check_fleet(harness, gui, root, project, env, stack, log, launch, command, k
     read_unavailable("OX-READ-WHILE-STUDIO-OFFLINE", "Could not reach Studio")
     print("PASS the destination distinguished a closed desktop from an offline source after restart.", flush=True)
     assert cache.stat().st_mode & 0o077 == 0
-    press_tree("manage-hosts", "Manage hosts")
+    press_tree("manage-hosts", "Hosts")
     press_tree("host-" + host_id, "")
     receipts = list((selected.parent/"handoff-sources").glob("*.json"))
     assert any(host_id in f.read_text() for f in receipts)

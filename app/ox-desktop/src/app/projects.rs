@@ -122,6 +122,15 @@ fn preferred(
     choices.iter().position(available).unwrap_or(0)
 }
 impl Workspace {
+    pub(crate) fn browse_from_navigator(&mut self, projects: bool, cx: &mut Context<Self>) {
+        let page = if projects {
+            super::fleet::Page::Projects
+        } else {
+            super::fleet::Page::Sessions
+        };
+        self.show_fleet_page(page, cx);
+    }
+
     fn project_key(&self, loc: &Checkout, cx: &App) -> Option<ProjectKey> {
         let dir = self.inventory.get(&loc.host)?.read(cx).directory.as_ref()?;
         let project = dir.checkouts.iter().find(|p| p.path == loc.path)?;

@@ -12,7 +12,7 @@ pub(crate) use remote::{Workspace, open as open_remote, open_local as open_host_
 
 use crate::{
     appearance::Palette,
-    kit::{button, col, row, small},
+    kit::{DropdownMenu, button, col, row, small},
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::Root;
@@ -127,6 +127,31 @@ const FONT: &str = if cfg!(target_os = "macos") {
     "monospace"
 };
 
+fn terminal_font(display: &display::Display, _cx: &App) -> Font {
+    let font = display.font(FONT);
+    #[cfg(target_os = "linux")]
+    if font.family.eq_ignore_ascii_case("monospace") {
+        use gpui_component::ActiveTheme as _;
+        use std::sync::OnceLock;
+        static SYSTEM_MONOSPACE: OnceLock<Option<SharedString>> = OnceLock::new();
+        // GPUI's Linux shaper loads concrete family names. Giving it the generic
+        // alias selects the UI face and sizes every terminal cell to its wide M.
+        let family = SYSTEM_MONOSPACE.get_or_init(|| {
+            let fonts = font_kit::source::SystemSource::new()
+                .select_family_by_name("monospace")
+                .ok()?;
+            Some(fonts.fonts().first()?.load().ok()?.family_name().into())
+        });
+        return Font {
+            family: family
+                .clone()
+                .unwrap_or_else(|| _cx.theme().mono_font_family.clone()),
+            ..font
+        };
+    }
+    font
+}
+
 fn client_theme(palette: Palette) -> ox_host_web::terminal_protocol::ClientTheme {
     theme::terminal_theme(
         [
@@ -173,7 +198,7 @@ fn terminal_metrics(
     p: Palette,
     cx: &App,
 ) -> (Font, Pixels, Size<Pixels>) {
-    let font = display.font(FONT);
+    let font = terminal_font(display, cx);
     let font_size = display.font_size(p.text(Step::Ui));
     let cells = size(
         display::cell_advance(cx, &font, font_size),
@@ -254,59 +279,63 @@ impl DisplayAction {
 fn terminal_toolbar(
     p: Palette,
     display: &display::Display,
+    trailing: Option<AnyElement>,
     handle: impl Fn(DisplayAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let handle_font = handle.clone();
     let handle_search = handle.clone();
+    let font_label = if display.font_field().is_some() {
+        "Cancel font"
+    } else {
+        "Font…"
+    };
+    let find = handle.clone();
     col()
         .gap_1()
         .child(
-            row().flex_wrap().gap_1().children(
-                [
-                    (
-                        "terminal-find",
-                        if display.search_open() {
-                            "Close find"
-                        } else {
-                            "Find"
-                        },
-                        DisplayAction::Find,
-                    ),
-                    (
-                        "terminal-font",
-                        if display.font_field().is_some() {
-                            "Cancel font"
-                        } else {
-                            "Font"
-                        },
-                        DisplayAction::Font,
-                    ),
-                    ("terminal-zoom-out", "Zoom out", DisplayAction::Zoom(-1)),
-                    ("terminal-zoom-reset", "Reset zoom", DisplayAction::Zoom(0)),
-                    ("terminal-zoom-in", "Zoom in", DisplayAction::Zoom(1)),
-                    (
-                        "terminal-prev-prompt",
-                        "Previous prompt",
-                        DisplayAction::Prompt(true),
-                    ),
-                    (
-                        "terminal-next-prompt",
-                        "Next prompt",
-                        DisplayAction::Prompt(false),
-                    ),
-                    (
-                        "terminal-copy-output",
-                        "Copy command output",
-                        DisplayAction::CopyOutput,
-                    ),
-                ]
-                .map(|(id, label, action)| {
-                    let handle = handle.clone();
-                    button(p, id, label, false, true, move |_, w, cx| {
-                        handle(action, w, cx)
-                    })
-                }),
-            ),
+            row()
+                .flex_wrap()
+                .gap_1()
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "terminal-find",
+                    if display.search_open() {
+                        "Close find"
+                    } else {
+                        "Find"
+                    },
+                    true,
+                    move |_, w, cx| find(DisplayAction::Find, w, cx),
+                ))
+                .child(
+                    crate::kit::toolbar_button(
+                        p,
+                        "terminal-display",
+                        "Terminal actions ▾",
+                        true,
+                        |_, _, _| {},
+                    )
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (label, action) in [
+                            ("Copy command output", DisplayAction::CopyOutput),
+                            ("Previous prompt", DisplayAction::Prompt(true)),
+                            ("Next prompt", DisplayAction::Prompt(false)),
+                            (font_label, DisplayAction::Font),
+                            ("Zoom out", DisplayAction::Zoom(-1)),
+                            ("Reset zoom", DisplayAction::Zoom(0)),
+                            ("Zoom in", DisplayAction::Zoom(1)),
+                        ] {
+                            let handle = handle.clone();
+                            menu = menu.item(
+                                crate::kit::menu_item(label)
+                                    .on_click(move |_, w, cx| handle(action, w, cx)),
+                            );
+                        }
+                        menu
+                    }),
+                )
+                .child(div().flex_1())
+                .children(trailing),
         )
         .children(display.search_field().map(|field| {
             row().gap_1().child(field).children(
@@ -570,7 +599,7 @@ impl Render for Panel {
                 cx,
             );
             let entity = cx.entity();
-            let toolbar = terminal_toolbar(p, &self.display, move |action, w, cx| {
+            let toolbar = terminal_toolbar(p, &self.display, None, move |action, w, cx| {
                 entity.update(cx, |s, cx| s.display_action(action, w, cx));
             });
             let resize = cx.entity().downgrade();
@@ -698,7 +727,7 @@ impl Render for Panel {
                             div()
                                 .bg(rgb(p.panel))
                                 .p_3()
-                                .font_family(FONT)
+                                .font_family(terminal_font(&self.display, cx).family)
                                 .child(self.preview.clone()),
                         )
                         .children(self.status.clone())

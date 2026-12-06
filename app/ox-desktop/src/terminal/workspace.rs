@@ -2,14 +2,14 @@
 use super::{Host, Panel};
 use crate::{
     appearance::Palette,
-    kit::{button, choice_button, col, row, small},
+    kit::{button, choice_button, col, row, small, toolbar_button},
     platform::hosts::SavedHost,
 };
 use gpui::{prelude::*, *};
 use gpui_component::Root;
 use ox_host_web::{
     client,
-    terminal_protocol::{OpenTerminal, TerminalSession},
+    terminal_protocol::{OpenTerminal, TerminalSession, TerminalTarget},
 };
 
 pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Result<(), String> {
@@ -68,6 +68,25 @@ fn open_workspace(
     Ok(())
 }
 
+// A mode flip detaches the renderer. Keep only the host's terminal IDs and the
+// user's arrangement, so streaming output has no hidden GPUI pane to update.
+#[derive(Clone, PartialEq, Eq)]
+struct Location {
+    pairing: Option<(String, String)>,
+    target: TerminalTarget,
+}
+
+#[derive(Clone)]
+struct Arrangement {
+    tabs: Vec<String>,
+    active: Option<String>,
+    split: Option<String>,
+}
+
+#[derive(Default)]
+struct Layouts(Vec<(Location, Arrangement)>);
+impl Global for Layouts {}
+
 pub(crate) struct Workspace {
     embedded: bool,
     title: String,
@@ -110,6 +129,112 @@ impl Workspace {
         workspace
     }
 
+    fn location(&self) -> Option<Location> {
+        let target = match &self.request {
+            OpenTerminal::HostShell => TerminalTarget::HostShell,
+            OpenTerminal::Shell { project } => TerminalTarget::ProjectShell {
+                project: Some(project.clone()),
+            },
+            OpenTerminal::NativeSession { scope, thread } => TerminalTarget::NativeSession {
+                scope: scope.clone(),
+                thread: thread.clone(),
+            },
+            _ => return None,
+        };
+        Some(Location {
+            pairing: match &self.host {
+                Host::Local => None,
+                Host::Paired(host) => Some((host.id.clone(), host.pairing_id().to_owned())),
+            },
+            target,
+        })
+    }
+
+    pub(crate) fn remember_layout(&self, cx: &mut Context<Self>) {
+        let Some(location) = self.location() else {
+            return;
+        };
+        if self.loading && self.tabs.is_empty() {
+            return;
+        }
+        let id = |tab: &Entity<Panel>| {
+            let panel = tab.read(cx);
+            (!panel.finished).then(|| panel.session.clone()).flatten()
+        };
+        let tabs = self.tabs.iter().filter_map(id).collect::<Vec<_>>();
+        let active = self.tabs.get(self.active).and_then(id);
+        let split = self.split.and_then(|i| self.tabs.get(i)).and_then(id);
+        let layouts = cx.default_global::<Layouts>();
+        layouts.0.retain(|(key, _)| *key != location);
+        if !tabs.is_empty() {
+            layouts.0.push((
+                location,
+                Arrangement {
+                    tabs,
+                    active,
+                    split,
+                },
+            ));
+        }
+    }
+
+    fn restore_layout(
+        &mut self,
+        sessions: &[TerminalSession],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(location) = self.location() else {
+            return false;
+        };
+        let Some(layout) = cx.try_global::<Layouts>().and_then(|saved| {
+            saved
+                .0
+                .iter()
+                .find(|(key, _)| *key == location)
+                .map(|(_, layout)| layout.clone())
+        }) else {
+            return false;
+        };
+        let mut active = None;
+        let mut split = None;
+        for id in layout.tabs {
+            if !sessions.iter().any(|session| session.id == id) {
+                continue;
+            }
+            let index = self.tabs.len();
+            if layout.active.as_ref() == Some(&id) {
+                active = Some(index);
+            }
+            if layout.split.as_ref() == Some(&id) {
+                split = Some(index);
+            }
+            self.add(OpenTerminal::Attach { session: id }, w, cx);
+        }
+        if self.tabs.is_empty() {
+            return false;
+        }
+        self.select(active.unwrap_or(0), w, cx);
+        self.split = split.filter(|i| *i != self.active);
+        true
+    }
+
+    pub(crate) fn context_title(&self) -> String {
+        let host = match &self.host {
+            Host::Local => "This computer",
+            Host::Paired(host) => host.name.as_str(),
+        };
+        let origin = match &self.request {
+            OpenTerminal::Shell { project } => Some(project),
+            OpenTerminal::NativeSession { scope, .. } => Some(&scope.project),
+            _ => None,
+        };
+        origin.map_or_else(
+            || format!("Terminal · {host}"),
+            |path| format!("Terminal · {host} · {}", path.display()),
+        )
+    }
+
     fn new_target(&self, cx: &App) -> OpenTerminal {
         let session = self.tabs.get(self.active).and_then(|tab| {
             let panel = tab.read(cx);
@@ -146,6 +271,9 @@ impl Workspace {
                 s.loading = false;
                 match result {
                     Ok(sessions) => {
+                        if initial && s.restore_layout(&sessions, w, cx) {
+                            return;
+                        }
                         s.available = sessions;
                         if initial {
                             s.available.retain(|session| session.matches(&s.request));
@@ -245,8 +373,12 @@ impl Workspace {
     }
 
     fn navigation(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        row()
-            .flex_wrap()
+        let tabs = row()
+            .id("terminal-tab-strip")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .gap(px(crate::kit::SPACE_XS))
             .children(self.tabs.iter().enumerate().map(|(index, pane)| {
                 choice_button(
                     p,
@@ -259,31 +391,32 @@ impl Workspace {
                     true,
                     cx.listener(move |s, _, w, cx| s.select(index, w, cx)),
                 )
-            }))
+                .flex_shrink_0()
+            }));
+        let actions = row()
+            .flex_wrap()
+            .gap(px(crate::kit::SPACE_XS))
             .when(self.request.is_shell() || self.tabs.is_empty(), |bar| {
-                bar.child(button(
+                bar.child(toolbar_button(
                     p,
                     "new-terminal",
                     "New terminal",
-                    false,
                     !self.loading,
                     cx.listener(|s, _, w, cx| s.add(s.new_target(cx), w, cx)),
                 ))
             })
-            .child(button(
+            .child(toolbar_button(
                 p,
                 "list-terminals",
                 "Running terminals",
-                false,
                 !self.loading,
                 cx.listener(|s, _, w, cx| s.list(false, w, cx)),
             ))
             .when(!self.tabs.is_empty(), |bar| {
-                bar.child(button(
+                bar.child(toolbar_button(
                     p,
                     "detach-terminal",
                     "Detach tab",
-                    false,
                     true,
                     cx.listener(|s, _, w, cx| s.detach(w, cx)),
                 ))
@@ -291,7 +424,7 @@ impl Workspace {
             .when(
                 self.tabs.len() > 1 || (self.request.is_shell() && !self.tabs.is_empty()),
                 |bar| {
-                    bar.child(button(
+                    bar.child(toolbar_button(
                         p,
                         "split-terminal",
                         if self.split.is_some() {
@@ -299,15 +432,19 @@ impl Workspace {
                         } else {
                             "Split"
                         },
-                        false,
                         true,
                         cx.listener(|s, _, w, cx| {
                             if s.split.take().is_none() {
                                 let other = s.active;
-                                if s.tabs.len() == 1 {
-                                    s.add(s.new_target(cx), w, cx);
+                                let next = (1..s.tabs.len())
+                                    .map(|offset| (other + offset) % s.tabs.len())
+                                    .find(|&i| {
+                                        !s.request.is_shell() || !s.tabs[i].read(cx).finished
+                                    });
+                                if let Some(index) = next {
+                                    s.select(index, w, cx);
                                 } else {
-                                    s.select((other + 1) % s.tabs.len(), w, cx);
+                                    s.add(s.new_target(cx), w, cx);
                                 }
                                 s.split = Some(other);
                             }
@@ -315,6 +452,21 @@ impl Workspace {
                         }),
                     ))
                 },
+            );
+        col()
+            .flex_shrink_0()
+            .bg(rgb(p.nav))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .px(px(crate::kit::SPACE_S))
+            .py(px(crate::kit::SPACE_XS))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(crate::kit::SPACE_S))
+                    .child(tabs)
+                    .child(actions),
             )
     }
 }
@@ -322,7 +474,12 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
-        let mut panes = row().flex_1().min_h_0().gap_1().overflow_hidden();
+        let mut panes = row()
+            .items_stretch()
+            .flex_1()
+            .min_h_0()
+            .gap_1()
+            .overflow_hidden();
         for index in self
             .split
             .into_iter()

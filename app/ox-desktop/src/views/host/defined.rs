@@ -120,7 +120,7 @@ impl Host {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_thread(project, chosen, None, w, cx);
+        self.start_thread(project, chosen, None, false, w, cx);
     }
 
     pub(crate) fn send_error_report(
@@ -133,6 +133,7 @@ impl Host {
             report.project().map(PathBuf::from),
             None,
             Some(report),
+            false,
             w,
             cx,
         );
@@ -143,6 +144,7 @@ impl Host {
         project: Option<PathBuf>,
         chosen: Option<Route>,
         report: Option<ox_desk_core::error_report::ErrorReport>,
+        scoped: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -158,6 +160,7 @@ impl Host {
                     crate::defined::ThreadRoute::Ask { unavailable } => {
                         self.discovery.thread_ask = Some(discovery::ThreadRouteAsk {
                             project,
+                            scoped,
                             unavailable,
                             report,
                         });
@@ -205,7 +208,11 @@ impl Host {
         }
         if let Some(project) = project {
             self.close_drawer(w, cx);
-            self.request_project_draft(project, route, w, cx);
+            if scoped {
+                self.new_project_draft(project, route, w, cx);
+            } else {
+                self.request_project_draft(project, route, w, cx);
+            }
             return;
         }
         let link = self.link.clone();
@@ -221,6 +228,61 @@ impl Host {
                     s.message = Some(e.to_string());
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn start_scoped_thread(
+        &mut self,
+        folder: PathBuf,
+        route: Option<Route>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = self.navigator.project.clone();
+        let link = self.link.clone();
+        let verify_remote = link.remote().is_some() && self.discovery.defined.is_some();
+        let task = cx.background_spawn({
+            let folder = folder.clone();
+            async move {
+                if verify_remote {
+                    link.check_project(&folder).map(|directory| {
+                        directory
+                            .checkouts
+                            .iter()
+                            .any(|checkout| checkout.path == folder)
+                    })
+                } else {
+                    Ok(if link.remote().is_some() {
+                        folder.is_absolute()
+                    } else {
+                        folder.is_dir()
+                    })
+                }
+            }
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let available = task.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                if s.navigator.project != scope {
+                    return;
+                }
+                match available {
+                    Ok(true) => {
+                        if s.navigator_owns_folder(&folder) {
+                            s.start_thread(Some(folder), route, None, true, w, cx);
+                        }
+                    }
+                    Ok(false) if s.navigator_folder().as_ref() == Some(&folder) => {
+                        s.navigator.missing_folder = Some(folder);
+                    }
+                    Ok(false) => {
+                        s.message = Some(format!("Folder unavailable: {}", folder.display()))
+                    }
+                    Err(error) => s.message = Some(error.to_string()),
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -253,14 +315,15 @@ impl Host {
     fn thread_route_menu(
         host: WeakEntity<Self>,
         routes: Vec<(Route, bool)>,
-        thread_default: bool,
-        has_default: bool,
+        alternate: Option<discovery::ThreadRouteAsk>,
+        defaults: (bool, bool),
         mut menu: gpui_component::menu::PopupMenu,
         window: &mut Window,
         cx: &mut Context<gpui_component::menu::PopupMenu>,
     ) -> gpui_component::menu::PopupMenu {
+        let (thread_default, has_default) = defaults;
         for (route, default) in &routes {
-            let (h, r) = (host.clone(), route.clone());
+            let (h, r, alternate) = (host.clone(), route.clone(), alternate.clone());
             let label = if *default {
                 format!("{} · default", route.label())
             } else {
@@ -268,8 +331,14 @@ impl Host {
             };
             menu = menu.item(crate::kit::menu_item(label).on_click(move |_, w, cx| {
                 let _ = h.update(cx, |s, cx| {
-                    if let Some(ask) = s.discovery.thread_ask.take() {
-                        s.start_thread(ask.project, Some(r.clone()), ask.report, w, cx);
+                    if let Some(ask) = alternate.clone().or_else(|| s.discovery.thread_ask.take()) {
+                        if ask.scoped
+                            && let Some(folder) = ask.project
+                        {
+                            s.start_scoped_thread(folder, Some(r.clone()), w, cx);
+                        } else {
+                            s.start_thread(ask.project, Some(r.clone()), ask.report, false, w, cx);
+                        }
                     }
                 });
             }));
@@ -317,6 +386,7 @@ impl Host {
         p: Palette,
         id: &'static str,
         label: &'static str,
+        alternate: Option<discovery::ThreadRouteAsk>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         use gpui_component::menu::DropdownMenu as _;
@@ -331,8 +401,8 @@ impl Host {
                     Self::thread_route_menu(
                         host.clone(),
                         routes.clone(),
-                        thread_default,
-                        has_default,
+                        alternate.clone(),
+                        (thread_default, has_default),
                         menu,
                         window,
                         cx,
@@ -349,22 +419,72 @@ impl Host {
         gutter: Pixels,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let mut line = row().gap(px(SPACE_XS)).flex_wrap().px(gutter);
+        if self.navigator.project.is_none() {
+            let workspace = self.workspace.clone();
+            line = line.when_some(workspace, |line, workspace| {
+                line.child(crate::kit::toolbar_button(
+                    p,
+                    "browse-projects",
+                    "Browse projects",
+                    true,
+                    move |_, _, cx| {
+                        let _ = workspace.update(cx, |s, cx| s.browse_from_navigator(true, cx));
+                    },
+                ))
+            });
+        }
+        let Some(defined) = self.discovery.defined.as_ref() else {
+            return (self.workspace.is_some() && self.navigator.project.is_none())
+                .then(|| line.into_any_element());
+        };
+        if self.navigator.project.is_none() {
+            line = line.child(crate::kit::toolbar_button(
+                p,
+                "new-defined-project",
+                "New project",
+                true,
+                cx.listener(|s, _, _, cx| s.open_project_editor(None, Vec::new(), cx)),
+            ));
+        }
+        if self.discovery.thread_ask.is_none() {
+            let folder = self.navigator_folder();
+            let scoped = self.navigator.project.is_some();
+            let target = (folder.is_some() || (!scoped && defined.scratch)).then_some(
+                discovery::ThreadRouteAsk {
+                    project: folder,
+                    scoped,
+                    unavailable: None,
+                    report: None,
+                },
+            );
+            if let Some(target) = target {
+                line = line.children(self.new_thread_with(
+                    p,
+                    "new-with-route",
+                    "New thread with…",
+                    Some(target),
+                    cx,
+                ));
+            }
+        }
+        Some(line.into_any_element())
+    }
+
+    pub(super) fn defined_notice(
+        &self,
+        p: Palette,
+        gutter: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let defined = self.discovery.defined.as_ref()?;
-        let mut line = row().gap(px(SPACE_XS)).pt(px(SPACE_XS)).px(gutter);
-        // New session above already starts a draft on the default agent route, so
-        // a second "New thread" row here would be duplicate chrome. The route
-        // picker on the draft switches harness before the first message.
-        line = line.child(crate::kit::toolbar_button(
-            p,
-            "new-defined-project",
-            "New project",
-            true,
-            cx.listener(|s, _, _, cx| s.open_project_editor(None, Vec::new(), cx)),
-        ));
+        let notice = crate::defined::notice(defined, &self.discovery.repair);
+        if self.discovery.thread_ask.is_none() && notice.is_none() {
+            return None;
+        }
         // New thread found no usable route: say why and let the person choose.
         let line = match &self.discovery.thread_ask {
             Some(ask) => col()
-                .child(line)
                 .child(
                     div().px(gutter).pt(px(SPACE_XS)).child(crate::kit::small(
                         p,
@@ -381,7 +501,7 @@ impl Host {
                     row()
                         .gap(px(SPACE_XS))
                         .px(gutter)
-                        .children(self.new_thread_with(p, "ask-thread-route", "Choose route…", cx))
+                        .children(self.new_thread_with(p, "ask-thread-route", "Choose route…", None, cx))
                         .child(crate::kit::toolbar_button(
                             p,
                             "cancel-thread-route",
@@ -393,12 +513,12 @@ impl Host {
                             }),
                         )),
                 ),
-            None => col().child(line),
+            None => col(),
         };
         // Until the host can read its projects file, every session shows as outside a
         // project; say why, and offer the repair here too: without paired hosts this
         // window has no Projects page.
-        let Some(notice) = crate::defined::notice(defined, &self.discovery.repair) else {
+        let Some(notice) = notice else {
             return Some(line.into_any_element());
         };
         Some(
@@ -452,8 +572,153 @@ impl Host {
         .detach();
     }
 
+    pub(super) fn defined_project_menu(
+        &self,
+        id: &str,
+        folders: &[PathBuf],
+        proj_pinned: bool,
+        proj_color: Option<AccentColor>,
+        cx: &Context<Self>,
+    ) -> crate::kit::RowMenuBuilder {
+        let host = cx.weak_entity();
+        let (menu_id, menu_folders) = (id.to_owned(), folders.to_vec());
+        let active_project = &self.panes[self.active].read(cx).project;
+        let active_folder = folders
+            .iter()
+            .any(|f| ox_desk_core::projects::contains(f, active_project))
+            .then(|| active_project.clone());
+
+        let scoped =
+            self.navigator.project.as_ref() == Some(&crate::defined::Group::Project(id.to_owned()));
+        std::rc::Rc::new(move |mut menu, window, cx| {
+            let new_in = active_folder
+                .clone()
+                .or_else(|| menu_folders.first().cloned());
+            let h = host.clone();
+            menu = menu.item(crate::kit::menu_item("New session in project").on_click(
+                move |_, window, cx| {
+                    let _ = h.update(cx, |s, cx| {
+                        let Some(new_in) = &new_in else { return };
+                        if scoped {
+                            s.start_navigator_thread(window, cx);
+                        } else {
+                            let route = s.recent.route(new_in);
+                            s.request_project_draft(new_in.clone(), route, window, cx);
+                        }
+                    });
+                },
+            ));
+            let (h, pid) = (host.clone(), menu_id.clone());
+            menu = menu.item(
+                crate::kit::menu_item(if proj_pinned {
+                    "Unpin project"
+                } else {
+                    "Pin project"
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = h.update(cx, |s, cx| {
+                        let edit = s
+                            .discovery
+                            .defined
+                            .as_ref()
+                            .and_then(|d| d.find(&pid))
+                            .map(|p| crate::defined::pin(p, !proj_pinned));
+                        if let Some(edit) = edit {
+                            s.edit_defined(edit, cx);
+                        }
+                    });
+                }),
+            );
+            let (h, pid) = (host.clone(), menu_id.clone());
+            menu = menu.item(
+                crate::kit::menu_item("Edit project…").on_click(move |_, _, cx| {
+                    let _ = h.update(cx, |s, cx| {
+                        let project = s
+                            .discovery
+                            .defined
+                            .as_ref()
+                            .and_then(|d| d.find(&pid))
+                            .cloned();
+                        if project.is_some() {
+                            s.open_project_editor(project, Vec::new(), cx);
+                        }
+                    });
+                }),
+            );
+            let (h, pid) = (host.clone(), menu_id.clone());
+            menu = menu.item(
+                crate::kit::menu_item("Routines").on_click(move |_, window, cx| {
+                    let _ = h.update(cx, |s, cx| {
+                        if let Some(project) = s
+                            .discovery
+                            .defined
+                            .as_ref()
+                            .and_then(|defined| defined.find(&pid))
+                            .cloned()
+                        {
+                            s.open_routines(Some(project), window, cx);
+                        }
+                    });
+                }),
+            );
+            let (h, pid, pf) = (host.clone(), menu_id.clone(), menu_folders.clone());
+            menu = menu.submenu("Project colour", window, cx, move |mut sub, _, _| {
+                for choice in AccentColor::ALL
+                    .into_iter()
+                    .map(Some)
+                    .chain(std::iter::once(None))
+                {
+                    let (h, pid, pf) = (h.clone(), pid.clone(), pf.clone());
+                    if choice.is_none() {
+                        sub = sub.separator();
+                    }
+                    sub = sub.item(
+                        crate::kit::menu_item(choice.map_or("No colour", |c| c.label()))
+                            .checked(proj_color == choice)
+                            .on_click(move |_, _, cx| {
+                                let _ = h.update(cx, |s, cx| {
+                                    s.sidebar.set_defined_color(&pid, &pf, choice);
+                                    s.save_sidebar(cx);
+                                });
+                            }),
+                    );
+                }
+                sub
+            });
+            menu = menu.separator();
+            for (label, delta) in [("Move project up", -1), ("Move project down", 1)] {
+                let (h, pid) = (host.clone(), menu_id.clone());
+                menu = menu.item(crate::kit::menu_item(label).on_click(move |_, _, cx| {
+                    let _ = h.update(cx, |s, cx| {
+                        let ordered = s.ordered_defined();
+                        s.sidebar.step_defined_order(&ordered, &pid, delta);
+                        s.save_sidebar(cx);
+                    });
+                }));
+            }
+            menu
+        })
+    }
+
     /// Defined project groups as rendered, for Move up and Move down.
     pub(super) fn ordered_defined(&self) -> Vec<(String, Vec<PathBuf>)> {
+        let mut shortcuts = self
+            .catalog
+            .iter()
+            .filter_map(|entry| match entry {
+                CatalogEntry::ProjectShortcut(project) => {
+                    let crate::defined::Group::Project(id) = &project.scope else {
+                        return None;
+                    };
+                    let folders = &self.discovery.defined.as_ref()?.find(id)?.folders;
+                    Some((id.clone(), folders.clone()))
+                }
+                _ => None,
+            })
+            .peekable();
+        if shortcuts.peek().is_some() {
+            return shortcuts.collect();
+        }
         self.catalog
             .iter()
             .filter_map(|entry| match entry {

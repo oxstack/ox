@@ -102,17 +102,15 @@ class Window:
         return control
 
     def route(self, runtime, model, timeout=20):
-        """Wait until the sidebar AGENT row (id billing-route, label "agent <runtime> · <model>")
-        shows this runtime and a model containing `model`. The composer's model pill shows the
-        same value."""
+        """Wait until the composer's model control shows this runtime and model."""
         deadline = time.monotonic() + timeout
         label = ""
         while time.monotonic() < deadline:
-            label = self.control("billing-route", timeout=5)["label"].casefold()
+            label = self.control("model-setting-0", timeout=5, enabled=False)["label"].casefold()
             if runtime.casefold() in label and model.casefold() in label:
                 return label
             time.sleep(.1)
-        raise AssertionError(f"The agent row never showed {runtime!r} with {model!r}; last read {label!r}")
+        raise AssertionError(f"The composer model control never showed {runtime!r} with {model!r}; last read {label!r}")
 
     def key(self, chord):
         self.command("xdotool", "key", "--clearmodifiers", chord)

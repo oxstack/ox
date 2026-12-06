@@ -329,7 +329,7 @@ pub fn marquee(p: Palette, hot: bool, compact: bool) -> impl IntoElement {
     .flex_shrink_0()
 }
 
-pub use ox_desk_core::cartridge::Cartridge;
+pub use ox_desk_core::cartridge::{Cartridge, cartridge_for_route};
 
 /// A provider glyph: full colour while `vivid` (the active or streaming thread), otherwise
 /// a quiet monochrome tint so the list reads calm.

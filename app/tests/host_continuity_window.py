@@ -90,10 +90,11 @@ def local_tool_terminal(window, provider, root, project):
     marker = project / "terminal-witness"
     provider.review_command = "sudo -- fixture-check 'two words'"
     window.prompt("TERMINAL-REVIEW manual command")
-    window.wait(lambda s: s["selected_requests"], "stock command approval")
-    window.word("Decline", same_row="review", click=True)
+    owner = window.wait(lambda s: s["selected_requests"], "stock command approval")["selected_thread"]
+    window.press("terminal-approval")
     run_reviewed_fixture(window, marker, [str(project.resolve()), "--", "fixture-check", "two words"])
-    window.wait(lambda s: not s["selected_requests"] and not s["visible_turn"], "original native request denied")
+    window.wait(lambda s: s["selected_thread"] == owner and not s["selected_requests"] and not s["visible_turn"],
+                "original native request denied in its own thread")
     marker.unlink()
     provider.review_command = f"{shlex.quote(str(program))} -- fixture-failed 'two words'"
     window.prompt("TERMINAL-REVIEW failed command")

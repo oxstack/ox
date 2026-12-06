@@ -5,7 +5,7 @@ use super::workbench::Workbench;
 use crate::{
     appearance::Palette,
     col,
-    kit::{button, row},
+    kit::{SPACE_L, SPACE_M, SPACE_S, button, row},
     small,
 };
 use gpui::{prelude::FluentBuilder, *};
@@ -446,7 +446,6 @@ impl Workbench {
         let Some(store) = &self.store else {
             return div().into_any_element();
         };
-        let runtime = store.runtime_name();
         let Some(t) = store.transcript(id) else {
             return div().into_any_element();
         };
@@ -455,7 +454,7 @@ impl Workbench {
         };
         let view = self.transcript_views.get_mut(id).unwrap();
         let owner = id.to_owned();
-        let mut frame = col().w_full().min_w_0().px_3().py_1().gap_1();
+        let mut frame = col().w_full().min_w_0().py_1().gap_1();
         use crate::platform::restore_probe::{self, Milestone};
         if self.front && restore_probe::wants(id, Milestone::TranscriptVisible) {
             frame = frame.relative().child(
@@ -595,45 +594,58 @@ impl Workbench {
                             );
                             text = shown;
                         }
-                        frame.items_end().py_2().child(
-                            col()
-                                .min_w_0()
-                                .max_w(relative(0.88))
-                                .gap_1()
-                                .rounded_lg()
-                                .border_r_2()
-                                .border_color(rgb(p.accent))
-                                .bg(rgb(crate::appearance::mix(p.panel, p.accent, 16)))
-                                .px_3()
-                                .py_2()
-                                .child(
-                                    small(p, "You")
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(p.fg)),
-                                )
-                                .children(carried)
-                                .child(markdown(id, key, text, links.clone(), p)),
-                        )
+                        frame
+                            .pt(px(SPACE_L))
+                            .pb(px(SPACE_M))
+                            .gap(px(SPACE_S))
+                            .child(
+                                small(p, "You")
+                                    .text_size(p.text(Step::Ui))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.fg)),
+                            )
+                            .children(carried)
+                            .child(markdown(id, key, text, links.clone(), p))
                     }
-                    Item::AgentMessage { text, is_update } => frame
-                        .child(small(p, if *is_update { "Progress" } else { runtime }))
-                        .child(view.message(
-                            id,
-                            key,
-                            entry.revision,
-                            text,
-                            (self.link.remote().is_none() && t.active_turn().is_none()).then(
-                                || {
-                                    store
-                                        .catalog_row(id)
-                                        .map(|r| &r.cwd)
-                                        .unwrap_or(&self.project)
-                                        .clone()
-                                },
-                            ),
-                            links.clone(),
-                            cx,
-                        )),
+                    Item::AgentMessage { text, is_update } => {
+                        let byline = if *is_update {
+                            small(p, "Progress")
+                        } else {
+                            let route = store.thread_route(Some(id));
+                            let sprite = crate::activity::cartridge_for_route(&route);
+                            crate::kit::row()
+                                .gap(px(SPACE_S))
+                                .child(crate::activity::cartridge(p, sprite, true))
+                                .child(
+                                    small(p, route.runtime.name())
+                                        .text_size(p.text(Step::Ui))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.accent)),
+                                )
+                        };
+                        frame
+                            .pt(px(if *is_update { SPACE_S } else { SPACE_M }))
+                            .pb(px(if *is_update { SPACE_S } else { SPACE_L }))
+                            .gap(px(SPACE_S))
+                            .child(byline)
+                            .child(view.message(
+                                id,
+                                key,
+                                entry.revision,
+                                text,
+                                (self.link.remote().is_none() && t.active_turn().is_none()).then(
+                                    || {
+                                        store
+                                            .catalog_row(id)
+                                            .map(|r| &r.cwd)
+                                            .unwrap_or(&self.project)
+                                            .clone()
+                                    },
+                                ),
+                                links.clone(),
+                                cx,
+                            ))
+                    }
                     Item::Plan { text } => frame.child(small(p, "Plan")).child(markdown(
                         id,
                         key,
@@ -680,9 +692,9 @@ impl Workbench {
                     .id(("tool-card", index))
                     .min_w_0()
                     .w_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(p.line));
+                    .when(expanded || matched, |group| {
+                        group.rounded_md().border_1().border_color(rgb(p.line))
+                    });
                 if matched {
                     group = group
                         .bg(rgb(crate::appearance::mix(p.panel, p.accent, 14)))
@@ -1008,7 +1020,7 @@ fn handoff_banner(
         };
         lines.push(card);
     }
-    (!lines.is_empty()).then(|| col().gap_2().px_3().py_2().children(lines))
+    (!lines.is_empty()).then(|| col().gap_2().py_2().children(lines))
 }
 
 fn markdown(

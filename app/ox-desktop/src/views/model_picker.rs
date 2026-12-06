@@ -401,13 +401,14 @@ impl ModelPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = kit::field("", "Search models", false, window, cx);
+        let search = kit::field("", "Search models and providers", false, window, cx);
         let subscriptions = vec![cx.subscribe_in(
             &search,
             window,
             |this: &mut Self, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.cursor = 0;
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.choose_current(window, cx),
@@ -955,19 +956,23 @@ impl Render for ModelPicker {
         if let Some(runtime) = self.runtime {
             let antigravity = Runtime::Antigravity;
             let current = self.source_runtime == Some(antigravity);
-            view = view.child(kit::row().gap_1().child(small(p, "Google account")).child(
-                kit::choice_button(
-                    p,
-                    "model-open-antigravity",
-                    antigravity.name(),
-                    current,
-                    !current,
-                    cx.listener(move |_, _, _, cx| {
-                        cx.emit(ModelPickerEvent::Choose(plan_id(antigravity)));
-                    }),
-                ),
-            ));
-            let mut control = kit::row().gap_1().child(small(p, "Run with"));
+            view = view.child(
+                kit::row()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(small(p, "Google account"))
+                    .child(kit::choice_button(
+                        p,
+                        "model-open-antigravity",
+                        antigravity.name(),
+                        current,
+                        !current,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.emit(ModelPickerEvent::Choose(plan_id(antigravity)));
+                        }),
+                    )),
+            );
+            let mut control = kit::row().flex_wrap().gap_1().child(small(p, "Run with"));
             for (id, choice) in [
                 ("model-run-codex", Runtime::Codex),
                 ("model-run-claude", Runtime::Claude),

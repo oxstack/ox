@@ -3064,6 +3064,7 @@ impl Mobile {
         self.draft_save = None;
         self.draft_storage = None;
         self.catalog.stop();
+        self.catalog.clear_search(window, cx);
         self.stop_live_activity();
         self.clear_mention_search();
         if let Some(key) = self.scope.clone().and_then(|scope| self.draft_key(scope))
@@ -6317,7 +6318,7 @@ impl Render for Mobile {
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::EnterKey => self.enter_key_screen(cx).into_any_element(),
-            Screen::Projects => self.home_screen(cx).into_any_element(),
+            Screen::Projects => self.home_screen(window, cx).into_any_element(),
             Screen::Project => self.project_screen(cx).into_any_element(),
             Screen::NewProject => self.new_project_screen(cx).into_any_element(),
             Screen::AddToProject => self.add_to_project_screen(cx).into_any_element(),

@@ -35,59 +35,12 @@ fn open_code_answers(selected: &[String], custom: &str, multiple: bool) -> Vec<S
     answers
 }
 
-/// The "Needs you" marker: blinks once a second for ten seconds, then holds steady. Motion is off
-/// with reduced motion or a hidden window; the dot is then simply lit. Only this entity repaints.
-struct NeedsBlink {
-    started: std::time::Instant,
-    lit: bool,
-    tick: Option<Task<()>>,
-}
-const BLINK_SECONDS: u64 = 10;
-impl NeedsBlink {
-    fn new() -> Self {
-        Self {
-            started: std::time::Instant::now(),
-            lit: true,
-            tick: None,
-        }
-    }
-}
-impl Render for NeedsBlink {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::get(cx);
-        let blinking =
-            p.motion && window.is_visible() && self.started.elapsed().as_secs() < BLINK_SECONDS;
-        if blinking && self.tick.is_none() {
-            self.tick = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(500))
-                    .await;
-                let _ = this.update(cx, |s, cx| {
-                    s.lit = !s.lit;
-                    s.tick = None;
-                    cx.notify();
-                });
-            }));
-        }
-        let lit = !blinking || self.lit;
-        div()
-            .size(px(8.))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(rgb(if lit {
-                p.warning
-            } else {
-                crate::appearance::mix(p.bg, p.warning, 30)
-            }))
-    }
-}
-
-/// Header of the approval card, e.g. "NEEDS YOU · 2 OF 3".
+/// Header of the approval card, e.g. "Needs you · 2 of 3".
 fn needs_you_label(index: usize, count: usize) -> String {
     if count <= 1 {
-        "NEEDS YOU · 1".into()
+        "Needs you".into()
     } else {
-        format!("NEEDS YOU · {} OF {count}", index + 1)
+        format!("Needs you · {} of {count}", index + 1)
     }
 }
 
@@ -113,8 +66,9 @@ fn is_broad_grant(label: &str) -> bool {
 fn code_block(p: Palette, id: impl Into<ElementId>, text: String) -> Stateful<Div> {
     div()
         .id(id)
-        .overflow_y_scroll()
-        .max_h(px(240.))
+        .min_w_0()
+        .overflow_x_scroll()
+        .whitespace_nowrap()
         .p_2()
         .rounded(px(2.))
         .border_1()
@@ -172,7 +126,7 @@ impl Workbench {
     }
     pub(super) fn ask_sheet(
         &mut self,
-        inline: bool,
+        width: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -184,6 +138,8 @@ impl Workbench {
         let ask = asks.get(index)?;
         let p = Palette::get(cx);
         let id = ask.id.clone();
+        let request = SharedString::from(format!("request-details-{id:?}"));
+        let route = store.thread_route(ask.thread.as_deref());
         let owner = ask.thread.as_deref().unwrap_or("Project");
         let title = store
             .threads()
@@ -217,63 +173,47 @@ impl Workbench {
         };
 
         // Code the person is asked to approve: the resolved command or diff, then the request detail.
+        let detail = detail.or_else(|| {
+            ask.command.as_ref().and_then(|approval| {
+                (!ask.detail.contains(&approval.command)).then(|| approval.command.clone())
+            })
+        });
         let mut code: Vec<String> = detail.into_iter().collect();
         if !ask.detail.is_empty() {
             code.push(ask.detail.clone());
         }
 
         let mut body = col().gap_2().flex_1().min_w_0();
-        let blink = window.use_keyed_state(
-            SharedString::from(format!("needs-blink-{:?}", ask.id)),
-            cx,
-            |_, _| NeedsBlink::new(),
-        );
-        body = body
+        let host = self.host_caption.as_deref().unwrap_or_else(|| {
+            self.link
+                .remote()
+                .map_or("This computer", |host| host.name.as_str())
+        });
+        let directory = ask
+            .command
+            .as_ref()
+            .and_then(|approval| approval.cwd.as_ref())
+            .unwrap_or(&store.profile().project);
+        let project = directory
+            .file_name()
+            .unwrap_or(directory.as_os_str())
+            .to_string_lossy();
+        let mut heading = row()
+            .gap_2()
+            .flex_shrink_0()
             .child(
-                row().gap_2().items_center().child(blink).child(
-                    div()
-                        .text_size(p.text(Step::Label))
-                        .text_color(rgb(p.warning))
-                        .font_family("monospace")
-                        .child(card_kicker(ask.waits_for_yolo(), index, asks.len())),
-                ),
-            )
-            .child(
-                div()
-                    .text_size(p.text(Step::Title))
-                    .line_height(px(28.))
+                small(p, card_kicker(ask.waits_for_yolo(), index, asks.len()))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(p.fg))
-                    .child(ask.title().to_owned()),
+                    .text_color(rgb(p.warning))
+                    .flex_shrink_0(),
             )
-            .child(small(
-                p,
-                format!(
-                    "{} · {} · {}",
-                    title,
-                    store.profile().project.display(),
-                    store.profile().route.label()
-                ),
-            ));
-        if !code.is_empty() {
-            body = body.child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .child(small(p, "Request"))
-                    .child(copy_message(p, "ask-copy", &code.join("\n"))),
-            );
-            for (i, text) in code.into_iter().enumerate() {
-                body = body.child(code_block(p, ("ask-code", i), text));
-            }
-        }
+            .child(small(p, format!("{host} / {project}")).min_w_0().truncate());
         if asks.len() > 1 {
             let next = asks[(index + 1) % asks.len()].id.clone();
-            body = body.child(button(
+            heading = heading.child(crate::kit::toolbar_button(
                 p,
                 "next-request",
                 "Next request",
-                false,
                 true,
                 cx.listener(move |s, _, _, cx| {
                     s.focused_ask = Some(next.clone());
@@ -281,26 +221,69 @@ impl Workbench {
                 }),
             ));
         }
-
-        // One-off decisions first, then broad grants below a hairline. Key hints keep the original indices.
-        let decisions = ask.decisions();
-        let mut order: Vec<usize> = (0..decisions.len()).collect();
-        order.sort_by_key(|&i| is_broad_grant(&decisions[i].label));
-        let first_broad = order
-            .iter()
-            .position(|&i| is_broad_grant(&decisions[i].label));
-        for (position, &index) in order.iter().enumerate() {
-            let decision = &decisions[index];
-            let broad = is_broad_grant(&decision.label);
-            if position > 0 && first_broad == Some(position) {
-                body = body.child(div().w_full().h(px(1.)).bg(rgb(p.line)));
-            }
-            let tone = if broad { p.warning } else { p.fg };
-            let mut label_row = row()
-                .w_full()
+        body = body.child(
+            div()
+                .text_size(p.text(Step::Ui))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(ask.title().to_owned()),
+        );
+        let raw = (!code.is_empty()).then(|| code.join("\n"));
+        for (i, text) in code.into_iter().enumerate() {
+            body = body.child(code_block(p, ("ask-code", i), text));
+        }
+        body = body.child(
+            row()
+                .flex_wrap()
                 .justify_between()
-                .gap_2()
-                .child(div().text_color(rgb(tone)).child(decision.label.clone()));
+                .gap_1()
+                .child(small(
+                    p,
+                    if ask.thread.as_deref() == store.selected() {
+                        format!("Requested by {} · {}", route.label(), directory.display())
+                    } else {
+                        format!("{} · {} · {}", title, route.label(), directory.display())
+                    },
+                ))
+                .when_some(raw, |line, raw| {
+                    let host = self.link.remote().map(|host| &host.id);
+                    let key = format!(
+                        "request/{host:?}/{:?}/{:?}/{owner}/{id:?}",
+                        store.profile().project,
+                        route,
+                    );
+                    line.child(copy_message(p, "ask-copy", key, &raw))
+                }),
+        );
+
+        // Keep one-off choices pinned. Broader grants and their descriptions
+        // remain with the scrollable request details.
+        let decisions = ask.decisions();
+        let mut footer = row().flex_wrap().justify_end().gap_1();
+        let mut grants = col().gap_1();
+        let has_one_off = decisions
+            .iter()
+            .any(|choice| !is_broad_grant(&choice.label));
+        for (index, decision) in decisions.iter().enumerate() {
+            let broad = is_broad_grant(&decision.label);
+            let in_details = broad && has_one_off;
+            let denied = ask
+                .command
+                .as_ref()
+                .is_some_and(|command| command.decline == index)
+                || ask.lock_screen().is_some_and(|pair| pair.deny == index);
+            let tone = if broad {
+                p.warning
+            } else if denied {
+                p.error
+            } else {
+                p.fg
+            };
+            let mut label_row = row().min_w_0().gap_2().child(
+                div()
+                    .min_w_0()
+                    .text_color(rgb(tone))
+                    .child(decision.label.clone()),
+            );
             if index < 4 {
                 label_row = label_row.child(
                     div()
@@ -317,19 +300,33 @@ impl Workbench {
             let action = Button::new(("ask-decision", index))
                 .with_variant(ButtonVariant::Secondary)
                 .h(px(32.))
-                .w_full()
+                .max_w_full()
                 .border_1()
                 .border_color(rgb(if broad { p.warning } else { p.line }))
                 .tab_stop(true)
+                .accessibility_label(decision.label.clone())
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.action(cx, DeskAction::AnswerAsk(id.clone(), index))
                 }))
                 .child(label_row);
-            body = body.child(if broad { action.outline() } else { action });
-            if let Some(detail) = &decision.detail {
-                body = body.child(small(p, detail.clone()));
+            if in_details {
+                grants = grants.child(action.outline()).children(
+                    decision
+                        .detail
+                        .iter()
+                        .map(|detail| small(p, detail.clone())),
+                );
+            } else {
+                footer = footer.child(if broad { action.outline() } else { action });
+                body = body.children(
+                    decision
+                        .detail
+                        .iter()
+                        .map(|detail| small(p, format!("{} · {detail}", decision.label))),
+                );
             }
         }
+        body = body.child(grants);
         if self.link.remote().is_none()
             && let Some(command) = &ask.command
             && let Some(review) =
@@ -340,7 +337,8 @@ impl Workbench {
                 id: id.clone(),
                 token: token.to_owned(),
             };
-            body = body.child(small(p, review.directory_label())).child(button(
+            body = body.child(small(p, review.directory_label()));
+            footer = footer.child(button(
                 p,
                 "terminal-approval",
                 "Decline and review in OX terminal…",
@@ -460,7 +458,7 @@ impl Workbench {
                     field.selected.is_empty()
                         && (!q.is_other || field.input.read(cx).value().trim().is_empty())
                 });
-            body = body.child(row().child(button(
+            footer = footer.child(button(
                 p,
                 "submit-answers",
                 if skip {
@@ -468,33 +466,59 @@ impl Workbench {
                 } else {
                     "Submit answers"
                 },
-                true,
+                false,
                 true,
                 cx.listener(move |s, _, _, cx| {
                     s.submit_question_answers(id.clone(), cx);
                 }),
-            )));
+            ));
         }
 
-        // The amber rule is the card's signature: the inline sheet stays flat, with no gradient or shadow.
-        let rule = div().w(px(3.)).flex_shrink_0().bg(rgb(p.warning));
-        let sheet = crate::kit::sheet(p, "ask-sheet")
-            .when(inline, |s| {
-                s.w_full()
-                    .min_h_0()
-                    .flex_shrink_1()
-                    .h_auto()
-                    .max_h(window.viewport_size().height * 0.35)
-                    .border_t_1()
-            })
+        let height = window.viewport_size().height;
+        let questions = !ask.questions.is_empty();
+        // Questionnaires get more room, while compact approvals leave the live turn
+        // visible. Only the request details shrink when the pane is short.
+        let detail_limit = if questions {
+            (height * 0.40).clamp(px(64.), px(430.))
+        } else if height < px(580.) || width < px(400.) {
+            px(68.)
+        } else {
+            (height * 0.22).min(px(220.))
+        };
+        let sheet = crate::kit::inline_sheet(p, "ask-sheet")
+            .track_focus(&self.approval_focus)
+            .relative()
+            .gap(px(crate::kit::SPACE_S))
+            .px(px(crate::kit::SPACE_M))
+            .py(px(crate::kit::SPACE_S))
+            .pl(px(crate::kit::SPACE_L))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .child(rule)
-                    .child(body.pl_3()),
-            );
+                    .absolute()
+                    .left_0()
+                    .top_2()
+                    .bottom_2()
+                    .w(px(2.))
+                    .bg(rgb(p.warning)),
+            )
+            .child(heading)
+            .child(
+                div()
+                    .id(request)
+                    .min_w_0()
+                    .max_h(detail_limit)
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .when(!decisions.is_empty() || questions, |sheet| {
+                sheet.child(
+                    div()
+                        .id("request-decisions")
+                        .max_h((height * 0.23).max(px(38.)))
+                        .overflow_y_scroll()
+                        .child(footer),
+                )
+            });
         Some(sheet.into_any_element())
     }
 }
@@ -520,15 +544,15 @@ mod tests {
 
     #[test]
     fn header_counts_pending_requests() {
-        assert_eq!(needs_you_label(0, 1), "NEEDS YOU · 1");
-        assert_eq!(needs_you_label(0, 3), "NEEDS YOU · 1 OF 3");
-        assert_eq!(needs_you_label(2, 3), "NEEDS YOU · 3 OF 3");
+        assert_eq!(needs_you_label(0, 1), "Needs you");
+        assert_eq!(needs_you_label(0, 3), "Needs you · 1 of 3");
+        assert_eq!(needs_you_label(2, 3), "Needs you · 3 of 3");
     }
 
     #[test]
     fn yolo_wait_gets_its_own_kicker() {
         assert_eq!(card_kicker(true, 1, 3), "Worker waits for YOLO");
-        assert_eq!(card_kicker(false, 1, 3), "NEEDS YOU · 2 OF 3");
+        assert_eq!(card_kicker(false, 1, 3), "Needs you · 2 of 3");
     }
 
     #[test]
