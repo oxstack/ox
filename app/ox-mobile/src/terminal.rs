@@ -7,11 +7,11 @@ use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextInputAction,
-    TextInputConfiguration, UTF16Selection, Window, canvas, div, font, prelude::FluentBuilder, px,
+    TextInputConfiguration, UTF16Selection, Window, canvas, div, prelude::FluentBuilder, px,
     relative, rgb, size,
 };
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Disableable as _,
     button::{Button, ButtonVariants as _},
 };
 use ox_desk_core::host_protocol::Scope;
@@ -98,6 +98,9 @@ pub(crate) struct Terminal {
     phase: Phase,
     review: Option<Review>,
     grid: Option<Grid>,
+    display: display::Display,
+    show_display_controls: bool,
+    copy_feedback: Option<Task<()>>,
     error: Option<String>,
     size: Option<(u16, u16)>,
     scroll_remainder: f32,
@@ -180,6 +183,9 @@ impl Terminal {
             phase: Phase::Connecting,
             review: None,
             grid: None,
+            display: display::Display::default(),
+            show_display_controls: false,
+            copy_feedback: None,
             error: None,
             size: None,
             scroll_remainder: 0.,
@@ -228,6 +234,9 @@ impl Terminal {
         self.sticky_control = false;
         self.sticky_alt = false;
         self.pending_paste = None;
+        self.display = display::Display::default();
+        self.show_display_controls = false;
+        self.copy_feedback = None;
         self.error = None;
         self.phase = Phase::Connecting;
         self.size = None;
@@ -406,6 +415,17 @@ impl Terminal {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if display::Display::copy_shortcut(event) {
+            self.copy_selection(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(delta) = display::Display::zoom_shortcut(event) {
+            self.display.zoom(delta);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         match input::key(event, false, self.sticky_control, self.sticky_alt) {
             input::Input::Paste => {
                 if let Some(text) = input::clipboard(cx) {
@@ -429,13 +449,9 @@ impl Terminal {
     }
 
     fn paste(&mut self, text: String, from_review: bool, cx: &mut Context<Self>) {
-        let Some(operator) = self
-            .operator
-            .as_ref()
-            .filter(|_| self.phase == Phase::Running)
-        else {
+        if self.phase != Phase::Running || self.operator.is_none() {
             return;
-        };
+        }
         if input::confirm_paste(
             crate::preferences::confirm_multiline_terminal_paste(),
             self.grid
@@ -493,10 +509,10 @@ impl Terminal {
         cx.notify();
     }
 
-    fn screen(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn screen(&mut self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let font_size = theme.mono_font_size;
-        let font = font(theme.mono_font_family.clone());
+        let font_size = self.display.font_size(theme.mono_font_size);
+        let font = self.display.font(theme.mono_font_family.clone());
         let line = font_size * 1.35;
         let width = display::cell_advance(cx, &font, font_size);
         let this = cx.entity().downgrade();
@@ -532,6 +548,8 @@ impl Terminal {
                         .clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
                     if rows != 0 && operator.scroll(rows).is_ok() {
                         terminal.scroll_remainder -= f32::from(rows);
+                        terminal.display.clear_selection();
+                        cx.notify();
                     }
                     cx.stop_propagation();
                 }),
@@ -576,14 +594,178 @@ impl Terminal {
                 .size_full(),
             )
             .children(self.grid.as_ref().map(|grid| {
-                display::view(
+                self.display.view(
                     grid,
                     [palette.fg, palette.nav, palette.accent],
                     font,
                     font_size,
                     size(width, line),
+                    cx,
                 )
             }))
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.display.copy(self.grid.as_ref(), cx) {
+            return;
+        }
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(2));
+        self.copy_feedback = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |terminal, cx| {
+                terminal.copy_feedback = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn display_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_copy = self
+            .grid
+            .as_ref()
+            .is_some_and(|grid| self.display.selected_text(grid).is_some());
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        button(
+                            "terminal-display-options",
+                            if self.show_display_controls {
+                                "Close display options"
+                            } else {
+                                "Display options"
+                            },
+                        )
+                        .on_click(cx.listener(
+                            |terminal, _, window, cx| {
+                                terminal.show_display_controls = !terminal.show_display_controls;
+                                if !terminal.show_display_controls {
+                                    let editing = terminal.display.search_open()
+                                        || terminal.display.font_field().is_some();
+                                    if terminal.display.search_open() {
+                                        terminal.display.toggle_search(window, cx);
+                                    }
+                                    if terminal.display.font_field().is_some() {
+                                        terminal.display.toggle_font_field(window, cx);
+                                    }
+                                    if editing {
+                                        crate::mobile::Mobile::dismiss_keyboard(window, cx);
+                                    }
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        button(
+                            "terminal-copy-selection",
+                            if self.copy_feedback.is_some() {
+                                "Copied ✓"
+                            } else {
+                                "Copy selection"
+                            },
+                        )
+                        .min_w(px(130.))
+                        .disabled(!can_copy)
+                        .on_click(cx.listener(|terminal, _, _, cx| terminal.copy_selection(cx))),
+                    ),
+            )
+            .when(self.show_display_controls, |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            button(
+                                "terminal-find",
+                                if self.display.search_open() {
+                                    "Close find"
+                                } else {
+                                    "Find"
+                                },
+                            )
+                            .on_click(cx.listener(
+                                |terminal, _, window, cx| {
+                                    terminal.display.toggle_search(window, cx);
+                                    if terminal.display.search_open() {
+                                        gpui_mobile::show_keyboard();
+                                    } else {
+                                        crate::mobile::Mobile::dismiss_keyboard(window, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            button(
+                                "terminal-font",
+                                if self.display.font_field().is_some() {
+                                    "Cancel font"
+                                } else {
+                                    "Font"
+                                },
+                            )
+                            .on_click(cx.listener(
+                                |terminal, _, window, cx| {
+                                    terminal.display.toggle_font_field(window, cx);
+                                    if terminal.display.font_field().is_some() {
+                                        gpui_mobile::show_keyboard();
+                                    } else {
+                                        crate::mobile::Mobile::dismiss_keyboard(window, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(button("terminal-select-all", "Select viewport").on_click(
+                            cx.listener(|terminal, _, _, cx| {
+                                if let Some(grid) = &terminal.grid {
+                                    terminal.display.select_all(grid);
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .children(
+                            [
+                                ("terminal-zoom-out", "Zoom out", -1),
+                                ("terminal-zoom-reset", "Reset zoom", 0),
+                                ("terminal-zoom-in", "Zoom in", 1),
+                            ]
+                            .map(|(id, label, delta)| {
+                                button(id, label).on_click(cx.listener(
+                                    move |terminal, _, _, cx| {
+                                        terminal.display.zoom(delta);
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                        ),
+                )
+                .children(self.display.search_field())
+                .when_some(self.display.font_field(), |view, field| {
+                    view.child(field)
+                        .child(
+                            button("terminal-apply-font", "Apply font").on_click(cx.listener(
+                                |terminal, _, window, cx| {
+                                    terminal.display.apply_font(cx);
+                                    crate::mobile::Mobile::dismiss_keyboard(window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                })
+            })
     }
 
     fn send_keys(&mut self, keys: &str) -> bool {
@@ -599,6 +781,7 @@ impl Terminal {
         };
         self.error = send(operator).err().map(|error| error.to_string());
         if self.error.is_none() {
+            self.display.clear_selection();
             self.scroll_remainder = 0.;
         }
         self.error.is_none()
@@ -1017,6 +1200,9 @@ impl Render for Terminal {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .when(self.grid.is_some(), |view| {
+                        view.child(self.display_controls(cx))
+                    })
                     .when(running, |view| {
                         view.child(
                             div()

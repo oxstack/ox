@@ -935,6 +935,12 @@ Tap **Host terminal** in Host settings to open the host's configured shell in
 its home folder. **Project terminal** opens it in the project. Tap **Keyboard**
 to type directly into the running terminal. Return, arrows, Tab and Ctrl+C
 go to the running program. Use **Close** or **Back** to end the terminal.
+
+Touch and hold terminal text to select a word. Drag to extend the selection,
+then tap **Copy selection**. **Display options** offers **Select viewport**,
+zoom and a font family override for this terminal. Use **Find** to highlight
+exact text in the current viewport, and scroll to check earlier output using
+the same query.
 **Reconnect** opens a new one.
 
 Enter `/terminal` in an idle conversation to continue it in the stock client.

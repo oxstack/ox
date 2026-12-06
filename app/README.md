@@ -70,6 +70,10 @@ Terminal processes keep the stock client configuration directories (`CODEX_HOME`
 
 To use the laptop terminal from the desktop, open the command palette and choose **Open project terminal** to start the shell immediately. A suggested shell command can also offer **Review in terminal**. Check the command and directory, then explicitly start it. A native approval handoff first declines the original tool action so it runs only once. Input and output belong to the terminal window.
 
+Drag across the terminal grid to select text, then press **⌘C** on macOS or **Ctrl+Shift+C**. The toolbar has zoom controls and a **Font** field for the installed font family used by that terminal. Set `OX_TERMINAL_FONT` before launching Desktop to supply a default. The renderer can use **Symbols Nerd Font Mono** for missing symbols when it is installed.
+
+**Find** highlights exact text in the current viewport. Scroll through earlier output to search those rows with the same query. The client searches the grid it has received, so matches can include text that crosses a soft wrap.
+
 ### Migrating from the browser app
 
 OX no longer serves the browser app. If you used OX in your browser or from a Home Screen shortcut, install [OX Mobile](ox-mobile/README.md#try-a-live-conversation) and pair it with a fresh invitation for the same host. Your sessions are saved on the host. Enable notifications again in OX Mobile if you want alerts from that host.

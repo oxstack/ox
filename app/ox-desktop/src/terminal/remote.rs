@@ -1,7 +1,10 @@
 //! The same signed PTY review and screen stream used by paired phones.
-use super::{FONT, LINE, display, grid_dimensions, input, paste_confirmation};
+use super::{
+    display, input, measure_terminal, paste_confirmation, terminal_metrics, terminal_shortcut,
+    terminal_toolbar,
+};
 use crate::{
-    appearance::{Palette, Step},
+    appearance::Palette,
     kit::{button, col, danger_button, small},
     platform::hosts::SavedHost,
 };
@@ -60,6 +63,7 @@ struct Panel {
     preview: Option<String>,
     running: bool,
     grid: Option<Grid>,
+    display: display::Display,
     scroll_remainder: f32,
     status: String,
     size: Option<(u16, u16)>,
@@ -157,7 +161,18 @@ impl Panel {
         cx.notify();
     }
 
-    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if terminal_shortcut(&mut self.display, &self.focus, e, window, cx) {
+            return;
+        }
+        if display::Display::copy_shortcut(e) {
+            self.display.copy(self.grid.as_ref(), cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !self.focus.is_focused(window) {
+            return;
+        }
         if !self.running {
             return;
         }
@@ -192,11 +207,12 @@ impl Panel {
             self.status = "Terminal input is full.".into();
             cx.notify();
         }
+        self.display.clear_selection();
         cx.stop_propagation();
     }
 }
 impl Render for Panel {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::platform::layout_probe::begin_frame(w, "OX Terminal", || {
             serde_json::json!({
                 "reviewing": self.preview.is_some(),
@@ -211,8 +227,11 @@ impl Render for Panel {
             .min_h_0()
             .p_3()
             .gap_2()
-            .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::key));
+            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+                if s.display.search_open() && event.keystroke.key == "escape" {
+                    terminal_shortcut(&mut s.display, &s.focus, event, w, cx);
+                }
+            }));
         if !self.status.is_empty() {
             content = content.child(small(p, self.status.clone()));
         }
@@ -259,46 +278,6 @@ impl Render for Panel {
                 }),
             ));
         }
-        let font = font(FONT);
-        let font_size = p.text(Step::Ui);
-        let width = display::cell_advance(cx, &font, font_size);
-        let view = cx.entity().downgrade();
-        let current_size = self.size;
-        let running = self.running;
-        let measure_grid = canvas(
-            move |bounds, window, cx| {
-                if !running {
-                    return;
-                }
-                let (rows, cols) = grid_dimensions(bounds.size, width, px(0.));
-                let size = (
-                    rows.clamp(MIN_ROWS, MAX_ROWS),
-                    cols.clamp(MIN_COLS, MAX_COLS),
-                );
-                if current_size == Some(size) {
-                    return;
-                }
-                let view = view.clone();
-                window.defer(cx, move |_, cx| {
-                    let _ = view.update(cx, |panel, _| {
-                        if panel.running
-                            && panel.size != Some(size)
-                            && panel.send(Input::Resize {
-                                rows: size.0,
-                                cols: size.1,
-                            })
-                        {
-                            panel.size = Some(size);
-                        }
-                    });
-                });
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
         if self.running && self.pending_paste.is_some() {
             content = content.child(paste_confirmation(
                 p,
@@ -313,41 +292,63 @@ impl Render for Panel {
                 }),
             ));
         }
+        let (font, font_size, cells) = terminal_metrics(&self.display, p, cx);
+        if self.grid.is_some() {
+            let entity = cx.entity();
+            content = content.child(terminal_toolbar(p, &self.display, move |action, w, cx| {
+                entity.update(cx, |s, cx| action.apply(&mut s.display, &s.focus, w, cx));
+            }));
+        }
+        let resize = cx.entity().downgrade();
         col().size_full().child(
             content.child(
                 col()
                     .id("remote-terminal-grid")
+                    .role(Role::Terminal)
+                    .aria_label("Terminal screen")
                     .relative()
-                    .child(measure_grid)
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .font_family(FONT)
-                    .text_size(p.text(Step::Ui))
-                    .line_height(px(LINE))
+                    .track_focus(&self.focus)
+                    .capture_key_down(cx.listener(Self::key))
+                    .child(measure_terminal(
+                        cells,
+                        px(0.),
+                        move |(rows, cols), _, cx| {
+                            let _ = resize.update(cx, |s, _| {
+                                let rows = rows.clamp(MIN_ROWS, MAX_ROWS);
+                                let cols = cols.clamp(MIN_COLS, MAX_COLS);
+                                if s.running
+                                    && s.size != Some((rows, cols))
+                                    && s.send(Input::Resize { rows, cols })
+                                {
+                                    s.size = Some((rows, cols));
+                                }
+                            });
+                        },
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
                     )
-                    .on_scroll(cx.listener(|s, e: &ScrollEvent, _, _| {
+                    .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
                         if !s.running {
                             return;
                         }
-                        s.scroll_remainder -= f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE;
+                        s.scroll_remainder -= f32::from(e.delta.pixel_delta(cells.height).y)
+                            / f32::from(cells.height);
                         let rows =
                             (s.scroll_remainder as i16).clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
                         if rows != 0 && s.send(Input::Scroll { rows }) {
-                            s.scroll_remainder = s.scroll_remainder.fract();
+                            s.scroll_remainder -= f32::from(rows);
+                            s.display.clear_selection();
+                            cx.notify();
                         }
                     }))
                     .children(self.grid.as_ref().map(|grid| {
-                        display::view(
-                            grid,
-                            [p.fg, p.bg, p.accent],
-                            font,
-                            font_size,
-                            size(width, px(LINE)),
-                        )
+                        self.display
+                            .view(grid, [p.fg, p.bg, p.accent], font, font_size, cells, cx)
                     })),
             ),
         )

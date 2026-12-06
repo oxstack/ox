@@ -231,19 +231,55 @@ impl ViewportState {
     }
 }
 
+/// A position in an owned viewport, ordered in reading order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    pub row: usize,
+    pub column: usize,
+}
+
+/// An inclusive range of viewport cells. Endpoints may be in either order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection(pub Position, pub Position);
+
+impl Selection {
+    pub fn columns(self, row: usize) -> Option<std::ops::RangeInclusive<usize>> {
+        let (first, last) = (self.0.min(self.1), self.0.max(self.1));
+        (first.row..=last.row).contains(&row).then(|| {
+            let start = if row == first.row { first.column } else { 0 };
+            let end = if row == last.row {
+                last.column
+            } else {
+                usize::MAX
+            };
+            start..=end
+        })
+    }
+}
+
 impl Grid {
-    /// Recover visible text for consumers such as provider sign-in prompts.
-    pub fn contents(&self) -> String {
+    /// Copy an inclusive selection in reading order, joining soft-wrapped rows.
+    /// Selecting either half of a double-width cell copies the whole grapheme.
+    pub fn selected_text(&self, selection: Selection) -> String {
         let mut text = String::new();
-        for row in &self.rows {
-            let occupied = row.cells.iter().rposition(|cell| !cell.text.is_empty());
-            let end = if row.wrapped {
+        let last = selection.0.row.max(selection.1.row);
+        for (y, row) in self.rows.iter().enumerate() {
+            let Some(columns) = selection.columns(y) else {
+                continue;
+            };
+            let content_end = if row.wrapped {
                 row.cells.len()
             } else {
-                occupied.map_or(0, |column| column + 1)
+                row.cells
+                    .iter()
+                    .rposition(|cell| !cell.text.is_empty())
+                    .map_or(0, |x| x + 1)
             };
-            for cell in &row.cells[..end] {
-                if matches!(cell.width, CellWidth::Continuation | CellWidth::WrapSpacer) {
+            for (x, cell) in row.cells[..content_end].iter().enumerate() {
+                if matches!(cell.width, CellWidth::Continuation | CellWidth::WrapSpacer)
+                    || !(columns.contains(&x)
+                        || cell.width == CellWidth::Double && columns.contains(&(x + 1)))
+                {
                     continue;
                 }
                 if cell.text.is_empty() {
@@ -252,10 +288,25 @@ impl Grid {
                     text.push_str(&cell.text);
                 }
             }
-            if !row.wrapped {
+            if !row.wrapped && y < last && y + 1 < self.rows.len() {
                 text.push('\n');
             }
         }
+        text
+    }
+
+    /// Recover visible text for consumers such as provider sign-in prompts.
+    pub fn contents(&self) -> String {
+        let Some(last) = self.rows.len().checked_sub(1) else {
+            return String::new();
+        };
+        let mut text = self.selected_text(Selection(
+            Position { row: 0, column: 0 },
+            Position {
+                row: last,
+                column: usize::MAX,
+            },
+        ));
         text.truncate(text.trim_end_matches('\n').len());
         text
     }

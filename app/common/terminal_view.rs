@@ -1,10 +1,15 @@
 use gpui::{
-    App, Bounds, CursorStyle, Font, FontStyle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Role, SharedString, Size, StatefulInteractiveElement, Styled, TextAlign,
-    TextRun, UnderlineStyle, canvas, div, fill, point, px, rgb, size,
+    App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, Font,
+    FontFallbacks, FontStyle, FontWeight, HitboxBehavior, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Pixels, Role, ShapedLine, SharedString, Size,
+    StatefulInteractiveElement, Styled, TextAlign, TextRun, UnderlineStyle, canvas, div, fill,
+    point, px, rgb, size,
 };
-use ox_host_web::terminal_protocol::{CellWidth, Grid, web_links};
-use std::{collections::HashMap, ops::Range};
+use gpui_component::input::{Input, InputEvent, InputState};
+use ox_host_web::terminal_protocol::{
+    CellWidth, Grid, Position, Row as GridRow, Selection, web_links,
+};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
 pub(crate) fn cell_advance(cx: &App, font: &Font, font_size: Pixels) -> Pixels {
     cx.text_system()
@@ -24,6 +29,7 @@ struct Cell {
     background: u32,
     bold: bool,
     italic: bool,
+    shape: RefCell<Option<Rc<ShapedLine>>>,
 }
 
 struct Link {
@@ -31,45 +37,48 @@ struct Link {
     url: SharedString,
 }
 
-#[derive(Default)]
 struct Row {
+    source: GridRow,
+    cursor: Option<u16>,
+    text: String,
     cells: Vec<Cell>,
-    links: Vec<Link>,
 }
 
-fn grid_contents(grid: &Grid, [foreground, background, accent]: [u32; 3]) -> (String, Vec<Row>) {
-    let mut text = String::new();
-    let mut rows = Vec::with_capacity(grid.rows.len());
-    for (y, row) in grid.rows.iter().enumerate() {
-        let mut cells = Vec::with_capacity(row.cells.len());
-        for (x, cell) in row.cells.iter().enumerate() {
+impl Row {
+    fn new(
+        source: &GridRow,
+        cursor: Option<u16>,
+        [foreground, background, accent]: [u32; 3],
+    ) -> Self {
+        let mut text = String::new();
+        let mut cells = Vec::with_capacity(source.cells.len());
+        for (x, cell) in source.cells.iter().enumerate() {
             if cell.width == CellWidth::Continuation {
                 continue;
             }
-            let end = x + if cell.width == CellWidth::Double {
+            let span = if cell.width == CellWidth::Double {
                 2
             } else {
                 1
             };
-            let columns = x..end.min(row.cells.len());
-            let caret = grid.cursor.is_some_and(|(row, col)| {
-                usize::from(row) == y && columns.contains(&usize::from(col))
-            });
+            let columns = x..(x + span).min(source.cells.len());
             let mut fg = color(cell.foreground, foreground);
             let mut bg = color(cell.background, background);
             if cell.inverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            if caret {
+            if cursor.is_some_and(|col| columns.contains(&usize::from(col))) {
                 fg = background;
                 bg = accent;
             }
             let start = text.len();
-            text.push_str(if cell.text.is_empty() {
-                " "
-            } else {
-                &cell.text
-            });
+            if cell.width != CellWidth::WrapSpacer {
+                text.push_str(if cell.text.is_empty() {
+                    " "
+                } else {
+                    &cell.text
+                });
+            }
             cells.push(Cell {
                 columns,
                 bytes: start..text.len(),
@@ -77,45 +86,367 @@ fn grid_contents(grid: &Grid, [foreground, background, accent]: [u32; 3]) -> (St
                 background: bg,
                 bold: cell.bold,
                 italic: cell.italic,
+                shape: RefCell::default(),
             });
         }
-        if !row.wrapped {
-            text.push('\n');
-        }
-        rows.push(Row {
+        Self {
+            source: source.clone(),
+            cursor,
+            text,
             cells,
-            ..Row::default()
-        });
-    }
-    let links = web_links(&text);
-    let mut links = links.iter().peekable();
-    for row in &mut rows {
-        let Some(last) = row.cells.last() else {
-            continue;
-        };
-        while let Some((range, url)) = links.peek() {
-            if range.start >= last.bytes.end {
-                break;
-            }
-            let start = row
-                .cells
-                .partition_point(|cell| cell.bytes.end <= range.start);
-            let end = row
-                .cells
-                .partition_point(|cell| cell.bytes.start < range.end);
-            if start < end {
-                row.links.push(Link {
-                    columns: row.cells[start].columns.start..row.cells[end - 1].columns.end,
-                    url: url.as_str().into(),
-                });
-            }
-            if range.end > last.bytes.end {
-                break;
-            }
-            links.next();
         }
     }
-    (text, rows)
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn word_at(&self, position: Position) -> Selection {
+        let index = self
+            .cells
+            .partition_point(|cell| cell.columns.end <= position.column);
+        let Some(cell) = self.cells.get(index) else {
+            return Selection(position, position);
+        };
+        let is_word = |cell: &Cell| {
+            self.text[cell.bytes.clone()]
+                .chars()
+                .any(|character| !character.is_whitespace())
+        };
+        if !is_word(cell) {
+            return Selection(position, position);
+        }
+        let first = self.cells[..index]
+            .iter()
+            .rposition(|cell| !is_word(cell))
+            .map_or(0, |i| i + 1);
+        let last = self.cells[index + 1..]
+            .iter()
+            .position(|cell| !is_word(cell))
+            .map_or(self.cells.len() - 1, |i| index + i);
+        Selection(
+            Position {
+                column: self.cells[first].columns.start,
+                ..position
+            },
+            Position {
+                column: self.cells[last].columns.end - 1,
+                ..position
+            },
+        )
+    }
+}
+
+#[derive(Default)]
+struct Gesture {
+    selection: Option<Selection>,
+    anchor: Option<Selection>,
+    suppress_link: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Display {
+    rows: Vec<Rc<Row>>,
+    layout: Option<(Font, Pixels, Size<Pixels>, [u32; 3])>,
+    gesture: Rc<RefCell<Gesture>>,
+    zoom: i8,
+    search: Option<Entity<InputState>>,
+    font_field: Option<Entity<InputState>>,
+    font_family: Option<SharedString>,
+}
+
+impl Display {
+    pub(crate) fn font_size(&self, base: Pixels) -> Pixels {
+        base * 1.1_f32.powi(i32::from(self.zoom))
+    }
+
+    pub(crate) fn zoom(&mut self, delta: i8) {
+        self.zoom = if delta == 0 {
+            0
+        } else {
+            (self.zoom + delta).clamp(-5, 8)
+        };
+    }
+
+    pub(crate) fn font(&self, default: impl Into<SharedString>) -> Font {
+        let family = self
+            .font_family
+            .clone()
+            .or_else(|| {
+                std::env::var("OX_TERMINAL_FONT")
+                    .ok()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| name.trim().to_owned().into())
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| default.into());
+        let mut font = gpui::font(family);
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Symbols Nerd Font Mono".into(),
+            "JetBrainsMono Nerd Font Mono".into(),
+        ]));
+        font
+    }
+
+    pub(crate) fn toggle_font_field<V: 'static>(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<V>,
+    ) {
+        use gpui::Focusable as _;
+        if self.font_field.take().is_some() {
+            return;
+        }
+        let family = self
+            .font_family
+            .clone()
+            .or_else(|| std::env::var("OX_TERMINAL_FONT").ok().map(Into::into))
+            .unwrap_or_default();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(family)
+                .placeholder("Terminal font family")
+        });
+        input.focus_handle(cx).focus(window, cx);
+        self.font_field = Some(input);
+    }
+
+    pub(crate) fn apply_font(&mut self, cx: &App) {
+        if let Some(input) = self.font_field.take() {
+            // An empty override selects the platform default, including when
+            // the terminal was launched with a configured environment value.
+            self.font_family = Some(input.read(cx).value().trim().to_owned().into());
+        }
+    }
+
+    pub(crate) fn font_field(&self) -> Option<Input> {
+        self.font_field.as_ref().map(Input::new)
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        let mut gesture = self.gesture.borrow_mut();
+        gesture.selection = None;
+        gesture.anchor = None;
+    }
+
+    pub(crate) fn selected_text(&self, grid: &Grid) -> Option<String> {
+        self.gesture
+            .borrow()
+            .selection
+            .filter(|selection| self.selection_valid(*selection, grid))
+            .map(|selection| grid.selected_text(selection))
+            .filter(|text| !text.is_empty())
+    }
+
+    pub(crate) fn copy(&self, grid: Option<&Grid>, cx: &mut App) -> bool {
+        if let Some(text) = grid.and_then(|grid| self.selected_text(grid)) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn copy_shortcut(event: &KeyDownEvent) -> bool {
+        let key = &event.keystroke;
+        let m = key.modifiers;
+        key.key == "c" && (m.platform || m.control && m.shift)
+    }
+
+    pub(crate) fn zoom_shortcut(event: &KeyDownEvent) -> Option<i8> {
+        let key = &event.keystroke;
+        let m = key.modifiers;
+        if !(m.platform || m.control && m.shift) || m.alt {
+            return None;
+        }
+        match key.key.as_str() {
+            "=" | "+" => Some(1),
+            "-" | "_" => Some(-1),
+            "0" | ")" => Some(0),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn select_all(&mut self, grid: &Grid) {
+        let Some(last_row) = grid.rows.last() else {
+            return;
+        };
+        self.gesture.borrow_mut().selection = Some(Selection(
+            Position { row: 0, column: 0 },
+            Position {
+                row: grid.rows.len() - 1,
+                column: last_row.cells.len().saturating_sub(1),
+            },
+        ));
+    }
+
+    pub(crate) fn search_open(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub(crate) fn toggle_search<V: 'static>(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<V>,
+    ) {
+        use gpui::Focusable as _;
+        if self.search.take().is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in viewport"));
+        input.focus_handle(cx).focus(window, cx);
+        cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        self.search = Some(input);
+    }
+
+    pub(crate) fn search_field(&self) -> Option<Input> {
+        self.search.as_ref().map(Input::new)
+    }
+
+    fn selection_valid(&self, selection: Selection, grid: &Grid) -> bool {
+        self.rows.len() == grid.rows.len()
+            && self
+                .rows
+                .iter()
+                .zip(&grid.rows)
+                .enumerate()
+                .all(|(y, (old, new))| selection.columns(y).is_none() || old.source == *new)
+    }
+
+    fn prepare(
+        &mut self,
+        grid: &Grid,
+        colors: [u32; 3],
+        font: &Font,
+        font_size: Pixels,
+        cell_size: Size<Pixels>,
+    ) {
+        if self
+            .gesture
+            .borrow()
+            .selection
+            .is_some_and(|selection| !self.selection_valid(selection, grid))
+        {
+            self.clear_selection();
+        }
+        let layout = (font.clone(), font_size, cell_size, colors);
+        if self.layout.as_ref() != Some(&layout) {
+            self.rows.clear();
+            self.layout = Some(layout);
+        }
+        self.rows.truncate(grid.rows.len());
+        for (y, source) in grid.rows.iter().enumerate() {
+            let cursor = grid
+                .cursor
+                .filter(|(row, _)| usize::from(*row) == y)
+                .map(|(_, col)| col);
+            match self.rows.get_mut(y) {
+                Some(row) if row.source == *source && row.cursor == cursor => {}
+                Some(row) => *row = Rc::new(Row::new(source, cursor, colors)),
+                None => self.rows.push(Rc::new(Row::new(source, cursor, colors))),
+            }
+        }
+    }
+
+    pub(crate) fn view<V: 'static>(
+        &mut self,
+        grid: &Grid,
+        colors: [u32; 3],
+        font: Font,
+        font_size: Pixels,
+        cell_size: Size<Pixels>,
+        cx: &Context<V>,
+    ) -> impl IntoElement + use<V> {
+        self.prepare(grid, colors, &font, font_size, cell_size);
+        let query = self
+            .search
+            .as_ref()
+            .map(|input| input.read(cx).value())
+            .unwrap_or_default();
+        let (links, matches) = annotations(&self.rows, &query);
+        let gesture = self.gesture.clone();
+        let entity = cx.entity();
+        render_grid(
+            self.rows.clone(),
+            links,
+            matches,
+            colors,
+            font,
+            font_size,
+            cell_size,
+            usize::from(grid.size.1),
+            gesture,
+            move |cx| cx.notify(entity.entity_id()),
+        )
+    }
+}
+
+type RowMatches = Vec<Vec<Range<usize>>>;
+
+// Search the supplied viewport, including rows reached by scrolling. Soft wraps
+// share a text line so matches and links can span physical rows.
+fn annotations(rows: &[Rc<Row>], query: &str) -> (Vec<Vec<Link>>, RowMatches) {
+    let mut text = String::new();
+    let offsets: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let offset = text.len();
+            text.push_str(&row.text);
+            if !row.source.wrapped {
+                text.push('\n');
+            }
+            offset
+        })
+        .collect();
+    let links = web_links(&text);
+    let matches: Vec<_> = if query.is_empty() {
+        Vec::new()
+    } else {
+        text.match_indices(query)
+            .map(|(start, found)| start..start + found.len())
+            .collect()
+    };
+    let mut next_link = 0;
+    let mut next_match = 0;
+    rows.iter()
+        .zip(offsets)
+        .map(|(row, offset)| {
+            let end = offset + row.text.len();
+            next_link += links[next_link..].partition_point(|(range, _)| range.end <= offset);
+            next_match += matches[next_match..].partition_point(|range| range.end <= offset);
+            let link_targets = links[next_link..]
+                .iter()
+                .take_while(|(range, _)| range.start < end)
+                .filter_map(|(range, url)| {
+                    Some(Link {
+                        columns: columns(row, offset, range)?,
+                        url: url.as_str().into(),
+                    })
+                })
+                .collect();
+            let highlights = matches[next_match..]
+                .iter()
+                .take_while(|range| range.start < end)
+                .filter_map(|range| columns(row, offset, range))
+                .collect();
+            (link_targets, highlights)
+        })
+        .unzip()
+}
+
+fn columns(row: &Row, offset: usize, range: &Range<usize>) -> Option<Range<usize>> {
+    let first = row
+        .cells
+        .partition_point(|cell| offset + cell.bytes.end <= range.start);
+    let end = row
+        .cells
+        .partition_point(|cell| offset + cell.bytes.start < range.end);
+    let cells = row.cells.get(first..end)?;
+    let start = cells.iter().find(|cell| !cell.bytes.is_empty())?;
+    let last = cells.iter().rfind(|cell| !cell.bytes.is_empty())?;
+    Some(start.columns.start..last.columns.end)
 }
 
 fn cell_bounds(cells: Size<Pixels>, y: usize, columns: &Range<usize>) -> Bounds<Pixels> {
@@ -125,26 +456,83 @@ fn cell_bounds(cells: Size<Pixels>, y: usize, columns: &Range<usize>) -> Bounds<
     }
 }
 
-pub(crate) fn view(
-    grid: &Grid,
-    colors: [u32; 3],
+// Light box drawing uses one stroke per axis and reaches the cell edges.
+fn box_strokes(glyph: &str) -> Option<[bool; 4]> {
+    let strokes = match glyph {
+        "─" => [true, true, false, false],
+        "│" => [false, false, true, true],
+        "┌" => [false, true, false, true],
+        "┐" => [true, false, false, true],
+        "└" => [false, true, true, false],
+        "┘" => [true, false, true, false],
+        "├" => [false, true, true, true],
+        "┤" => [true, false, true, true],
+        "┬" => [true, true, false, true],
+        "┴" => [true, true, true, false],
+        "┼" => [true, true, true, true],
+        _ => return None,
+    };
+    Some(strokes)
+}
+
+fn paint_box(
+    rect: Bounds<Pixels>,
+    [left, right, up, down]: [bool; 4],
+    foreground: u32,
+    window: &mut gpui::Window,
+) {
+    let ink = rgb(foreground);
+    let center = rect.center();
+    let stroke = px(1.);
+    let half = stroke / 2.;
+    if left || right {
+        let start = if left { rect.left() } else { center.x - half };
+        let end = if right { rect.right() } else { center.x + half };
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(start, center.y - half),
+                size: size(end - start, stroke),
+            },
+            ink,
+        ));
+    }
+    if up || down {
+        let start = if up { rect.top() } else { center.y - half };
+        let end = if down { rect.bottom() } else { center.y + half };
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(center.x - half, start),
+                size: size(stroke, end - start),
+            },
+            ink,
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_grid(
+    rows: Vec<Rc<Row>>,
+    links: Vec<Vec<Link>>,
+    matches: RowMatches,
+    [_, background, accent]: [u32; 3],
     font: Font,
     font_size: Pixels,
     cell_size: Size<Pixels>,
-) -> impl IntoElement + use<> {
-    let (text, rows) = grid_contents(grid, colors);
-    let [_, background, accent] = colors;
-    let cols = usize::from(grid.size.1);
+    cols: usize,
+    gesture: Rc<RefCell<Gesture>>,
+    notify: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
     let mut view = div()
         .relative()
         .flex_shrink_0()
         .w(cell_size.width * cols)
         .h(cell_size.height * rows.len());
 
-    for (y, row) in rows.iter().enumerate() {
-        for (index, link) in row.links.iter().enumerate() {
+    for (y, links) in links.iter().enumerate() {
+        for (index, link) in links.iter().enumerate() {
             let bounds = cell_bounds(cell_size, y, &link.columns);
             let url = link.url.clone();
+            let gesture = gesture.clone();
             view = view.child(
                 div()
                     .id(("terminal-link", y * cols + index))
@@ -153,87 +541,128 @@ pub(crate) fn view(
                     .top(bounds.origin.y)
                     .w(bounds.size.width)
                     .h(bounds.size.height)
+                    .tab_index(0)
                     .role(Role::Link)
                     .aria_label(url.clone())
                     .cursor(CursorStyle::PointingHand)
-                    .on_click(move |_, _, cx| cx.open_url(url.as_str())),
+                    .on_click(move |event, _, cx| {
+                        if event.is_keyboard() || !gesture.borrow().suppress_link {
+                            cx.open_url(url.as_str());
+                        }
+                    }),
             );
         }
     }
 
+    let notify = Rc::new(notify);
     view.child(
         canvas(
-            |_, _, _| (),
-            move |bounds, (), window, cx| {
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, cx| {
                 let mask = window.content_mask().bounds;
-                let mut shapes = HashMap::new();
+                register_selection(
+                    bounds,
+                    hitbox,
+                    cell_size,
+                    &rows,
+                    gesture.clone(),
+                    notify.clone(),
+                    window,
+                );
+                let selection = gesture.borrow().selection;
+                let mut shaped = HashMap::new();
                 for (y, row) in rows.iter().enumerate() {
-                    let mut row_bounds = cell_bounds(cell_size, y, &(0..cols));
-                    row_bounds.origin += bounds.origin;
+                    let row_bounds = cell_bounds(cell_size, y, &(0..cols)) + bounds.origin;
                     if !row_bounds.intersects(&mask) {
                         continue;
                     }
+                    let selected_columns = selection.and_then(|selection| selection.columns(y));
+                    let highlight = |cell: &Cell| {
+                        if selected_columns.as_ref().is_some_and(|selected| {
+                            *selected.start() < cell.columns.end
+                                && *selected.end() >= cell.columns.start
+                        }) {
+                            0.45
+                        } else if matches[y].iter().any(|found| {
+                            found.start < cell.columns.end && found.end > cell.columns.start
+                        }) {
+                            0.25
+                        } else {
+                            0.
+                        }
+                    };
 
-                    for (index, cell) in row.cells.iter().enumerate() {
-                        if cell.background == background {
-                            continue;
-                        }
-                        // Paint adjacent cells of the same color in one quad.
-                        if index > 0
-                            && row.cells[index - 1].background == cell.background
-                            && row.cells[index - 1].columns.end == cell.columns.start
-                        {
-                            continue;
-                        }
+                    let mut cells = row.cells.iter().peekable();
+                    while let Some(cell) = cells.next() {
+                        let tint = highlight(cell);
                         let mut columns = cell.columns.clone();
-                        for next in &row.cells[index + 1..] {
+                        while let Some(next) = cells.peek() {
                             if next.background != cell.background
                                 || next.columns.start != columns.end
+                                || highlight(next) != tint
                             {
                                 break;
                             }
                             columns.end = next.columns.end;
+                            cells.next();
                         }
-                        let mut rect = cell_bounds(cell_size, y, &columns);
-                        rect.origin += bounds.origin;
-                        window.paint_quad(fill(rect, rgb(cell.background)));
+                        let rect = cell_bounds(cell_size, y, &columns) + bounds.origin;
+                        if cell.background != background {
+                            window.paint_quad(fill(rect, rgb(cell.background)));
+                        }
+                        if tint > 0. {
+                            window.paint_quad(fill(
+                                rect,
+                                gpui::Hsla::from(rgb(accent)).opacity(tint),
+                            ));
+                        }
                     }
 
                     for cell in &row.cells {
-                        let glyph = &text[cell.bytes.clone()];
-                        if glyph == " " {
+                        let glyph = &row.text[cell.bytes.clone()];
+                        if glyph.is_empty() || glyph == " " {
                             continue;
                         }
-                        let mut rect = cell_bounds(cell_size, y, &cell.columns);
-                        rect.origin += bounds.origin;
+                        let rect = cell_bounds(cell_size, y, &cell.columns) + bounds.origin;
                         if !rect.intersects(&mask) {
                             continue;
                         }
+                        if !cell.bold
+                            && !cell.italic
+                            && let Some(strokes) = box_strokes(glyph)
+                        {
+                            paint_box(rect, strokes, cell.foreground, window);
+                            continue;
+                        }
                         // Shape a complete grapheme with fallback, then anchor it to its grid cell.
-                        let line = shapes
-                            .entry((glyph, cell.bold, cell.italic, cell.foreground))
-                            .or_insert_with(|| {
-                                let mut font = font.clone();
-                                if cell.bold {
-                                    font.weight = FontWeight::BOLD;
-                                }
-                                if cell.italic {
-                                    font.style = FontStyle::Italic;
-                                }
-                                window.text_system().shape_line(
-                                    glyph.into(),
-                                    font_size,
-                                    &[TextRun {
-                                        len: glyph.len(),
-                                        font,
-                                        color: rgb(cell.foreground).into(),
-                                        background_color: None,
-                                        underline: None,
-                                        strikethrough: None,
-                                    }],
-                                    None,
-                                )
-                            });
+                        let mut shape = cell.shape.borrow_mut();
+                        let line = shape.get_or_insert_with(|| {
+                            shaped
+                                .entry((glyph, cell.bold, cell.italic, cell.foreground))
+                                .or_insert_with(|| {
+                                    let mut font = font.clone();
+                                    if cell.bold {
+                                        font.weight = FontWeight::BOLD;
+                                    }
+                                    if cell.italic {
+                                        font.style = FontStyle::Italic;
+                                    }
+                                    Rc::new(window.text_system().shape_line(
+                                        glyph.into(),
+                                        font_size,
+                                        &[TextRun {
+                                            len: glyph.len(),
+                                            font,
+                                            color: rgb(cell.foreground).into(),
+                                            background_color: None,
+                                            underline: None,
+                                            strikethrough: None,
+                                        }],
+                                        None,
+                                    ))
+                                })
+                                .clone()
+                        });
                         window.with_content_mask(
                             Some(gpui::ContentMask { bounds: rect }),
                             |window| {
@@ -249,7 +678,7 @@ pub(crate) fn view(
                         );
                     }
 
-                    for link in &row.links {
+                    for link in &links[y] {
                         let rect = cell_bounds(cell_size, y, &link.columns);
                         window.paint_underline(
                             bounds.origin + rect.origin + point(px(0.), cell_size.height - px(2.)),
@@ -264,8 +693,111 @@ pub(crate) fn view(
                 }
             },
         )
+        .absolute()
+        .top_0()
+        .left_0()
         .size_full(),
     )
+}
+
+fn register_selection(
+    bounds: Bounds<Pixels>,
+    hitbox: gpui::Hitbox,
+    cell_size: Size<Pixels>,
+    rows: &[Rc<Row>],
+    gesture: Rc<RefCell<Gesture>>,
+    notify: Rc<impl Fn(&mut App) + 'static>,
+    window: &mut gpui::Window,
+) {
+    let row_count = rows.len();
+    let col_count = rows.first().map_or(0, |row| row.source.cells.len());
+    if row_count == 0 || col_count == 0 {
+        return;
+    }
+    let position = move |point: gpui::Point<Pixels>| {
+        let offset = point - bounds.origin;
+        Position {
+            row: ((f32::from(offset.y) / f32::from(cell_size.height)) as usize).min(row_count - 1),
+            column: ((f32::from(offset.x) / f32::from(cell_size.width)) as usize)
+                .min(col_count - 1),
+        }
+    };
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        let start = gesture.clone();
+        let repaint = notify.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture
+                || event.button != MouseButton::Left
+                || !hitbox.is_hovered(window)
+            {
+                return;
+            }
+            let mut gesture = start.borrow_mut();
+            let target = position(event.position);
+            gesture.anchor = Some(Selection(target, target));
+            gesture.selection = None;
+            gesture.suppress_link = false;
+            repaint(cx);
+        });
+        let drag = gesture.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase != DispatchPhase::Capture || event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let mut gesture = drag.borrow_mut();
+            if let Some(Selection(anchor, _)) = gesture.anchor {
+                let target = position(event.position);
+                if target != anchor || gesture.selection.is_some() {
+                    gesture.selection = Some(Selection(anchor, target));
+                    gesture.suppress_link = true;
+                    notify(cx);
+                }
+            }
+        });
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                gesture.borrow_mut().anchor = None;
+            }
+        });
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        use gpui::{LongPressEvent, TouchPhase};
+        let rows = rows.to_vec();
+        window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let mut gesture = gesture.borrow_mut();
+            let target = position(event.position);
+            match event.phase {
+                TouchPhase::Started if hitbox.is_hovered_at(event.position, window) => {
+                    let row = &rows[target.row];
+                    let word = row.word_at(target);
+                    gesture.anchor = Some(word);
+                    gesture.selection = Some(word);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    notify(cx);
+                }
+                TouchPhase::Moved if gesture.anchor.is_some() => {
+                    gesture.selection = gesture.anchor.map(|word| {
+                        if target < word.0 {
+                            Selection(target, word.1)
+                        } else {
+                            Selection(word.0, word.1.max(target))
+                        }
+                    });
+                    notify(cx);
+                }
+                TouchPhase::Ended | TouchPhase::Cancelled => gesture.anchor = None,
+                _ => {}
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +805,18 @@ mod tests {
     use super::*;
 
     const COLORS: [u32; 3] = [0xffffff, 0x112233, 0xaabbcc];
+
+    fn prepare(grid: &Grid) -> Display {
+        let mut display = Display::default();
+        display.prepare(
+            grid,
+            COLORS,
+            &gpui::font("monospace"),
+            px(13.),
+            size(px(8.25), px(18.)),
+        );
+        display
+    }
 
     #[test]
     fn grid_positions_use_cell_width_after_wide_and_combining_text() {
@@ -284,8 +828,9 @@ mod tests {
         )
         .unwrap();
         let cell_size = size(px(8.25), px(18.));
-        let (text, rows) = grid_contents(&grid, COLORS);
-        let cells = &rows[0].cells;
+        let display = prepare(&grid);
+        let text = &display.rows[0].text;
+        let cells = &display.rows[0].cells;
         assert_eq!(cells.len(), 5);
         assert_eq!(
             cell_bounds(cell_size, 0, &cells[0].columns).size.width,
@@ -311,8 +856,8 @@ mod tests {
         assert_eq!(cells[3].foreground, COLORS[1]);
 
         grid.cursor = Some((0, 1));
-        let (_, rows) = grid_contents(&grid, COLORS);
-        let wide_cursor = &rows[0].cells[0];
+        let display = prepare(&grid);
+        let wide_cursor = &display.rows[0].cells[0];
         assert_eq!(wide_cursor.columns, 0..2);
         assert_eq!(wide_cursor.background, COLORS[2]);
     }
@@ -327,9 +872,10 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let (_, rows) = grid_contents(&grid, COLORS);
-        let first = &rows[0].links[0];
-        let second = &rows[1].links[0];
+        let display = prepare(&grid);
+        let (links, _) = annotations(&display.rows, "");
+        let first = &links[0][0];
+        let second = &links[1][0];
         assert_eq!(first.url.as_str(), "https://x.io/");
         assert_eq!(first.url, second.url);
         assert_eq!(first.columns, 3..11);
@@ -338,5 +884,105 @@ mod tests {
         let bounds = cell_bounds(cell_size, 1, &second.columns);
         assert_eq!(bounds.origin, point(px(0.), px(18.)));
         assert_eq!(bounds.size.width, px(33.));
+    }
+
+    #[test]
+    fn terminal_golden_grid_maps_fallback_glyphs_boxes_and_highlights() {
+        let grid = serde_json::from_str(
+            r#"{"size":[2,8],"rows":[
+                {"w":true,"cells":[{"t":"┌"},{"t":"─"},{"t":"┐"},{"t":"界","w":"d"},{"w":"c"},
+                    {"t":"👩‍💻","w":"d"},{"w":"c"},{"w":"w"}]},
+                {"cells":[{"t":"é","v":true},{"t":"└"},{"t":"─"},{"t":"┘"},{"t":"󰆍"},{},{},{}]}
+            ]}"#,
+        )
+        .unwrap();
+        let display = prepare(&grid);
+        let golden: Vec<Vec<_>> = display
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .filter_map(|cell| {
+                        let glyph = &row.text[cell.bytes.clone()];
+                        (!glyph.trim().is_empty())
+                            .then(|| (cell.columns.clone(), glyph, box_strokes(glyph)))
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            golden,
+            [
+                vec![
+                    (0..1, "┌", Some([false, true, false, true])),
+                    (1..2, "─", Some([true, true, false, false])),
+                    (2..3, "┐", Some([true, false, false, true])),
+                    (3..5, "界", None),
+                    (5..7, "👩‍💻", None),
+                ],
+                vec![
+                    (0..1, "é", None),
+                    (1..2, "└", Some([false, true, true, false])),
+                    (2..3, "─", Some([true, true, false, false])),
+                    (3..4, "┘", Some([true, false, true, false])),
+                    (4..5, "󰆍", None),
+                ],
+            ]
+        );
+        let (_, matches) = annotations(&display.rows, "界👩‍💻é");
+        assert_eq!(matches, [vec![3..7], vec![0..1]]);
+        let selection = Selection(
+            Position { row: 1, column: 0 },
+            Position { row: 0, column: 4 },
+        );
+        assert_eq!(grid.selected_text(selection), "界👩‍💻é");
+    }
+
+    #[test]
+    fn terminal_row_cache_invalidates_only_changed_rows_until_metrics_change() {
+        let mut grid: Grid = serde_json::from_str(
+            r#"{"size":[3,2],"cursor":[0,0],"rows":[
+                {"cells":[{"t":"A"},{}]}, {"cells":[{"t":"B"},{}]}, {"cells":[{"t":"C"},{}]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut display = prepare(&grid);
+        let previous = display.rows.clone();
+        let font = gpui::font("monospace");
+        let metrics = size(px(8.25), px(18.));
+        grid.cursor = Some((1, 0));
+        display.prepare(&grid, COLORS, &font, px(13.), metrics);
+        assert!(!Rc::ptr_eq(&display.rows[0], &previous[0]));
+        assert!(!Rc::ptr_eq(&display.rows[1], &previous[1]));
+        assert!(Rc::ptr_eq(&display.rows[2], &previous[2]));
+        let point = Position { row: 2, column: 0 };
+        display.gesture.borrow_mut().selection = Some(Selection(point, point));
+        display.prepare(&grid, COLORS, &font, px(14.), size(px(9.), px(19.)));
+        assert!(!Rc::ptr_eq(&display.rows[2], &previous[2]));
+        assert_eq!(display.selected_text(&grid).as_deref(), Some("C"));
+        grid.rows[2].cells[0].text = "D".into();
+        assert_eq!(display.selected_text(&grid), None);
+        display.prepare(&grid, COLORS, &font, px(14.), size(px(9.), px(19.)));
+        assert_eq!(display.gesture.borrow().selection, None);
+    }
+
+    #[test]
+    fn terminal_selection_preserves_hard_breaks_and_printed_spaces() {
+        let grid: Grid = serde_json::from_str(
+            r#"{"size":[3,4],"rows":[
+                {"cells":[{"t":"A"},{"t":" "},{},{}]},
+                {"cells":[{},{},{},{}]},
+                {"cells":[{"t":"B"},{},{"t":"C"},{}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            grid.selected_text(Selection(
+                Position { row: 0, column: 0 },
+                Position { row: 2, column: 2 }
+            )),
+            "A \n\nB C"
+        );
     }
 }

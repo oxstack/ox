@@ -1,5 +1,5 @@
 //! Reviewed actions and screen updates exchanged on the operator WebSocket.
-pub use ox_terminal_grid::{CellWidth, ClientTheme, Grid};
+pub use ox_terminal_grid::{CellWidth, ClientTheme, Grid, Position, Row, Selection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

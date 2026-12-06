@@ -145,6 +145,7 @@ impl Workspace {
                 preview: None,
                 running: false,
                 grid: None,
+                display: super::display::Display::default(),
                 scroll_remainder: 0.,
                 status: "Connecting…".into(),
                 size: None,
