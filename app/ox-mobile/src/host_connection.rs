@@ -30,9 +30,16 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    /// Clear the view and invalidate any reply still in flight.
+    /// Clear the view and invalidate any reply still in flight, the relay's
+    /// too: the host changed or the page was left.
     pub(crate) fn reset(&mut self) {
         self.relay.cancel();
+        self.reset_check();
+    }
+
+    /// Start the connection check over. A relay change still on its way to
+    /// the host keeps its answer, so the page shows what the host did.
+    fn reset_check(&mut self) {
         self.request = None;
         self.busy = false;
         self.generation = self.generation.wrapping_add(1);
@@ -50,7 +57,8 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
     let Some(client) = app.client.clone() else {
         return;
     };
-    app.host_connection.reset();
+    app.host_connection.reset_check();
+    // Reads nothing while a relay change is still out.
     relay::read(app, window, cx);
     let generation = app.host_connection.generation;
     let origin = app.origin.clone();

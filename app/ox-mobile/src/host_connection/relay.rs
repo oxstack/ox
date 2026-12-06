@@ -7,7 +7,7 @@ use crate::{
     mobile::{Mobile, column},
 };
 use gpui::{
-    AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AppContext as _, Context, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, Task, Window, div, prelude::FluentBuilder as _, rgb,
 };
 use ox_host_web::{
