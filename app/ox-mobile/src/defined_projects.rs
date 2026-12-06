@@ -183,6 +183,43 @@ pub(crate) struct Recent {
     pub parent_hint: Option<String>,
 }
 
+/// The same all-words search used in Activity, including every checkout a project owns.
+pub(crate) fn project_matches(needle: &str, project: &Project) -> bool {
+    use std::borrow::Cow;
+    crate::catalog_rows::activity_matches(
+        needle,
+        std::iter::once(Cow::Borrowed(project.name.as_str()))
+            .chain(project.repository.as_deref().map(Cow::Borrowed))
+            .chain(
+                project
+                    .folders
+                    .iter()
+                    .map(|folder| folder.to_string_lossy()),
+            ),
+    )
+}
+
+impl Recent {
+    pub(crate) fn matches(&self, needle: &str, projects: &[Project]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let project = projects::owner(projects, &self.scope.project);
+        crate::catalog_rows::activity_matches(
+            needle,
+            [
+                self.title.as_str(),
+                self.id.as_str(),
+                &self.scope.project.to_string_lossy(),
+                project.map_or("", |p| p.name.as_str()),
+                project.and_then(|p| p.repository.as_deref()).unwrap_or(""),
+                &self.scope.route.label(),
+                self.scope.route.runtime.name(),
+            ],
+        )
+    }
+}
+
 /// Order threads by recency, preferring live catalog state over disk history.
 pub(crate) fn recent_activity(rows: impl IntoIterator<Item = Recent>) -> Vec<Recent> {
     let mut kept: HashMap<(Scope, String), Recent> = HashMap::new();
@@ -610,6 +647,20 @@ mod tests {
             role: crate::session_tree::Role::Lead,
             parent_hint: None,
         }
+    }
+
+    #[test]
+    fn home_search_finds_projects_and_their_owned_sessions() {
+        let mut studio = project("Studio", &["/work/backend", "/work/ios"]);
+        studio.repository = Some("github.com/team/camera".into());
+        let session = recent("/work/ios/main", "Fix color", 1, true);
+        assert!(project_matches("CAMERA backend", &studio));
+        assert!(!project_matches("audio", &studio));
+        let projects = [studio];
+        assert!(session.matches("studio COLOR codex", &projects));
+        assert!(session.matches("camera ios", &projects));
+        assert!(!session.matches("camera android", &projects));
+        assert!(!session.matches("studio", &[]));
     }
 
     #[test]

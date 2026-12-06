@@ -73,6 +73,8 @@ pub(crate) struct Catalog {
     sort: Sort,
     fold: FoldState,
     search: Entity<InputState>,
+    /// Shared with Home. Materialize the input rope only when its value changes.
+    pub(crate) query: gpui::SharedString,
     scrolling: ScrollRows<(Scope, String)>,
     display_rows: Vec<TreeRow<Row>>,
     counts: TreeCounts,
@@ -96,10 +98,11 @@ enum State {
 impl Catalog {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Mobile>) -> Self {
         let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search by title or project"));
-        let subscription = cx.subscribe_in(&search, window, |app, _, event, _, cx| {
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions and projects"));
+        let subscription = cx.subscribe_in(&search, window, |app, input, event, _, cx| {
             keyboard(event);
             if matches!(event, gpui_component::input::InputEvent::Change) {
+                app.catalog.query = input.read(cx).value();
                 app.catalog.reset_query();
             }
             cx.notify();
@@ -123,6 +126,7 @@ impl Catalog {
             approval_count: 0,
             pinned_projects: Vec::new(),
             search,
+            query: "".into(),
             watch: None,
             startup: None,
             pending: None,
@@ -406,8 +410,7 @@ impl Catalog {
     ) {
         self.stop();
         self.state = State::Loading;
-        self.search
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_search(window, cx);
         let token = self.token;
         let executor = cx.background_executor().clone();
         let task = cx.background_spawn(async move {
@@ -473,8 +476,7 @@ impl Catalog {
         // cleared search needs the one reset. Never both.
         let changed = self.filter != Filter::NeedsApproval;
         self.set_filter(Filter::NeedsApproval);
-        self.search
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_search(window, cx);
         if !changed {
             self.reset_query();
         }
@@ -642,7 +644,7 @@ impl Catalog {
                 })
                 .collect();
             let (display_rows, counts) = if matches!(self.state, State::Ready) {
-                self.rows(projects, cx)
+                self.rows(projects)
             } else {
                 (Vec::new(), TreeCounts::default())
             };
@@ -674,6 +676,42 @@ impl Catalog {
                 catalog.footer(&entity, window, cx)
             }
         })
+    }
+
+    pub(crate) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
+        self.query = "".into();
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    pub(crate) fn search_bar(
+        &self,
+        entity: &Entity<Mobile>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::Div {
+        let has_query = !self.query.is_empty();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(keyboard_on_tap(
+                Input::new(&self.search).min_h(px(arcade::TOUCH_TARGET)),
+                self.search.read(cx).focus_handle(cx),
+            )))
+            .when(has_query, |row| {
+                row.child(
+                    button("catalog-clear-search", "Clear").on_click(window.listener_for(
+                        entity,
+                        |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.catalog.clear_search(window, cx);
+                            app.catalog.reset_query();
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
     }
 
     fn header(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::AnyElement {
@@ -719,29 +757,7 @@ impl Catalog {
                 .child(arcade::section_rule(palette, "PINNED", cx))
                 .child(strip);
         }
-        let has_query = !self.search.read(cx).value().is_empty();
-        view = view.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().flex_1().min_w_0().child(keyboard_on_tap(
-                    Input::new(&self.search),
-                    self.search.read(cx).focus_handle(cx),
-                )))
-                .when(has_query, |row| {
-                    row.child(button("catalog-clear-search", "Clear").on_click(
-                        window.listener_for(entity, |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.catalog
-                                .search
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                            app.catalog.reset_query();
-                            cx.notify();
-                        }),
-                    ))
-                }),
-        );
+        view = view.child(self.search_bar(entity, window, cx));
         match &self.state {
             State::Loading => {
                 return view
@@ -780,7 +796,7 @@ impl Catalog {
                     view =
                         view.child(arcade::card(palette).child(self.controls(entity, window, cx)));
                 }
-                let query = self.search.read(cx).value().to_lowercase();
+                let query = self.query.to_lowercase();
                 let mut drafts: Vec<_> = self
                     .draft_waiting
                     .iter()
@@ -811,7 +827,7 @@ impl Catalog {
                         }))
                 }));
                 if rows.is_empty() && no_drafts {
-                    let searching = !self.search.read(cx).value().trim().is_empty();
+                    let searching = !self.query.trim().is_empty();
                     let filtered = self.filter != Filter::All || searching;
                     view = view.child(
                         arcade::card(palette)
@@ -832,9 +848,7 @@ impl Catalog {
                                                 arcade::haptics::Haptic::Light,
                                             );
                                             app.catalog.set_filter(Filter::All);
-                                            app.catalog.search.update(cx, |input, cx| {
-                                                input.set_value("", window, cx)
-                                            });
+                                            app.catalog.clear_search(window, cx);
                                             app.catalog.reset_query();
                                             cx.notify();
                                         }),
@@ -1290,8 +1304,8 @@ impl Catalog {
         column().child(filters).child(sorts)
     }
 
-    fn rows(&self, projects: &[Project], cx: &App) -> (Vec<TreeRow<Row>>, TreeCounts) {
-        let needle = self.search.read(cx).value().trim().to_lowercase();
+    fn rows(&self, projects: &[Project]) -> (Vec<TreeRow<Row>>, TreeCounts) {
+        let needle = self.query.trim().to_lowercase();
         let filtering = !needle.is_empty() || self.filter != Filter::All;
         let mut inputs = Vec::new();
         for (scope, sessions) in &self.sessions {
@@ -1306,8 +1320,9 @@ impl Catalog {
                     session.title.clone()
                 };
                 // A defined project's name says more than its folder's.
-                let project = crate::defined_projects::owner_name(projects, &scope.project)
-                    .map(str::to_owned)
+                let owner = ox_desk_core::projects::owner(projects, &scope.project);
+                let project = owner
+                    .map(|project| project.name.clone())
                     .or_else(|| {
                         scope
                             .project
@@ -1320,12 +1335,14 @@ impl Catalog {
                     .waiting
                     .get(scope)
                     .is_some_and(|waiting| waiting.contains(id));
-                let text_matches = activity_matches(
+                let text_matches = catalog_rows::activity_matches(
                     &needle,
-                    &[
-                        &title,
+                    [
+                        title.as_str(),
+                        id.as_str(),
                         &project_path,
                         &project,
+                        owner.and_then(|p| p.repository.as_deref()).unwrap_or(""),
                         &route,
                         scope.route.runtime.name(),
                     ],
@@ -1362,42 +1379,6 @@ impl Catalog {
             }
         }
         session_tree::build_tree(inputs, self.sort, filtering, &self.fold)
-    }
-}
-
-/// Multi-word Activity search over a session's title, folder, defined-project
-/// name and route/harness. Every whitespace-separated word must appear in at
-/// least one field, case-insensitively.
-fn activity_matches(needle: &str, fields: &[&str]) -> bool {
-    let fields: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
-    needle.split_whitespace().all(|word| {
-        let word = word.to_lowercase();
-        fields.iter().any(|field| field.contains(&word))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::activity_matches;
-
-    #[test]
-    fn activity_search_matches_project_names_and_harness_routes() {
-        let fields = [
-            "Fix the flaky test",
-            "/work/studio",
-            "Studio Builder",
-            "Codex · subscription",
-            "Codex",
-        ];
-        // A defined project's display name, which is not in the folder path.
-        assert!(activity_matches("studio builder", &fields));
-        assert!(activity_matches("STUDIO flaky", &fields));
-        // The route label and the harness name.
-        assert!(activity_matches("codex", &fields));
-        assert!(activity_matches("subscription", &fields));
-        assert!(!activity_matches("claude", &fields));
-        // Every word must match somewhere.
-        assert!(!activity_matches("studio claude", &fields));
     }
 }
 
