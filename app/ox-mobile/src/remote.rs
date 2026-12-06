@@ -1272,23 +1272,7 @@ impl Drop for CatalogWatch {
 /// when to retry.
 pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
     let mut link = Link::open(&client)?;
-    if !link.caps.iter().any(|cap| cap == "live_catalog") {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Update OX on the host to list sessions across projects.",
-        ));
-    }
-    write_frame(&mut link.socket, &Client::WatchCatalog)?;
-    let first = read_frame(&mut link.input)?;
-    let scopes = match first {
-        Server::Snapshot { scopes, .. } => scopes,
-        Server::Error { message, .. } => return Err(io::Error::other(message)),
-        _ => {
-            return Err(io::Error::other(
-                "This host did not send the live session list.",
-            ));
-        }
-    };
+    let scopes = catalog_snapshot(&mut link)?;
     // The watch answers only the snapshot above, then stays idle.
     link.socket.set_read_timeout(None)?;
     let (sender, events) = flume::bounded::<CatalogEvent>(256);
@@ -1333,6 +1317,44 @@ pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
         socket: link.socket,
         events,
     })
+}
+
+fn catalog_snapshot(link: &mut Link) -> io::Result<Vec<ScopeState>> {
+    if !link.caps.iter().any(|cap| cap == "live_catalog") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Update OX on the host to list sessions across projects.",
+        ));
+    }
+    write_frame(&mut link.socket, &Client::WatchCatalog)?;
+    let first = read_frame(&mut link.input)?;
+    match first {
+        Server::Snapshot { scopes, .. } => Ok(scopes),
+        Server::Error { message, .. } => Err(io::Error::other(message)),
+        _ => Err(io::Error::other(
+            "This host did not send the live session list.",
+        )),
+    }
+}
+
+pub(crate) fn fleet_activity(
+    client: &PairedClient,
+) -> io::Result<crate::host_status::ActivityCounts> {
+    let mut link = Link::open(client)?;
+    catalog_snapshot(&mut link).map(crate::host_status::activity_counts)
+}
+
+pub(crate) fn paired_read_client(pairing: &str) -> io::Result<PairedClient> {
+    let credential = crate::credentials::credential(pairing)?;
+    paired_client(&credential).map(|(_, client)| client)
+}
+
+pub(crate) fn host_resources(
+    client: &PairedClient,
+) -> io::Result<Option<ox_desk_core::host_protocol::HostResources>> {
+    Ok(Link::open(client)?
+        .host_info
+        .and_then(|host| host.resources))
 }
 
 pub(crate) fn host_connection(client: PairedClient) -> io::Result<ConnectionOverview> {

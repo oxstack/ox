@@ -1,12 +1,67 @@
-//! The active host's connection summary for the phone.
-//!
-//! Only fields the host projects for presentation cross into this module: its
-//! profile name, its build version, the protocol the phone and host agreed on,
-//! and how many workers it runs. The rest of the host status (resources,
-//! account usage, labels, ids and error logs) stays in the transport and is
-//! never shown. The detailed checks remain `ox host doctor` on the host.
+//! Presentation of paired host status and fleet telemetry on the phone.
 
+use ox_desk_core::host_protocol::HostResources;
 use std::io;
+
+pub(crate) fn resource_summary(resources: &HostResources) -> String {
+    const GIB: f64 = 1_073_741_824.0;
+    let mut readings = Vec::new();
+    if let Some(cpu) = resources
+        .cpu_usage_percent
+        .filter(|cpu| (0.0..=100.0).contains(cpu))
+    {
+        readings.push(format!("CPU {cpu:.0}%"));
+    } else if resources.load_one_minute.is_finite() && resources.load_one_minute >= 0.0 {
+        readings.push(format!("Load {:.2}", resources.load_one_minute));
+    }
+    if resources.total_memory > 0 {
+        let available = resources.available_memory.min(resources.total_memory) as f64 / GIB;
+        let total = resources.total_memory as f64 / GIB;
+        readings.push(format!("RAM {available:.1} / {total:.1} GiB free"));
+    }
+    readings.join(" · ")
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActivityCounts {
+    pub approvals: usize,
+    pub running: usize,
+}
+
+pub(crate) fn activity_counts(
+    scopes: Vec<ox_desk_core::host_protocol::ScopeState>,
+) -> ActivityCounts {
+    use ox_desk_core::live_catalog::{LiveCatalogEvent, decode_snapshot};
+    let mut counts = ActivityCounts::default();
+    let mut archived = std::collections::HashSet::new();
+    let mut waiting = std::collections::HashSet::new();
+    let Ok(()) = decode_snapshot(scopes, |event| {
+        match event {
+            LiveCatalogEvent::Archived(_, ids) => archived = ids,
+            LiveCatalogEvent::Waiting(_, ids) => waiting = ids,
+            LiveCatalogEvent::DraftWaiting(_, pending) => counts.approvals += usize::from(pending),
+            LiveCatalogEvent::Replace(_, sessions) => {
+                for session in sessions {
+                    if !archived.contains(&session.id) {
+                        if waiting.contains(&session.id) {
+                            counts.approvals += 1;
+                        }
+                        if crate::defined_projects::session_status(&session.status, false)
+                            == crate::defined_projects::Status::Live
+                        {
+                            counts.running += 1;
+                        }
+                    }
+                }
+                archived.clear();
+                waiting.clear();
+            }
+            _ => {}
+        }
+        Ok::<_, std::convert::Infallible>(())
+    });
+    counts
+}
 
 /// The most characters of a host-supplied label this screen shows.
 const MAX_LABEL_CHARS: usize = 64;
@@ -122,6 +177,69 @@ pub(crate) fn connection_error(kind: io::ErrorKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resources_distinguish_measured_cpu_from_legacy_load() {
+        let mut resources: HostResources = serde_json::from_value(serde_json::json!({
+            "os": "linux", "arch": "aarch64", "cpus": 8,
+            "total_memory": 17_179_869_184_u64, "available_memory": 8_589_934_592_u64,
+            "load_one_minute": 1.25, "running_workers": 2
+        }))
+        .unwrap();
+        assert_eq!(
+            resource_summary(&resources),
+            "Load 1.25 · RAM 8.0 / 16.0 GiB free"
+        );
+        resources.cpu_usage_percent = Some(27.0);
+        assert_eq!(
+            resource_summary(&resources),
+            "CPU 27% · RAM 8.0 / 16.0 GiB free"
+        );
+    }
+
+    #[test]
+    fn fleet_counts_only_visible_work_and_keeps_draft_approvals() {
+        use ox_desk_core::{
+            host_protocol::{Scope, ScopeState, SessionView},
+            runtime::Route,
+        };
+        let row = |id: &str, status: &str| SessionView {
+            id: id.into(),
+            title: id.into(),
+            status: status.into(),
+            parent: None,
+            updated_at: 0,
+            capabilities: Vec::new(),
+            detail: serde_json::Value::Null,
+        };
+        let activity = activity_counts(vec![ScopeState {
+            scope: Scope {
+                project: "/repo".into(),
+                route: Route::CODEX_SUBSCRIPTION,
+            },
+            connection: String::new(),
+            capabilities: Vec::new(),
+            sessions: vec![
+                row("running", "running"),
+                row("approval", "idle"),
+                row("archived", "running"),
+            ],
+            asks: Vec::new(),
+            transcripts: Default::default(),
+            detail: serde_json::json!({
+                "archived": ["archived"],
+                "request_threads": ["approval", "archived", "missing"],
+                "draft_requests": ["draft"]
+            }),
+        }]);
+        assert_eq!(
+            activity,
+            ActivityCounts {
+                approvals: 2,
+                running: 1
+            }
+        );
+    }
 
     #[test]
     fn labels_stay_single_line_and_drop_control_characters() {
