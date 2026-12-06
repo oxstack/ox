@@ -8,7 +8,7 @@ use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
 use ox_host_web::{
     Grants, Role,
-    admin::{Device, DeviceClass, PendingPair},
+    admin::{Device, DeviceClass, Pairing, PendingPair},
     relay::{Choice as RelayChoice, Status as RelayStatus},
 };
 use std::{
@@ -208,7 +208,7 @@ impl Remote {
         div().text_size(p.text(Step::Title)).child(title)
     }
     /// The invitation controls: what it grants, and the button that makes it.
-    fn invitation(&self, p: Palette, cx: &Context<Self>) -> Div {
+    fn invitation(&self, p: Palette, pair: Option<&Pairing>, cx: &Context<Self>) -> Div {
         let mut boxes = div().flex().flex_wrap().gap_2().child(button(
             p,
             "remote-grant-terminal",
@@ -238,6 +238,9 @@ impl Remote {
             .flex_col()
             .gap_2()
             .child(super::layout::section(p, "Pair a device"))
+            .when_some(self.qr.as_ref().zip(pair), |form, (image, pair)| {
+                form.child(self.pairing_code(p, image, pair))
+            })
             .when(self.invitation_expired, |form| {
                 form.child(Self::note(p, "Invitation expired. Create another to pair a device."))
             })
@@ -261,6 +264,48 @@ impl Remote {
                     s.submit(Operation::Pair(grants), cx)
                 }),
             ))
+    }
+    fn pairing_code(&self, p: Palette, image: &Arc<Image>, pair: &Pairing) -> Div {
+        let url = pair.url.clone();
+        let qr = crate::platform::layout_probe::mark_element(
+            div()
+                .relative()
+                .size(px(224.))
+                .flex_shrink_0()
+                .child(img(image.clone()).size_full().bg(white())),
+            &"remote-pairing-qr".into(),
+            &"Pairing QR code".into(),
+            true,
+        );
+        let details = crate::kit::col()
+            .flex_1()
+            .min_w(px(154.))
+            .items_start()
+            .gap_2()
+            .child(if self.session.is_some() {
+                "Scan in OX on your phone to pair and open this session."
+            } else {
+                "Scan in OX on your phone, or paste the invitation link in Pair host on your desktop."
+            })
+            .when_some(pair.short_code.as_ref().filter(|_| self.session.is_none()), |col, code| {
+                col.child(format!("Desktop pairing code · {code}"))
+            })
+            .child(Self::note(p, granted(pair.grants)))
+            .child(Self::note(p, "Each role can use this invitation once. It expires in five minutes."))
+            .child(button(
+                p,
+                "remote-copy-link",
+                "Copy invitation link",
+                false,
+                true,
+                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
+            ));
+        crate::kit::row()
+            .flex_wrap()
+            .items_start()
+            .gap_3()
+            .child(qr)
+            .child(details)
     }
     fn login_service(
         &self,
@@ -620,6 +665,18 @@ impl Render for Remote {
         };
         toggle = toggle.child(self.action(p, "remote-refresh", "Refresh", Operation::Status, cx));
         view = view.child(toggle);
+        // An invitation turns remote access on, so it is offered either way.
+        let anchor = self.search_pairing.as_mut().map(|(anchor, scroll)| {
+            if std::mem::take(scroll) {
+                anchor.scroll_to(w, cx);
+            }
+            anchor.clone()
+        });
+        view = view.child(super::layout::search_target(
+            p,
+            anchor,
+            self.invitation(p, host.pairing.as_ref(), cx),
+        ));
         if let Some(service) = &host.host_service {
             view = view.child(self.login_service(p, service, cx));
         }
@@ -664,42 +721,6 @@ impl Render for Remote {
         // A host of an older release reports no relay.
         if let Some(relay) = &host.relay {
             view = view.child(self.relay(p, relay, cx));
-        }
-        // An invitation turns remote access on, so it is offered either way.
-        let anchor = self.search_pairing.as_mut().map(|(anchor, scroll)| {
-            if std::mem::take(scroll) {
-                anchor.scroll_to(w, cx);
-            }
-            anchor.clone()
-        });
-        view = view.child(super::layout::search_target(
-            p,
-            anchor,
-            self.invitation(p, cx),
-        ));
-        if let (Some(image), Some(pair)) = (&self.qr, &host.pairing) {
-            let url = pair.url.clone();
-            view = view.child(Self::note(p, granted(pair.grants)));
-            if self.session.is_none()
-                && let Some(code) = &pair.short_code
-            {
-                view = view.child(format!("Desktop pairing code · {code}"));
-            }
-            view = view
-                .child(if self.session.is_some() {
-                    "Scan in OX on your phone to pair and open this session."
-                } else {
-                    "Waiting for a scan. Scan on your phone or paste the link in Pair host on your desktop. The invitation works once for each role and expires in five minutes."
-                })
-                .child(img(image.clone()).size(px(224.)).bg(white()))
-                .child(button(
-                    p,
-                    "remote-copy-link",
-                    "Copy invitation link",
-                    false,
-                    true,
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
-                ));
         }
         if address.is_some() {
             let now = SystemTime::now()

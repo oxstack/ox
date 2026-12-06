@@ -990,6 +990,11 @@ def remote_access(f):
     wait(key_on)
     assert (state / "iroh-key.json").exists()
     wait(lambda: press("remote-pair"))
+    def full_qr_visible():
+        code = f.control("remote-pairing-qr")
+        return code and code["w"] >= 224 and code["h"] >= 224
+
+    wait(full_qr_visible)
     wait(lambda: "scan" in f.words())
     wait(lambda: press("remote-disable"))
     wait(lambda: not key_on())
