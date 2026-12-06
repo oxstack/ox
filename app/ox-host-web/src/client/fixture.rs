@@ -175,7 +175,7 @@ fn native_desktop() {
             };
             assert!(matches!(
                 serde_json::from_str::<Control>(&text).unwrap(),
-                Control::Error { error } if error.contains("terminal protocol versions")
+                Control::Error { error } if error.contains("no common terminal protocol")
             ));
         }
     });

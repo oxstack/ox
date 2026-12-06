@@ -79,6 +79,31 @@ fn routes_scroll_and_encodes_mouse_and_focus_using_live_modes() {
 }
 
 #[test]
+fn palette_updates_recolor_existing_indexed_cells_in_a_delta() {
+    use ox_terminal_grid::ViewportUpdate;
+    let mut engine = Engine::new((3, 10)).unwrap();
+    engine.process(b"\x1b[31mA");
+    engine.viewport_update(true).unwrap();
+    let mut palette = engine.palette().unwrap();
+    palette[1] = [1, 23, 45];
+    engine
+        .set_theme(&TerminalTheme {
+            palette: Some(palette),
+            ..Default::default()
+        })
+        .unwrap();
+    let ViewportUpdate::Delta(delta) = engine.viewport_update(false).unwrap() else {
+        panic!("theme changed without a resize");
+    };
+    assert!(
+        delta
+            .rows
+            .iter()
+            .any(|(y, row)| *y == 0 && row.cells[0].foreground == Some([1, 23, 45]))
+    );
+}
+
+#[test]
 fn theme_queries_and_grid_use_effective_colors() {
     let mut engine = Engine::new((3, 10)).unwrap();
     let mut palette = engine.palette().unwrap();

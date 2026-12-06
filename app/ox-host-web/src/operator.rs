@@ -866,6 +866,19 @@ async fn manage(
             };
             let mut updates = session.changed.subscribe();
             if matches!(request.preset, Preset::Attach) {
+                if let Some(client_theme) = request.protocols.theme {
+                    if session
+                        .screen
+                        .lock()
+                        .unwrap()
+                        .set_theme(&theme(client_theme))
+                        .is_err()
+                    {
+                        ws.send_error("Could not apply the terminal theme.").await;
+                        return;
+                    }
+                    session.refresh();
+                }
                 attach(app, grant, ws, &session, updates, revoked).await;
             } else {
                 session.close();
