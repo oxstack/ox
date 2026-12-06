@@ -381,26 +381,42 @@ async fn answers(connection: &Connection) -> bool {
 /// timeout. So a connection that falls silent, or that may have lost its
 /// network, is asked for an answer; without one it is closed, which ends its
 /// streams at once and lets their owners connect again.
+///
+/// A connection requests no longer use is kept open only by the streams
+/// still on it: the watcher then holds it just while it looks, so it closes
+/// with its last stream.
 async fn watch(id: EndpointId, connection: Connection) {
     let heard = |c: &Connection| c.stats().udp_rx.datagrams;
+    let weak = connection.weak_handle();
+    let stable = connection.stable_id();
+    let closed = weak.closed();
+    tokio::pin!(closed);
     let mut packets = heard(&connection);
     let mut since = Instant::now();
+    let mut kept = Some(connection);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::select! {
-            _ = connection.closed() => break,
-            _ = CHECK.notified() => {}
-            _ = tick.tick() => {
-                let now = heard(&connection);
-                if now != packets {
-                    packets = now;
-                    since = Instant::now();
-                    continue;
-                }
-                if since.elapsed() < SILENT {
-                    continue;
-                }
+        if kept.is_some() && !live(id).is_some_and(|c| c.stable_id() == stable) {
+            kept = None;
+        }
+        let asked = tokio::select! {
+            _ = &mut closed => break,
+            _ = CHECK.notified() => true,
+            _ = tick.tick() => false,
+        };
+        let Some(connection) = kept.clone().or_else(|| weak.upgrade()) else {
+            break;
+        };
+        if !asked {
+            let now = heard(&connection);
+            if now != packets {
+                packets = now;
+                since = Instant::now();
+                continue;
+            }
+            if since.elapsed() < SILENT {
+                continue;
             }
         }
         if !answers(&connection).await {
@@ -410,7 +426,7 @@ async fn watch(id: EndpointId, connection: Connection) {
         packets = heard(&connection);
         since = Instant::now();
     }
-    evict(id, connection.stable_id());
+    evict(id, stable);
 }
 
 /// One dial per host at a time: callers that arrive while a host is being
@@ -775,8 +791,25 @@ mod tests {
         let current = open(&host.origin).await.unwrap().connection();
         forget(&host.origin, current.wrapping_add(1));
         assert_eq!(live(host.id).unwrap().stable_id(), current);
+        let stream = open(&host.origin).await.unwrap();
+        let retired = live(host.id).unwrap().weak_handle();
         forget(&host.origin, current);
         assert!(live(host.id).is_none());
+        // The host still answers, so the stream on the retired connection
+        // goes on, and the connection closes when that stream is gone. A
+        // client whose requests keep failing does not collect connections.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(
+            retired
+                .upgrade()
+                .is_some_and(|c| c.close_reason().is_none())
+        );
+        let closed = retired.closed();
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(3), closed)
+            .await
+            .expect("a retired connection closes with its last stream");
+        assert!(retired.upgrade().is_none_or(|c| c.close_reason().is_some()));
     }
 
     #[test]
