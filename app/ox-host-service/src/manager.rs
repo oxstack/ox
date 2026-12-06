@@ -61,7 +61,10 @@ pub(super) fn installed() -> io::Result<bool> {
     Ok(owned_contents(&unit_path()?)?.is_some())
 }
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+// launchctl kickstart can wait out launchd's default 10s ThrottleInterval
+// after a rapid restart, and systemctl stop/disable --now waits for graceful
+// shutdown. Keep a 30s upper bound so stuck managers still fail cleanly.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn run(tool: &str, args: &[&OsStr]) -> io::Result<()> {
