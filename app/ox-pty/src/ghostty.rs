@@ -1,4 +1,5 @@
 mod ffi;
+mod history;
 mod key;
 pub use key::KeyEvent;
 
@@ -34,6 +35,7 @@ pub(crate) struct Engine {
     rows: Handle,
     cells: Handle,
     effects: NonNull<Effects>,
+    history_match: Option<history::SearchCursor>,
 }
 
 struct Effects {
@@ -118,6 +120,7 @@ impl Engine {
             render: null_mut(),
             rows: null_mut(),
             cells: null_mut(),
+            history_match: None,
             effects: NonNull::from(Box::leak(Box::new(Effects {
                 replies: Vec::new(),
                 size,

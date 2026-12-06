@@ -95,6 +95,10 @@ impl Screen {
         self.engine.scroll(Some(delta))
     }
 
+    pub fn find_history(&mut self, query: &str, backwards: bool) -> io::Result<bool> {
+        self.engine.find_history(query, backwards)
+    }
+
     pub fn scroll_to_bottom(&mut self) -> io::Result<()> {
         self.engine.scroll(None)
     }
