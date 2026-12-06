@@ -72,6 +72,7 @@ struct Session {
     first_context: Option<String>,
     first_attachment: Option<crate::memory::Attachment>,
     handoff: bool,
+    routine: bool,
     pending: Option<(i64, Pending, Instant)>,
     options: SessionOptions,
     stream: Stream,
@@ -448,6 +449,7 @@ impl Store {
             first_prompt,
             start_mode,
             handoff,
+            routine: self.routine_input(),
             embedded_context: false,
             image_input: false,
             opening_image_request: None,
@@ -889,6 +891,7 @@ impl Store {
         }
         if let Some(input) = session.first_prompt
             && !session.handoff
+            && !session.routine
         {
             if self.next_preset.is_none() {
                 self.next_preset = session.start_mode;
@@ -1135,7 +1138,9 @@ impl Store {
                 .expect("active session")
                 .first_prompt = None;
             self.host_opened = Some(id.clone());
-            self.selected = Some(id.clone());
+            if !self.agy().sessions[&generation].routine {
+                self.selected = Some(id.clone());
+            }
         }
         self.antigravity_publish_options(&id);
         self.changed.transcript(&id);

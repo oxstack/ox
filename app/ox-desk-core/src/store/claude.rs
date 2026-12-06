@@ -1138,8 +1138,10 @@ impl Store {
             );
             self.remember_claude(new);
         }
-        self.selected = Some(owner.clone());
-        self.selection += 1;
+        if !self.routine_input() {
+            self.selected = Some(owner.clone());
+            self.selection += 1;
+        }
         let is_command = command.is_some() || self.is_slash_input(Some(&owner), &text);
         let brief_pending = id.is_none()
             || self
