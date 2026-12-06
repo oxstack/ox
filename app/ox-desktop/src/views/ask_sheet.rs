@@ -337,7 +337,8 @@ impl Workbench {
                 id: id.clone(),
                 token: token.to_owned(),
             };
-            body = body.child(small(p, review.directory_label())).child(button(
+            body = body.child(small(p, review.directory_label()));
+            footer = footer.child(button(
                 p,
                 "terminal-approval",
                 "Decline and review in OX terminal…",
