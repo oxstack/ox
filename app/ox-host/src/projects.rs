@@ -692,8 +692,9 @@ default_max_minutes 1-10080, and the guardrails, which bind workers an agent
 starts and never a worker you start from OX: allowed_routes ROUTE[,ROUTE...],
 max_permission read|write|classifier|yolo, max_per_parent N, plus
 approvals parent|operator and yolo_grant true|false. ROUTE is codex, claude,
-codex:ALIAS or claude:ALIAS. yolo_grant true runs the workers and handoffs of
-every session in the project's folders without permission prompts.
+antigravity, codex:ALIAS, claude:ALIAS or opencode:ALIAS. yolo_grant true runs
+the workers and handoffs of every session in the project's folders without
+permission prompts.
 PROJECT is a project's id or its name. Without --repo, create reads the first
 folder's origin remote. A session belongs to the project whose folder contains
 its working directory most closely.";

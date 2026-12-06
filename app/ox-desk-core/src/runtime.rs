@@ -13,10 +13,12 @@ pub enum Runtime {
 }
 
 impl Runtime {
-    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::OpenCode];
+    pub const ACCOUNT_BACKED: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
 
     pub fn routes(aliases: &[String]) -> impl Iterator<Item = Route> + '_ {
-        Self::ALL.into_iter().flat_map(move |runtime| {
+        // OpenCode API routes require the execution host to advertise its installation.
+        Self::ACCOUNT_BACKED.into_iter().flat_map(move |runtime| {
             let aliases = if runtime.supports_api() { aliases } else { &[] };
             std::iter::once(runtime.route(None)).chain(
                 aliases
