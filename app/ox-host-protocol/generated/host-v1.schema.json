@@ -1745,6 +1745,32 @@
         },
         {
           "additionalProperties": false,
+          "description": "Read a bounded preview of a file or directory inside a known project or one of\nits git worktrees. Send only to a host that lists `WORKSPACE_FILES`. Answered by\n`Server::WorkspaceFile` or `Server::Error { id: Some(id) }`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "read_workspace_file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "The parent-agent tools of such a gateway.",
           "properties": {
             "call": {
@@ -4767,6 +4793,27 @@
           "type": "object"
         },
         {
+          "description": "A bounded read-only preview of a workspace file or directory. Answers\n`Client::ReadWorkspaceFile`.",
+          "properties": {
+            "file": {
+              "$ref": "#/$defs/WorkspaceFile"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "workspace_file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "file"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "id": {
               "type": [
@@ -5138,6 +5185,46 @@
         "runtime",
         "mode",
         "task"
+      ],
+      "type": "object"
+    },
+    "WorkspaceFile": {
+      "description": "A bounded, read-only preview of a file or directory inside a workspace.",
+      "properties": {
+        "content": {
+          "description": "UTF-8 text content for text files, or newline-joined sorted names for directories.\n`None` when `is_binary` is true.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_binary": {
+          "default": false,
+          "type": "boolean"
+        },
+        "is_directory": {
+          "default": false,
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Canonical path on the owning host.",
+          "type": "string"
+        },
+        "total_bytes": {
+          "default": 0,
+          "description": "Total file size in bytes (or total entry count for directories).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "Whether `content` was truncated at the host's preview budget.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
       ],
       "type": "object"
     }

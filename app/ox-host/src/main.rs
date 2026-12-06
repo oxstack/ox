@@ -30,6 +30,7 @@ mod worker_notices;
 #[path = "../../../src/worker_placement.rs"]
 mod worker_placement;
 mod workers;
+mod workspace_files;
 mod yolo;
 
 use engine::{Engine, Message};

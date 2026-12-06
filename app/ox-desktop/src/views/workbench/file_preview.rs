@@ -1,0 +1,721 @@
+//! Link activation and in-app workspace file preview sheet for Desktop.
+//!
+//! On the local host, clicking an existing file link opens it directly with the
+//! OS default app (`cx.open_with_system`). On a paired remote host (or when a
+//! local file is missing, or when preview is explicitly requested), this sheet
+//! fetches a bounded read-only preview from the owning host and offers path and
+//! content copy actions.
+use super::Workbench;
+use crate::{
+    appearance::{Palette, Step, mix},
+    kit::{SPACE_S, button, col, row, small},
+};
+use gpui::{prelude::FluentBuilder, *};
+use gpui_component::{ActiveTheme, scroll::ScrollableElement};
+use ox_desk_core::{
+    file_links::{FileLink, LinkTarget, classify, preview_window},
+    host_protocol::WorkspaceFile,
+};
+use std::{
+    fs::{self, File},
+    io::Read as _,
+    path::{Path, PathBuf},
+};
+
+const PAGE_LINES: usize = 80;
+const LOCAL_PREVIEW_BYTES: usize = 256 * 1024;
+const LOCAL_DIR_ENTRIES: usize = 200;
+
+enum LoadState {
+    Loading,
+    Loaded(WorkspaceFile),
+    Error(String),
+}
+
+pub(super) struct FilePreview {
+    generation: u64,
+    link: FileLink,
+    resolved_path: PathBuf,
+    host_label: String,
+    is_local: bool,
+    local_exists: bool,
+    state: LoadState,
+    window_start: usize,
+    window_len: usize,
+    _task: Option<Task<()>>,
+}
+
+impl FilePreview {
+    fn apply_loaded(&mut self, file: WorkspaceFile) {
+        let total_lines = file
+            .content
+            .as_deref()
+            .map_or(0, |text| text.lines().count());
+        let (start, end) = preview_window(total_lines, self.link.line.as_ref(), PAGE_LINES);
+        self.resolved_path = file.path.clone();
+        self.window_start = start;
+        self.window_len = end.saturating_sub(start).max(PAGE_LINES);
+        self.state = LoadState::Loaded(file);
+    }
+}
+
+fn local_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn resolve_local_existing(file: &FileLink, home: Option<&Path>) -> Option<PathBuf> {
+    file.local_candidates(home)
+        .into_iter()
+        .find(|candidate| fs::metadata(candidate).is_ok())
+}
+
+fn read_local_preview(path: &Path) -> Result<WorkspaceFile, String> {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = fs::metadata(&canonical).map_err(|_| "File not found on this host.".to_owned())?;
+    if meta.is_dir() {
+        let entries =
+            fs::read_dir(&canonical).map_err(|e| format!("Could not read this folder: {e}"))?;
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let mut name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                name.push('/');
+            }
+            names.push(name);
+        }
+        names.sort_unstable();
+        let total = names.len() as u64;
+        let truncated = names.len() > LOCAL_DIR_ENTRIES;
+        names.truncate(LOCAL_DIR_ENTRIES);
+        return Ok(WorkspaceFile {
+            path: canonical,
+            content: Some(names.join("\n")),
+            truncated,
+            total_bytes: total,
+            is_directory: true,
+            is_binary: false,
+        });
+    }
+    if !meta.is_file() {
+        return Err("Only regular files and folders can be previewed.".into());
+    }
+    let file = File::open(&canonical).map_err(|e| format!("Could not open file: {e}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("Could not inspect file: {e}"))?;
+    if !opened_meta.is_file() {
+        return Err("Only regular files and folders can be previewed.".into());
+    }
+    let total_bytes = opened_meta.len();
+    let mut buf = Vec::with_capacity((total_bytes as usize).min(LOCAL_PREVIEW_BYTES + 1));
+    file.take((LOCAL_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read file: {e}"))?;
+    let truncated = buf.len() > LOCAL_PREVIEW_BYTES;
+    if truncated {
+        buf.truncate(LOCAL_PREVIEW_BYTES);
+    }
+    if buf.contains(&0) {
+        return Ok(WorkspaceFile {
+            path: canonical,
+            content: None,
+            truncated: false,
+            total_bytes,
+            is_directory: false,
+            is_binary: true,
+        });
+    }
+    let text = match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(err) if truncated => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            let trailing = err.as_bytes().len().saturating_sub(valid_up_to);
+            if trailing < 4 && err.utf8_error().error_len().is_none() {
+                let mut bytes = err.into_bytes();
+                bytes.truncate(valid_up_to);
+                String::from_utf8(bytes).expect("valid UTF-8 prefix")
+            } else {
+                return Ok(WorkspaceFile {
+                    path: canonical,
+                    content: None,
+                    truncated: false,
+                    total_bytes,
+                    is_directory: false,
+                    is_binary: true,
+                });
+            }
+        }
+        Err(_) => {
+            return Ok(WorkspaceFile {
+                path: canonical,
+                content: None,
+                truncated: false,
+                total_bytes,
+                is_directory: false,
+                is_binary: true,
+            });
+        }
+    };
+    Ok(WorkspaceFile {
+        path: canonical,
+        content: Some(text),
+        truncated,
+        total_bytes,
+        is_directory: false,
+        is_binary: false,
+    })
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+impl Workbench {
+    pub(in crate::views) fn close_file_preview(&mut self, cx: &mut Context<Self>) {
+        if self.file_preview.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::views) fn activate_markdown_link(
+        &mut self,
+        href: &str,
+        cwd: &Path,
+        preview_local: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match classify(href, cwd) {
+            LinkTarget::External(url) => {
+                cx.open_url(&url);
+            }
+            LinkTarget::Fragment(_) | LinkTarget::Unsupported => {}
+            LinkTarget::File(file) => {
+                self.open_file_link(file, preview_local, window, cx);
+            }
+        }
+    }
+
+    fn open_file_link(
+        &mut self,
+        file: FileLink,
+        preview_local: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_local = self.link.remote().is_none();
+        if is_local {
+            let home = local_home();
+            if let Some(existing) = resolve_local_existing(&file, home.as_deref()) {
+                if !preview_local {
+                    cx.open_with_system(&existing);
+                    return;
+                }
+                self.file_preview_generation = self.file_preview_generation.wrapping_add(1);
+                let generation = self.file_preview_generation;
+                let path = existing.clone();
+                let task = cx.spawn_in(window, async move |view, cx| {
+                    let result = cx
+                        .background_spawn(async move { read_local_preview(&path) })
+                        .await;
+                    let _ = view.update(cx, |s, cx| {
+                        let Some(preview) = s
+                            .file_preview
+                            .as_mut()
+                            .filter(|p| p.generation == generation)
+                        else {
+                            return;
+                        };
+                        match result {
+                            Ok(loaded) => preview.apply_loaded(loaded),
+                            Err(err) => preview.state = LoadState::Error(err),
+                        }
+                        cx.notify();
+                    });
+                });
+                self.file_preview = Some(FilePreview {
+                    generation,
+                    link: file,
+                    resolved_path: existing,
+                    host_label: "This computer".into(),
+                    is_local: true,
+                    local_exists: true,
+                    state: LoadState::Loading,
+                    window_start: 0,
+                    window_len: PAGE_LINES,
+                    _task: Some(task),
+                });
+                cx.notify();
+                return;
+            }
+            let missing = file.expand_tilde(home.as_deref());
+            self.file_preview_generation = self.file_preview_generation.wrapping_add(1);
+            self.file_preview = Some(FilePreview {
+                generation: self.file_preview_generation,
+                link: file,
+                resolved_path: missing,
+                host_label: "This computer".into(),
+                is_local: true,
+                local_exists: false,
+                state: LoadState::Error("File not found on this host.".into()),
+                window_start: 0,
+                window_len: PAGE_LINES,
+                _task: None,
+            });
+            cx.notify();
+            return;
+        }
+
+        // Paired remote host: fetch a bounded preview from the owning host.
+        let host_label = self
+            .link
+            .remote()
+            .map(|h| h.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "Remote host".into());
+        self.file_preview_generation = self.file_preview_generation.wrapping_add(1);
+        let generation = self.file_preview_generation;
+        let resolved_path = file.path.clone();
+        let host_link = self.link.clone();
+        let project = self.project.clone();
+        let request_path = file.path.clone();
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    host_link
+                        .read_workspace_file(project, request_path)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = view.update(cx, |s, cx| {
+                let Some(preview) = s
+                    .file_preview
+                    .as_mut()
+                    .filter(|p| p.generation == generation)
+                else {
+                    return;
+                };
+                match result {
+                    Ok(loaded) => preview.apply_loaded(loaded),
+                    Err(err) => preview.state = LoadState::Error(err),
+                }
+                cx.notify();
+            });
+        });
+        self.file_preview = Some(FilePreview {
+            generation,
+            link: file,
+            resolved_path,
+            host_label,
+            is_local: false,
+            local_exists: false,
+            state: LoadState::Loading,
+            window_start: 0,
+            window_len: PAGE_LINES,
+            _task: Some(task),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn file_preview_sheet(
+        &self,
+        max_height: Pixels,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let preview = self.file_preview.as_ref()?;
+        let p = Palette::get(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let title = preview.link.file_name();
+        let location = preview.link.location_label();
+        let path_text = preview.resolved_path.display().to_string();
+        let path_copy_key = SharedString::from(format!("file-path:{}", preview.generation));
+        let path_copied = crate::kit::copied_recently(&path_copy_key);
+        let copy_path = path_text.clone();
+        let path_key_for_click = path_copy_key.clone();
+
+        let eyebrow = match &preview.state {
+            LoadState::Loaded(file) if file.is_directory => "WORKSPACE FOLDER",
+            _ => "WORKSPACE FILE",
+        };
+
+        let header = row()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                small(p, eyebrow)
+                                    .font_family(crate::appearance::LABEL_FONT)
+                                    .text_color(rgb(p.accent)),
+                            )
+                            .child(small(p, preview.host_label.clone()).truncate()),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(p.text(Step::Ui))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .when_some(location, |r, loc| {
+                                r.child(small(p, loc).text_color(rgb(p.accent)))
+                            }),
+                    ),
+            )
+            .child(button(
+                p,
+                "file-preview-close",
+                "Close",
+                false,
+                true,
+                cx.listener(|s, _, _, cx| s.close_file_preview(cx)),
+            ));
+
+        let path_well = div()
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(p.nav))
+            .border_1()
+            .border_color(rgb(p.line))
+            .font_family(mono.clone())
+            .text_size(p.text(Step::Meta))
+            .text_color(rgb(p.muted))
+            .truncate()
+            .child(path_text);
+
+        let body: AnyElement = match &preview.state {
+            LoadState::Loading => div()
+                .py_2()
+                .text_size(p.text(Step::Ui))
+                .text_color(rgb(p.muted))
+                .child("Reading file from host…")
+                .into_any_element(),
+            LoadState::Error(message) => div()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(mix(p.panel, p.warning, 10)))
+                .border_1()
+                .border_color(rgb(p.line))
+                .text_size(p.text(Step::Ui))
+                .text_color(rgb(p.fg))
+                .child(message.clone())
+                .into_any_element(),
+            LoadState::Loaded(file) if file.is_binary => div()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(p.nav))
+                .border_1()
+                .border_color(rgb(p.line))
+                .text_size(p.text(Step::Ui))
+                .text_color(rgb(p.muted))
+                .child(format!(
+                    "Binary file ({}). Copy the path to open it on the host.",
+                    format_bytes(file.total_bytes)
+                ))
+                .into_any_element(),
+            LoadState::Loaded(file) => {
+                let text = file.content.as_deref().unwrap_or("");
+                let all_lines: Vec<&str> = text.lines().collect();
+                let total_lines = all_lines.len();
+                let start = preview.window_start.min(total_lines);
+                let end = (start + preview.window_len).min(total_lines);
+                let target_line = preview.link.line.as_ref();
+                let show_numbers = !file.is_directory;
+
+                let mut well = col()
+                    .w_full()
+                    .min_w_0()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(p.nav))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .font_family(mono.clone())
+                    .text_size(p.text(Step::Meta));
+
+                if all_lines.is_empty() {
+                    well = well.child(div().text_color(rgb(p.muted)).child(if file.is_directory {
+                        "Empty folder."
+                    } else {
+                        "Empty file."
+                    }));
+                } else {
+                    for (offset, line) in all_lines[start..end].iter().enumerate() {
+                        let line_no = start + offset + 1;
+                        let highlighted = show_numbers
+                            && target_line.is_some_and(|range| range.contains(line_no));
+                        let mut line_row = row()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .px(px(4.))
+                            .when(highlighted, |r| r.bg(rgb(mix(p.nav, p.accent, 18))));
+                        if show_numbers {
+                            line_row = line_row.child(
+                                div()
+                                    .w(px(36.))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(if highlighted { p.accent } else { p.muted }))
+                                    .child(format!("{line_no:>4}")),
+                            );
+                        }
+                        line_row = line_row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(p.fg))
+                                .child((*line).to_owned()),
+                        );
+                        well = well.child(line_row);
+                    }
+                }
+
+                let has_earlier = start > 0;
+                let has_more = end < total_lines;
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(SPACE_S))
+                    .when(has_earlier, |c| {
+                        c.child(button(
+                            p,
+                            "file-preview-earlier",
+                            "Show earlier lines",
+                            false,
+                            true,
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(preview) = &mut s.file_preview {
+                                    let step = preview.window_start.min(PAGE_LINES);
+                                    preview.window_start -= step;
+                                    preview.window_len += step;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .child(well)
+                    .when(has_more, |c| {
+                        let remaining = total_lines - end;
+                        c.child(button(
+                            p,
+                            "file-preview-more",
+                            format!("Show {} more lines", remaining.min(PAGE_LINES)),
+                            false,
+                            true,
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(preview) = &mut s.file_preview {
+                                    preview.window_len += PAGE_LINES;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .when(file.truncated, |c| {
+                        c.child(small(
+                            p,
+                            if file.is_directory {
+                                format!(
+                                    "Showing the first {LOCAL_DIR_ENTRIES} of {} entries.",
+                                    file.total_bytes
+                                )
+                            } else {
+                                format!(
+                                    "Showing the first {} of {}.",
+                                    format_bytes(LOCAL_PREVIEW_BYTES as u64),
+                                    format_bytes(file.total_bytes)
+                                )
+                            },
+                        ))
+                    })
+                    .into_any_element()
+            }
+        };
+
+        let copy_content = match &preview.state {
+            LoadState::Loaded(file) => file
+                .content
+                .as_ref()
+                .filter(|content| !content.is_empty())
+                .cloned(),
+            _ => None,
+        };
+        let content_copy_key = SharedString::from(format!("file-content:{}", preview.generation));
+        let content_copied = crate::kit::copied_recently(&content_copy_key);
+        let open_path =
+            (preview.is_local && preview.local_exists).then(|| preview.resolved_path.clone());
+        let reveal_path = open_path.clone();
+
+        let actions = row()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .when_some(open_path, |r, path| {
+                r.child(button(
+                    p,
+                    "file-preview-open",
+                    "Open on host",
+                    true,
+                    true,
+                    move |_, _, cx| cx.open_with_system(&path),
+                ))
+            })
+            .when_some(reveal_path, |r, path| {
+                r.child(button(
+                    p,
+                    "file-preview-reveal",
+                    "Reveal",
+                    false,
+                    true,
+                    move |_, _, cx| cx.reveal_path(&path),
+                ))
+            })
+            .child(button(
+                p,
+                "file-preview-copy-path",
+                if path_copied {
+                    "Copied ✓"
+                } else {
+                    "Copy path"
+                },
+                false,
+                true,
+                move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                    crate::kit::mark_copied(path_key_for_click.clone(), cx);
+                },
+            ))
+            .when_some(copy_content, |r, text| {
+                let key = content_copy_key.clone();
+                r.child(button(
+                    p,
+                    "file-preview-copy-content",
+                    if content_copied {
+                        "Copied contents ✓"
+                    } else {
+                        "Copy contents"
+                    },
+                    false,
+                    true,
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        crate::kit::mark_copied(key.clone(), cx);
+                    },
+                ))
+            });
+
+        let frame = col()
+            .id("file-link-sheet")
+            .w_full()
+            .flex_shrink_0()
+            .max_h(max_height)
+            .p_3()
+            .gap_2()
+            .border_t_2()
+            .border_color(rgb(p.line_strong))
+            .bg(rgb(p.panel))
+            .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    s.close_file_preview(cx);
+                    cx.stop_propagation();
+                }
+            }));
+
+        Some(
+            frame
+                .child(header.flex_shrink_0())
+                .child(path_well.flex_shrink_0())
+                .child(
+                    div()
+                        .id("file-preview-body")
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(body),
+                )
+                .child(actions.flex_shrink_0())
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_local_preview, resolve_local_existing};
+    use ox_desk_core::file_links::{LinkTarget, classify};
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolves_local_worktree_links_from_all_harness_formats() {
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("docs/design");
+        fs::create_dir_all(&docs).unwrap();
+        let plan = docs.join("routines.md");
+        fs::write(&plan, "# Routines\nline 2\n").unwrap();
+        let spaced = docs.join("my plan.md");
+        fs::write(&spaced, "spaced\n").unwrap();
+
+        // Issue 483 reproduction: bare absolute path (Codex / Claude Code / OpenCode).
+        let abs = plan.to_str().unwrap();
+        let LinkTarget::File(abs_link) = classify(abs, dir.path()) else {
+            panic!("expected file link");
+        };
+        assert_eq!(resolve_local_existing(&abs_link, None), Some(plan.clone()));
+
+        // Antigravity file:// URI with line range.
+        let file_uri = format!("file://{abs}#L1-L2");
+        let LinkTarget::File(uri_link) = classify(&file_uri, dir.path()) else {
+            panic!("expected file link");
+        };
+        assert_eq!(resolve_local_existing(&uri_link, None), Some(plan.clone()));
+
+        // Codex/Claude/OpenCode :line:col suffix and relative path.
+        let LinkTarget::File(rel_link) = classify("docs/design/routines.md:2:1", dir.path()) else {
+            panic!("expected file link");
+        };
+        assert_eq!(resolve_local_existing(&rel_link, None), Some(plan.clone()));
+
+        // Bare percent-encoded spaces fallback.
+        let LinkTarget::File(spaced_link) = classify("docs/design/my%20plan.md", dir.path()) else {
+            panic!("expected file link");
+        };
+        assert_eq!(resolve_local_existing(&spaced_link, None), Some(spaced));
+
+        // Missing file does not resolve as existing.
+        let LinkTarget::File(missing_link) = classify("docs/design/missing.md", dir.path()) else {
+            panic!("expected file link");
+        };
+        assert_eq!(resolve_local_existing(&missing_link, None), None);
+
+        // Local preview reads UTF-8 content cleanly.
+        let preview = read_local_preview(&plan).unwrap();
+        assert_eq!(preview.content.as_deref(), Some("# Routines\nline 2\n"));
+        assert!(!preview.is_binary && !preview.is_directory && !preview.truncated);
+    }
+}

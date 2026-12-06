@@ -232,6 +232,28 @@ impl Access {
         {
             return Some((Some(id.clone()), EDIT_PROJECT_SIGNED.into()));
         }
+        if let Client::ReadWorkspaceFile { id, project, path } = req
+            && self.ready
+            && !id.is_empty()
+            && id.len() <= 96
+        {
+            if path.as_os_str().is_empty() || path.as_os_str().len() > 4096 {
+                return Some((Some(id.clone()), "This file path is not valid.".into()));
+            }
+            let known = self.projects.contains(project)
+                || app
+                    .discovered
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| &s.project == project);
+            if !known {
+                return Some((
+                    Some(id.clone()),
+                    "This project is not available on this host.".into(),
+                ));
+            }
+        }
         if let Client::Subscribe {
             scope: Some(scope), ..
         } = req
@@ -358,6 +380,21 @@ impl Access {
             // Project edits are, so they travel as signed settings requests
             // (`project_edits.rs`) and `invalid` answers this frame with where to send it.
             Client::NewScratch { id } if self.ready && id.len() <= 96 && !id.is_empty() => true,
+            Client::ReadWorkspaceFile { id, project, path }
+                if self.ready
+                    && !id.is_empty()
+                    && id.len() <= 96
+                    && !path.as_os_str().is_empty()
+                    && path.as_os_str().len() <= 4096 =>
+            {
+                self.projects.contains(project)
+                    || app
+                        .discovered
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| &s.project == project)
+            }
             Client::Subscribe {
                 scope, terminal, ..
             } if self.ready && !terminal => {
@@ -1284,5 +1321,44 @@ mod tests {
                 Runtime::Claude.route(Some("fixture/unstarred".into()))
             )
         ));
+    }
+
+    #[test]
+    fn workspace_file_reads_require_a_known_project_and_bounded_path() {
+        let (_dir, app) = cold_app();
+        let mut a = Access::default();
+        assert!(a.permit(&app, &Client::Hello { version: VERSION }));
+        let hello = Server::Hello {
+            version: VERSION,
+            projects: vec!["/approved".into()],
+            routes: vec![],
+            capabilities: vec![ox_desk_core::host_protocol::WORKSPACE_FILES.into()],
+            host: None,
+        };
+        a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
+
+        let ok = Client::ReadWorkspaceFile {
+            id: "f1".into(),
+            project: "/approved".into(),
+            path: "/approved/docs/routines.md".into(),
+        };
+        assert!(a.invalid(&app, &ok).is_none());
+        assert!(a.permit(&app, &ok));
+
+        let unknown_project = Client::ReadWorkspaceFile {
+            id: "f2".into(),
+            project: "/elsewhere".into(),
+            path: "/elsewhere/secret.txt".into(),
+        };
+        assert!(a.invalid(&app, &unknown_project).is_some());
+        assert!(!a.permit(&app, &unknown_project));
+
+        let empty_path = Client::ReadWorkspaceFile {
+            id: "f3".into(),
+            project: "/approved".into(),
+            path: "".into(),
+        };
+        assert!(a.invalid(&app, &empty_path).is_some());
+        assert!(!a.permit(&app, &empty_path));
     }
 }

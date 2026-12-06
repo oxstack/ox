@@ -6,7 +6,7 @@ use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
         Change, Client, ProcessView, Project, ProjectEdit, ProjectQuery, Scope, ScopeState, Server,
-        SessionView, VERSION, read_frame, write_frame,
+        SessionView, VERSION, WORKSPACE_FILES, WorkspaceFile, read_frame, write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -593,6 +593,39 @@ pub(crate) fn new_scratch(client: PairedClient) -> io::Result<PathBuf> {
     loop {
         match read_frame(&mut link.input)? {
             Server::Scratch { id: got, path } if got == id => return Ok(path),
+            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read a bounded preview of a workspace file or directory from the paired host.
+pub(crate) fn read_workspace_file(
+    client: PairedClient,
+    project: PathBuf,
+    path: PathBuf,
+) -> io::Result<WorkspaceFile> {
+    let mut link = Link::open(&client)?;
+    if !link.caps.iter().any(|cap| cap == WORKSPACE_FILES) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This host does not support workspace file previews yet. Update OX on the host, or copy the path.",
+        ));
+    }
+    let id = request_id("mobile-file")?;
+    write_frame(
+        &mut link.socket,
+        &Client::ReadWorkspaceFile {
+            id: id.clone(),
+            project,
+            path,
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::WorkspaceFile { id: got, file } if got == id => return Ok(file),
             Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
                 return Err(io::Error::other(message));
             }
