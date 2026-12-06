@@ -329,20 +329,7 @@ pub fn marquee(p: Palette, hot: bool, compact: bool) -> impl IntoElement {
     .flex_shrink_0()
 }
 
-pub use ox_desk_core::cartridge::Cartridge;
-
-pub fn cartridge_for_route(route: &ox_desk_core::runtime::Route) -> Cartridge {
-    use ox_desk_core::runtime::Runtime;
-    if route.is_api() {
-        return Cartridge::Api;
-    }
-    match route.runtime {
-        Runtime::Codex => Cartridge::Codex,
-        Runtime::Claude => Cartridge::Claude,
-        Runtime::Antigravity => Cartridge::Antigravity,
-        Runtime::OpenCode => Cartridge::Api,
-    }
-}
+pub use ox_desk_core::cartridge::{Cartridge, cartridge_for_route};
 
 /// A provider glyph: full colour while `vivid` (the active or streaming thread), otherwise
 /// a quiet monochrome tint so the list reads calm.

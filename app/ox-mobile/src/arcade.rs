@@ -13,24 +13,10 @@ pub(crate) mod runner;
 pub(crate) mod scene;
 pub(crate) mod sky;
 
-use ox_desk_core::{
-    cartridge::Cartridge,
-    runtime::{Billing, Route, Runtime},
-};
-
-/// Map a runtime + billing route to its shared 7x7 OX Arcade cartridge glyph.
-#[allow(dead_code)]
-pub(crate) fn cartridge_for_route(route: &Route) -> Cartridge {
-    if matches!(route.billing, Billing::Api(_)) {
-        return Cartridge::Api;
-    }
-    match route.runtime {
-        Runtime::Codex => Cartridge::Codex,
-        Runtime::Claude => Cartridge::Claude,
-        Runtime::Antigravity => Cartridge::Antigravity,
-        Runtime::OpenCode => Cartridge::Api,
-    }
-}
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(crate) use ox_desk_core::cartridge::cartridge_for_route;
+#[cfg(test)]
+use ox_desk_core::{cartridge::Cartridge, runtime::Runtime};
 
 /// Touch-first sizing and crisp arcade radii on the 4pt grid (Apple HIG 44pt minimum).
 #[allow(dead_code)]

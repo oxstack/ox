@@ -602,7 +602,7 @@ impl Workbench {
                         } else {
                             let route = store.thread_route(Some(id));
                             let sprite = crate::activity::cartridge_for_route(&route);
-                            row()
+                            crate::kit::row()
                                 .gap(px(SPACE_S))
                                 .child(crate::activity::cartridge(p, sprite, true))
                                 .child(

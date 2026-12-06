@@ -3620,15 +3620,8 @@ impl Host {
             };
             let cartridge = if subordinate.is_some() {
                 activity::Cartridge::Worker
-            } else if api {
-                activity::Cartridge::Api
             } else {
-                match scope.runtime {
-                    Runtime::Codex => activity::Cartridge::Codex,
-                    Runtime::Claude => activity::Cartridge::Claude,
-                    Runtime::Antigravity => activity::Cartridge::Antigravity,
-                    Runtime::OpenCode => activity::Cartridge::Api,
-                }
+                activity::Cartridge::for_source(scope.runtime, api)
             };
             let project_name = self
                 .defined_owner(&project)

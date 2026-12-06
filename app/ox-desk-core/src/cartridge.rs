@@ -1,4 +1,10 @@
 //! The source icons shared by the native sidebar and the phone session list.
+use crate::runtime::{Route, Runtime};
+
+pub fn cartridge_for_route(route: &Route) -> Cartridge {
+    Cartridge::for_source(route.runtime, route.is_api())
+}
+
 #[derive(Clone, Copy)]
 pub enum Cartridge {
     Codex,
@@ -8,6 +14,19 @@ pub enum Cartridge {
     Worker,
 }
 impl Cartridge {
+    /// Saved rows may have lost their model alias but still know the source and billing.
+    pub fn for_source(runtime: Runtime, api: bool) -> Self {
+        if api {
+            return Self::Api;
+        }
+        match runtime {
+            Runtime::Codex => Self::Codex,
+            Runtime::Claude => Self::Claude,
+            Runtime::Antigravity => Self::Antigravity,
+            Runtime::OpenCode => Self::Api,
+        }
+    }
+
     /// A seven-by-seven bitmap, with each row encoded most-significant pixel first.
     pub fn pixels(self) -> [u8; 7] {
         match self {
