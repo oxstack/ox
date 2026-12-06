@@ -107,22 +107,42 @@ If the routine belongs to a registered project, include its ID in the event's
 
 ## Receive GitHub events
 
-On the routine's owner, run the webhook receiver under the same account as
-the OX host. Give it the registered project ID, the GitHub repository, and a
-loopback port. Put the shared webhook secret in a file readable by that
-account only.
+On the routine's owner, bind a registered workspace to the repository and
+give OX a randomly generated signing secret. Keep the secret in a private file
+and pass it on standard input.
+
+For a new webhook, generate a strong random secret into a file readable
+only by your account. When migrating an existing webhook, supply its
+current secret instead.
 
 ```sh
-OX_GITHUB_WEBHOOK_SECRET_FILE=/path/to/secret \
-  ox routine github-webhook PROJECT_ID OWNER/REPO 8090
+umask 077
+openssl rand -hex 32 > /path/to/secret
+ox routine github-webhook configure PROJECT_ID OWNER/REPO < /path/to/secret
+ox routine github-webhook serve PROJECT_ID 8090
 ```
 
 Point an HTTPS reverse proxy at `http://127.0.0.1:8090`, then configure the
 repository webhook with its public `/github` URL, the same secret, and
-`application/json`. Select the events your routines need. The receiver
-verifies GitHub's signature, checks the configured repository, and publishes
-using the GitHub delivery ID so webhook redeliveries reuse the same routine
-occurrence. Keep the receiver running while GitHub needs to reach it.
+`application/json`. Select the events your routines need.
+
+OX starts the HTTP listener in a systemd user sandbox on Linux or in a
+Seatbelt sandbox on macOS. A local broker forwards deliveries only for the
+configured workspace. The OX host stores the secret, checks the signature
+and repository, and publishes the delivery through the routine ledger. The
+HTTP listener has neither the secret nor the OX management socket. OX deduplicates
+redeliveries by GitHub delivery ID.
+
+Use `serve PROJECT_ID PORT --no-sandbox` when you provide your own process
+isolation. Without isolation, a compromised listener process could read
+credentials accessible to its OS account. OX still verifies the signature
+and workspace binding.
+
+Keep `serve` running while GitHub needs to reach it. An unsigned POST to
+`/github` should return HTTP 401. Check GitHub's recent webhook deliveries
+for a successful ping before enabling a routine that acts on the events.
+Use `ox routine github-webhook disable PROJECT_ID` to revoke the workspace
+binding. Run `configure` again with a new secret to rotate it.
 
 Set the routine event source to `github` and the name to `pull_request`,
 `pull_request_review`, `pull_request_review_thread`, `issue_comment` for PR

@@ -454,6 +454,7 @@ pub(crate) struct Host {
     writer: UnixStream,
     requests: u64,
     supports_routines: bool,
+    supports_github_webhooks: bool,
     version: u64,
 }
 
@@ -493,6 +494,7 @@ impl Host {
             writer,
             requests: 0,
             supports_routines: false,
+            supports_github_webhooks: false,
             version: 0,
         };
         host.send(&json!({"type": "hello", "version": version}))?;
@@ -500,6 +502,8 @@ impl Host {
         match frame["type"].as_str() {
             Some("hello") if frame["version"].as_u64().is_some_and(|selected| (PROTOCOL_VERSION..=version).contains(&selected)) => {
                 host.version = frame["version"].as_u64().expect("selected version");
+                host.supports_github_webhooks = frame["capabilities"].as_array()
+                    .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == "routine_github_webhook"));
                 host.supports_routines = frame["capabilities"].as_array()
                     .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == "routines"));
                 Ok(Some(host))
@@ -512,6 +516,10 @@ impl Host {
             Some("error") => Err(error_message(&frame).into()),
             _ => Err("the OX host sent an unexpected hello.".into()),
         }
+    }
+
+    pub(crate) fn supports_github_webhooks(&self) -> bool {
+        self.supports_github_webhooks
     }
 
     pub(crate) fn routine(

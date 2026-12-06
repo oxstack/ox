@@ -1903,6 +1903,93 @@
       ],
       "type": "object"
     },
+    "GithubDelivery": {
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "signature": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "signature",
+        "name",
+        "id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "GithubWebhookRequest": {
+      "oneOf": [
+        {
+          "properties": {
+            "action": {
+              "const": "configure",
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "repository": {
+              "type": "string"
+            },
+            "secret": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "project",
+            "repository",
+            "secret"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "disable",
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "delivery",
+              "type": "string"
+            },
+            "delivery": {
+              "$ref": "#/$defs/GithubDelivery"
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "project",
+            "delivery"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "HandoffPage": {
       "description": "A position in the conversation selected by the operator for a handoff.",
       "properties": {
@@ -3768,6 +3855,22 @@
           "required": [
             "op",
             "event"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "github_webhook",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/GithubWebhookRequest"
+            }
+          },
+          "required": [
+            "op",
+            "request"
           ],
           "type": "object"
         }

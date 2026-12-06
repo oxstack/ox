@@ -945,6 +945,7 @@ impl Engine {
                     "project_directory",
                     wire::PROJECTS,
                     ox_desk_core::routines::CAPABILITY,
+                    ox_desk_core::routines::GITHUB_WEBHOOK_CAPABILITY,
                     wire::PROJECT_WORKER_RULES,
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
@@ -1529,7 +1530,19 @@ impl Engine {
                 request,
                 device,
             } => {
-                let response = self.routine_request(request, &format!("device:{device}"));
+                let response = if matches!(
+                    request,
+                    ox_desk_core::routines::RoutineRequest::GithubWebhook { .. }
+                ) {
+                    ox_desk_core::routines::RoutineResponse {
+                        error: Some(
+                            "Configure and run webhook receivers on their owning host.".into(),
+                        ),
+                        ..Default::default()
+                    }
+                } else {
+                    self.routine_request(request, &format!("device:{device}"))
+                };
                 self.reply(id, Server::Routines { id: key, response })
             }
             Client::Routine {

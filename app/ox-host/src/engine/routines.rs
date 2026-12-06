@@ -192,7 +192,27 @@ impl Engine {
                 ]);
                 self.routine_clock.next = Instant::now();
             }
+            RoutineRequest::GithubWebhook { request } => {
+                match crate::routines::github::apply(&self.state_dir, request) {
+                    Ok(Some(event)) => {
+                        let mut result = Ok(Vec::new());
+                        self.ledger
+                            .change(|data| result = data.routines.emit(&event, now))
+                            .map_err(|error| error.to_string())?;
+                        result?;
+                        self.routine_clock.next = Instant::now();
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(error),
+                }
+                return Ok(());
+            }
             RoutineRequest::Emit { event } => {
+                if event.source == "github" {
+                    return Err(
+                        "GitHub events require a verified workspace webhook delivery.".into(),
+                    );
+                }
                 if event.source == "ox.worker" {
                     return Err("OX publishes worker events from its own worker ledger.".into());
                 }
