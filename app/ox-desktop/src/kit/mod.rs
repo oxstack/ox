@@ -662,6 +662,7 @@ pub struct ListRow {
     pub cartridge: crate::activity::Cartridge,
     pub title: String,
     pub route: String,
+    pub search_detail: Option<String>,
     pub age: String,
     pub status: Option<&'static str>,
     pub result: Option<&'static str>,
@@ -687,6 +688,7 @@ impl Default for ListRow {
             cartridge: crate::activity::Cartridge::Codex,
             title: String::new(),
             route: String::new(),
+            search_detail: None,
             age: String::new(),
             status: None,
             result: None,
@@ -708,6 +710,7 @@ impl ListRow {
             .status
             .into_iter()
             .chain(self.result)
+            .chain(self.search_detail.as_deref())
             .chain(Some(self.age.as_str()))
             .filter(|s| !s.is_empty())
         {
@@ -736,6 +739,7 @@ impl ListRow {
         });
         let is_subordinate = self.depth > 0 || self.subordinate.is_some();
         let running = self.status == Some("Running");
+        let show_waiting = self.status == Some("Needs you");
         let marker = match self.status {
             Some("Needs you") => Some(p.warning),
             Some("Error") => Some(p.error),
@@ -788,6 +792,17 @@ impl ListRow {
                         .text_size(p.text(Step::Label))
                         .line_height(p.text(Step::Label) + px(1.))
                         .text_color(rgb(result_color))
+                        .child(detail),
+                )
+        } else if let Some(detail) = self.search_detail.filter(|_| p.text_base <= 18) {
+            crate::col()
+                .child(title.line_height(p.text(title_step) + px(1.)))
+                .child(
+                    gpui::div()
+                        .truncate()
+                        .text_size(p.text(Step::Label))
+                        .line_height(p.text(Step::Label) + px(1.))
+                        .text_color(rgb(p.quiet()))
                         .child(detail),
                 )
         } else {
@@ -953,15 +968,27 @@ impl ListRow {
                         .child(tag),
                 )
             })
-            .when_some(marker, |d, color| {
+            .when(show_waiting, |d| {
                 d.child(
                     gpui::div()
                         .flex_shrink_0()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(rgb(color)),
+                        .text_size(p.text(Step::Label))
+                        .text_color(rgb(p.warning))
+                        .child("Needs you"),
                 )
             })
+            .when_some(
+                marker.filter(|_| self.status != Some("Needs you")),
+                |d, color| {
+                    d.child(
+                        gpui::div()
+                            .flex_shrink_0()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(rgb(color)),
+                    )
+                },
+            )
             .when(!has_result && !self.age.is_empty(), |d| {
                 d.child(
                     gpui::div()

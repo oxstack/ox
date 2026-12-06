@@ -21,9 +21,9 @@ const MAX_THREAD_RECORDS: usize = 1000;
 #[serde(rename_all = "snake_case")]
 pub enum GroupingMode {
     /// Group by user sections and project folders (`ox`, `oxa`, …).
-    #[default]
     Folders,
     /// Group by calendar day (`Today`, `Yesterday`, …).
+    #[default]
     Timeline,
 }
 
@@ -204,7 +204,7 @@ impl Default for SidebarState {
     fn default() -> Self {
         Self {
             version: CURRENT_VERSION,
-            grouping: GroupingMode::Folders,
+            grouping: GroupingMode::default(),
             pinned_collapsed: false,
             sections: Vec::new(),
             projects: BTreeMap::new(),

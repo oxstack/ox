@@ -46,6 +46,19 @@ def run(gui, codex, claude, root, failure_image=None):
                           ANTHROPIC_BASE_URL=f"http://127.0.0.1:{vendor.server_port}")
         seed([claude, "-p", "--name", "Willow history", "--model", "demo", "Review the garden"], beta, native_env)
 
+        # The same title on another checkout must retain its independent row and scope.
+        gamma = root / "Gamma"
+        gamma.mkdir()
+        seed([claude, "-p", "--name", "Willow history", "--model", "demo", "Review another checkout"],
+             gamma, native_env)
+        seed([claude, "-p", "--name", "Unassigned history", "--model", "demo", "Review scratch work"],
+             root / "Alpha", native_env)
+
+        alternate = root / "Beta-worktree"
+        alternate.mkdir()
+        seed([claude, "-p", "--name", "Cedar worktree history", "--model", "demo", "Review a second folder"],
+             alternate, native_env)
+
         # A third session has a billable OX alias. Select and run it from a fresh desktop layout.
         encoded = seed([gui.with_name("ox"), "claude", "--model", "fixture/demo", "-p",
                         "--output-format", "json", "Birch relay review"], beta, env)
@@ -77,6 +90,10 @@ def run(gui, codex, claude, root, failure_image=None):
         host = gui.with_name("ox-host")
         subprocess.run([host, "project", "create", "Beta", beta], env=env, check=True,
                        capture_output=True, timeout=30)
+        subprocess.run([host, "project", "create", "Gamma", gamma], env=env, check=True,
+                       capture_output=True, timeout=30)
+        subprocess.run([host, "project", "add-folder", "Beta", alternate], env=env, check=True,
+                       capture_output=True, timeout=30)
         defined = json.loads(subprocess.run([host, "project", "list", "--json"], env=env, check=True,
                                             capture_output=True, text=True, timeout=30).stdout)
         with subprocess.Popen([gui, "--desk-stats", alpha], env=env) as app, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
@@ -88,7 +105,24 @@ def run(gui, codex, claude, root, failure_image=None):
                 window.wait(lambda s: s["connected"], "active project")
                 window.word("Larch")
                 window.word("Willow")
-                folder = f"project-defined-{defined[0]['id']}"
+                beta_id = next(p["id"] for p in defined if p["name"] == "Beta")
+                window.control("Open project Gamma")
+                window.control("Unassigned history")
+                window.press(f"hub-project-{beta_id}")
+                window.word("Larch")
+                window.control("Willow history")
+                window.control("Cedar worktree history")
+                window.wait(lambda s: s["project"] == str(alpha), "the hub kept the open conversation")
+                window.wait(lambda s: all(c["label"] != "Unassigned history" for c in s["layout"]),
+                            "only the selected repository's sessions")
+                window.press("thread-search")
+                window.text("Gamma")
+                window.control("reset-thread-filters")
+                window.press("navigator-home")
+                window.control("Open project Gamma")
+                window.control("Unassigned history")
+                folder = f"project-defined-{beta_id}"
+                window.press("threads-folders")
                 window.control(folder)
                 window.press("threads-recent")
                 window.wait(lambda s: any(c["id"].startswith("day-") for c in s["layout"])
@@ -125,6 +159,14 @@ def run(gui, codex, claude, root, failure_image=None):
                 window.wait(lambda s: s["selected_thread"] is None, "new Claude draft")
                 window.prompt("Plan the spring planting")
                 window.word("Sapling")
+                window.press("threads-recent")
+                window.press("Unassigned history")
+                window.wait(lambda s: s["project"] == str(alpha), "unassigned work restored in its folder")
+                window.press(f"hub-project-{beta_id}")
+                window.press("new-session")
+                window.wait(lambda s: s["connected"] and s["project"] == str(beta)
+                            and s["selected_thread"] is None,
+                            "writable project draft in the primary checkout")
                 print("Native histories, refresh, manual and automatic titles, and original-project resume passed.")
             except Exception:
                 if failure_image and window and app.poll() is None:

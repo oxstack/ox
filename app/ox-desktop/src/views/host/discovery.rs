@@ -128,7 +128,10 @@ impl PaneCatalogVersion {
 pub(super) struct IndexState {
     revision: usize,
     query: String,
+    host: String,
     selected: Option<(PathBuf, String)>,
+    project: Option<crate::defined::Group>,
+    fleet: bool,
 }
 
 #[derive(Default)]
@@ -142,6 +145,7 @@ pub(super) struct Discovery {
     watch: Option<platform::CatalogWatch>,
     pub revision: usize,
     pub indexed: Option<IndexState>,
+    selected_row: Option<usize>,
     pub pending: usize,
     /// The last discovery failure, so a later success can clear the banner it raised.
     pub error: Option<String>,
@@ -175,6 +179,7 @@ pub(super) struct Discovery {
 pub(super) struct ThreadRouteAsk {
     pub report: Option<ox_desk_core::error_report::ErrorReport>,
     pub project: Option<PathBuf>,
+    pub scoped: bool,
     pub unavailable: Option<Route>,
 }
 
@@ -1217,10 +1222,24 @@ impl Host {
                 .and_then(|s| s.selected())
                 .map(|id| (pane.project.clone(), id.to_owned()))
         };
+        let host = self
+            .workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|workspace| {
+                workspace
+                    .read(cx)
+                    .session_host_name(&self.link.remote().map(|host| host.id.clone()), cx)
+            })
+            .or_else(|| self.link.remote().map(|host| host.name.clone()))
+            .unwrap_or_else(|| "This computer".to_owned());
         let state = IndexState {
             revision: self.discovery.revision,
             query: raw_query.clone(),
+            host: host.clone(),
             selected: active_selection.clone(),
+            project: self.navigator.project.clone(),
+            fleet: self.navigator.fleet,
         };
         // `is:running`, `is:waiting` and `is:finished` filter by live status.
         let (status_filter, query) = split_status_filter(&raw_query);
@@ -1228,6 +1247,19 @@ impl Host {
         if versions == self.catalog_versions && self.discovery.indexed.as_ref() == Some(&state) {
             return;
         }
+        let anchor = self.discovery.selected_row.and_then(|row| {
+            if self.navigator.fleet || self.discovery.indexed.as_ref() != Some(&state) {
+                return None;
+            }
+            let scroll = self.list_scroll.0.borrow();
+            if scroll.deferred_scroll_to_item.is_some() {
+                return None;
+            }
+            let top = (-f32::from(scroll.base_handle.offset().y) / crate::kit::ROW_HEIGHT) as usize;
+            let height = f32::from(scroll.base_handle.bounds().size.height);
+            let offset = row.checked_sub(top)?;
+            ((offset as f32) * crate::kit::ROW_HEIGHT < height).then_some((row, offset))
+        });
         self.discovery.indexed = Some(state);
         self.catalog_versions = versions;
         // Synthesize cached rows for pinned threads so they survive restart and render
@@ -1266,9 +1298,10 @@ impl Host {
             .chain((0..self.discovery.rows.len()).map(Location::Saved))
             .chain((0..self.discovery.pinned_cache.len()).map(Location::PinnedCache));
         let mut entries: HashMap<Key, Indexed> = HashMap::new();
-        // Counts for the filter chips, over the deduplicated rows the text
+        // Counts for the filter menu, over the deduplicated rows the text
         // query leaves, before the `is:` status filter narrows the list.
         let mut count_keys: HashMap<Key, (Option<&'static str>, bool, bool)> = HashMap::new();
+        let defined = self.discovery.defined.as_ref();
         for loc in locations {
             let Some((r, project, scope)) = self.located(loc, cx) else {
                 continue;
@@ -1292,7 +1325,19 @@ impl Host {
             let project_path = project.to_string_lossy();
             let (route, state) = self.project_row_state(project, r, scope, cx);
             let route = route.map(|route| route.label()).unwrap_or_default();
+            let group = crate::defined::group(defined, project);
+            let in_scope = self
+                .navigator
+                .project
+                .as_ref()
+                .is_none_or(|scope| *scope == group);
+            let project_name = self
+                .defined_owner(project)
+                .map(|project| project.name.as_str())
+                .unwrap_or_default();
             let fields = [
+                project_name,
+                host.as_str(),
                 r.title(),
                 custom_title.unwrap_or_default(),
                 r.preview.as_str(),
@@ -1307,7 +1352,7 @@ impl Host {
             let result = self.result_at(loc, r, cx);
             let running = matches!(state, Some("Running")) || result.is_some();
             let needs = matches!(state, Some("Needs you"));
-            if text_match {
+            if in_scope && text_match {
                 count_keys
                     .entry((
                         project.to_owned(),
@@ -1331,7 +1376,7 @@ impl Host {
                     StatusFilter::Pinned => meta.and_then(|m| m.pinned_at).is_some(),
                 },
             };
-            let matched = text_match && status_match;
+            let matched = in_scope && text_match && status_match;
             let key = (
                 project.to_owned(),
                 scope,
@@ -1526,14 +1571,17 @@ impl Host {
         }
         just_finished.sort_by_key(|(_, completed_at)| std::cmp::Reverse(*completed_at));
         let mut kept_main: HashSet<&Key> = matched_main.clone();
-        if filtering {
+        if filtering || self.navigator.project.is_some() {
             for &key in &matched_main {
                 let mut cursor = key;
                 for _ in 0..entries.len() {
                     let Some(&parent_key) = resolved_parents.get(cursor) else {
                         break;
                     };
-                    if !kept_main.insert(parent_key) {
+                    if self.navigator.project.as_ref().is_some_and(|scope| {
+                        *scope != crate::defined::group(defined, &parent_key.0)
+                    }) || !kept_main.insert(parent_key)
+                    {
                         break;
                     }
                     cursor = parent_key;
@@ -1629,7 +1677,23 @@ impl Host {
             }),
             linked.iter().map(|(lead, workers)| (*lead, workers.len())),
         );
-        let mut catalog = Vec::new();
+        let home = self.navigator.project.is_none() && !self.navigator.fleet;
+        let mut catalog = if home && !filtering {
+            let mut groups = HashMap::<_, (i64, usize)>::new();
+            for (key, (_, _, needs)) in &count_keys {
+                let group = groups
+                    .entry(crate::defined::group(defined, &key.0))
+                    .or_default();
+                group.0 = group.0.max(entries[key].order.0);
+                group.1 += usize::from(*needs);
+            }
+            self.home_shortcuts(groups, &self.panes[self.active].read(cx).project)
+        } else {
+            Vec::new()
+        };
+        if home && !filtering && (!pinned_roots.is_empty() || !unpinned_roots.is_empty()) {
+            catalog.push(CatalogEntry::NavigatorHeading("Activity"));
+        }
         let mut ordinal = 0;
         let push_thread = |catalog: &mut Vec<CatalogEntry>,
                            ordinal: &mut usize,
@@ -1716,7 +1780,7 @@ impl Host {
             }
             (running, waiting)
         };
-        if !pinned_roots.is_empty() {
+        if self.navigator.project.is_none() && !pinned_roots.is_empty() {
             let nodes: Vec<_> = pinned_roots.iter().map(|(_, _, r)| *r).collect();
             let (running, waiting) = node_rollup(&nodes, &tree_snapshot);
             let folded = !filtering && self.sidebar.pinned_collapsed;
@@ -1732,8 +1796,35 @@ impl Host {
                 }
             }
         }
-        match self.sidebar.grouping {
-            GroupingMode::Timeline => {
+        match (self.navigator.project.is_some(), self.sidebar.grouping) {
+            (true, _) => {
+                let mut buckets = [Vec::new(), Vec::new(), Vec::new()];
+                unpinned_roots.sort_by_key(|root| std::cmp::Reverse(root.1));
+                for node in pinned_roots
+                    .into_iter()
+                    .map(|(_, _, node)| node)
+                    .chain(unpinned_roots)
+                {
+                    let (running, waiting) = node_rollup(&[node], &tree_snapshot);
+                    let bucket = if waiting > 0 {
+                        0
+                    } else if running > 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    buckets[bucket].push(node);
+                }
+                for (title, nodes) in ["Needs you", "Live", "Recent"].into_iter().zip(buckets) {
+                    if !nodes.is_empty() {
+                        catalog.push(CatalogEntry::NavigatorHeading(title));
+                        for node in nodes {
+                            push_tree(&mut catalog, &mut children, &mut ordinal, node);
+                        }
+                    }
+                }
+            }
+            (false, GroupingMode::Timeline) => {
                 // Workers and subagents sit under their lead, as in Folders. A lead
                 // carries its newest descendant's activity, so it lands on the day
                 // its branch last did work.
@@ -1781,7 +1872,7 @@ impl Host {
                     }
                 }
             }
-            GroupingMode::Folders => {
+            (false, GroupingMode::Folders) => {
                 use crate::defined::Group;
                 let defined = self.discovery.defined.as_ref();
                 let mut by_section: HashMap<String, Vec<(&Key, i64, Location)>> = HashMap::new();
@@ -1891,7 +1982,7 @@ impl Host {
                     .iter()
                     .take_while(|(group, _)| {
                         matches!(group, Group::Project(id)
-                            if defined.and_then(|d| d.find(id)).is_some_and(|p| p.pinned_at.is_some()))
+                        if defined.and_then(|d| d.find(id)).is_some_and(|p| p.pinned_at.is_some()))
                     })
                     .count();
                 let push_group = |catalog: &mut Vec<CatalogEntry>,
@@ -2014,6 +2105,22 @@ impl Host {
             }
         } else if running_only && catalog.is_empty() {
             catalog.push(CatalogEntry::NoRunning);
+        }
+        let pane = self.panes[self.active].read(cx);
+        self.discovery.selected_row = pane.store.as_ref().and_then(|store| {
+            let id = store.selected()?;
+            catalog.iter().position(|entry| {
+                self.located_entry(entry, cx)
+                    .is_some_and(|(row, project, scope)| {
+                        row.id == id && project == pane.project && scope.matches(&pane.route)
+                    })
+            })
+        });
+        if let (Some((before, offset)), Some(after)) = (anchor, self.discovery.selected_row)
+            && before != after
+        {
+            self.list_scroll
+                .scroll_to_item_strict_with_offset(after, ScrollStrategy::Top, offset);
         }
         self.catalog = catalog;
     }
@@ -2598,75 +2705,67 @@ impl Host {
         }
     }
 
-    /// Count the sidebar's threads by live state for the filter chips.
-    pub(super) fn filter_counts(&self, _cx: &App) -> FilterCounts {
-        self.discovery.filter_counts
-    }
-
-    /// The `All / Live / Needs you / Pinned` chips under the search box, each
-    /// setting the same `is:` token the keyboard can type, plus a clear button.
-    pub(super) fn filter_chips(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn filter_control(
+        &self,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let value = self.filter.read(cx).value().to_string();
         let (status, _) = split_status_filter(&value.to_lowercase());
-        let counts = self.filter_counts(cx);
+        let counts = self.discovery.filter_counts;
         let filter = self.filter.clone();
-        let chips = [
-            ("thread-filter-all", "All", "", counts.all, status.is_none()),
+        let choices = [
+            ("All", "", counts.all, None),
             (
-                "thread-filter-live",
                 "Live",
                 "is:running",
                 counts.live,
-                status == Some(StatusFilter::Running),
+                Some(StatusFilter::Running),
             ),
             (
-                "thread-filter-needs",
                 "Needs you",
                 "is:waiting",
                 counts.needs,
-                status == Some(StatusFilter::Waiting),
+                Some(StatusFilter::Waiting),
             ),
             (
-                "thread-filter-pinned",
                 "Pinned",
                 "is:pinned",
                 counts.pinned,
-                status == Some(StatusFilter::Pinned),
+                Some(StatusFilter::Pinned),
             ),
         ];
-        let mut row = row().gap(px(2.)).flex_wrap();
-        for (id, label, token, count, active) in chips {
-            let filter = filter.clone();
-            row = row.child(
-                crate::kit::toolbar_button(
-                    p,
-                    id,
-                    format!("{label} {count}"),
-                    true,
-                    move |_, window, cx| {
-                        let value = filter.read(cx).value().to_string();
-                        let next = select_status_filter(&value, token);
-                        filter.update(cx, |field, cx| field.set_value(next, window, cx));
-                    },
+        let label = if status == Some(StatusFilter::Finished) {
+            "Finished"
+        } else {
+            choices
+                .iter()
+                .find(|(_, _, _, choice)| *choice == status)
+                .map_or(
+                    "Filter",
+                    |(label, ..)| if status.is_some() { *label } else { "Filter" },
                 )
-                .h(px(crate::kit::CHIP_HEIGHT))
-                .toggled(active)
-                .when(active, |b| b.bg(rgb(p.hover)).text_color(rgb(p.fg))),
-            );
-        }
-        if status.is_some() || !value.trim().is_empty() {
-            let filter = filter.clone();
-            row = row.child(crate::kit::icon_button(
-                p,
-                "thread-filter-clear",
-                "×",
-                "Clear search and filters",
-                move |_, window, cx| {
-                    filter.update(cx, |field, cx| field.set_value("", window, cx));
-                },
-            ));
-        }
-        row
+        };
+        crate::kit::toolbar_button(p, "thread-filter", label, true, |_, _, _| {}).dropdown_menu(
+            move |mut menu, _, _| {
+                for (label, token, count, choice) in choices {
+                    let filter = filter.clone();
+                    menu = menu.item(
+                        crate::kit::menu_item(format!("{label} · {count}"))
+                            .checked(choice == status)
+                            .on_click(move |_, w, cx| {
+                                let next = select_status_filter(&filter.read(cx).value(), token);
+                                filter.update(cx, |field, cx| field.set_value(next, w, cx));
+                            }),
+                    );
+                }
+                let filter = filter.clone();
+                menu.separator()
+                    .item(crate::kit::menu_item("Clear search and filters").on_click(
+                        move |_, w, cx| filter.update(cx, |field, cx| field.set_value("", w, cx)),
+                    ))
+            },
+        )
     }
 }
 
