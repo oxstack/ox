@@ -75,6 +75,7 @@ impl TranscriptView {
     }
     fn message(
         &mut self,
+        owner: &str,
         key: &ItemKey,
         revision: u64,
         text: &str,
@@ -111,9 +112,15 @@ impl TranscriptView {
         }
         cached.scrollable = scrollable;
         let height = self.document_height;
-        let element = cards::markdown(TextView::new(&cached.state), project)
-            .selectable(true)
-            .when(scrollable, |view| view.scrollable(true).h(height));
+        let scope = SharedString::from(format!("{owner}/{}/{}", key.turn, key.item));
+        let element = cards::markdown(
+            TextView::new(&cached.state),
+            scope,
+            project,
+            Palette::get(cx),
+        )
+        .selectable(true)
+        .when(scrollable, |view| view.scrollable(true).h(height));
         self.markdown.push_front(cached);
         self.markdown.truncate(48);
         element
@@ -516,7 +523,7 @@ impl Workbench {
                                 frame.child(div().min_w_0().truncate().child(first.to_owned()))
                             })
                             .when(expanded || !long, |frame| {
-                                frame.child(markdown(id, key, body))
+                                frame.child(markdown(id, key, body, p))
                             })
                             .when(long, |frame| {
                                 frame.child(
@@ -594,12 +601,13 @@ impl Workbench {
                                         .text_color(rgb(p.fg)),
                                 )
                                 .children(carried)
-                                .child(markdown(id, key, text)),
+                                .child(markdown(id, key, text, p)),
                         )
                     }
                     Item::AgentMessage { text, is_update } => frame
                         .child(small(p, if *is_update { "Progress" } else { runtime }))
                         .child(view.message(
+                            id,
                             key,
                             entry.revision,
                             text,
@@ -617,7 +625,7 @@ impl Workbench {
                     Item::Plan { text } => {
                         frame
                             .child(small(p, "Plan"))
-                            .child(markdown(id, key, text.clone()))
+                            .child(markdown(id, key, text.clone(), p))
                     }
                     _ => frame,
                 };
@@ -989,14 +997,9 @@ fn handoff_banner(
     (!lines.is_empty()).then(|| col().gap_2().px_3().py_2().children(lines))
 }
 
-fn markdown(owner: &str, key: &ItemKey, text: String) -> impl IntoElement {
-    cards::markdown(
-        TextView::markdown(
-            SharedString::from(format!("{owner}/{}/{}", key.turn, key.item)),
-            text,
-        ),
-        None,
-    )
+fn markdown(owner: &str, key: &ItemKey, text: String, p: Palette) -> impl IntoElement {
+    let scope = SharedString::from(format!("{owner}/{}/{}", key.turn, key.item));
+    cards::markdown(TextView::markdown(scope.clone(), text), scope, None, p)
 }
 
 #[cfg(test)]
