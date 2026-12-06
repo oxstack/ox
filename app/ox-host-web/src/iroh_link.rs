@@ -38,6 +38,18 @@ pub(crate) const GATE_PREFIX: &str = "ox-gate=";
 /// A device admits itself at a host's gate at most this often per host.
 const SELF_ADMIT_EVERY: Duration = Duration::from_secs(10 * 60);
 const GATE_TIMEOUT: Duration = Duration::from_secs(8);
+/// iroh keeps an idle connection alive with a packet every 5 seconds, each of
+/// which the host acknowledges. A connection that has heard nothing for longer
+/// than one such round is asked whether the host is still there.
+const SILENT: Duration = Duration::from_millis(7500);
+/// How long a host has to answer that question. A host that is reachable
+/// answers within a round trip; the dial that replaces a dead connection
+/// takes about as long as this wait.
+const ANSWER: Duration = Duration::from_secs(3);
+/// How often the wall clock is compared with the timer, to notice that the
+/// machine slept: timers stop during sleep and the wall clock does not.
+const WAKE_CHECK: Duration = Duration::from_secs(2);
+const WAKE_GAP: Duration = Duration::from_secs(4);
 
 pub use crate::pairing::{IROH_SCHEME as SCHEME, iroh_origin as origin};
 
@@ -198,7 +210,6 @@ fn saved_key() -> Option<iroh::SecretKey> {
 /// credential and signing key; the endpoint key is what a relay admits, so it
 /// is kept across starts when [`set_key_source`] says where.
 async fn endpoint() -> io::Result<&'static Endpoint> {
-    static ENDPOINT: tokio::sync::OnceCell<Endpoint> = tokio::sync::OnceCell::const_new();
     ENDPOINT
         .get_or_try_init(|| {
             on_runtime(async {
@@ -206,10 +217,46 @@ async fn endpoint() -> io::Result<&'static Endpoint> {
                 if let Some(key) = saved_key() {
                     builder = builder.secret_key(key);
                 }
-                builder.bind().await.map_err(io::Error::other)
+                let endpoint = builder.bind().await.map_err(io::Error::other)?;
+                tokio::spawn(watch_for_wake());
+                Ok(endpoint)
             })
         })
         .await
+}
+static ENDPOINT: tokio::sync::OnceCell<Endpoint> = tokio::sync::OnceCell::const_new();
+/// Wakes every connection's watcher to ask its host for a sign of life now.
+static CHECK: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Tell OX that this device's network may have changed: the app came to the
+/// foreground, the machine woke, or the system reported a new network. iroh
+/// looks for new paths, and each connection is checked at once, so one that
+/// died is replaced within seconds and not after its requests time out.
+/// Calling it when nothing changed costs one small request per host.
+pub fn network_changed() {
+    let Ok(runtime) = crate::client::runtime() else {
+        return;
+    };
+    runtime.spawn(async {
+        if let Some(endpoint) = ENDPOINT.get() {
+            endpoint.network_change().await;
+        }
+        CHECK.notify_waiters();
+    });
+}
+
+/// A machine that slept comes back with connections its hosts gave up on.
+async fn watch_for_wake() {
+    loop {
+        let before = std::time::SystemTime::now();
+        tokio::time::sleep(WAKE_CHECK).await;
+        if before
+            .elapsed()
+            .is_ok_and(|passed| passed > WAKE_CHECK + WAKE_GAP)
+        {
+            network_changed();
+        }
+    }
 }
 
 /// The gate origin in a host's address record, when its value is an HTTPS
@@ -295,6 +342,107 @@ async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
 
 static LIVE: Mutex<Option<HashMap<EndpointId, Connection>>> = Mutex::new(None);
 
+fn live(id: EndpointId) -> Option<Connection> {
+    LIVE.lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&id).cloned())
+        .filter(|c| c.close_reason().is_none())
+}
+
+/// Stop reusing this connection. A newer connection to the same host stays.
+fn evict(id: EndpointId, connection: usize) {
+    if let Some(live) = LIVE.lock().unwrap().as_mut()
+        && live.get(&id).is_some_and(|c| c.stable_id() == connection)
+    {
+        live.remove(&id);
+    }
+}
+
+/// Whether the host answers on this connection. Any reply is an answer: the
+/// request is one no host serves, so it costs the host nothing.
+async fn answers(connection: &Connection) -> bool {
+    let ask = async {
+        let (mut send, mut recv) = connection.open_bi().await.ok()?;
+        send.write_all(b"HEAD /api/ HTTP/1.1\r\nhost: ox\r\nconnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        // The sending side stays open until the reply: a host takes its
+        // early end for a request the client gave up on.
+        recv.read(&mut [0; 1]).await.ok()?
+    };
+    tokio::time::timeout(ANSWER, ask)
+        .await
+        .is_ok_and(|read| read.is_some())
+}
+
+/// Follow one connection until it ends. A connection whose path died still
+/// looks open for up to 30 seconds, and every request on it waits out its own
+/// timeout. So a connection that falls silent, or that may have lost its
+/// network, is asked for an answer; without one it is closed, which ends its
+/// streams at once and lets their owners connect again.
+///
+/// A connection requests no longer use is kept open only by the streams
+/// still on it: the watcher then holds it just while it looks, so it closes
+/// with its last stream.
+async fn watch(id: EndpointId, connection: Connection) {
+    let heard = |c: &Connection| c.stats().udp_rx.datagrams;
+    let weak = connection.weak_handle();
+    let stable = connection.stable_id();
+    let closed = weak.closed();
+    tokio::pin!(closed);
+    let mut packets = heard(&connection);
+    let mut since = Instant::now();
+    let mut kept = Some(connection);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if kept.is_some() && !live(id).is_some_and(|c| c.stable_id() == stable) {
+            kept = None;
+        }
+        let asked = tokio::select! {
+            _ = &mut closed => break,
+            _ = CHECK.notified() => true,
+            _ = tick.tick() => false,
+        };
+        let Some(connection) = kept.clone().or_else(|| weak.upgrade()) else {
+            break;
+        };
+        if !asked {
+            let now = heard(&connection);
+            if now != packets {
+                packets = now;
+                since = Instant::now();
+                continue;
+            }
+            if since.elapsed() < SILENT {
+                continue;
+            }
+        }
+        if !answers(&connection).await {
+            connection.close(0u32.into(), b"unresponsive");
+            break;
+        }
+        packets = heard(&connection);
+        since = Instant::now();
+    }
+    evict(id, stable);
+}
+
+/// One dial per host at a time: callers that arrive while a host is being
+/// dialed share the connection it makes.
+fn dialing(id: EndpointId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static DIALING: Mutex<Option<HashMap<EndpointId, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+        Mutex::new(None);
+    DIALING
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .entry(id)
+        .or_default()
+        .clone()
+}
+
 fn unreachable(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotConnected,
@@ -315,35 +463,66 @@ async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> 
                 })?
                 .map_err(unreachable)
         };
-        if first_contact {
-            admit_self(endpoint, id).await;
+        let turn = dialing(id);
+        let _turn = turn.lock().await;
+        if let Some(connection) = live(id) {
+            return Ok(connection);
         }
-        let connection = match dial().await {
-            // A relay that admits only known keys may not know this one yet.
-            Err(e) if !first_contact => {
-                if admit_self(endpoint, id).await {
+        let connection = if first_contact {
+            // A new device asks the gate and dials at once. Most hosts name
+            // no gate, and then the dial has lost no time. The admission is
+            // a task of its own: it finishes even when the dial wins.
+            let mut admitting = tokio::spawn(admit_self(endpoint, id));
+            let first = dial();
+            tokio::pin!(first);
+            tokio::select! {
+                dialed = &mut first => match dialed {
+                    Ok(connection) => connection,
+                    Err(e) => {
+                        if !admitting.await.unwrap_or(false) {
+                            return Err(e);
+                        }
+                        dial().await?
+                    }
+                },
+                // The relay knows this key now: start over on it.
+                admitted = &mut admitting => if admitted.unwrap_or(false) {
                     dial().await?
                 } else {
-                    return Err(e);
+                    first.await?
+                },
+            }
+        } else {
+            match dial().await {
+                Ok(connection) => connection,
+                // A relay that admits only known keys may not know this one yet.
+                Err(e) => {
+                    if !admit_self(endpoint, id).await {
+                        return Err(e);
+                    }
+                    dial().await?
                 }
             }
-            result => result?,
         };
         LIVE.lock()
             .unwrap()
             .get_or_insert_default()
             .insert(id, connection.clone());
+        tokio::spawn(watch(id, connection.clone()));
         Ok(connection)
     })
     .await
 }
 
-/// Stop reusing the connection to this host. A request that failed or timed
-/// out may have been on a path that died with a network change, which the
-/// connection itself only notices later; the next request dials again.
-pub(crate) fn forget(origin: &str) {
-    if let (Ok(id), Some(live)) = (id(origin), LIVE.lock().unwrap().as_mut()) {
-        live.remove(&id);
+/// Stop reusing the connection a request failed or timed out on. It may have
+/// been on a path that died with a network change, which the connection
+/// itself only notices later: the next request dials again, and the
+/// connection is asked for an answer so its other streams do not wait.
+/// `connection` is [`Stream::connection`]; a newer connection is kept.
+pub(crate) fn forget(origin: &str, connection: usize) {
+    if let Ok(id) = id(origin) {
+        evict(id, connection);
+        CHECK.notify_waiters();
     }
 }
 
@@ -355,31 +534,41 @@ pub(crate) async fn open(origin: &str) -> io::Result<Stream> {
 /// `first_contact` is a pairing: this device is new to the host and its relay.
 async fn open_for(origin: &str, first_contact: bool) -> io::Result<Stream> {
     let id = id(origin)?;
-    let live = LIVE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&id).cloned())
-        .filter(|c| c.close_reason().is_none());
-    if let Some(connection) = live
+    if let Some(connection) = live(id)
         && let Ok((send, recv)) = connection.open_bi().await
     {
-        return Ok(Stream { send, recv });
+        return Ok(Stream::on(&connection, send, recv));
     }
     let connection = connect(id, first_contact).await?;
     let (send, recv) = connection.open_bi().await.map_err(unreachable)?;
-    Ok(Stream { send, recv })
+    Ok(Stream::on(&connection, send, recv))
 }
 
 /// Both directions of one QUIC stream as a single byte stream.
 pub(crate) struct Stream {
     send: SendStream,
     recv: RecvStream,
+    connection: usize,
 }
 impl Stream {
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn new(send: SendStream, recv: RecvStream) -> Self {
-        Self { send, recv }
+        Self {
+            send,
+            recv,
+            connection: 0,
+        }
+    }
+    fn on(connection: &Connection, send: SendStream, recv: RecvStream) -> Self {
+        Self {
+            send,
+            recv,
+            connection: connection.stable_id(),
+        }
+    }
+    /// Which connection carries this stream, for [`forget`].
+    pub(crate) fn connection(&self) -> usize {
+        self.connection
     }
 }
 impl AsyncRead for Stream {
@@ -424,8 +613,10 @@ pub(crate) async fn post(
 ) -> io::Result<Answer> {
     // Asking to pair: by invitation, or in a host's pairing window.
     let first_contact = matches!(path, "pair" | "pair/window");
+    let used = std::sync::atomic::AtomicUsize::new(0);
     let exchange = async {
         let stream = open_for(origin, first_contact).await?;
+        used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
@@ -469,9 +660,15 @@ pub(crate) async fn post(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "The OX host did not answer."))
         .and_then(|answer| answer);
     if answer.is_err() {
-        forget(origin);
+        forget(origin, used.into_inner());
     }
     answer
+}
+
+/// Whether the host answers the question a connection's watcher asks it.
+#[cfg(test)]
+pub(crate) async fn host_answers(origin: &str) -> bool {
+    answers(&live(id(origin).unwrap()).unwrap()).await
 }
 
 /// This process's endpoint id, for tests that check what a host recorded.
@@ -483,6 +680,137 @@ pub(crate) async fn local_id() -> EndpointId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    /// A host that answers every stream with one line, or, once muted, takes
+    /// streams and says nothing: what a host behind a dead path looks like.
+    struct Host {
+        origin: String,
+        id: EndpointId,
+        muted: Arc<AtomicBool>,
+        connections: Arc<AtomicUsize>,
+        _endpoint: Endpoint,
+    }
+
+    async fn host() -> Host {
+        let endpoint = builder().alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let mut addr = EndpointAddr::new(endpoint.id());
+        for mut socket in endpoint.bound_sockets() {
+            if socket.ip().is_unspecified() {
+                socket.set_ip(match socket {
+                    std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                    std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+                });
+            }
+            addr = addr.with_ip_addr(socket);
+        }
+        know(addr);
+        let muted = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (accepting, mute, count) = (endpoint.clone(), muted.clone(), connections.clone());
+        tokio::spawn(async move {
+            while let Some(incoming) = accepting.accept().await {
+                let (mute, count) = (mute.clone(), count.clone());
+                tokio::spawn(async move {
+                    let Ok(connection) = incoming.await else {
+                        return;
+                    };
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let mut held = Vec::new();
+                    while let Ok((mut send, recv)) = connection.accept_bi().await {
+                        if mute.load(Ordering::Relaxed) {
+                            held.push((send, recv));
+                        } else {
+                            let _ = send.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+                            let _ = send.finish();
+                        }
+                    }
+                });
+            }
+        });
+        Host {
+            origin: origin_of(endpoint.id()),
+            id: endpoint.id(),
+            muted,
+            connections,
+            _endpoint: endpoint,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_whose_host_stopped_answering_is_closed_and_replaced() {
+        let host = host().await;
+        let first = open(&host.origin).await.unwrap().connection();
+        let connection = live(host.id).unwrap();
+        // A host that answers keeps its connection through a check.
+        network_changed();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(live(host.id).unwrap().stable_id(), first);
+
+        host.muted.store(true, Ordering::Relaxed);
+        let asked = Instant::now();
+        network_changed();
+        // Closing it ends every stream it carries, which is what tells a
+        // session to connect again.
+        tokio::time::timeout(ANSWER + Duration::from_secs(2), connection.closed())
+            .await
+            .expect("a connection without an answer is closed");
+        assert!(asked.elapsed() >= ANSWER);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while live(host.id).is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a closed connection is not reused");
+
+        host.muted.store(false, Ordering::Relaxed);
+        assert_ne!(open(&host.origin).await.unwrap().connection(), first);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_that_arrive_together_share_one_dial() {
+        let host = host().await;
+        let opened = futures_util::future::join_all((0..8).map(|_| open(&host.origin))).await;
+        let used: std::collections::HashSet<_> = opened
+            .iter()
+            .map(|stream| stream.as_ref().unwrap().connection())
+            .collect();
+        assert_eq!(used.len(), 1);
+        // The host counts a connection once its side of the handshake ends.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(host.connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_failure_on_an_old_connection_keeps_the_new_one() {
+        let host = host().await;
+        let current = open(&host.origin).await.unwrap().connection();
+        forget(&host.origin, current.wrapping_add(1));
+        assert_eq!(live(host.id).unwrap().stable_id(), current);
+        let stream = open(&host.origin).await.unwrap();
+        let retired = live(host.id).unwrap().weak_handle();
+        forget(&host.origin, current);
+        assert!(live(host.id).is_none());
+        // The host still answers, so the stream on the retired connection
+        // goes on, and the connection closes when that stream is gone. A
+        // client whose requests keep failing does not collect connections.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(
+            retired
+                .upgrade()
+                .is_some_and(|c| c.close_reason().is_none())
+        );
+        let closed = retired.closed();
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(3), closed)
+            .await
+            .expect("a retired connection closes with its last stream");
+        assert!(retired.upgrade().is_none_or(|c| c.close_reason().is_some()));
+    }
 
     #[test]
     fn an_endpoint_key_is_saved_privately_and_reused() {

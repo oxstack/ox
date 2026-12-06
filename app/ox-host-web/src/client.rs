@@ -880,13 +880,15 @@ impl PairedClient {
         });
         #[cfg(any(test, feature = "fixture-transport"))]
         fixture_transport::register(&self.origin);
+        let used = std::sync::atomic::AtomicUsize::new(0);
         let connect = async {
             let stream = crate::iroh_link::open(&self.origin).await?;
+            used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
             tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await
         };
         let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
         if !matches!(connected, Ok(Ok(_))) {
-            crate::iroh_link::forget(&self.origin);
+            crate::iroh_link::forget(&self.origin, used.into_inner());
         }
         let (mut socket, _) = connected?.map_err(websocket_error)?;
         socket

@@ -1796,6 +1796,9 @@ mod tests {
         assert_eq!(raw(paired, r#"{"purpose":"connect"}"#).await, "200");
         // No browser client or assets are served.
         assert_eq!(raw("GET / HTTP/1.1\r\nhost: x\r\n".into(), "").await, "403");
+        // A device that asks whether the host is still there gets an answer,
+        // credential or not: any reply shows the connection is alive.
+        assert!(iroh_link::host_answers(&origin).await);
         assert_eq!(
             raw("GET /sw.js HTTP/1.1\r\nhost: x\r\n".into(), "").await,
             "403"

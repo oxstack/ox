@@ -433,6 +433,8 @@ pub(crate) struct Engine {
     state_dir: PathBuf,
     idle: Duration,
     next_reap: Instant,
+    /// When a move that waits on this host is looked at again.
+    next_move_check: Instant,
     routine_clock: routines::RoutineClock,
     /// Alerts for parent-answerable worker requests, held until their grace ends.
     held_alerts: Vec<HeldAlert>,
@@ -546,6 +548,7 @@ impl Engine {
             state_dir: dir.to_owned(),
             idle: idle_timeout(std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref()),
             next_reap: Instant::now() + REAP_EVERY,
+            next_move_check: Instant::now(),
             routine_clock: routines::RoutineClock::default(),
             held_alerts: Vec::new(),
             last_mode_policy: HostPolicy::read(dir).ok(),
@@ -607,6 +610,8 @@ impl Engine {
                 .chain(self.held_alerts.iter().map(|held| held.due))
                 .chain((!self.ledger.data.routines.is_empty()).then_some(self.routine_clock.next))
                 .chain(Some(self.next_reap))
+                .chain(self.move_check_deadline())
+                .chain(self.move_send.activation_deadline())
                 .min();
             let msg = if deadline.is_some_and(|at| at <= Instant::now()) {
                 // An overdue timer must not starve the mailbox: a reply, ListProcesses or
@@ -680,6 +685,7 @@ impl Engine {
                     self.poll_routines(now)?;
                     self.raise_held_alerts(now)?;
                     {
+                        self.next_move_check = now + source_moves::CHECK_EVERY;
                         self.advance_source_moves()?;
                         self.drive_move_transfers()?;
                     }
@@ -9698,6 +9704,93 @@ mod tests {
             );
             assert!(recovered.running.is_empty());
             assert!(!recovered.source_moves.ledger.can_write(&scope, "lead"));
+        }
+
+        /// Nothing tells the host that a fenced writer's processes have
+        /// exited. The running host has to look, and soon.
+        #[test]
+        fn a_running_source_commits_soon_after_its_fenced_writer_exits() {
+            use crate::{
+                move_ledger::{ArchivePin, Prepared, Stage, Status},
+                move_writer::WriterGroup,
+            };
+            use std::os::unix::process::CommandExt;
+
+            let root = tempfile::tempdir().unwrap();
+            let (scope, _) = scopes(root.path());
+            let (tx, mailbox) = std::sync::mpsc::sync_channel(32);
+            let mut source = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let plan = move_plan(&source, &scope, "lead");
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let archive = ArchivePin {
+                manifest: [8; 32],
+                transcript: [9; 32],
+            };
+            let prepared = Prepared {
+                plan: plan.clone(),
+                stage: Stage {
+                    digest: archive.manifest,
+                    native: "other-native".into(),
+                },
+            };
+            let group = WriterGroup::record(child.id()).unwrap();
+            let ledger = &mut source.source_moves.ledger;
+            ledger.prepare_source(&plan).unwrap();
+            ledger.bind_source_manifest(&plan, archive).unwrap();
+            ledger
+                .fence_source(plan.target_host, &prepared, Some(group))
+                .unwrap();
+            assert!(source.move_check_deadline().is_some());
+
+            let served = std::thread::scope(|threads| {
+                let serving = threads.spawn(|| {
+                    source.serve(mailbox).unwrap();
+                    source.source_moves.ledger.status(plan.id).unwrap()
+                });
+                std::thread::sleep(Duration::from_millis(300));
+                child.kill().unwrap();
+                child.wait().unwrap();
+                // Three checks' worth. The next other timer is a minute away.
+                std::thread::sleep(source_moves::CHECK_EVERY * 3);
+                tx.send(Message::Stop).unwrap();
+                serving.join().unwrap()
+            });
+            assert_eq!(served, Some(Status::Committed));
+            // A committed move waits on the destination, not on this host.
+            assert!(source.move_check_deadline().is_none());
+
+            // The destination could not be reached: it is told again soon,
+            // and later each time it stays away.
+            let unreached = || {
+                move_send::Outcome::Activated(
+                    plan.clone(),
+                    Err(io::Error::new(io::ErrorKind::NotConnected, "away")),
+                )
+            };
+            let before = Instant::now();
+            source.move_outcome(unreached()).unwrap();
+            assert!(source.move_send.errors.contains_key(&plan.id));
+            let first = source.move_send.activation_deadline().unwrap();
+            assert!(first <= Instant::now() + move_send::activation_wait(1));
+            source.move_outcome(unreached()).unwrap();
+            source.move_outcome(unreached()).unwrap();
+            let third = source.move_send.activation_deadline().unwrap();
+            assert!(third >= before + move_send::activation_wait(3));
+            assert_eq!(move_send::activation_wait(9), Duration::from_secs(30));
+            // A destination that answers and refuses is not asked again:
+            // the error stays for the person to read.
+            source
+                .move_outcome(move_send::Outcome::Activated(
+                    plan.clone(),
+                    Err(io::Error::other("refused")),
+                ))
+                .unwrap();
+            assert!(source.move_send.activation_deadline().is_none());
+            assert_eq!(source.move_send.errors[&plan.id], "refused");
         }
 
         #[test]
