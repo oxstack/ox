@@ -144,6 +144,10 @@ pub struct Store {
     /// session starts it in that mode; opening it from the list does not (see
     /// `claude_resume_send`).
     resume_access: HashMap<String, crate::runtime::Access>,
+    /// An operator's explicit choice for the next reopen of an ended session.
+    requested_resume_access: HashMap<String, crate::runtime::Access>,
+    /// Operator-selected mode to apply when this live session becomes idle.
+    queued_access: HashMap<String, crate::runtime::Access>,
     /// Subscription model chosen while browsing a saved Claude session.
     resume_models: HashMap<String, String>,
     /// OX reserved these new IDs and restored their unacknowledged input on failure.
@@ -275,6 +279,8 @@ impl Store {
             resume_commands: Default::default(),
             resume_senders: Default::default(),
             resume_access: Default::default(),
+            requested_resume_access: Default::default(),
+            queued_access: Default::default(),
             resume_models: Default::default(),
             unsaved_claude_drafts: Default::default(),
             restored_drafts: Default::default(),
@@ -374,6 +380,7 @@ impl Store {
         self.moved_history = std::mem::take(&mut previous.moved_history);
         self.ended_threads = previous.ended_threads.clone();
         self.resume_access = std::mem::take(&mut previous.resume_access);
+        self.requested_resume_access = std::mem::take(&mut previous.requested_resume_access);
         self.resume_models = std::mem::take(&mut previous.resume_models);
         self.unsaved_claude_drafts = std::mem::take(&mut previous.unsaved_claude_drafts);
         self.restored_drafts = std::mem::take(&mut previous.restored_drafts);
@@ -718,6 +725,7 @@ impl Store {
             self.apply(event);
         }
         self.tick(now);
+        self.flush_access_changes();
         self.flush_resume_sends();
         std::mem::take(&mut self.changed)
     }
@@ -737,6 +745,7 @@ impl Store {
             self.changed.mark(Changed::NOTICE);
             self.notice = Some(err.to_string());
         }
+        self.flush_access_changes();
     }
 
     fn handle(

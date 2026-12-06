@@ -245,6 +245,18 @@ for line in sys.stdin:
         elif text.startswith(f"OX worker #{job_id}: completed"):
             chunk("agent", "Received the fixture worker result.", "worker-completed")
             reply(key, stopReason="end_turn")
+        elif text == "Start permission mode test":
+            saved_prompt.write_text(text)
+            chunk("agent", FIRST_REPLY, "agent-original")
+            reply(key, stopReason="end_turn")
+        elif text == "Verify reopened YOLO":
+            assert expect_yolo and model == "fixture-gemini-b" and effort == "xhigh"
+            chunk("agent", "Verified YOLO after reopening", "verified-yolo")
+            reply(key, stopReason="end_turn")
+        elif text == "Verify reopened Plan":
+            assert not expect_yolo and mode == "plan"
+            chunk("agent", "Verified Plan after reopening", "verified-plan")
+            reply(key, stopReason="end_turn")
         elif text == "Start the steering test":
             prompt_id = key
             chunk("agent", "Working", "before-steer")

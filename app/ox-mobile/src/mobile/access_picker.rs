@@ -105,7 +105,10 @@ fn capability(store: &Store, target: Target, thread: Option<&str>) -> Capability
             Target::Session => thread.is_some_and(|id| store.can_change_access(id)),
             Target::Next => store.can_change_next_access(),
         },
-        ready: store.state() == &Connection::Ready,
+        ready: store.state() == &Connection::Ready
+            || (target == Target::Session
+                && store.state() == &Connection::Connecting
+                && thread.is_some_and(|id| store.is_ended(id) && store.can_change_access(id))),
     }
 }
 
@@ -140,20 +143,9 @@ fn bounded(
 }
 
 fn choices(store: &Store, target: Target, thread: Option<&str>) -> Vec<Access> {
-    let runtime = store.profile().route.runtime;
-    let ceiling = match target {
-        Target::Next => store.starting_ceiling(),
-        Target::Session => None,
-    };
-    match (target, thread) {
-        // An open Antigravity session is limited to the modes the host
-        // negotiated for that session; new conversations use the runtime list.
-        (Target::Session, Some(id)) if runtime == Runtime::Antigravity => bounded(
-            runtime,
-            store.host_access_choices(id).unwrap_or(&[]).iter().copied(),
-            ceiling,
-        ),
-        _ => allowed(runtime, ceiling),
+    match target {
+        Target::Session => thread.map_or_else(Vec::new, |id| store.session_access_choices(id)),
+        Target::Next => allowed(store.profile().route.runtime, store.starting_ceiling()),
     }
 }
 
@@ -275,13 +267,17 @@ impl AccessPicker {
             Pending::Session { thread, .. } => store.claude_resume_access(thread),
             Pending::Next { .. } => None,
         };
+        let queued = matches!(
+            &pending,
+            Pending::Session { thread, mode } if store.queued_access(thread) == Some(*mode)
+        );
         let applied = wait_applied(
             &pending,
             applied_session,
             planned_session,
             store.next_access(),
         );
-        if applied {
+        if applied || queued {
             self.cancel_pending();
             if let Some(open) = self.open.as_mut() {
                 open.choice = None;
@@ -294,6 +290,12 @@ impl AccessPicker {
                 && applied_session.is_none()
                 && planned_session.is_some();
             self.feedback = Some(match pending {
+                Pending::Session { .. } if queued => {
+                    format!(
+                        "This session will use {} after the current turn.",
+                        mode.label()
+                    )
+                }
                 Pending::Session { .. } if planned => {
                     format!("The saved session will resume in {}.", mode.label())
                 }
@@ -379,17 +381,28 @@ impl Mobile {
             Target::Next => next,
         };
         let current = current(store, target, thread.as_deref());
+        let session_target = thread.as_deref().filter(|_| target == Target::Session);
+        let queued = session_target.and_then(|id| store.queued_access(id));
+        let after_turn = session_target.is_some_and(|id| store.can_queue_access(id));
         let modes = choices(store, target, thread.as_deref());
-        let limited = modes.len() < Access::choices(store.profile().route.runtime).len();
+        let host_bound = target == Target::Next
+            && store.starting_ceiling().is_some()
+            && modes.len() < Access::choices(store.profile().route.runtime).len();
         let waiting = self.access_picker.has_pending();
+        let configured = queued.or(current);
         let selected = choice
             .filter(|mode| modes.contains(mode))
-            .or_else(|| current.filter(|mode| modes.contains(mode)));
-        let changed = selected.is_some_and(|mode| Some(mode) != current);
+            .or_else(|| configured.filter(|mode| modes.contains(mode)));
+        let changed = selected.is_some_and(|mode| Some(mode) != configured);
         let can_apply = capability.enabled()
             && !waiting
             && changed
             && selected.is_some_and(|m| modes.contains(&m));
+        let changes_antigravity_process = store.profile().route.runtime == Runtime::Antigravity
+            && session_target.is_some_and(|id| !store.is_ended(id))
+            && selected.is_some_and(|mode| {
+                current != Some(mode) && (mode == Access::Yolo || current == Some(Access::Yolo))
+            });
         let p = Palette::get(cx);
         let current_is_yolo = current.is_some_and(Access::bypasses_permissions);
         let mut card = arcade::card(p)
@@ -463,6 +476,15 @@ impl Mobile {
                         )),
                 ),
         );
+        if let Some(mode) = queued {
+            card = card.child(arcade::banner(
+                p,
+                Tone::Accent,
+                "NEXT TURN",
+                format!("{} will apply after the current turn.", mode.label()),
+                cx,
+            ));
+        }
         if !capability.enabled() && !waiting {
             card = card.child(arcade::banner(
                 p,
@@ -568,20 +590,39 @@ impl Mobile {
             }
             row
         }));
-        if limited {
+        if changes_antigravity_process {
             card = card.child(arcade::banner(
                 p,
                 Tone::Muted,
-                "CEILING",
-                "Some modes are above this session's inherited ceiling.",
+                "REOPEN SESSION",
+                "Antigravity reopens this conversation to switch YOLO on or off.",
+                cx,
+            ));
+        }
+        if host_bound {
+            card = card.child(arcade::banner(
+                p,
+                Tone::Muted,
+                "HOST START MODE",
+                "The host’s starting mode limits the choices for new conversations.",
                 cx,
             ));
         }
         card = card.child(
-            arcade::primary_keycap(button("permission-apply", "Apply"), p)
-                .w_full()
-                .disabled(!can_apply)
-                .on_click(cx.listener(|app, _, window, cx| app.apply_access(window, cx))),
+            arcade::primary_keycap(
+                button(
+                    "permission-apply",
+                    if after_turn {
+                        "Apply after turn"
+                    } else {
+                        "Apply"
+                    },
+                ),
+                p,
+            )
+            .w_full()
+            .disabled(!can_apply)
+            .on_click(cx.listener(|app, _, window, cx| app.apply_access(window, cx))),
         );
         if waiting {
             card = card
@@ -714,7 +755,11 @@ impl Mobile {
         let prepared = self.store().map(|store| {
             (
                 capability(store, target, thread.as_deref()),
-                current(store, target, thread.as_deref()),
+                thread
+                    .as_deref()
+                    .filter(|_| target == Target::Session)
+                    .and_then(|id| store.queued_access(id))
+                    .or_else(|| current(store, target, thread.as_deref())),
                 choices(store, target, thread.as_deref()),
             )
         });
@@ -1035,12 +1080,7 @@ mod tests {
         let store = remote(Runtime::Antigravity);
         assert_eq!(
             choices(&store, Target::Next, None),
-            vec![
-                Access::Default,
-                Access::Plan,
-                Access::AcceptEdits,
-                Access::Yolo
-            ]
+            Access::choices(Runtime::Antigravity).to_vec()
         );
     }
 

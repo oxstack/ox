@@ -410,7 +410,7 @@ impl Store {
     }
     pub fn can_send(&self, id: Option<&str>) -> bool {
         if self.is_opencode() {
-            return self.opencode_can_send(id);
+            return self.opencode_can_send(id) && id.is_none_or(|id| !self.access_blocks_send(id));
         }
         if let Some(remote) = self.remote() {
             return match id {
@@ -421,6 +421,9 @@ impl Store {
         !self.sending(id) && self.ready_to_send(id)
     }
     pub(super) fn ready_to_send(&self, id: Option<&str>) -> bool {
+        id.is_none_or(|id| !self.access_blocks_send(id)) && self.ready_to_send_runtime(id)
+    }
+    pub(super) fn ready_to_send_runtime(&self, id: Option<&str>) -> bool {
         self.state == Connection::Ready
             && (!self.is_antigravity() || self.antigravity_can_submit(id))
             && (!self.is_session_scoped() || self.claude_can_submit(id))
@@ -1392,6 +1395,54 @@ mod tests {
         .unwrap();
         store.state = Connection::Ready;
         store
+    }
+
+    #[test]
+    fn a_mode_chosen_while_running_applies_before_the_next_turn() {
+        use crate::codex::activity::{Activity, Change};
+        use crate::modes::Level;
+        use crate::runtime::Access;
+        let mut store = ready();
+        let id = "current".to_owned();
+        let t = store.transcripts.entry(id.clone()).or_default();
+        t.ready = true;
+        t.verified = true;
+        t.active_turn = Some("running".into());
+        t.access = Some(Access::ReadOnly);
+        t.ceiling = Some(Level::Read);
+
+        assert!(store.can_queue_access(&id));
+        store.set_access(&id, Access::Yolo).unwrap();
+        assert_eq!(store.queued_access(&id), Some(Access::Yolo));
+        assert_eq!(store.applied_access(Some(&id)), Some(Access::ReadOnly));
+        assert_eq!(store.applied_ceiling(Some(&id)), Some(Level::Read));
+        assert!(
+            store
+                .pending
+                .values()
+                .all(|(_, p)| !matches!(p, Pending::Access(_)))
+        );
+        store.set_access(&id, Access::ReadOnly).unwrap();
+        assert_eq!(store.queued_access(&id), None);
+        store.set_access(&id, Access::Yolo).unwrap();
+
+        store.apply(LinkEvent::Frame(Frame::Activity(Activity {
+            thread: id.clone(),
+            turn: "running".into(),
+            change: Change::TurnCompleted {
+                error: None,
+                interrupted: true,
+            },
+        })));
+        assert_eq!(store.queued_access(&id), None);
+        assert!(
+            store
+                .pending
+                .values()
+                .any(|(_, p)| matches!(p, Pending::Access(thread) if thread == &id))
+        );
+        assert!(!store.can_send(Some(&id)));
+        assert_eq!(store.applied_ceiling(Some(&id)), Some(Level::Read));
     }
 
     #[test]

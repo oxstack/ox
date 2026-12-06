@@ -269,6 +269,8 @@ impl Store {
                     None
                 } else if let Some(access) = self.routine_resume_access(id) {
                     self.starting_access(self.host_start_access(id), Some(access))
+                } else if let Some(access) = self.requested_resume_access.get(id) {
+                    Some(*access)
                 } else {
                     self.host_start_access(id).and_then(|fixed| {
                         self.starting_access(Some(fixed), self.resume_access.get(id).copied())
@@ -352,12 +354,19 @@ impl Store {
                     "Codex did not resume with the routine's configured access mode.",
                 ));
             }
+            let requested_access = self.requested_resume_access.get(id).copied();
+            if requested_access.is_some_and(|access| access != reply.permissions.access) {
+                return Err(io::Error::other(
+                    "Codex did not resume in the requested mode. Your message will stay in the composer.",
+                ));
+            }
             self.sync_title(&reply.thread);
             if self.profile.route.is_api() {
                 self.authorized_models
                     .insert(id.into(), reply.model.clone());
             }
             if self.review_yolo_resumes
+                && requested_access.is_none()
                 && reply.permissions.ceiling == Some(crate::modes::Level::Yolo)
                 && self.transcripts.get(id).is_none_or(|t| !t.ready)
             {
@@ -383,6 +392,7 @@ impl Store {
             } else {
                 self.request_history(id, None)?;
             }
+            self.requested_resume_access.remove(id);
             Ok(())
         })();
         if let Err(err) = result {

@@ -1205,6 +1205,7 @@ impl Store {
             "handed_off_to",
             "handoff_attempts",
             "memory_activity",
+            "queued_access",
             "yolo_grant",
             "yolo_grant_expires",
             "yolo_children",

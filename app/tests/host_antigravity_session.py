@@ -233,6 +233,63 @@ def run(root, host, helper, log):
     print("PASS: Google account handoff carries the plan and ACP streams, changes model/effort/auto, forks, answers, cancels and reopens")
 
 
+def switch_yolo(root, host, helper, log):
+    env = setup(root, host, helper)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    route = scope(root, "antigravity")
+    marker = root / "expect-yolo"
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as phone:
+        ready(phone, route)
+        phone.act(route, "start", {"send_text": [None, "Start permission mode test"]})
+        session = response(phone, "start", {"opened"})["thread"]
+        finished(phone, session)
+
+        def view():
+            return next(row for row in snapshot(phone, route)["sessions"] if row["id"] == session)
+
+        def mode_changed(mode):
+            return lambda frame: any(change.get("session", {}).get("id") == session
+                                     and change["session"]["detail"].get("access") == mode
+                                     for change in frame.get("changes", []))
+
+        assert "yolo" in view()["detail"]["access_choices"]
+        phone.act(route, "model", {"model_options": [session, {"model": "fixture-gemini-b"}]})
+        phone.until(lambda f: (t := timeline_detail(f, session)) and t["model"] == "fixture-gemini-b")
+        phone.act(route, "effort", {"model_options": [session, {"effort": "xhigh"}]})
+        phone.until(lambda f: (t := timeline_detail(f, session)) and t["effort"] == "xhigh")
+
+        phone.act(route, "hold", {"send_text": [session, "Cancel this turn"]})
+        pending = phone.until(ask)
+        marker.touch()
+        phone.act(route, "mode", {"set_access": [session, "yolo"]})
+        response(phone, "mode", {"ack"})
+        queued = view()["detail"]
+        assert queued["access"] == "default" and queued["queued_access"] == "yolo", queued
+        assert pending["thread"] == session
+        phone.act(route, "stop", {"stop": session})
+        response(phone, "stop", {"ack"})
+        phone.until(mode_changed("yolo"))
+        state = snapshot(phone, route)
+        assert texts(state["transcripts"][session], "assistant") == [FIRST_REPLY]
+        detail = next(row["detail"] for row in state["sessions"] if row["id"] == session)
+        assert detail["options"] == {"model": "fixture-gemini-b", "effort": "xhigh", "tier": None}, detail
+
+        phone.act(route, "verify", {"send_text": [session, "Verify reopened YOLO"]})
+        finished(phone, session)
+        marker.unlink()
+        phone.act(route, "end", {"end_session": session})
+        response(phone, "end", {"ack"})
+        ready(phone, route)
+        assert "yolo" in view()["detail"]["access_choices"], view()
+        phone.act(route, "resume-mode", {"set_access": [session, "plan"]})
+        response(phone, "resume-mode", {"ack"})
+        assert view()["detail"]["resume_access"] == "plan"
+        phone.act(route, "resume", {"send_text": [session, "Verify reopened Plan"]})
+        finished(phone, session)
+        assert view()["detail"]["access"] == "plan"
+    print("PASS: An active Antigravity lead queues YOLO, stops, and reopens the same session with its model and effort")
+
+
 def steer(root, host, helper, log):
     env = setup(root, host, helper)
     install_fixture(root, "agy", "antigravity-acp.py")
@@ -245,7 +302,8 @@ def steer(root, host, helper, log):
         state = snapshot(phone, route)
         row = next(r for r in state["sessions"] if r["id"] == session)
         assert {"steer", "stop"} <= set(row["capabilities"]), row
-        assert not {"model_options", "access"} & set(row["capabilities"]), row
+        assert {"access", "queue_access"} <= set(row["capabilities"]), row
+        assert "model_options" not in row["capabilities"], row
         turn = state["transcripts"][session]["detail"]["active"]
         assert turn is not None
 
@@ -331,11 +389,13 @@ def yolo_with_memory(root, host, helper, log):
     with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as target:
         target.send(type="surface", surface="desktop")
         ready(target, target_scope)
-        target.act(target_scope, "choose-yolo", {"set_next_access": "yolo"})
-        response(target, "choose-yolo", {"ack"})
-        assert not frames_path.exists(), "Changing a draft mode started an agent"
+        (Path(env["OX_HOST_STATE_DIR"]) / "host-mode-policy.json").write_text(json.dumps("yolo_asks_every_time"))
         assert "attach_image" in snapshot(target, target_scope)["capabilities"]
         target.act(target_scope, "new-thread", {"send_images": [None, first, [UPLOAD]]})
+        review = target.until(ask)
+        assert review["thread"] is None and "Open this session in YOLO" in review["title"], review
+        assert not frames_path.exists(), "The host started Antigravity before approval"
+        target.act(target_scope, "approve-new-thread", {"answer_ask": [review["id"], 0]}, review["token"])
         session = response(target, "new-thread", {"opened"})["thread"]
         state = snapshot(target, target_scope)
         if state["transcripts"][session]["detail"]["active"] is not None:
@@ -652,6 +712,7 @@ if __name__ == "__main__":
     check(antigravity_worker_and_system_prompt, *paths[:2])
     check(routine_claude_failover_to_antigravity_backup, *paths[:2])
     check(steer, *paths[:2])
+    check(switch_yolo, *paths[:2])
     check(yolo_with_memory, *paths[:2])
     check(text_only, *paths[:2])
     check(document_upload, *paths[:2])

@@ -285,7 +285,14 @@ impl Workbench {
                     .unwrap_or_default(),
             ),
         };
-        let access_hint = if key.is_none() {
+        let queued_access = key.and_then(|id| store.queued_access(id));
+        let after_turn = key.is_some_and(|id| store.can_queue_access(id));
+        let access_hint = if let Some(mode) = queued_access {
+            format!(
+                "Permissions: {value}. Next turn: {}",
+                permission_value(mode)
+            )
+        } else if key.is_none() {
             format!("Permissions for the next thread: {value}")
         } else {
             format!("Permissions: {value}")
@@ -303,10 +310,10 @@ impl Workbench {
         }
         let owner = selected.clone();
         let view = cx.weak_entity();
-        let presets = key
-            .and_then(|id| store.session_mark(id, "access_choices"))
-            .and_then(|choices| serde_json::from_value::<Vec<Access>>(choices.clone()).ok())
-            .unwrap_or_else(|| Access::choices(self.route.runtime).to_vec());
+        let presets = key.map_or_else(
+            || Access::choices(self.route.runtime).to_vec(),
+            |id| store.session_access_choices(id),
+        );
         // The grant menu (and its Revoke) follows the grant, not the current mode, so a
         // grant stays visible and revocable after the session drops back to Default.
         let grant_offer =
@@ -322,12 +329,15 @@ impl Workbench {
         )
         .tooltip(access_hint)
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+            if after_turn {
+                menu = menu.item(PopupMenuItem::label("Changes apply after this turn"));
+            }
             for &preset in &presets {
                 let id = owner.clone();
                 let view = view.clone();
                 menu = menu.item(
                     crate::kit::menu_item(preset.label())
-                        .checked(mode == Some(preset))
+                        .checked(queued_access.or(mode) == Some(preset))
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |s, cx| {
                                 if s.store.as_ref().and_then(|s| s.selected()) == id.as_deref() {

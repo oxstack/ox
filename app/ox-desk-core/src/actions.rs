@@ -114,7 +114,7 @@ impl Store {
         if self.remote().is_some() {
             return self.dispatch_remote(action);
         }
-        if self.is_opencode() {
+        if self.is_opencode() && !matches!(action, Action::SetAccess(..)) {
             return self.opencode_dispatch(action).map(|()| Effect::Applied);
         }
         match action {

@@ -1783,6 +1783,11 @@ impl Engine {
                 .ok()
                 .flatten();
             store.restore_ended(&saved.id, &saved.title, saved.updated_at, access);
+            if let Ok(mode) =
+                serde_json::from_value(saved.detail["requested_resume_access"].clone())
+            {
+                store.restore_requested_resume_access(&saved.id, mode);
+            }
             if let Ok(attachment) =
                 serde_json::from_value(saved.detail["memory_attachment"].clone())
             {
@@ -2092,8 +2097,7 @@ impl Engine {
         }
         // The stamp describes who sent this message. It is fixed here, at acceptance, and
         // travels with the message; it never enters the digest or an authorization check.
-        if scope.route.runtime != ox_desk_core::runtime::Runtime::Antigravity
-            && let Action::SetAccess(owner, mode) = &action
+        if let Action::SetAccess(owner, mode) = &action
             && self.stage_mode_change(scope, owner, *mode, approved_mode.is_some())?
         {
             return Ok(());
@@ -2637,24 +2641,39 @@ impl Engine {
         if scope.route.runtime == Runtime::OpenCode {
             for (key, result) in live.store.take_opencode_completions() {
                 let Some(input) = live.awaiting_input.remove(&key) else {
-                    // A host dispatch, such as a routine's, waits for the
-                    // session its launch opened.
+                    // Approval-held starts have a receipt but reach the native queue only
+                    // after the answer. A routine's host dispatch has no client receipt.
                     if live
                         .opening
                         .as_ref()
                         .is_some_and(|(_, opening)| *opening == key)
                         && let Some((client, key)) = live.opening.take()
-                        && let Ok(Some(thread)) = result
                     {
-                        self.receipts.opened(scope, &key, &thread);
-                        created.push((
-                            client,
-                            Server::Opened {
-                                id: key,
-                                scope: scope.clone(),
-                                thread,
+                        let response = match result {
+                            Ok(Some(thread)) => {
+                                self.receipts.opened(scope, &key, &thread);
+                                created.push((
+                                    client,
+                                    Server::Opened {
+                                        id: key.clone(),
+                                        scope: scope.clone(),
+                                        thread,
+                                    },
+                                ));
+                                Server::Ack { id: key.clone() }
+                            }
+                            Ok(None) => Server::Error {
+                                id: Some(key.clone()),
+                                message: "OpenCode did not report the opened session.".into(),
                             },
-                        ));
+                            Err(message) => Server::Error {
+                                id: Some(key.clone()),
+                                message,
+                            },
+                        };
+                        if self.receipts.finish(scope, &key, response.clone()) {
+                            created.push((client, response));
+                        }
                     }
                     continue;
                 };
