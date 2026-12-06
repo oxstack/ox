@@ -569,9 +569,7 @@ impl Engine {
                     route.route.runtime.name()
                 ));
             }
-            if !self.running.contains_key(&scope) {
-                self.ensure(&scope, None).map_err(|e| e.to_string())?;
-            }
+            self.ensure(&scope, None).map_err(|e| e.to_string())?;
             Ok(())
         })();
         let checkpoint = lead.as_ref().and_then(|lead| {
