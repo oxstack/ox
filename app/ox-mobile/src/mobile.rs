@@ -4285,10 +4285,10 @@ impl Mobile {
         match store.state() {
             Connection::Connecting => {}
             Connection::SignInRequired | Connection::Closed(_) => {
-                let message = if store.state() == &Connection::SignInRequired {
-                    SIGN_IN_TO_RUNTIME
-                } else {
-                    "Could not connect to this session. Try opening it again."
+                let message = match store.state() {
+                    Connection::Closed(reason) if !reason.is_empty() => reason.clone(),
+                    Connection::SignInRequired => SIGN_IN_TO_RUNTIME.to_owned(),
+                    _ => "Could not connect to this session. Try opening it again.".into(),
                 };
                 self.catalog.clear_pending();
                 self.failure(io::Error::other(message), cx);
@@ -6768,7 +6768,7 @@ impl Mobile {
 
     /// Put the keyboard away and keep what was typed: blur the GPUI field, and
     /// on iOS end editing in the native composer.
-    fn dismiss_keyboard(window: &mut Window, cx: &mut App) {
+    pub(crate) fn dismiss_keyboard(window: &mut Window, cx: &mut App) {
         window.blur(cx);
         #[cfg(target_os = "ios")]
         ios_keyboard::end_editing();
@@ -6777,7 +6777,6 @@ impl Mobile {
     /// Listens to every scroll before the scrolled element does, so a finger
     /// pan anywhere hides the keyboard even when a nested list consumes it.
     fn keyboard_drag_dismissal(&self) -> impl IntoElement {
-        let terminal = self.screen == Screen::Terminal;
         #[cfg(target_os = "android")]
         let keyboard_px = self.keyboard_px;
         gpui::canvas(
@@ -6801,7 +6800,6 @@ impl Mobile {
                             gpui::TouchPhase::Started | gpui::TouchPhase::Moved
                         ),
                         f32::from(delta),
-                        terminal,
                     ) {
                         Self::dismiss_keyboard(window, cx);
                     }
@@ -6825,7 +6823,7 @@ impl Mobile {
     }
 
     /// A Done bar directly above the keyboard while a GPUI form field holds it.
-    /// Conversation composers integrate keyboard dismissal inside the composer.
+    /// Conversation and terminal inputs integrate keyboard dismissal inline.
     fn keyboard_done_bar(
         &self,
         window: &Window,
@@ -6850,7 +6848,7 @@ impl Mobile {
         if !crate::keyboard_dismiss::done_bar(
             self.field_focused(window, cx),
             visible,
-            composer_inline_dismiss,
+            composer_inline_dismiss || self.screen == Screen::Terminal,
         ) {
             return None;
         }
@@ -10752,6 +10750,22 @@ impl Mobile {
                     }
                 })),
             )
+            .when(
+                self.screen == Screen::Conversation
+                    && self.scope.is_some()
+                    && self.client.is_some(),
+                |view| {
+                    view.child(
+                        button("connection-terminal", "Open project terminal")
+                            .w_full()
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .disabled(self.busy)
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_project_terminal(window, cx);
+                            })),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -11608,6 +11622,15 @@ impl Mobile {
                 )
             })
             .when(!has_transcript, |view| {
+                let player = if owner.is_none() {
+                    self.catalog.next_player()
+                } else {
+                    None
+                };
+                let ready = player.map_or_else(
+                    || "READY".to_owned(),
+                    |player| format!("READY · PLAYER {player}"),
+                );
                 view.child(
                     div()
                         .flex()
@@ -11622,12 +11645,7 @@ impl Mobile {
                                 .items_center()
                                 .gap(px(6.))
                                 .child(self.lobby_ox.clone())
-                                .child(arcade::eyebrow(
-                                    palette,
-                                    Tone::Accent,
-                                    "READY · PLAYER 1",
-                                    cx,
-                                ))
+                                .child(arcade::eyebrow(palette, Tone::Accent, ready, cx))
                                 .when_some(project_label, |stage, folder| {
                                     stage.child(
                                         div()
