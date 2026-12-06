@@ -3870,7 +3870,7 @@ impl Render for Host {
 }
 
 impl Host {
-    fn checkout_controls(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
+    fn checkout_controls(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let pane = self.panes[self.active].read(cx);
         let project = &pane.project;
         // The AGENT picker shows and offers what the composer's model pill does.
@@ -3964,9 +3964,64 @@ impl Host {
             });
         col()
             .w(px(270.))
+            .gap(px(SPACE_S))
+            .children(self.defined_actions(p, px(0.), cx))
             .child(picker)
             .child(route)
             .into_any_element()
+    }
+
+    /// The same clickable nameplate and lightweight sky as the standalone window.
+    /// Putting them in the host strip leaves the first sidebar row for Home and New.
+    pub(crate) fn workspace_brand(
+        &self,
+        p: Palette,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.compact(w) || !self.sidebar_visible {
+            return None;
+        }
+        let hot = self.marquee_hot(cx);
+        Some(
+            row()
+                .relative()
+                .overflow_hidden()
+                .h(px(crate::chrome::TITLEBAR_HEIGHT - 2.))
+                .w(px(self.sidebar_width as f32 - 2. * crate::kit::GUTTER))
+                .flex_shrink_0()
+                .gap(px(SPACE_XS))
+                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(
+                    div()
+                        .id("host-strip-marquee")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
+                        .child(activity::marquee(p, hot, true)),
+                )
+                .child(div().flex_1())
+                .child(crate::kit::icon(
+                    p,
+                    "hide-sidebar",
+                    gpui_component::IconName::PanelLeftClose,
+                    "Hide sidebar",
+                    true,
+                    cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
+                ))
+                .child(self.palette_button(cx))
+                .into_any_element(),
+        )
+    }
+
+    fn marquee_hot(&self, cx: &App) -> bool {
+        self.marquee_egg.is_shimmering(std::time::Instant::now())
+            || self.panes[self.active]
+                .read(cx)
+                .store
+                .as_ref()
+                .and_then(|s| s.transcript(s.selected()?))
+                .and_then(|t| t.access())
+                .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
     }
 
     fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4098,12 +4153,6 @@ impl Host {
             });
         }
         let pane = self.panes[self.active].read(cx);
-        let hot = pane
-            .store
-            .as_ref()
-            .and_then(|s| s.transcript(s.selected()?))
-            .and_then(|t| t.access())
-            .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions);
         let pane_ready = pane
             .store
             .as_ref()
@@ -4197,7 +4246,7 @@ impl Host {
         let sidebar_leading = owns_top_chrome
             .then(|| crate::chrome::leading_controls(p, window, cx))
             .flatten();
-        let marquee_hot = hot || self.marquee_egg.is_shimmering(std::time::Instant::now());
+        let marquee_hot = self.marquee_hot(cx);
         if let Some((cabinet, _)) = &self.cabinet {
             let status = self
                 .panes
@@ -4309,7 +4358,7 @@ impl Host {
             })
             // Signature header: the sky runs edge to edge, the OX mark and the borderless
             // command button sit on the keyline.
-            .child(sidebar_header)
+            .when(owns_top_chrome || compact, |bar| bar.child(sidebar_header))
             .child(self.navigator_header(p, pane_ready, scratch_ready, cx))
             .child(
                 div().pt(px(SPACE_S)).px(gutter).child(
@@ -4327,7 +4376,7 @@ impl Host {
                     ),
                 ),
             )
-            .children(self.defined_actions(p, gutter, cx))
+            .children(self.defined_notice(p, gutter, cx))
             .child(self.navigator_menu(p, cx))
             .child(
                 row()

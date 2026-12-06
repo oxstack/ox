@@ -747,7 +747,10 @@ impl ListRow {
             Some("Unread") => Some(p.accent),
             _ => None,
         };
-        let stripe_color = self.accent.map(|c| p.thread_accent(c));
+        let stripe_color = self
+            .accent
+            .map(|c| p.thread_accent(c))
+            .or(self.selected.then_some(p.accent));
         let indent = self.depth.min(3) as f32 * 16.0;
         let has_result = self.result.is_some();
         let stacked_result = has_result && p.text_base <= 18;
@@ -771,6 +774,8 @@ impl ListRow {
             .text_color(rgb(title_ink))
             .when(self.selected, |d| d.font_weight(gpui::FontWeight::MEDIUM))
             .child(self.title);
+        let secondary_project = self.project_tag.as_ref().filter(|_| p.text_base <= 18);
+        let stacked_project = secondary_project.is_some();
         let title = if let Some(result) = self.result.filter(|_| stacked_result) {
             let mut detail = result.to_owned();
             for part in self
@@ -794,7 +799,11 @@ impl ListRow {
                         .text_color(rgb(result_color))
                         .child(detail),
                 )
-        } else if let Some(detail) = self.search_detail.filter(|_| p.text_base <= 18) {
+        } else if let Some(detail) = self
+            .search_detail
+            .filter(|_| p.text_base <= 18)
+            .or_else(|| secondary_project.map(|project| project.to_string()))
+        {
             crate::col()
                 .child(title.line_height(p.text(title_step) + px(1.)))
                 .child(
@@ -953,21 +962,24 @@ impl ListRow {
                         .child("★"),
                 )
             })
-            .when_some(self.project_tag.filter(|_| !has_result), |d, tag| {
-                d.child(
-                    gpui::div()
-                        .flex_shrink_0()
-                        .max_w(px(64.))
-                        .truncate()
-                        .px(px(4.))
-                        .py(px(1.))
-                        .rounded(px(2.))
-                        .bg(rgb(p.surface()))
-                        .text_size(p.text(Step::Label))
-                        .text_color(rgb(p.quiet()))
-                        .child(tag),
-                )
-            })
+            .when_some(
+                self.project_tag.filter(|_| !has_result && !stacked_project),
+                |d, tag| {
+                    d.child(
+                        gpui::div()
+                            .flex_shrink_0()
+                            .max_w(px(64.))
+                            .truncate()
+                            .px(px(4.))
+                            .py(px(1.))
+                            .rounded(px(2.))
+                            .bg(rgb(p.surface()))
+                            .text_size(p.text(Step::Label))
+                            .text_color(rgb(p.quiet()))
+                            .child(tag),
+                    )
+                },
+            )
             .when(show_waiting, |d| {
                 d.child(
                     gpui::div()
@@ -1018,6 +1030,7 @@ impl ListRow {
             .tooltip(hint)
             .on_click(click);
         let button = crate::platform::layout_probe::mark(button, &id, &name, true);
+        let action_group = SharedString::from(format!("session-actions-{id}"));
         let action_button: Option<AnyElement> = menu_builder.as_ref().map(|build| {
             let build = build.clone();
             let menu_id = ElementId::Name(format!("row-menu-{id}").into());
@@ -1029,6 +1042,9 @@ impl ListRow {
                 |_, _, _| {},
             )
             .size(px(20.))
+            .opacity(0.)
+            .group_hover(action_group.clone(), |s| s.opacity(1.))
+            .in_focus(|s| s.opacity(1.))
             .dropdown_menu(move |menu, window, cx| build(menu, window, cx));
             gpui::div()
                 .absolute()
@@ -1044,6 +1060,7 @@ impl ListRow {
             None => button.into_any_element(),
         };
         col()
+            .group(action_group)
             .relative()
             .h(px(ROW_HEIGHT))
             .justify_center()

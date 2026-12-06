@@ -90,6 +90,9 @@ impl Workspace {
             );
         }
         let waiting: usize = self.inventory.values().map(|h| h.read(cx).waiting()).sum();
+        let brand = self
+            .visible_host()
+            .and_then(|host| host.update(cx, |host, cx| host.workspace_brand(p, window, cx)));
         let leading = chrome::leading_controls(p, window, cx);
         let trailing = chrome::trailing_controls(p, window, cx);
         chrome::drag_strip("workspace-titlebar", window, cx)
@@ -104,6 +107,7 @@ impl Workspace {
             .px(px(kit::SPACE_M))
             .gap(px(kit::SPACE_XS))
             .children(leading)
+            .children(brand)
             .child(kit::choice_button(
                 p,
                 "manage-hosts",

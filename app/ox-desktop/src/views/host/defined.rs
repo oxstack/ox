@@ -468,10 +468,23 @@ impl Host {
                 ));
             }
         }
+        Some(line.into_any_element())
+    }
+
+    pub(super) fn defined_notice(
+        &self,
+        p: Palette,
+        gutter: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let defined = self.discovery.defined.as_ref()?;
+        let notice = crate::defined::notice(defined, &self.discovery.repair);
+        if self.discovery.thread_ask.is_none() && notice.is_none() {
+            return None;
+        }
         // New thread found no usable route: say why and let the person choose.
         let line = match &self.discovery.thread_ask {
             Some(ask) => col()
-                .child(line)
                 .child(
                     div().px(gutter).pt(px(SPACE_XS)).child(crate::kit::small(
                         p,
@@ -500,12 +513,12 @@ impl Host {
                             }),
                         )),
                 ),
-            None => col().child(line),
+            None => col(),
         };
         // Until the host can read its projects file, every session shows as outside a
         // project; say why, and offer the repair here too: without paired hosts this
         // window has no Projects page.
-        let Some(notice) = crate::defined::notice(defined, &self.discovery.repair) else {
+        let Some(notice) = notice else {
             return Some(line.into_any_element());
         };
         Some(

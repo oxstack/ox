@@ -408,7 +408,7 @@ impl Host {
                     .trigger(crate::kit::toolbar_button(
                         p,
                         "navigator-tools-button",
-                        "Session tools",
+                        "Project & session tools",
                         true,
                         |_, _, _| {},
                     ))
