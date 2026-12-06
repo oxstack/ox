@@ -169,6 +169,7 @@ async fn serve(
         ) {
             let active = app.clone();
             tokio::spawn(async move {
+                let state_dir = active.state.lock().unwrap().dir().to_owned();
                 let result = tokio::task::spawn_blocking(move || -> io::Result<Reply> {
                     let mut reply = active.state.lock().unwrap().reply(None);
                     match req {
@@ -204,7 +205,7 @@ async fn serve(
                     let _ = tokio::time::timeout(Duration::from_secs(1), stream.flush()).await;
                 }
                 if should_stop {
-                    crate::host_service::schedule_service_stop();
+                    crate::host_service::schedule_service_stop(state_dir);
                 }
             });
             continue;

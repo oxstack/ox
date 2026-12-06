@@ -565,19 +565,22 @@ fn stop_loaded_service_detached() -> io::Result<()> {
 
 /// Stop and unload an active login service after a short delay so an in-flight
 /// RPC/HTTP reply flushes before the service manager sends SIGTERM to `ox-host`.
-/// Cancelled automatically if the login service is re-enabled before the delay
-/// elapses.
-pub fn schedule_stop_loaded_service(delay: Duration) {
+/// Serialized with `set_login_service` and CLI `install`/`uninstall` through
+/// `startup.lock` so a re-enable cannot race with a stale delayed stop.
+pub fn schedule_stop_loaded_service(state_dir: PathBuf, delay: Duration) {
     let generation = STOP_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     thread::spawn(move || {
         thread::sleep(delay);
-        if STOP_GENERATION.load(Ordering::SeqCst) != generation {
+        let Ok(lock) = lock_file(&state_dir.join("startup.lock")) else {
+            return;
+        };
+        if lock_bounded(&lock, LOCK_TIMEOUT).is_err() {
             return;
         }
-        if installed().unwrap_or(true) {
-            return;
+        if STOP_GENERATION.load(Ordering::SeqCst) == generation && !installed().unwrap_or(true) {
+            let _ = stop_loaded_service_detached();
         }
-        let _ = stop_loaded_service_detached();
+        let _ = lock.unlock();
     });
 }
 

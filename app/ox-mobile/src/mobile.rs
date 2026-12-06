@@ -19,8 +19,8 @@ use crate::key_transfer;
 use crate::native_transcript;
 use crate::preferences::{self, Appearance, ReduceMotion, TextSize};
 use crate::{
-    catalog, catalog_rows, composer_mentions, destination_review, handoff, host_connection,
-    keyboard_on_tap, move_destinations, move_open, move_status,
+    catalog, catalog_rows, code_copy, composer_mentions, destination_review, handoff,
+    host_connection, keyboard_on_tap, move_destinations, move_open, move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, PairedHost, Session},
@@ -32,7 +32,7 @@ use crate::{
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder, px, relative, rgb,
 };
 #[cfg(target_os = "android")]
@@ -46,7 +46,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
     switch::Switch,
-    text::TextView,
+    text::{TextView, TextViewStyle},
 };
 use ox_desk_core::{
     actions::Action,
@@ -12594,14 +12594,24 @@ impl Mobile {
                         if *is_update { "PROGRESS" } else { "AGENT" },
                         cx,
                     ))
-                    .child(conversation_markdown(key, text.clone()))
+                    .child(conversation_markdown(
+                        &self.origin,
+                        self.owner().unwrap_or_default(),
+                        key,
+                        text.clone(),
+                    ))
                     .into_any_element(),
                 Item::Plan { text } => div()
                     .py(px(6.))
                     .child(
                         arcade::card(palette)
                             .child(arcade::eyebrow(palette, Tone::Success, "PLAN", cx))
-                            .child(conversation_markdown(key, text.clone())),
+                            .child(conversation_markdown(
+                                &self.origin,
+                                self.owner().unwrap_or_default(),
+                                key,
+                                text.clone(),
+                            )),
                     )
                     .into_any_element(),
                 Item::Reasoning { summary } => column()
@@ -12617,6 +12627,8 @@ impl Mobile {
                         cx,
                     ))
                     .child(conversation_markdown(
+                        &self.origin,
+                        self.owner().unwrap_or_default(),
                         key,
                         reasoning_parts(summary).collect::<Vec<_>>().join("\n\n"),
                     ))
@@ -12647,7 +12659,7 @@ impl Mobile {
                         .map(str::trim)
                         .unwrap_or_default()
                         .to_owned();
-                    let key = key.clone();
+                    let toggle_key = key.clone();
                     column()
                         .py(px(3.))
                         .gap(px(4.))
@@ -12697,7 +12709,7 @@ impl Mobile {
                                 )
                                 .on_click(window.listener_for(entity, move |app, _, _, cx| {
                                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    app.toggle_command(&key, cx);
+                                    app.toggle_command(&toggle_key, cx);
                                 })),
                         )
                         .when(open, |row| {
@@ -12706,12 +12718,51 @@ impl Mobile {
                             } else {
                                 entry.output.as_str()
                             });
-                            row.child(arcade::mono_well(palette, cx).child(command.clone()).when(
-                                !output.is_empty(),
-                                |well| {
-                                    well.child(div().text_color(rgb(palette.muted)).child(output))
-                                },
-                            ))
+                            let copy_key = code_copy::scoped_key(
+                                &self.origin,
+                                self.owner().unwrap_or_default(),
+                                &key.turn,
+                                &key.item,
+                                None,
+                                command,
+                            );
+                            row.child(
+                                arcade::mono_well(palette, cx)
+                                    .when(!command.is_empty(), |well| {
+                                        well.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(arcade::eyebrow(
+                                                    palette,
+                                                    Tone::Muted,
+                                                    "COMMAND",
+                                                    cx,
+                                                ))
+                                                .child(code_copy::copy_pill(
+                                                    SharedString::from(format!(
+                                                        "copy-command-{}",
+                                                        key.item
+                                                    )),
+                                                    palette,
+                                                    palette.nav,
+                                                    copy_key,
+                                                    SharedString::from(command.clone()),
+                                                    "command",
+                                                    false,
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                                    .child(command.clone())
+                                    .when(!output.is_empty(), |well| {
+                                        well.child(
+                                            div().text_color(rgb(palette.muted)).child(output),
+                                        )
+                                    }),
+                            )
                         })
                         .into_any_element()
                 }
@@ -13595,7 +13646,17 @@ fn patch_pending(status: &str) -> bool {
     )
 }
 
-fn conversation_markdown(key: &ItemKey, text: String) -> TextView {
+fn conversation_markdown(origin: &str, owner: &str, key: &ItemKey, text: String) -> TextView {
+    let card = StyleRefinement::default()
+        .pt(px(code_copy::CODE_BLOCK_TOP_PAD))
+        .pb(px(14.))
+        .px(px(14.))
+        .rounded(px(arcade::CARD_RADIUS))
+        .min_w_0();
+    let origin = origin.to_owned();
+    let owner = owner.to_owned();
+    let turn = key.turn.clone();
+    let item = key.item.clone();
     TextView::markdown(
         SharedString::from(format!("reply-{}-{}", key.turn, key.item)),
         text,
@@ -13603,6 +13664,46 @@ fn conversation_markdown(key: &ItemKey, text: String) -> TextView {
     .w_full()
     .min_w_0()
     .whitespace_normal()
+    .style(TextViewStyle::default().code_block(card))
+    .code_block_actions(move |block, _, cx| {
+        let code = block.code();
+        let has_code = !code.is_empty();
+        let lang = block.lang().filter(|lang| !lang.trim().is_empty());
+        let span = block.span.map(|span| (span.start, span.end));
+        let copy_key = code_copy::scoped_key(&origin, &owner, &turn, &item, span, &code);
+        let palette = Palette::get(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        div()
+            .flex()
+            .items_start()
+            .gap(px(6.))
+            .when_some(lang, |bar, lang| {
+                bar.child(
+                    div()
+                        .pt(px(code_copy::ACTIONS_INSET))
+                        .min_h(px(code_copy::PILL_HEIGHT + code_copy::ACTIONS_INSET))
+                        .flex()
+                        .items_center()
+                        .px(px(4.))
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(lang),
+                )
+            })
+            .when(has_code, |bar| {
+                bar.child(code_copy::copy_pill(
+                    "copy-code",
+                    palette,
+                    palette.panel,
+                    copy_key,
+                    code,
+                    "code block",
+                    true,
+                    cx,
+                ))
+            })
+    })
 }
 
 fn excerpt(text: &str) -> String {

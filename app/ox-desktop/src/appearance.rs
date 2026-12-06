@@ -202,7 +202,7 @@ fn lightness(color: u32) -> f32 {
 }
 
 /// WCAG contrast ratio between two colours.
-fn contrast(a: u32, b: u32) -> f32 {
+pub(crate) fn contrast(a: u32, b: u32) -> f32 {
     let (x, y) = (lightness(a), lightness(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }

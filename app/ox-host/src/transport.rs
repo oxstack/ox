@@ -1,6 +1,6 @@
 //! A slow subscriber can reconnect from its cursor. It never blocks another client or a runtime.
 use crate::engine::Message;
-use ox_desk_core::host_protocol::{Client, Server, supports_route};
+use ox_desk_core::host_protocol::{Client, ROUTINE_INTERVAL_VERSION, Server, supports_route};
 use std::{
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     net::Shutdown,
@@ -28,6 +28,9 @@ pub(crate) fn encode(frame: &Server) -> io::Result<Packet> {
 
 pub(crate) fn encode_for(mut frame: Server, version: u32) -> io::Result<Option<Packet>> {
     match &mut frame {
+        Server::Routines { response, .. } if version < ROUTINE_INTERVAL_VERSION => {
+            response.omit_intervals();
+        }
         Server::Hello { routes, .. } => routes.retain(|route| supports_route(version, route)),
         Server::Snapshot { scopes, .. } => {
             scopes.retain(|state| supports_route(version, &state.scope.route));

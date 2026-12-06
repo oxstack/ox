@@ -207,7 +207,14 @@ def run(ox, host, root):
         # socket while already installed keeps the running PID intact.
         command("install")
         wait(sock.is_socket)
-        wait((directories["state"] / "remote-admin.sock").is_socket)
+        def admin_ready():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.connect(str(directories["state"] / "remote-admin.sock"))
+                return True
+            except OSError:
+                return False
+        wait(admin_ready)
         reinstalled = (directories["state"] / "mock-service-pid").read_text()
         toggled_on = admin({"type": "host_service", "enabled": True})["Ok"]
         assert toggled_on["host_service"]["installed"] is True, toggled_on

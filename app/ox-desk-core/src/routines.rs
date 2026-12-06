@@ -61,6 +61,9 @@ pub struct RoutineSchedule {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoutineTime {
+    Interval {
+        hours: u32,
+    },
     Once {
         date: String,
         hour: u8,
@@ -111,6 +114,25 @@ pub enum RoutineRequest {
     Emit { event: RoutineEvent },
 }
 
+impl RoutineRequest {
+    pub fn uses_interval(&self) -> bool {
+        match self {
+            Self::Preview { schedule } => schedule.is_interval(),
+            Self::Save { definition } => definition
+                .schedule
+                .as_ref()
+                .is_some_and(RoutineSchedule::is_interval),
+            _ => false,
+        }
+    }
+}
+
+impl RoutineSchedule {
+    fn is_interval(&self) -> bool {
+        matches!(self.time, RoutineTime::Interval { .. })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
@@ -122,6 +144,25 @@ pub struct RoutineResponse {
     pub next: Vec<i64>,
     pub next_by_routine: BTreeMap<String, i64>,
     pub error: Option<String>,
+}
+
+impl RoutineResponse {
+    /// Older clients cannot decode interval definitions. Keep the rest of the
+    /// response available, and remove related history and calendar previews.
+    pub fn omit_intervals(&mut self) {
+        self.definitions.retain(|definition| {
+            if !definition
+                .schedule
+                .as_ref()
+                .is_some_and(RoutineSchedule::is_interval)
+            {
+                return true;
+            }
+            self.runs.retain(|run| run.routine != definition.id);
+            self.next_by_routine.remove(&definition.id);
+            false
+        });
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

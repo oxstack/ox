@@ -119,8 +119,8 @@ pub fn status_for_reply() -> Status {
 /// Delay slightly so the caller's HTTP/admin response flushes before the
 /// service manager sends SIGTERM to `ox-host`.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub fn schedule_service_stop() {
-    ox_host_service::schedule_stop_loaded_service(std::time::Duration::from_millis(500));
+pub fn schedule_service_stop(state_dir: std::path::PathBuf) {
+    ox_host_service::schedule_stop_loaded_service(state_dir, std::time::Duration::from_millis(500));
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]

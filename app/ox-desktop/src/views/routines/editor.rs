@@ -23,6 +23,7 @@ enum Calendar {
     Once,
     Daily,
     Weekly,
+    Interval,
 }
 
 pub(super) const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -76,6 +77,7 @@ pub(super) struct Draft {
     date: Entity<InputState>,
     time: Entity<InputState>,
     timezone: Entity<InputState>,
+    hours: Entity<InputState>,
     weekdays: Vec<u8>,
     skip_missed: bool,
     use_event: bool,
@@ -105,6 +107,7 @@ impl Draft {
                 hour,
                 minute,
             }) => (Calendar::Weekly, "", *hour, *minute, weekdays.clone()),
+            Some(RoutineTime::Interval { .. }) => (Calendar::Interval, "", 9, 0, Vec::new()),
             None => (Calendar::None, "", 9, 0, Vec::new()),
         };
         let event = base.event.as_ref();
@@ -122,6 +125,16 @@ impl Draft {
             calendar,
             date: field(date, "YYYY-MM-DD", false, w, cx),
             time: field(&format!("{hour:02}:{minute:02}"), "09:00", false, w, cx),
+            hours: field(
+                &match time {
+                    Some(RoutineTime::Interval { hours }) => hours.to_string(),
+                    _ => "1".into(),
+                },
+                "1",
+                false,
+                w,
+                cx,
+            ),
             timezone: field(
                 base.schedule
                     .as_ref()
@@ -185,6 +198,22 @@ impl Draft {
         if self.calendar == Calendar::None {
             return Ok(None);
         }
+        if self.calendar == Calendar::Interval {
+            let hours = self
+                .hours
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|hours| *hours > 0)
+                .ok_or("Enter a positive number of hours.")?;
+            return Ok(Some(RoutineSchedule {
+                timezone: "UTC".into(),
+                skip_missed: self.skip_missed,
+                time: RoutineTime::Interval { hours },
+            }));
+        }
         use chrono::Timelike;
         let value = self.time.read(cx).value();
         let local = chrono::NaiveTime::parse_from_str(value.trim(), "%H:%M")
@@ -192,7 +221,7 @@ impl Draft {
         let hour = local.hour() as u8;
         let minute = local.minute() as u8;
         let time = match self.calendar {
-            Calendar::None => return Ok(None),
+            Calendar::None | Calendar::Interval => return Ok(None),
             Calendar::Once => {
                 let date = required_value(&self.date, "Enter a date in YYYY-MM-DD form.", cx)?;
                 chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d")
@@ -598,6 +627,7 @@ impl Library {
             (Calendar::Once, "Once"),
             (Calendar::Daily, "Daily"),
             (Calendar::Weekly, "Weekly"),
+            (Calendar::Interval, "Every X hours"),
         ]
         .into_iter()
         .enumerate()
@@ -626,9 +656,13 @@ impl Library {
             if draft.calendar == Calendar::Once {
                 schedule = schedule.child(label(p, "Date", input(&draft.date)).w(px(144.)));
             }
-            schedule = schedule
-                .child(label(p, "Local time", input(&draft.time)).w(px(100.)))
-                .child(label(p, "Timezone", input(&draft.timezone)).w(px(216.)));
+            schedule = if draft.calendar == Calendar::Interval {
+                schedule.child(label(p, "Hours between runs", input(&draft.hours)).w(px(168.)))
+            } else {
+                schedule
+                    .child(label(p, "Local time", input(&draft.time)).w(px(100.)))
+                    .child(label(p, "Timezone", input(&draft.timezone)).w(px(216.)))
+            };
             form = form.child(schedule);
             if draft.calendar == Calendar::Weekly {
                 let mut days = row().gap_1().flex_wrap();
