@@ -142,6 +142,50 @@ A routine can also keep its interval schedule. GitHub sends updates when
 activity occurs. The interval can check conditions that become true as time
 passes, such as a PR reaching six hours without a push.
 
+### Isolate the receiver on a Linux host
+
+Run the receiver as a separate systemd user service so its process only sees the
+OX executable, the host socket directory, and its webhook credential from your
+user files. The OX host still applies the permissions configured for each
+routine when it runs an agent.
+
+In this example, replace `OX_BINARY` with the absolute path to the installed
+`ox` executable, `HOST_SOCKET_DIR` with the directory containing the socket
+reported by `ox host status`, and `SECRET_FILE` with the absolute path to the
+secret file. Replace `PROJECT_ID` and `OWNER/REPO` with your project's values.
+
+Save this as `~/.config/systemd/user/ox-github-webhook.service`.
+
+```ini
+[Unit]
+Description=OX GitHub webhook receiver
+After=ox-host.service
+
+[Service]
+WorkingDirectory=/
+ExecStart=/usr/bin/env -i OX_HOST_SOCKET=HOST_SOCKET_DIR/host.sock OX_GITHUB_WEBHOOK_SECRET_FILE=%d/github %h/ox-webhook-bin routine github-webhook PROJECT_ID OWNER/REPO 8090
+LoadCredential=github:SECRET_FILE
+ProtectHome=tmpfs
+ProtectSystem=strict
+TemporaryFileSystem=%t:ro
+BindReadOnlyPaths=OX_BINARY:%h/ox-webhook-bin
+BindReadOnlyPaths=HOST_SOCKET_DIR
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+UMask=0077
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Run `systemctl --user daemon-reload` and
+`systemctl --user enable --now ox-github-webhook.service`. Configure HTTPS
+ingress only for this receiver's port. An unsigned POST to `/github` should
+return HTTP 401. Check GitHub's recent webhook deliveries for a successful
+ping before enabling a routine that acts on the events.
+
 ## Use an agent or linked owner
 
 An agent can use `list_ox_routines` to discover routines in its workspace,
