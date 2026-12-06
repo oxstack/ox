@@ -87,11 +87,11 @@ impl Launch {
     }
 }
 
-/// Modes a runtime can run: Goal is Codex's, Workflow is Claude Code's, Session runs anywhere.
+/// Modes a runtime can run: Goal runs on Codex and Antigravity, Workflow is Claude Code's, Session runs anywhere.
 pub(super) fn mode_allowed(runtime: Runtime, mode: WorkerMode) -> bool {
     match mode {
         WorkerMode::Session => true,
-        WorkerMode::Goal => runtime == Runtime::Codex,
+        WorkerMode::Goal => matches!(runtime, Runtime::Codex | Runtime::Antigravity),
         WorkerMode::Workflow => runtime == Runtime::Claude,
     }
 }
@@ -197,7 +197,7 @@ fn mode_label(mode: WorkerMode) -> &'static str {
 fn mode_note(mode: WorkerMode) -> &'static str {
     match mode {
         WorkerMode::Session => "The task starts a new session under this one.",
-        WorkerMode::Goal => "Codex keeps working toward the task as an objective.",
+        WorkerMode::Goal => "The agent keeps working toward the task as an objective.",
         WorkerMode::Workflow => "Claude Code runs the task with its Workflow tool.",
     }
 }
@@ -517,6 +517,7 @@ impl Workbench {
             ("launch-runtime-codex", Runtime::Codex),
             ("launch-runtime-claude", Runtime::Claude),
             ("launch-runtime-antigravity", Runtime::Antigravity),
+            ("launch-runtime-opencode", Runtime::OpenCode),
         ] {
             if !runtime.supports_workers() && !matches!(&self.launch, Some(Launch::Handoff(_))) {
                 continue;
@@ -555,14 +556,18 @@ impl Workbench {
                 let id = caps.default_model()?.to_owned();
                 Some(caps.model_display(&id))
             });
-        let mut chips = row().gap_2().flex_wrap().child(choice_button(
-            p,
-            "launch-subscription",
-            subscription_label(choice.runtime, default),
-            choice.model.is_none(),
-            subscription_ok,
-            cx.listener(|s, _, _, cx| s.choose_launch_model(None, cx)),
-        ));
+        let mut chips = row().gap_2().flex_wrap();
+        // OpenCode runs on OX API models only and has no subscription to offer.
+        if choice.runtime != Runtime::OpenCode {
+            chips = chips.child(choice_button(
+                p,
+                "launch-subscription",
+                subscription_label(choice.runtime, default),
+                choice.model.is_none(),
+                subscription_ok,
+                cx.listener(|s, _, _, cx| s.choose_launch_model(None, cx)),
+            ));
+        }
         if choice.runtime.supports_api() {
             chips = chips.child(choice_button(
                 p,
@@ -897,12 +902,14 @@ mod tests {
     use ox_desk_core::runtime::Runtime;
 
     #[test]
-    fn goal_is_codex_only_and_workflow_is_claude_only() {
+    fn goal_runs_on_codex_and_antigravity_and_workflow_is_claude_only() {
         assert!(mode_allowed(Runtime::Codex, WorkerMode::Goal));
+        assert!(mode_allowed(Runtime::Antigravity, WorkerMode::Goal));
         assert!(!mode_allowed(Runtime::Claude, WorkerMode::Goal));
         assert!(mode_allowed(Runtime::Claude, WorkerMode::Workflow));
         assert!(!mode_allowed(Runtime::Codex, WorkerMode::Workflow));
-        for runtime in [Runtime::Codex, Runtime::Claude] {
+        assert!(!mode_allowed(Runtime::Antigravity, WorkerMode::Workflow));
+        for runtime in [Runtime::Codex, Runtime::Claude, Runtime::Antigravity] {
             assert!(mode_allowed(runtime, WorkerMode::Session));
         }
     }

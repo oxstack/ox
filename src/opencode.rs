@@ -23,6 +23,7 @@ use crate::{App, Catalog, MAX_REQUEST_BYTES, clients, random_token, serve, upstr
 const MESSAGES_SDK: &str = "@ai-sdk/anthropic";
 const KEY_REFERENCE: &str = "{env:CODEOX_TOKEN}";
 const RELAY_TOKEN_FILE: &str = ".ox-relay-token";
+const TOOLS_TOKEN_FILE: &str = ".ox-tools-token";
 /// Linux refuses one environment string above 128 KiB. Larger launch
 /// configurations stay on disk and only the route goes through the environment.
 const INLINE_CONFIG_LIMIT: usize = 96 * 1024;
@@ -108,7 +109,7 @@ pub(crate) async fn run(args: &[OsString], home: &Path) -> Result<u8, RelayError
         .expect("available aliases were checked above");
     let profile = clients::opencode_profile(home)?;
     let (listener, launch_config) =
-        launch_config(&profile, &relay, &available, default_model, None).await?;
+        launch_config(&profile, &relay, &available, default_model, None, None).await?;
     // Stock commands that offer a private server otherwise share a background
     // service. That service outlives this launch and keeps its first gateway
     // address, so a later launch would reach a closed relay.
@@ -173,6 +174,7 @@ async fn launch_config(
     available: &BTreeSet<&str>,
     default_model: &str,
     private_file_token: Option<&str>,
+    tools: Option<&crate::opencode_host_protocol::Tools>,
 ) -> Result<(TcpListener, LaunchConfig), RelayError> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let dir = tempfile::Builder::new()
@@ -227,9 +229,48 @@ async fn launch_config(
     // merges it after the project config; OpenCode 2 merges it before. Both
     // read the inline document last, which keeps the managed API route
     // authoritative without disabling project settings.
+    let mut config = config;
+    if let Some(tools) = tools {
+        let token_file = dir.path().join(TOOLS_TOKEN_FILE);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&token_file)?
+            .write_all(tools.token.as_bytes())?;
+        let token_file = token_file
+            .to_str()
+            .ok_or("the OpenCode profile path must be valid UTF-8")?
+            .to_owned();
+        let socket = tools
+            .socket
+            .to_str()
+            .ok_or("the OX host socket path must be valid UTF-8")?;
+        let ox = std::env::current_exe()?;
+        let ox = ox.to_str().ok_or("the OX path must be valid UTF-8")?;
+        config["mcp"] = mcp_server(ox, socket, &format!("{{file:{TOOLS_TOKEN_FILE}}}"));
+        inline["mcp"] = mcp_server(ox, socket, &format!("{{file:{token_file}}}"));
+    }
     serde_json::to_writer(File::create(dir.path().join("opencode.json"))?, &config)?;
     let inline = inline_document(&mut inline)?;
     Ok((listener, LaunchConfig { dir, inline }))
+}
+
+/// The OX tools for a host-owned route: the same bridge to the session host an
+/// Antigravity session uses. The credential stays in a private file, out of the
+/// environment stock passes to the commands it runs.
+fn mcp_server(ox: &str, socket: &str, token_reference: &str) -> Value {
+    json!({
+        crate::workers::SERVER: {
+            "type": "local",
+            "command": [ox, "--ox-antigravity-mcp-v1"],
+            "environment": {
+                "OX_HOST_LIFETIME_SOCKET": socket,
+                "OX_HOST_HELPER_TOKEN": token_reference,
+            },
+            "enabled": true,
+        }
+    })
 }
 
 /// The document for the environment. A catalog too large for one environment

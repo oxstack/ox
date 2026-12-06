@@ -16,6 +16,41 @@ pub fn size_allowed(rows: u16, cols: u16) -> bool {
     (MIN_ROWS..=MAX_ROWS).contains(&rows) && (MIN_COLS..=MAX_COLS).contains(&cols)
 }
 
+/// Byte ranges and validated browser targets for URLs visible in a terminal frame.
+pub fn web_links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut links = Vec::new();
+    let mut offset = 0;
+    while let Some(start) = text[offset..].find("http").map(|i| offset + i) {
+        offset = start + "http".len();
+        let rest = &text[start..];
+        if !rest.starts_with("https://") && !rest.starts_with("http://") {
+            continue;
+        }
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`')
+            })
+            .unwrap_or(rest.len());
+        offset = start + end;
+        let mut candidate = rest[..end].trim_end_matches(['.', ',', ';', ':', '!']);
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+            while let Some(prefix) = candidate.strip_suffix(close)
+                && candidate.matches(close).count() > candidate.matches(open).count()
+            {
+                candidate = prefix;
+            }
+        }
+        if let Ok(url) = url::Url::parse(candidate)
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
+            links.push((start..start + candidate.len(), url.into()));
+        }
+    }
+    links
+}
+
 /// The stock ChatGPT device sign-in page, when the terminal shows it.
 ///
 /// `codex login --device-auth` prints `https://auth.openai.com/codex/device`
@@ -197,6 +232,8 @@ pub enum Event {
     Screen {
         screen: String,
         echo: Option<bool>,
+        #[serde(default)]
+        application_cursor: bool,
         /// A complete sign-in URL the host captured from the terminal's last
         /// line, when the program wrapped it across the screen.
         login_url: Option<String>,
@@ -236,6 +273,16 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn terminal_links_preserve_unicode_ranges_and_validate_browser_targets() {
+        let text = "→ (https://example.com/a(b)), <http://localhost:8000?q=1&b=2>\nhttps://user:pass@example.com";
+        let links = web_links(text);
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text[links[0].0.clone()], "https://example.com/a(b)");
+        assert_eq!(links[0].1.as_str(), "https://example.com/a(b)");
+        assert_eq!(&text[links[1].0.clone()], "http://localhost:8000?q=1&b=2");
+    }
+
     // Fixtures below are the frames ox-host-web/src/operator.rs sends to the
     // paired client. A change to either side has to keep them true.
     #[test]
@@ -257,8 +304,9 @@ mod tests {
             screen,
             echo,
             login_url,
+            application_cursor,
         } = serde_json::from_str(
-            r#"{"screen":"Open this URL","echo":false,"login_url":"https://accounts.google.com/o/oauth2/auth?client_id=x"}"#,
+            r#"{"screen":"Open this URL","echo":false,"application_cursor":true,"login_url":"https://accounts.google.com/o/oauth2/auth?client_id=x"}"#,
         )
         .unwrap()
         else {
@@ -266,6 +314,7 @@ mod tests {
         };
         assert_eq!(screen, "Open this URL");
         assert_eq!(echo, Some(false));
+        assert!(application_cursor);
         assert_eq!(
             login_url.as_deref(),
             Some("https://accounts.google.com/o/oauth2/auth?client_id=x")

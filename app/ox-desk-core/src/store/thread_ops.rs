@@ -35,9 +35,12 @@ impl Store {
         if let Some(remote) = self.remote() {
             return remote.can(id, "fork");
         }
+        if self.is_antigravity() {
+            return self.antigravity_can_fork(id)
+                && self.catalog.get(id).is_some_and(|r| !r.worker);
+        }
         // A session another client is running can still be forked into a new OX one.
-        !self.is_antigravity()
-            && (self.can_change_access(id) || self.is_native_live(id))
+        (self.can_change_access(id) || self.is_native_live(id))
             && self.catalog.get(id).is_some_and(|r| !r.worker)
             && !self
                 .pending
@@ -52,6 +55,15 @@ impl Store {
             return Err(io::Error::other(
                 "Another client is running this thread; it can't be archived from here",
             ));
+        }
+        if self.is_antigravity() {
+            return match op {
+                ThreadOperation::Fork => self.antigravity_fork(id),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "This Antigravity session action is unavailable",
+                )),
+            };
         }
         if self.is_session_scoped() {
             return match op {

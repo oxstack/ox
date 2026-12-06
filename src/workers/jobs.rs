@@ -39,7 +39,7 @@ pub(super) struct Start {
     pub host: Option<String>,
     pub needs: Option<Value>,
     pub placement: Option<String>,
-    runtime: Runtime,
+    pub runtime: Runtime,
     mode: Mode,
     #[serde(default)]
     pub model: Option<String>,
@@ -99,10 +99,17 @@ pub(super) fn permission_level(text: &str) -> Result<Option<&'static str>, Strin
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Runtime {
+pub(super) enum Runtime {
     Codex,
     Claude,
+    Antigravity,
+    /// Runs only as a session the OX session host owns, on an OX API model.
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
+
+const OPENCODE_NEEDS_HOST: &str =
+    "An OpenCode worker runs on the OX session host. Start OX Desktop or run ox host install.";
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -150,7 +157,7 @@ struct Job {
 
 struct State {
     checkout: std::path::PathBuf,
-    runtime: Runtime,
+    pub runtime: Runtime,
     mode: Mode,
     can_steer: bool,
     messages: VecDeque<Value>,
@@ -207,7 +214,8 @@ impl Models {
             "billing_label": match (self.subscription, runtime) {
                 (true, Runtime::Claude) => "Claude subscription".to_owned(),
                 (true, Runtime::Codex) => "ChatGPT subscription".to_owned(),
-                (false, _) => format!("OX API · {}", self.requested.as_deref().unwrap_or("")),
+                (true, Runtime::Antigravity) => "Google Antigravity".to_owned(),
+                (false, _) | (true, Runtime::OpenCode) => format!("OX API · {}", self.requested.as_deref().unwrap_or("")),
             },
             "requested_model": self.requested,
             "pinned_model": pinned,
@@ -354,6 +362,8 @@ impl Jobs {
                 .unwrap_or_else(|| match request.runtime {
                     Runtime::Claude => "Claude subscription".into(),
                     Runtime::Codex => "ChatGPT subscription".into(),
+                    Runtime::Antigravity => "Google Antigravity".into(),
+                    Runtime::OpenCode => "OX API".into(),
                 }),
             native_session: None,
             progress: request
@@ -392,6 +402,11 @@ impl Jobs {
                             )
                             .await
                         }
+                        Runtime::Antigravity => {
+                            run_antigravity(command, &request, &state, &secrets, instructions).await
+                        }
+                        // `command` refused it before this task was spawned.
+                        Runtime::OpenCode => Err(OPENCODE_NEEDS_HOST.into()),
                     }
                 };
                 let result = match max_minutes {
@@ -542,15 +557,31 @@ impl Start {
         if self.task.trim().is_empty() || self.task.len() > 32 * 1024 {
             return Err("Provide a task of up to 32 KiB.".into());
         }
+        if self.runtime == Runtime::OpenCode && self.model.is_none() {
+            return Err(
+                "OpenCode runs on OX API models and has no subscription route. Provide a model alias."
+                    .into(),
+            );
+        }
         if self.mode == Mode::Goal
-            && (self.runtime != Runtime::Codex || self.task.chars().count() > 4000)
+            && (!matches!(self.runtime, Runtime::Codex | Runtime::Antigravity)
+                || self.task.chars().count() > 4000)
         {
             return Err(
-                "Goal mode requires Codex and an objective of at most 4,000 characters.".into(),
+                "Goal mode requires Codex or Antigravity and an objective of at most 4,000 characters."
+                    .into(),
             );
         }
         if self.mode == Mode::Workflow && self.runtime != Runtime::Claude {
             return Err("Workflow mode requires Claude Code.".into());
+        }
+        if self.runtime == Runtime::Antigravity
+            && (self.model.is_some() || self.billing == Some(Billing::Api))
+        {
+            return Err(
+                "Antigravity uses your Google account. Use subscription_model to pin an Antigravity model instead of an OX API alias."
+                    .into(),
+            );
         }
         if self.model.as_ref().is_some_and(|model| {
             model.trim().is_empty() || model.len() > 256 || model.starts_with('-')
@@ -559,7 +590,7 @@ impl Start {
         }
         match (self.billing, &self.model, &self.subscription_model) {
             (_, Some(_), Some(_)) | (Some(Billing::Subscription), Some(_), None) => {
-                return Err("model is an ox API alias, billed by its provider. Leave model out for a subscription. An exact Claude subscription model goes in subscription_model. Nothing was started.".into());
+                return Err("model is an ox API alias, billed by its provider. Leave model out for a subscription. An exact Claude or Antigravity model goes in subscription_model. Nothing was started.".into());
             }
             (Some(Billing::Api), None, _) => {
                 return Err("billing api needs an ox API model alias in model. Check list_ox_models. Nothing was started.".into());
@@ -567,12 +598,13 @@ impl Start {
             _ => {}
         }
         if let Some(pinned) = &self.subscription_model {
-            if self.runtime != Runtime::Claude {
-                return Err("subscription_model pins a Claude subscription model. Leave it out to use the ChatGPT subscription with Codex.".into());
+            if !matches!(self.runtime, Runtime::Claude | Runtime::Antigravity) {
+                return Err("subscription_model pins a Claude or Antigravity account model. Leave it out to use the ChatGPT subscription with Codex.".into());
             }
             if !crate::claude_models::valid_model(pinned) {
                 return Err(
-                    "Provide a Claude subscription model ID such as claude-fable-5-2.".into(),
+                    "Provide an account model ID such as claude-fable-5-2 or gemini-4-neon-high."
+                        .into(),
                 );
             }
         }
@@ -583,11 +615,23 @@ impl Start {
         // A no-host subscription worker carries its sandbox settings inside the
         // checked account overlay, so the contract's own --settings is dropped.
         let mut overlay = false;
-        let mut command = if let Some(model) = &self.model {
+        if self.runtime == Runtime::OpenCode {
+            return Err(OPENCODE_NEEDS_HOST.into());
+        }
+        let mut command = if self.runtime == Runtime::Antigravity {
+            let program = super::antigravity::executable().ok_or(
+                "Install the official Antigravity CLI (agy) on this host and run agy acp --login.",
+            )?;
+            let mut command = Command::new(program);
+            super::antigravity::configure_env(&mut command);
+            command.arg("acp").stdin(Stdio::piped());
+            command
+        } else if let Some(model) = &self.model {
             let mut command = Command::new(std::env::current_exe()?);
             let client = match self.runtime {
-                Runtime::Codex => "codex",
+                Runtime::Codex | Runtime::OpenCode => "codex",
                 Runtime::Claude => "claude",
+                Runtime::Antigravity => unreachable!("validated above"),
             };
             command.arg(client);
             if self.mode != Mode::Goal {
@@ -636,6 +680,7 @@ impl Start {
         #[cfg(unix)]
         command.process_group(0);
         match (self.runtime, self.mode) {
+            (Runtime::OpenCode, _) => return Err(OPENCODE_NEEDS_HOST.into()),
             (Runtime::Codex, mode) => {
                 if mode == Mode::Goal {
                     command.args(["--enable", "goals"]);
@@ -664,6 +709,7 @@ impl Start {
                 command.args(policy);
                 command.stdin(Stdio::piped());
             }
+            (Runtime::Antigravity, _) => {}
         }
         Ok(command)
     }
@@ -1057,6 +1103,415 @@ async fn run_codex(
     drop(input);
     let _ = tokio::time::timeout(CODEX_FLUSH_GRACE, process.child.wait()).await;
     Ok(status)
+}
+
+async fn run_antigravity(
+    command: Command,
+    request: &Start,
+    state: &Mutex<State>,
+    secrets: &[String],
+    mut instructions: mpsc::Receiver<Instruction>,
+) -> Result<&'static str, RelayError> {
+    let cwd = state.lock().unwrap().checkout.clone();
+    let writes = request.writes().unwrap_or(false);
+    let mut process = WorkerProcess::spawn(command)?;
+    let mut input = process
+        .child
+        .stdin
+        .take()
+        .ok_or("Antigravity stdin unavailable")?;
+    let mut lines = BufReader::new(
+        process
+            .child
+            .stdout
+            .take()
+            .ok_or("Antigravity stdout unavailable")?,
+    )
+    .lines();
+    let mut next_id = 1u64;
+    let acp_rpc = |id: u64, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    let init = acp_call(
+        &mut input,
+        &mut lines,
+        acp_rpc(
+            next_id,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name":"ox","title":"OX","version":crate::VERSION}
+            }),
+        ),
+        next_id,
+        "initialize",
+    )
+    .await?;
+    next_id += 1;
+    if init["protocolVersion"].as_u64() != Some(1) {
+        return Err("Antigravity did not negotiate ACP protocol version 1.".into());
+    }
+    let opened = acp_call(
+        &mut input,
+        &mut lines,
+        acp_rpc(
+            next_id,
+            "session/new",
+            json!({"cwd": cwd, "mcpServers": []}),
+        ),
+        next_id,
+        "session/new",
+    )
+    .await?;
+    next_id += 1;
+    let session_id = opened["sessionId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Antigravity returned no session ID.")?
+        .to_owned();
+    let mode_value = if writes { "accept-edits" } else { "plan" };
+    if let Some((method, params)) = acp_set_option(
+        &opened,
+        &session_id,
+        "mode",
+        mode_value,
+        "session/set_mode",
+        "modeId",
+    ) {
+        acp_call(
+            &mut input,
+            &mut lines,
+            acp_rpc(next_id, method, params),
+            next_id,
+            method,
+        )
+        .await?;
+        next_id += 1;
+    }
+    let mut active_model = acp_current_model(&opened);
+    if let Some(requested) = request.subscription_model.as_deref() {
+        if !acp_matches_model(&opened, requested) {
+            let Some((method, params)) = acp_set_model_option(&opened, &session_id, requested)
+            else {
+                return Err(format!(
+                    "Antigravity did not advertise the requested model \"{requested}\". Nothing was run."
+                )
+                .into());
+            };
+            let updated = acp_call(
+                &mut input,
+                &mut lines,
+                acp_rpc(next_id, method, params),
+                next_id,
+                method,
+            )
+            .await?;
+            next_id += 1;
+            if (updated.get("configOptions").is_some() || updated.get("models").is_some())
+                && !acp_matches_model(&updated, requested)
+            {
+                return Err(format!(
+                    "Antigravity did not confirm the requested model \"{requested}\". Nothing was run."
+                )
+                .into());
+            }
+        }
+        active_model = Some(requested.to_owned());
+        state.lock().unwrap().models.pinned = Some(requested.to_owned());
+    }
+    {
+        let mut s = state.lock().unwrap();
+        s.native_session = Some(session_id.clone());
+        s.can_steer = true;
+        s.progress = "Working".into();
+        if let Some(model) = request
+            .subscription_model
+            .clone()
+            .or_else(|| active_model.clone())
+        {
+            s.model = model;
+        }
+    }
+    let prompt_text = if request.mode == Mode::Goal {
+        format!("/goal {}", request.task.trim())
+    } else {
+        request.task.trim().to_owned()
+    };
+    let mut in_flight = std::collections::HashSet::new();
+    let prompt_id = next_id;
+    next_id += 1;
+    in_flight.insert(prompt_id);
+    write_rpc(
+        &mut input,
+        acp_rpc(
+            prompt_id,
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type":"text","text": clean(&prompt_text, secrets)}]}),
+        ),
+    )
+    .await?;
+    let mut answer = String::new();
+    let status = loop {
+        tokio::select! {
+            Some(instruction) = instructions.recv() => {
+                if instruction.reply.is_closed() { continue; }
+                let id = next_id;
+                next_id += 1;
+                in_flight.insert(id);
+                let send = write_rpc(
+                    &mut input,
+                    acp_rpc(
+                        id,
+                        "session/prompt",
+                        json!({"sessionId": session_id, "prompt": [{"type":"text","text": instruction.text}]}),
+                    ),
+                )
+                .await;
+                let reply = match send {
+                    Ok(()) => {
+                        state.lock().unwrap().record("user", &instruction.text);
+                        Ok(json!({"status": "steered"}))
+                    }
+                    Err(e) => {
+                        in_flight.remove(&id);
+                        Err(e.to_string())
+                    }
+                };
+                let _ = instruction.reply.send(reply);
+            }
+            line = lines.next_line() => {
+                let Some(line) = line? else {
+                    return Err("Antigravity exited before finishing the worker task.".into());
+                };
+                let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+                if let Some(method) = event["method"].as_str() {
+                    if method == "session/update" {
+                        let update = &event["params"]["update"];
+                        match update["sessionUpdate"].as_str() {
+                            Some("agent_message_chunk") => {
+                                if let Some(text) = update["content"]["text"].as_str() {
+                                    answer.push_str(text);
+                                }
+                            }
+                            Some("tool_call" | "tool_call_update") => {
+                                if let Some(title) = update["title"].as_str() {
+                                    state.lock().unwrap().progress = clean(title, secrets);
+                                }
+                            }
+                            Some("config_option_update" | "current_model_update") => {
+                                if let Some(requested) = request.subscription_model.as_deref()
+                                    && acp_matches_model(update, requested)
+                                {
+                                    active_model = Some(requested.to_owned());
+                                } else if let Some(model) = acp_current_model(update) {
+                                    active_model = Some(model);
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if method == "session/request_permission"
+                        && let Some(req_id) = event.get("id")
+                    {
+                        let choice = event["params"]["options"].as_array().and_then(|opts| {
+                            if writes {
+                                opts.iter()
+                                    .find(|o| o["kind"].as_str() == Some("allow_once"))
+                                    .or_else(|| {
+                                        opts.iter()
+                                            .find(|o| o["kind"].as_str() == Some("allow_always"))
+                                    })
+                            } else {
+                                opts.iter()
+                                    .find(|o| o["kind"].as_str() == Some("reject_once"))
+                                    .or_else(|| {
+                                        opts.iter()
+                                            .find(|o| o["kind"].as_str() == Some("reject_always"))
+                                    })
+                            }
+                            .and_then(|o| o["optionId"].as_str().map(str::to_owned))
+                        });
+                        let outcome = match choice {
+                            Some(option_id) => json!({"outcome":"selected","optionId":option_id}),
+                            None => json!({"outcome":"cancelled"}),
+                        };
+                        write_rpc(&mut input, json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":outcome}})).await?;
+                    } else if let Some(req_id) = event.get("id") {
+                        write_rpc(&mut input, json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32601,"message":"Method not found"}})).await?;
+                    }
+                    continue;
+                }
+                if let Some(reply_id) = event["id"].as_u64()
+                    && in_flight.remove(&reply_id)
+                {
+                    if let Some(error) = event.get("error") {
+                        let msg = error["message"].as_str().unwrap_or("Antigravity worker failed.");
+                        return Err(clean(msg, secrets).into());
+                    }
+                    if in_flight.is_empty() {
+                        let stop = event["result"]["stopReason"].as_str().unwrap_or("");
+                        if stop == "refusal" {
+                            return Err("Antigravity refused the worker request.".into());
+                        }
+                        if !answer.trim().is_empty() {
+                            let cleaned = clean(answer.trim(), secrets);
+                            let mut s = state.lock().unwrap();
+                            s.record("assistant", &cleaned);
+                            s.result = Some(cleaned);
+                        }
+                        if let Some(model) = active_model.as_deref() {
+                            state.lock().unwrap().models.answered(model);
+                        }
+                        break if stop == "cancelled" { "cancelled" } else { "completed" };
+                    }
+                }
+            }
+        }
+    };
+    drop(input);
+    let _ = tokio::time::timeout(CODEX_FLUSH_GRACE, process.child.wait()).await;
+    Ok(status)
+}
+
+async fn acp_call(
+    input: &mut ChildStdin,
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    frame: Value,
+    id: u64,
+    method: &str,
+) -> Result<Value, RelayError> {
+    write_rpc(input, frame).await?;
+    tokio::time::timeout(RPC_TIMEOUT, async {
+        while let Some(line) = lines.next_line().await? {
+            let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+            if event["id"] == id && event.get("method").is_none() {
+                if let Some(result) = event.get("result") {
+                    return Ok(result.clone());
+                }
+                let msg = event["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Antigravity rejected the request.");
+                return Err(format!("Antigravity {method} failed: {msg}").into());
+            }
+            if event.get("method").is_some()
+                && let Some(req_id) = event.get("id")
+            {
+                write_rpc(
+                    input,
+                    json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32601,"message":"Method not found"}}),
+                )
+                .await?;
+            }
+        }
+        Err(format!("Antigravity exited during {method}.").into())
+    })
+    .await
+    .map_err(|_| format!("Antigravity did not answer {method}."))?
+}
+
+fn acp_set_option(
+    payload: &Value,
+    session_id: &str,
+    category: &str,
+    value: &str,
+    legacy_method: &'static str,
+    legacy_field: &'static str,
+) -> Option<(&'static str, Value)> {
+    if let Some(options) = payload["configOptions"].as_array() {
+        for opt in options {
+            if (opt["category"] == category || opt["id"] == category)
+                && let Some(config_id) = opt["id"].as_str()
+                && opt["options"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|entry| entry["value"] == value))
+            {
+                return Some((
+                    "session/set_config_option",
+                    json!({"sessionId": session_id, "configId": config_id, "value": value}),
+                ));
+            }
+        }
+    }
+    Some((
+        legacy_method,
+        json!({"sessionId": session_id, (legacy_field): value}),
+    ))
+}
+
+fn acp_set_model_option(
+    payload: &Value,
+    session_id: &str,
+    model: &str,
+) -> Option<(&'static str, Value)> {
+    let config_id = payload["configOptions"].as_array().and_then(|options| {
+        options.iter().find_map(|opt| {
+            (opt["category"] == "model" || opt["id"] == "model")
+                .then(|| opt["id"].as_str())
+                .flatten()
+        })
+    });
+    let in_config = payload["configOptions"].as_array().is_some_and(|options| {
+        options.iter().any(|opt| {
+            (opt["category"] == "model" || opt["id"] == "model")
+                && opt["options"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|entry| entry["value"] == model))
+        })
+    });
+    let in_legacy = payload["models"]["availableModels"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|entry| entry["modelId"] == model));
+    if !in_config && !in_legacy {
+        return None;
+    }
+    if let Some(config_id) = config_id {
+        Some((
+            "session/set_config_option",
+            json!({"sessionId": session_id, "configId": config_id, "value": model}),
+        ))
+    } else {
+        Some((
+            "session/set_model",
+            json!({"sessionId": session_id, "modelId": model}),
+        ))
+    }
+}
+
+fn acp_current_model(payload: &Value) -> Option<String> {
+    payload["configOptions"]
+        .as_array()
+        .and_then(|options| {
+            options.iter().find_map(|opt| {
+                (opt["category"] == "model" || opt["id"] == "model")
+                    .then(|| opt["currentValue"].as_str())
+                    .flatten()
+            })
+        })
+        .or_else(|| payload["models"]["currentModelId"].as_str())
+        .or_else(|| payload["currentModelId"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn acp_matches_model(payload: &Value, requested: &str) -> bool {
+    if let Some(config_model) = payload["configOptions"].as_array().and_then(|options| {
+        options.iter().find_map(|opt| {
+            (opt["category"] == "model" || opt["id"] == "model")
+                .then(|| opt["currentValue"].as_str())
+                .flatten()
+        })
+    }) {
+        if config_model == requested {
+            return true;
+        }
+        let effort = payload["configOptions"].as_array().and_then(|options| {
+            options.iter().find_map(|opt| {
+                (opt["category"] == "thought_level" || opt["id"] == "thought_level")
+                    .then(|| opt["currentValue"].as_str())
+                    .flatten()
+            })
+        });
+        return effort.is_some_and(|effort| format!("{config_model}-{effort}") == requested);
+    }
+    payload["models"]["currentModelId"].as_str() == Some(requested)
 }
 
 async fn rpc(
@@ -1527,5 +1982,136 @@ done
                 .host_start(&[])["max_minutes"],
             5
         );
+    }
+
+    #[test]
+    fn antigravity_worker_validation_allows_session_goal_and_account_models() {
+        assert_eq!(
+            start(json!({
+                "runtime": "antigravity", "mode": "goal", "task": "finish the checks",
+                "subscription_model": "gemini-4-neon-high"
+            }))
+            .validate(),
+            Ok(())
+        );
+        assert!(
+            start(json!({
+                "runtime": "antigravity", "mode": "session", "task": "x",
+                "model": "openai/gpt-5"
+            }))
+            .validate()
+            .is_err()
+        );
+        assert!(
+            start(json!({
+                "runtime": "antigravity", "mode": "workflow", "task": "x"
+            }))
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_antigravity_acp_worker_pins_model_honors_permissions_and_completes() {
+        const SCRIPT: &str = r#"
+python3 -u -c '
+import json, os, sys
+expected_option = os.environ["EXPECT_OPTION"]
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "sessionId":"agy-s1",
+            "configOptions":[
+                {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default"},{"value":"plan"},{"value":"accept-edits"}]},
+                {"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"},{"value":"gemini-4-carbon"}]}
+            ],
+            "models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high"},{"modelId":"gemini-4-carbon-low"}]}
+        }}), flush=True)
+    elif m == "session/set_config_option":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[
+            {"id":"model","category":"model","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-neon"},{"value":"gemini-4-carbon"}]},
+            {"id":"thought_level","category":"thought_level","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}
+        ]}}), flush=True)
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        assert prompt_text.startswith("/goal "), prompt_text
+        print(json.dumps({"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{
+            "sessionId":"agy-s1","toolCall":{"toolCallId":"t1","title":"Run shell"},
+            "options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]
+        }}), flush=True)
+        perm_reply = json.loads(sys.stdin.readline())
+        assert perm_reply["result"]["outcome"] == {"outcome":"selected","optionId":expected_option}, perm_reply
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"agy-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Goal complete."}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        break
+'
+"#;
+        for (permission_mode, expected_option) in [("read", "deny"), ("write", "allow")] {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", SCRIPT])
+                .env("EXPECT_OPTION", expected_option)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .process_group(0);
+            let request = start(json!({
+                "runtime": "antigravity", "mode": "goal", "task": "verify the build",
+                "permission_mode": permission_mode,
+                "subscription_model": "gemini-4-carbon-low"
+            }));
+            let state = Mutex::new(State {
+                checkout: ".".into(),
+                runtime: Runtime::Antigravity,
+                mode: Mode::Goal,
+                can_steer: false,
+                messages: VecDeque::new(),
+                status: "running",
+                native_session: None,
+                progress: String::new(),
+                result: None,
+                error: None,
+                model: "Google Antigravity".into(),
+                started: std::time::Instant::now(),
+                max_minutes: None,
+                warning: None,
+                models: Models::of(&request),
+            });
+            let (_tx, rx) = mpsc::channel::<Instruction>(1);
+            let status = run_antigravity(command, &request, &state, &[], rx)
+                .await
+                .expect("antigravity ACP worker completes");
+            assert_eq!(status, "completed");
+            let s = state.lock().unwrap();
+            assert_eq!(s.native_session.as_deref(), Some("agy-s1"));
+            assert_eq!(s.result.as_deref(), Some("Goal complete."));
+            let report = s.models.report(Runtime::Antigravity);
+            assert_eq!(report["pinned_model"], "gemini-4-carbon-low");
+            assert_eq!(report["actual_model"], "gemini-4-carbon-low");
+            assert_eq!(report["model_state"], "confirmed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_worker_env_strips_provider_credentials() {
+        let mut command = Command::new("sh");
+        super::super::antigravity::configure_env(&mut command);
+        // Verify env_clear() drops non-allowlisted variables even if present in the parent env.
+        command.args([
+            "-c",
+            r#"test -z "${OPENAI_API_KEY:-}" && test -z "${ANTHROPIC_API_KEY:-}" && test -z "${GEMINI_API_KEY:-}" && test -z "${OPENROUTER_API_KEY:-}""#,
+        ]);
+        let status = command.status().await.expect("check allowlisted env");
+        assert!(status.success());
     }
 }

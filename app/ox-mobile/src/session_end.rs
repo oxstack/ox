@@ -7,8 +7,7 @@
 //! are enforced where the action runs, not by this screen.
 //!
 //! A session is only offered when it is one idle conversation: a single card
-//! that is not the warm draft, not an OpenCode route a paired device cannot
-//! subscribe to, and not a Codex row serving several sessions. The same rule
+//! that is not the warm draft and not a Codex row serving several sessions. The same rule
 //! gates one card and the bulk control, and nothing is ever forced.
 //!
 //! Everything here is pure so the fake-session tests below can drive it with
@@ -17,7 +16,6 @@
 use ox_desk_core::{
     actions::Action,
     host_protocol::{Client, ProcessView, Scope, Server},
-    runtime::Runtime,
 };
 
 /// One session the screen offered to end: its route and the exact thread the
@@ -35,10 +33,9 @@ impl Target {
     /// The host listed it, it is idle (not running and not the warm draft kept
     /// for new sessions), and it is one session: a Codex process serving
     /// several threads is one card but more than one session, which this slice
-    /// does not end. An OpenCode route is not subscribable from a paired
-    /// device, so its card cannot carry the action.
+    /// does not end.
     pub(crate) fn idle(process: &ProcessView) -> Option<Self> {
-        if process.running || process.draft || process.scope.route.runtime == Runtime::OpenCode {
+        if process.running || process.draft {
             return None;
         }
         let [thread] = process.threads.as_slice() else {
@@ -355,10 +352,10 @@ mod tests {
         assert_eq!(Target::idle(&process(&["one", "two"], false, false)), None);
         assert_eq!(Target::idle(&process(&[], false, false)), None);
         assert_eq!(Target::idle(&process(&[""], false, false)), None);
-        // A paired device cannot subscribe to an OpenCode route.
+        // An OpenCode session ends like any other.
         let mut opencode = process(&["one"], false, false);
-        opencode.scope.route = Runtime::OpenCode.route(None);
-        assert_eq!(Target::idle(&opencode), None);
+        opencode.scope.route = Runtime::OpenCode.route(Some("sonnet".into()));
+        assert!(Target::idle(&opencode).is_some());
     }
 
     #[test]
@@ -524,7 +521,7 @@ mod tests {
 
     #[test]
     fn the_bulk_plan_offers_exactly_the_idle_single_sessions() {
-        let mut processes = vec![
+        let processes = vec![
             process(&["idle-a"], false, false),
             process(&["idle-b"], false, false),
             // A running turn is never part of a bulk end.
@@ -537,10 +534,6 @@ mod tests {
             // The same card listed twice is still one end.
             process(&["idle-a"], false, false),
         ];
-        let mut opencode = process(&["opencode"], false, false);
-        opencode.scope.route = Runtime::OpenCode.route(None);
-        processes.push(opencode);
-
         assert_eq!(
             idle_targets(&processes),
             vec![target_of("idle-a"), target_of("idle-b")]

@@ -26,8 +26,7 @@ use ox_host_web::{
 };
 use std::{io, path::PathBuf, sync::Arc};
 
-const TERMINAL_KEYS: [(&str, &str, &str, &str); 5] = [
-    ("terminal-eof", "Ctrl+D", "End of input, Control D", "\x04"),
+const TERMINAL_KEYS: [(&str, &str, &str, &str); 4] = [
     ("terminal-tab", "Tab", "Tab", "\t"),
     ("terminal-escape", "Esc", "Escape", "\x1b"),
     ("terminal-up", "↑", "Up arrow", "\x1b[A"),
@@ -62,11 +61,13 @@ pub(crate) struct Terminal {
     command: Entity<InputState>,
     initial_command: Option<String>,
     editing_copy: bool,
+    show_control_keys: bool,
     operator: Option<Arc<Operator>>,
     phase: Phase,
     review: Option<Review>,
     screen: String,
     echo: Option<bool>,
+    application_cursor: bool,
     error: Option<String>,
     follow: bool,
     scroll: ScrollHandle,
@@ -127,8 +128,10 @@ impl Terminal {
                 &command,
                 window,
                 |this, input, event, window, cx| match event {
-                    InputEvent::Focus => gpui_mobile::show_keyboard(),
-                    InputEvent::Blur => gpui_mobile::hide_keyboard(),
+                    InputEvent::Focus | InputEvent::Blur => {
+                        crate::mobile::keyboard(event);
+                        cx.notify();
+                    }
                     InputEvent::PressEnter { .. } => this.send_line(input, window, cx),
                     InputEvent::Change => {
                         if input.read(cx).value().is_empty() {
@@ -145,12 +148,14 @@ impl Terminal {
             context,
             command,
             initial_command,
+            show_control_keys: false,
             editing_copy: false,
             operator: None,
             phase: Phase::Connecting,
             review: None,
             screen: String::new(),
             echo: None,
+            application_cursor: false,
             error: None,
             follow: true,
             scroll: ScrollHandle::new(),
@@ -178,6 +183,8 @@ impl Terminal {
         self.review = None;
         self.screen.clear();
         self.echo = None;
+        self.application_cursor = false;
+        self.show_control_keys = false;
         self.clear_command(window, cx);
         self.error = None;
         self.phase = Phase::Connecting;
@@ -273,9 +280,15 @@ impl Terminal {
                 }
             }
             Event::Running { running: false } => {}
-            Event::Screen { screen, echo, .. } => {
+            Event::Screen {
+                screen,
+                echo,
+                application_cursor,
+                ..
+            } => {
                 self.screen = screen;
-                self.follow = true;
+                self.application_cursor = application_cursor;
+                self.follow |= self.scroll.max_offset().y + self.scroll.offset().y <= px(8.);
                 if let Some(echo) = echo
                     && self.echo != Some(echo)
                 {
@@ -365,9 +378,56 @@ impl Terminal {
         if self.send_keys(&line) {
             self.clear_command(window, cx);
         }
-        input.read(cx).focus_handle(cx).focus(window, cx);
-        gpui_mobile::show_keyboard();
         cx.notify();
+    }
+
+    fn shortcut(&mut self, keys: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if keys == "\t" {
+            // Complete the text already typed in the local input at the shell.
+            let mut pending = self.command.read(cx).value().to_string();
+            pending.push('\t');
+            if self.send_keys(&pending) {
+                self.clear_command(window, cx);
+            }
+        } else {
+            let keys = match (self.application_cursor, keys) {
+                (true, "\x1b[A") => "\x1bOA",
+                (true, "\x1b[B") => "\x1bOB",
+                _ => keys,
+            };
+            self.send_keys(keys);
+        }
+        cx.notify();
+    }
+
+    fn screen_text(&self, palette: Palette) -> gpui::AnyElement {
+        let (ranges, urls): (Vec<_>, Vec<_>) =
+            ox_host_web::terminal_protocol::web_links(&self.screen)
+                .into_iter()
+                .unzip();
+        let text = gpui::StyledText::new(self.screen.clone()).with_highlights(
+            ranges.iter().cloned().map(|range| {
+                (
+                    range,
+                    gpui::HighlightStyle {
+                        color: Some(rgb(palette.accent).into()),
+                        underline: Some(gpui::UnderlineStyle {
+                            thickness: px(1.),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+            }),
+        );
+        if urls.is_empty() {
+            return text.into_any_element();
+        }
+        gpui::InteractiveText::new("terminal-links", text)
+            .on_click(ranges, move |index, _, cx| {
+                cx.open_url(urls[index].as_str())
+            })
+            .into_any_element()
     }
 
     fn interrupt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -378,8 +438,6 @@ impl Terminal {
             // Ctrl+C cancels the shell's current line and its local draft.
             self.clear_command(window, cx);
         }
-        self.command.read(cx).focus_handle(cx).focus(window, cx);
-        gpui_mobile::show_keyboard();
         cx.notify();
     }
 
@@ -460,7 +518,7 @@ fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> But
 }
 
 impl Render for Terminal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.follow {
             self.follow = false;
             self.scroll.scroll_to_bottom();
@@ -468,6 +526,12 @@ impl Render for Terminal {
         let palette = Palette::get(cx);
         let (status, danger) = self.status();
         let running = self.phase == Phase::Running;
+        #[cfg(target_os = "ios")]
+        let keyboard_visible = gpui_mobile::keyboard_height() > 0.0;
+        #[cfg(target_os = "android")]
+        let keyboard_visible = crate::android_ime::visible();
+        let command_focus = self.command.read(cx).focus_handle(cx);
+        let inline_dismiss = running && keyboard_visible && command_focus.is_focused(window);
         let reconnect = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
         let active = !reconnect;
         let review = self.review.clone().filter(|_| self.phase == Phase::Review);
@@ -532,7 +596,7 @@ impl Render for Terminal {
                         .text_color(rgb(palette.fg))
                         .role(gpui::Role::Terminal)
                         .aria_label("Terminal screen")
-                        .child(self.screen.clone()),
+                        .child(self.screen_text(palette)),
                 )
                 .when(running && self.editing_copy, |view| {
                     view.child(
@@ -550,16 +614,56 @@ impl Render for Terminal {
                             )),
                     )
                 })
-                .child(crate::keyboard_on_tap(
-                    Input::new(&self.command)
-                        .aria_label(if self.editing_copy {
-                            "Copied command"
-                        } else {
-                            "Terminal command"
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div().flex_1().min_w_0().child(crate::keyboard_on_tap(
+                                Input::new(&self.command)
+                                    .aria_label(if self.editing_copy {
+                                        "Copied command"
+                                    } else {
+                                        "Terminal command"
+                                    })
+                                    .disabled(!running),
+                                command_focus,
+                            )),
+                        )
+                        .when(inline_dismiss, |row| {
+                            #[cfg(target_os = "android")]
+                            let dismiss = button("terminal-hide-keyboard", "Done");
+                            #[cfg(target_os = "ios")]
+                            let dismiss = Button::new("terminal-hide-keyboard")
+                                .min_w(px(arcade::TOUCH_TARGET))
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .icon(gpui_component::Icon::default().data(
+                                    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="13" rx="2"/><path d="M6 7h.01M10 7h.01M14 7h.01M18 7h.01M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 13h8m-8 6 4 2 4-2"/></svg>"#,
+                                ));
+                            row.child(
+                                dismiss.ghost()
+                                    .flex_shrink_0()
+                                    .accessibility_label("Hide keyboard")
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        crate::mobile::Mobile::dismiss_keyboard(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
                         })
-                        .disabled(!running),
-                    self.command.read(cx).focus_handle(cx),
-                ))
+                        .when(running, |row| {
+                            row.child(
+                                arcade::primary_keycap(button("terminal-send", "Send"), palette)
+                                    .accessibility_label("Send the command line")
+                                    .on_click(cx.listener(|terminal, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        let command = terminal.command.clone();
+                                        terminal.send_line(&command, window, cx);
+                                    })),
+                            )
+                        }),
+                )
             })
             .child(
                 div()
@@ -576,15 +680,45 @@ impl Render for Terminal {
                                     button(id, label)
                                         .min_w(px(arcade::TOUCH_TARGET))
                                         .accessibility_label(accessible)
-                                        .on_click(cx.listener(move |terminal, _, _, cx| {
+                                        .on_click(cx.listener(move |terminal, _, window, cx| {
                                             arcade::haptics::trigger(
                                                 arcade::haptics::Haptic::Light,
                                             );
-                                            terminal.send_keys(keys);
-                                            cx.notify();
+                                            terminal.shortcut(keys, window, cx);
                                         }))
                                 }))
+                                .child(
+                                    button("terminal-control", "Ctrl")
+                                        .min_w(px(arcade::TOUCH_TARGET))
+                                        .accessibility_label("Show Control key shortcuts")
+                                        .on_click(cx.listener(|terminal, _, _, cx| {
+                                            terminal.show_control_keys =
+                                                !terminal.show_control_keys;
+                                            cx.notify();
+                                        })),
+                                )
                                 .flex_shrink_0(),
+                        )
+                    })
+                    .when(running && self.show_control_keys, |view| {
+                        view.child(
+                            div().flex().flex_wrap().gap_1().children(
+                                [
+                                    ("terminal-ctrl-a", "Ctrl+A", "\x01"),
+                                    ("terminal-ctrl-d", "Ctrl+D", "\x04"),
+                                    ("terminal-ctrl-e", "Ctrl+E", "\x05"),
+                                    ("terminal-ctrl-l", "Ctrl+L", "\x0c"),
+                                    ("terminal-ctrl-r", "Ctrl+R", "\x12"),
+                                ]
+                                .map(|(id, label, keys)| {
+                                    button(id, label).on_click(cx.listener(
+                                        move |terminal, _, window, cx| {
+                                            terminal.show_control_keys = false;
+                                            terminal.shortcut(keys, window, cx);
+                                        },
+                                    ))
+                                }),
+                            ),
                         )
                     })
                     .child(
@@ -607,22 +741,6 @@ impl Render for Terminal {
                             })
                             .when(running, |row| {
                                 row.child(
-                                    arcade::primary_keycap(
-                                        button("terminal-send", "Send"),
-                                        palette,
-                                    )
-                                    .accessibility_label("Send the command line")
-                                    .on_click(cx.listener(
-                                        |terminal, _, window, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            let command = terminal.command.clone();
-                                            terminal.send_line(&command, window, cx);
-                                        },
-                                    )),
-                                )
-                                .child(
                                     button("terminal-interrupt", "Ctrl+C")
                                         .danger()
                                         .accessibility_label("Interrupt, Control C")

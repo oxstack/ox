@@ -683,6 +683,30 @@ fn escape(text: &str) -> String {
     text.replace(&format!("</{CLAUDE_TAG}"), &format!("<\\/{CLAUDE_TAG}"))
 }
 
+/// Antigravity runs a known slash command found anywhere in a prompt, so insert
+/// a Unicode word joiner after `/` on slash-command-like words inside quoted
+/// handoff history. Paths with a second slash (such as `/usr/bin`) and closing
+/// XML tags stay untouched.
+pub fn quote_slash_commands(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_ws = true;
+    for (idx, ch) in text.char_indices() {
+        if ch == '/' && prev_ws {
+            let rest = &text[idx + 1..];
+            let word = rest.split(char::is_whitespace).next().unwrap_or("");
+            if !word.is_empty() && !word.contains('/') {
+                out.push('/');
+                out.push('\u{2060}');
+                prev_ws = false;
+                continue;
+            }
+        }
+        out.push(ch);
+        prev_ws = ch.is_whitespace();
+    }
+    out
+}
+
 /// The first user turn for a runtime without history injection. It carries a
 /// delimited, attributed context block followed by the new request.
 pub fn context_turn(
@@ -691,9 +715,34 @@ pub fn context_turn(
     request: &str,
     history_tool: bool,
 ) -> String {
+    context_turn_inner(source, selection, request, history_tool, false)
+}
+
+/// Antigravity's first handoff turn quotes slash-command tokens inside the
+/// carried history block so `agy` does not trigger historical `/plan`, `/goal`,
+/// `/compact`, or `/clear` mentions while still honoring commands in `request`.
+pub fn antigravity_turn(source: &HandoffSource, selection: &Selection, request: &str) -> String {
+    context_turn_inner(source, selection, request, true, true)
+}
+
+fn context_turn_inner(
+    source: &HandoffSource,
+    selection: &Selection,
+    request: &str,
+    history_tool: bool,
+    quote_slashes: bool,
+) -> String {
+    let format_body = |text: &str| {
+        let escaped = escape(text);
+        if quote_slashes {
+            quote_slash_commands(&escaped)
+        } else {
+            escaped
+        }
+    };
     let mut block = format!(
         "<{CLAUDE_TAG}>\n{}\n",
-        escape(&source.preamble(history_tool))
+        format_body(&source.preamble(history_tool))
     );
     for c in &selection.carried {
         let who = match c.kind {
@@ -705,7 +754,7 @@ pub fn context_turn(
         block.push_str(&format!(
             "\n<message role=\"{who}\" id=\"{}\">\n{}\n</message>\n",
             c.id.replace('"', ""),
-            escape(&c.text)
+            format_body(&c.text)
         ));
     }
     block.push_str(&format!("</{CLAUDE_TAG}>\n\n{request}"));
@@ -860,7 +909,7 @@ impl HandoffStart {
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             return None;
         }
-        let usage = "Use /handoff [@host] <codex|claude|antigravity> [--mode <mode>] <request>. Codex and Claude also accept :<alias>.";
+        let usage = "Use /handoff [@host] <codex|claude|antigravity|opencode:ALIAS> [--mode <mode>] <request>. Codex and Claude also accept :<alias>.";
         let rest = rest.trim_start();
         let (host, rest) = if let Some(named) = rest.strip_prefix('@') {
             let Some((host, rest)) = named.split_once(char::is_whitespace) else {
@@ -885,6 +934,7 @@ impl HandoffStart {
             "codex" => Runtime::Codex,
             "claude" => Runtime::Claude,
             "antigravity" => Runtime::Antigravity,
+            "opencode" => Runtime::OpenCode,
             _ => return Some(Err(usage.into())),
         };
         let mut request = words.next().unwrap_or("").trim_start();
@@ -911,8 +961,11 @@ impl HandoffStart {
         Some(start.validate().map(|()| start))
     }
     pub fn validate(&self) -> Result<(), String> {
-        if self.runtime == Runtime::OpenCode {
-            return Err("Hosted OpenCode does not support session handoff.".into());
+        if self.runtime == Runtime::OpenCode && self.model.is_none() {
+            return Err(
+                "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
+                    .into(),
+            );
         }
         if self.request.trim().is_empty() {
             return Err("Write the request for the new session.".into());
@@ -1326,8 +1379,7 @@ mod tests {
             selection: selection.refs.clone(),
         };
         let (sent, first) = match to {
-            Runtime::OpenCode => panic!("Hosted OpenCode is not a handoff target"),
-            Runtime::Claude | Runtime::Antigravity => {
+            Runtime::Claude | Runtime::Antigravity | Runtime::OpenCode => {
                 let turn = context_turn(&source, &selection, request, to == Runtime::Claude);
                 (turn.clone(), turn)
             }
@@ -1561,5 +1613,53 @@ mod tests {
                 .is_err()
         );
         assert!(HandoffStart::parse_command("s", "/handoffs x").is_none());
+    }
+
+    #[test]
+    fn antigravity_handoff_quotes_carried_slash_commands_only() {
+        assert_eq!(
+            quote_slash_commands("/plan review /compact and /usr/bin/env then </ox-handoff>"),
+            "/\u{2060}plan review /\u{2060}compact and /usr/bin/env then </ox-handoff>"
+        );
+        let items = vec![
+            SourceItem {
+                id: "u1".into(),
+                turn: "1".into(),
+                kind: Kind::User,
+                text: "/plan check /usr/local/bin and run /compact".into(),
+            },
+            SourceItem {
+                id: "a1".into(),
+                turn: "1".into(),
+                kind: Kind::Assistant,
+                text: "Consider /goal finish the migration".into(),
+            },
+        ];
+        let sel = select(&items, "/goal complete the migration", Some(64_000)).unwrap();
+        let src = HandoffSource {
+            history_broker: None,
+            host: None,
+            scope: Scope {
+                project: "/p".into(),
+                route: Runtime::Claude.route(None),
+            },
+            session: "s1".into(),
+            native: None,
+            title: "Plan /compact work".into(),
+            runtime: Runtime::Claude,
+            route: Runtime::Claude.route(None),
+            source_access: Some(Access::Plan),
+            source_level: Some(Level::Read),
+            decision: Decision::Inherited,
+            selection: sel.refs.clone(),
+        };
+        let prompt = antigravity_turn(&src, &sel, "/goal complete the migration");
+        let (block, req) = split_claude_turn(&prompt).expect("splits cleanly");
+        assert!(block.contains("/\u{2060}plan"), "{block}");
+        assert!(block.contains("/\u{2060}compact"), "{block}");
+        assert!(block.contains("/\u{2060}goal"), "{block}");
+        assert!(block.contains("/usr/local/bin"), "{block}");
+        assert!(!block.contains("/\u{2060}usr"), "{block}");
+        assert_eq!(req, "/goal complete the migration");
     }
 }

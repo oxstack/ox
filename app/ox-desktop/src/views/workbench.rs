@@ -1637,7 +1637,8 @@ impl Workbench {
             && self
                 .store
                 .as_ref()
-                .is_some_and(|store| store.state() == &Connection::Ready)
+                .is_some_and(|store| !matches!(store.state(), Connection::Connecting))
+            && unsafe_folder.is_none()
             && !source_reserved)
             .then(|| {
                 let project = self.project.clone();

@@ -192,12 +192,15 @@ impl Store {
     /// Only its submission asks the runtime which commands this session supports.
     pub fn parse_command(&self, id: Option<&str>, text: &str) -> Option<crate::slash::Action> {
         if !text.trim_start().starts_with('/')
-            || matches!(
-                self.profile.route.runtime,
-                crate::runtime::Runtime::Antigravity | crate::runtime::Runtime::OpenCode
-            )
+            || self.profile.route.runtime == crate::runtime::Runtime::OpenCode
         {
             return None;
+        }
+        if self.profile.route.runtime == crate::runtime::Runtime::Antigravity {
+            return text
+                .trim()
+                .eq_ignore_ascii_case("/terminal")
+                .then_some(Action::Terminal);
         }
         let caps = self.command_caps(id);
         let action = crate::slash::parse(text, &caps)?;
@@ -392,11 +395,6 @@ impl Store {
                 "Hosted OpenCode sessions stay on their owning host",
             ));
         }
-        if self.profile.route.runtime == crate::runtime::Runtime::Antigravity {
-            return Err(io::Error::other(
-                "This Antigravity session runs through ACP.",
-            ));
-        }
         let mut route = self.thread_route(thread);
         if self.is_session_scoped()
             && let crate::runtime::Billing::Api(alias) = &mut route.billing
@@ -483,6 +481,12 @@ impl Store {
             if saved_claude {
                 self.handoff_ready = Some(handoff);
                 Ok(())
+            } else if self.is_antigravity() {
+                if self.antigravity_has_live(&id) {
+                    self.antigravity_end(&id)?;
+                }
+                self.handoff_ready = Some(handoff);
+                Ok(())
             } else if self.is_session_scoped() {
                 self.release_claude(&id, handoff)
             } else {
@@ -513,7 +517,9 @@ impl Store {
         }
         // The terminal can have appended to the rollout. Load its authoritative tail.
         self.transcripts.remove(id);
-        if self.is_session_scoped() {
+        if self.is_antigravity() {
+            self.antigravity_open(id)
+        } else if self.is_session_scoped() {
             self.claude_resume(id, false)
         } else {
             self.open_catalog_id(id)

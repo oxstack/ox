@@ -134,9 +134,9 @@ async fn sample(app: &App) -> io::Result<(Inventory, HashSet<String>)> {
     if !supports("worker_inventory") {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    let runtimes: Vec<_> = [Runtime::Codex, Runtime::Claude]
+    let runtimes: Vec<_> = Runtime::ALL
         .into_iter()
-        .filter(|r| supports(&format!("worker_runtime_{}", r.executable())))
+        .filter(|r| r.supports_workers() && supports(&format!("worker_runtime_{}", r.executable())))
         .collect();
     routes.retain(|r| {
         runtimes.contains(&r.runtime) && (!r.is_api() || supports("worker_api_provider"))

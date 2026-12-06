@@ -721,12 +721,16 @@ mod tests {
     }
 
     #[test]
-    fn an_antigravity_parent_can_review_a_linked_worker_without_a_local_route() {
+    fn an_antigravity_parent_can_launch_locally_and_review_a_linked_worker() {
         let source = Runtime::Antigravity.route(None);
         let routes = std::slice::from_ref(&source);
-        assert!(initial_placement(routes, Some(&source), false).is_none());
         assert!(matches!(
-            initial_placement(routes, Some(&source), true),
+            initial_placement(routes, Some(&source), false),
+            Some(Placement::Local(route)) if route == &source
+        ));
+        assert!(initial_placement(&[], Some(&source), false).is_none());
+        assert!(matches!(
+            initial_placement(&[], Some(&source), true),
             Some(Placement::Linked)
         ));
 
@@ -753,9 +757,9 @@ mod tests {
         let first = Route::CODEX_SUBSCRIPTION;
         let preferred = Runtime::Claude.route(None);
         let configured = [
-            Runtime::Antigravity.route(None),
             first.clone(),
             preferred.clone(),
+            Runtime::OpenCode.route(Some("m".into())),
         ];
         assert!(matches!(
             initial_placement(&configured, Some(&preferred), true),

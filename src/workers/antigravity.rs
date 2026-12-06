@@ -28,17 +28,10 @@ pub(super) fn executable() -> Option<PathBuf> {
         })
 }
 
-// A fresh working directory keeps the originating checkout and its instructions
-// out of the consultation. Only forward environment needed by the host CLI.
-async fn run(
-    program: &Path,
-    args: &[&str],
-    input: Option<String>,
-    deadline: Duration,
-) -> Result<(bool, Vec<u8>), String> {
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mut command = Command::new(program);
-    command.args(args).current_dir(dir.path()).env_clear();
+// Only forward host environment variables needed by the stock Antigravity CLI,
+// keeping configured API provider credentials out of Google's client process.
+pub(super) fn configure_env(command: &mut Command) {
+    command.env_clear();
     for key in [
         "PATH",
         "HOME",
@@ -60,11 +53,26 @@ async fn run(
         "https_proxy",
         "http_proxy",
         "no_proxy",
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
     ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
     }
+}
+
+// A fresh working directory keeps the originating checkout and its instructions
+// out of the consultation. Only forward environment needed by the host CLI.
+async fn run(
+    program: &Path,
+    args: &[&str],
+    input: Option<String>,
+    deadline: Duration,
+) -> Result<(bool, Vec<u8>), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut command = Command::new(program);
+    command.args(args).current_dir(dir.path());
+    configure_env(&mut command);
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -122,7 +130,8 @@ pub(super) async fn models(program: &Path, query: &str) -> Result<Vec<Value>, St
         {
             rows.push(json!({
                 "model": id, "display_name": display, "runtime": "antigravity",
-                "billing": "Antigravity account", "tool": "ask_ox_antigravity",
+                "billing": "Antigravity account", "tools": ["ask_ox_antigravity", "start_ox_worker"],
+                "tool": "ask_ox_antigravity",
             }));
         }
     }

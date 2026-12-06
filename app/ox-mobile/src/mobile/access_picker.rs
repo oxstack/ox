@@ -867,7 +867,7 @@ mod tests {
                 Access::Plan
             ]
         );
-        assert_eq!(allowed(Runtime::Antigravity, None).len(), 4);
+        assert_eq!(allowed(Runtime::Antigravity, None).len(), 5);
     }
 
     #[test]

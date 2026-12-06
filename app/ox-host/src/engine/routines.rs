@@ -1,7 +1,7 @@
 use super::*;
 use crate::routines::{Calendar, Checkpoint, Execution, Lead};
 use ox_desk_core::routines::*;
-use ox_desk_core::runtime::{Billing, Runtime};
+use ox_desk_core::runtime::Billing;
 
 pub(super) const ROUTINE_CLIENT: u64 = u64::MAX;
 const INTERVAL: Duration = Duration::from_secs(2);
@@ -555,9 +555,6 @@ impl Engine {
                     }
                 }
             }
-            if route.model.is_some() && route.route.runtime == Runtime::Antigravity {
-                return Err("Antigravity selects its account model when creating a native session. Leave the model unset for this route.".into());
-            }
             if let Billing::Api(alias) = &route.route.billing
                 && route.model.as_ref().is_some_and(|model| model != alias)
             {
@@ -661,6 +658,21 @@ impl Engine {
                 _ => {}
             }
             let thread = entry.run.thread.as_deref();
+            // An OpenCode session takes input only once the route has opened it,
+            // as after a restart. Open the lead and wait for it.
+            if let Some(thread) = thread
+                && scope.route.runtime == Runtime::OpenCode
+                && !live.store.has_live_session(thread)
+            {
+                if now.saturating_sub(attempt.started_at) > 60 {
+                    return self.fail_routine(entry, "The lead did not open.".into(), true);
+                }
+                let store = &mut self.running.get_mut(&scope).expect("live scope").store;
+                if let Err(error) = store.dispatch(Action::SelectThread(thread.to_owned())) {
+                    return self.fail_routine(entry, error.to_string(), true);
+                }
+                return Ok(());
+            }
             if let Some(thread) = thread {
                 if live.store.thread_busy(thread)
                     || !live.store.draft(Some(thread)).is_empty()
@@ -777,6 +789,8 @@ impl Engine {
             outcome(result.outcome)
         } else if row.is_some_and(|row| row.status == "needs_input") {
             RoutineStatus::Waiting
+        } else if let Some(error) = live.store.failed_before_send(thread) {
+            return self.fail_routine(entry, error.to_owned(), true);
         } else if matches!(live.store.state(), Connection::Closed(_)) {
             return self.fail_routine(
                 entry,
@@ -813,7 +827,14 @@ impl Engine {
                         .map(|item| item.text.chars().take(4096).collect::<String>())
                 })
             });
-        let model = live.store.actual_model(thread).map(str::to_owned);
+        let model = live
+            .store
+            .actual_model(thread)
+            .map(str::to_owned)
+            .or_else(|| {
+                live.store
+                    .antigravity_confirmed_model(thread, attempt.route.model.as_deref())
+            });
         let cancel_error = if entry.cancelling && !status.terminal() {
             self.act(
                 ROUTINE_CLIENT,
@@ -891,15 +912,19 @@ impl Engine {
         error: String,
         before_send: bool,
     ) -> io::Result<()> {
+        let mut queued = false;
         self.ledger.change(|data| {
             let entry = data.routines.get_mut(&entry.run.id).expect("known run");
+            if before_send {
+                entry.sent = false;
+            }
             entry.run.status = if before_send
                 && entry.run.attempts.len() == 1
                 && entry.definition.backup.is_some()
                 && entry.run.recovered_from.is_none()
             {
-                entry.sent = false;
                 entry.run.thread = None;
+                queued = true;
                 RoutineStatus::Queued
             } else if entry.sent {
                 RoutineStatus::Interrupted
@@ -911,7 +936,11 @@ impl Engine {
             } else {
                 error
             });
-        })
+        })?;
+        if queued {
+            self.routine_clock.next = Instant::now();
+        }
+        Ok(())
     }
 
     pub(super) fn observe_routine_threads(&mut self, scope: &Scope) -> io::Result<()> {
@@ -1029,6 +1058,32 @@ impl Engine {
             self.routine_clock.next = Instant::now();
         }
         Ok(lead.is_some())
+    }
+
+    pub(super) fn record_routine_open_error(
+        &mut self,
+        dispatch: &str,
+        message: &str,
+    ) -> io::Result<()> {
+        let Some(entry) = self
+            .ledger
+            .data
+            .routines
+            .runs
+            .iter()
+            .find(|entry| {
+                entry.run.thread.is_none()
+                    && entry
+                        .run
+                        .attempts
+                        .last()
+                        .is_some_and(|attempt| attempt.dispatch == dispatch)
+            })
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.fail_routine(&entry, message.to_owned(), true)
     }
 
     pub(super) fn record_routine_thread(

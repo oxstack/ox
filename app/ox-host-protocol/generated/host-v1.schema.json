@@ -2818,7 +2818,7 @@
           "type": "boolean"
         },
         "kind": {
-          "description": "`antigravity`, `claude`, `codex` or `worker` (every thread of the last kind is host-owned).",
+          "description": "`antigravity`, `claude`, `codex`, `opencode` or `worker` (every thread of the last kind is host-owned).",
           "type": "string"
         },
         "last_activity": {
@@ -3146,7 +3146,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Set the route a new thread starts on, or clear it with `route: null`. Send only to\na host that lists `NEW_THREAD_ROUTE`. The host refuses a runtime it cannot run,\nand OpenCode, which it offers only to OX Desktop on the same computer.\nLike every edit it raises the projects revision.",
+          "description": "Set the route a new thread starts on, or clear it with `route: null`. Send only to\na host that lists `NEW_THREAD_ROUTE`. The host refuses a runtime it cannot run.\nLike every edit it raises the projects revision.",
           "properties": {
             "route": {
               "anyOf": [

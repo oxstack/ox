@@ -227,7 +227,12 @@ impl Engine {
             .workers
             .in_scope(scope)
             .filter_map(|(id, entry)| {
-                let models = live.store.claude_answering_models(id);
+                let models = if entry.origin.runtime == ox_desk_core::runtime::Runtime::Antigravity
+                {
+                    live.store.antigravity_answering_models(id)
+                } else {
+                    live.store.claude_answering_models(id)
+                };
                 (!models.is_empty() && !entry.marks.has_models(models))
                     .then(|| (id.to_owned(), models.to_vec()))
             })
@@ -507,9 +512,6 @@ impl Engine {
 
     /// Why a session cannot be handed off right now, naming what is pending.
     fn handoff_blocker(&self, scope: &Scope, source: &str) -> Option<String> {
-        if scope.route.runtime == ox_desk_core::runtime::Runtime::OpenCode {
-            return Some("Hosted OpenCode does not support session handoff.".into());
-        }
         let live = self.running.get(scope)?;
         if live.store.catalog_row(source).is_none() || live.store.transcript(source).is_none() {
             return Some("Open the session before handing it off.".into());
@@ -898,12 +900,13 @@ impl Engine {
                 vec![],
             ),
             ox_desk_core::runtime::Runtime::Antigravity => (
+                handoff::antigravity_turn(&source, &selection, &start.request),
+                vec![],
+            ),
+            ox_desk_core::runtime::Runtime::OpenCode => (
                 handoff::context_turn(&source, &selection, &start.request, true),
                 vec![],
             ),
-            ox_desk_core::runtime::Runtime::OpenCode => {
-                fail!("Hosted OpenCode does not support session handoff.".into())
-            }
         };
         let origin = Origin {
             linked: None,

@@ -220,6 +220,18 @@ pub fn validate_workers(workers: &ProjectWorkers) -> Result<(), String> {
             if !route.runtime.supports_workers() {
                 return Err(format!("{} does not run OX workers.", route.runtime.name()));
             }
+            if route.is_api() && !route.runtime.supports_api() {
+                return Err(format!(
+                    "{} uses its Google account and takes no OX API alias.",
+                    route.runtime.name()
+                ));
+            }
+            if !route.is_api() && route.runtime == crate::runtime::Runtime::OpenCode {
+                return Err(
+                    "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
+                        .into(),
+                );
+            }
             if let crate::runtime::Billing::Api(alias) = &route.billing
                 && (alias.trim().is_empty() || alias.len() > 256 || alias.starts_with('-'))
             {
@@ -227,10 +239,22 @@ pub fn validate_workers(workers: &ProjectWorkers) -> Result<(), String> {
             }
         }
     }
-    if let Some(route) = &workers.default_route
-        && !route.runtime.supports_workers()
-    {
-        return Err(format!("{} does not run OX workers.", route.runtime.name()));
+    if let Some(route) = &workers.default_route {
+        if !route.runtime.supports_workers() {
+            return Err(format!("{} does not run OX workers.", route.runtime.name()));
+        }
+        if route.is_api() && !route.runtime.supports_api() {
+            return Err(format!(
+                "{} uses its Google account and takes no OX API alias.",
+                route.runtime.name()
+            ));
+        }
+        if !route.is_api() && route.runtime == crate::runtime::Runtime::OpenCode {
+            return Err(
+                "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -253,22 +277,26 @@ pub const WORKER_SETTINGS: [&str; 13] = [
     "placement.NAME",
 ];
 
-/// Reads a route as typed: `codex`, `claude`, or `codex:ALIAS` for an ox API model.
+/// Reads a route as typed: `codex`, `claude`, `antigravity` (or `agy`), or `codex:ALIAS` / `claude:ALIAS` for an ox API model.
 pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
     use crate::runtime::Runtime;
     let (runtime, alias) = match text.trim().split_once(':') {
-        Some((r, a)) => (r, Some(a.trim().to_owned())),
+        Some((r, a)) => (r.trim(), Some(a.trim().to_owned())),
         None => (text.trim(), None),
     };
     let runtime = match runtime {
         "codex" => Runtime::Codex,
         "claude" => Runtime::Claude,
+        "antigravity" | "agy" => Runtime::Antigravity,
         _ => {
             return Err(format!(
-                "{text:?} is not a worker route. Use codex, claude, codex:ALIAS or claude:ALIAS."
+                "{text:?} is not a worker route. Use codex, claude, antigravity, codex:ALIAS or claude:ALIAS."
             ));
         }
     };
+    if alias.is_some() && !runtime.supports_api() {
+        return Err("Antigravity uses its Google account and takes no OX API alias.".into());
+    }
     if alias.as_deref().is_some_and(str::is_empty) {
         return Err(format!("{text:?} names no API model alias."));
     }
@@ -277,8 +305,7 @@ pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
 
 /// Reads the route a new thread starts on, as typed: `codex`, `claude` or
 /// `antigravity` (or `agy`), with `:ALIAS` for an OX API model where that runtime
-/// takes one. `route_text` writes it back. OpenCode is recognised only to say why it
-/// cannot be a default (`validate_thread_route`).
+/// takes one, or `opencode:ALIAS`, which always names one. `route_text` writes it back.
 pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
     use crate::runtime::Runtime;
     let (runtime, alias) = match text.trim().split_once(':') {
@@ -291,7 +318,7 @@ pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
         "opencode" => Runtime::OpenCode,
         _ => {
             return Err(format!(
-                "{text:?} is not a route. Use codex, claude, antigravity, codex:ALIAS or claude:ALIAS."
+                "{text:?} is not a route. Use codex, claude, antigravity, codex:ALIAS, claude:ALIAS or opencode:ALIAS."
             ));
         }
     };
@@ -301,14 +328,15 @@ pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
 }
 
 /// The routes a host can offer every client for a new thread: Antigravity uses its
-/// Google account and takes no API model, and an alias is a short line. OpenCode is
-/// never one: a host offers it only to OX Desktop on the same computer
-/// (`LOCAL_OPENCODE_AVAILABLE`) and never lists it among its routes, so as a shared
-/// default it would be unusable from the moment it was saved.
+/// Google account and takes no API model, OpenCode runs on an OX API model only, and
+/// an alias is a short line.
 pub fn validate_thread_route(route: &crate::runtime::Route) -> Result<(), String> {
     use crate::runtime::{Billing, Runtime};
     match (&route.billing, route.runtime) {
-        (_, Runtime::OpenCode) => Err("OpenCode threads are started from OX Desktop on the computer that runs them, so OpenCode cannot be the shared default for new threads.".into()),
+        (Billing::Subscription, Runtime::OpenCode) => Err(
+            "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
+                .into(),
+        ),
         (Billing::Api(_), Runtime::Antigravity) => {
             Err("Antigravity uses its own Google account and takes no API model.".into())
         }
@@ -357,6 +385,10 @@ mod tests {
             ),
             (" antigravity ", Runtime::Antigravity.route(None)),
             ("agy", Runtime::Antigravity.route(None)),
+            (
+                "opencode:sonnet",
+                Runtime::OpenCode.route(Some("sonnet".into())),
+            ),
         ] {
             let parsed = parse_thread_route(text).unwrap();
             assert_eq!(parsed, route, "{text}");
@@ -369,28 +401,27 @@ mod tests {
             "opencode",
             "codex:",
             "opencode: ",
-            "opencode:sonnet",
         ] {
             assert!(parse_thread_route(bad).is_err(), "{bad:?}");
         }
-        // No client can open an OpenCode thread from a shared default, whatever its billing.
-        for route in [
-            Runtime::OpenCode.route(Some("sonnet".into())),
-            Runtime::OpenCode.route(None),
+        // OpenCode has no subscription route.
+        for error in [
+            validate_thread_route(&Runtime::OpenCode.route(None)).unwrap_err(),
+            parse_thread_route("opencode").unwrap_err(),
         ] {
             assert_eq!(
-                validate_thread_route(&route).unwrap_err(),
-                "OpenCode threads are started from OX Desktop on the computer that runs them, so OpenCode cannot be the shared default for new threads."
+                error,
+                "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
             );
         }
-        assert_eq!(
-            parse_thread_route("opencode:sonnet").unwrap_err(),
-            "OpenCode threads are started from OX Desktop on the computer that runs them, so OpenCode cannot be the shared default for new threads."
-        );
         assert!(validate_thread_route(&Runtime::Codex.route(Some("a\nb".into()))).is_err());
         assert!(validate_thread_route(&Runtime::Codex.route(Some(" a".into()))).is_err());
-        // Workers keep their own, narrower list.
-        assert!(parse_route("antigravity").is_err());
+        // OpenCode is never a worker route, while Antigravity is.
+        assert_eq!(
+            parse_route("antigravity"),
+            Ok(Runtime::Antigravity.route(None))
+        );
+        assert!(parse_route("opencode").is_err());
     }
 
     fn project(id: &str, folders: &[&str]) -> Project {
@@ -484,19 +515,27 @@ mod tests {
 
     #[test]
     fn routes_read_as_typed_and_print_back() {
-        for text in ["codex", "claude", "codex:gpt-5", "claude:sonnet"] {
+        for text in ["codex", "claude", "agy", "codex:gpt-5", "claude:sonnet"] {
             assert_eq!(route_text(&parse_route(text).unwrap()), text);
         }
-        assert!(parse_route("antigravity").is_err());
+        assert_eq!(parse_route("antigravity"), parse_route("agy"));
+        assert!(parse_route("antigravity:x").is_err());
+        assert!(parse_route("opencode").is_err());
         assert!(parse_route("codex:").is_err());
         let mut w = ProjectWorkers {
-            allowed_routes: Some(vec![crate::runtime::Runtime::Antigravity.route(None)]),
+            allowed_routes: Some(vec![
+                crate::runtime::Runtime::Antigravity.route(None),
+                crate::runtime::Runtime::OpenCode.route(Some("m".into())),
+            ]),
             ..Default::default()
         };
-        assert_eq!(
-            validate_workers(&w),
-            Err("Antigravity does not run OX workers.".into())
-        );
+        assert_eq!(validate_workers(&w), Ok(()));
+        w.allowed_routes = Some(vec![
+            crate::runtime::Runtime::Antigravity.route(Some("m".into())),
+        ]);
+        assert!(validate_workers(&w).is_err());
+        w.allowed_routes = Some(vec![crate::runtime::Runtime::OpenCode.route(None)]);
+        assert!(validate_workers(&w).is_err());
         w.allowed_routes = None;
         w.placement = Some(crate::host_protocol::ProjectPlacement {
             named: [("default".to_string(), "x".to_string())].into(),

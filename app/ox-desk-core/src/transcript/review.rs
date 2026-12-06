@@ -24,7 +24,7 @@ pub struct Step {
     pub status: String,
 }
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TurnReview {
     aggregate: Option<Vec<FileChange>>,
     // Multiple edits to one path are kept in request order.
@@ -35,6 +35,14 @@ pub struct TurnReview {
 }
 
 impl Reviews {
+    pub(crate) fn clone_for_fork(&self) -> Self {
+        Self {
+            order: self.order.clone(),
+            turns: self.turns.clone(),
+            stamp: fresh_stamp(),
+        }
+    }
+
     pub(crate) fn stamp(&self) -> u64 {
         self.stamp
     }

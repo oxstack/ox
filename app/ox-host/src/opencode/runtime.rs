@@ -5,6 +5,7 @@ mod projection;
 
 use super::{Decision, Error, Events, Hosted, Owner, Profile, Result, Session, asks::Answer};
 use ledger::{Ledger, Record, Turn};
+use ox_desk_core::runtime::Access;
 use ox_desk_core::{
     host_protocol::{AskView, SessionOutcome, SessionView, Timeline},
     runtime::RequestId,
@@ -68,6 +69,15 @@ pub struct TranscriptPage {
     pub before: Option<String>,
 }
 
+/// A turn [`RouteRuntime::begin`] recorded, or the receipt of one already sent.
+pub enum Begun {
+    Sent(Receipt),
+    Ready(Recorded),
+}
+
+/// A recorded turn whose prompt stock has not been sent yet.
+pub struct Recorded(Turn);
+
 pub struct RouteRuntime {
     hosted: Hosted,
     owner: Owner,
@@ -94,6 +104,8 @@ impl Live {
     }
 }
 
+const PREVIOUS_ROUTE_EXIT: std::time::Duration = std::time::Duration::from_secs(8);
+
 impl RouteRuntime {
     pub fn start(ox: &Path, profile: Profile, path: &OsStr) -> Result<Self> {
         let ledger_path = profile.state_home().join("ox-host-sessions-v1.json");
@@ -108,7 +120,17 @@ impl RouteRuntime {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(profile.root().join("controller.lock"))?;
-        lock.try_lock().map_err(std::io::Error::from)?;
+        // The route this host just closed holds the lock until its stock server has
+        // exited, which `Process::drop` gives four seconds before it kills the group.
+        // A route reopened in that window waits for it; another host holding the
+        // lock for longer is still refused.
+        let deadline = std::time::Instant::now() + PREVIOUS_ROUTE_EXIT;
+        while let Err(error) = lock.try_lock() {
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::from(error).into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let hosted = Hosted::start(ox, profile, path)?;
         hosted.adapter.question_requests()?;
         let ledger = Ledger::open(ledger_path, owner_key)?;
@@ -150,7 +172,13 @@ impl RouteRuntime {
     }
 
     /// The OX host allocates this identifier before issuing a create action.
-    pub fn create(&mut self, owner: &Owner, id: Uuid, title: &str) -> Result<()> {
+    pub fn create(
+        &mut self,
+        owner: &Owner,
+        id: Uuid,
+        title: &str,
+        access: Option<Access>,
+    ) -> Result<()> {
         self.check_owner(owner)?;
         if self.ledger.get(id).is_some() {
             return self.open(id).map(|_| ());
@@ -160,7 +188,8 @@ impl RouteRuntime {
                 "Invalid OpenCode host session ID or title",
             ));
         }
-        let native = self.hosted.adapter.create(owner, title)?;
+        let access = access.filter(|access| *access != Access::Default);
+        let native = self.hosted.adapter.create(owner, title, access)?;
         self.ledger.put(
             id,
             Record {
@@ -168,16 +197,61 @@ impl RouteRuntime {
                 title: title.to_owned(),
                 updated_at: now_millis() / 1000,
                 turn: None,
+                access,
             },
         )?;
         self.sessions.insert(id, Live::new(native));
         Ok(())
     }
 
+    /// Give an idle session the rules of another preset. The registry records the
+    /// preset only after stock took the rules.
+    pub fn set_access(&mut self, owner: &Owner, id: Uuid, access: Access) -> Result<()> {
+        self.check_owner(owner)?;
+        let native = self.open(id)?.native.clone();
+        let mut record = self.record(id)?.clone();
+        if record
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.phase.outcome().is_none())
+        {
+            return Err(Error::TurnInProgress);
+        }
+        self.hosted.adapter.set_access(owner, &native, access)?;
+        record.access = (access != Access::Default).then_some(access);
+        self.ledger.put(id, record)
+    }
+
     /// Sends are serialized by OX per session. The writer uses the next
     /// sequence for a new operator intent and the same sequence for its retry.
     /// A sequence is fenced on disk before the asynchronous native POST.
-    pub fn send(&mut self, owner: &Owner, id: Uuid, sequence: u64, text: &str) -> Result<Receipt> {
+    /// `context` is what OX tells the agent with this message. The agent reads
+    /// it ahead of the text; the transcript does not show it.
+    pub fn send(
+        &mut self,
+        owner: &Owner,
+        id: Uuid,
+        sequence: u64,
+        text: &str,
+        context: Option<&str>,
+    ) -> Result<Receipt> {
+        match self.begin(owner, id, sequence, text, context)? {
+            Begun::Sent(receipt) => Ok(receipt),
+            Begun::Ready(turn) => self.prompt(owner, id, &turn, text, context),
+        }
+    }
+
+    /// Record a new turn before stock sees its prompt. A snapshot read now
+    /// shows the turn as running, so a tool call the model makes in its first
+    /// moments finds the session that made it.
+    pub fn begin(
+        &mut self,
+        owner: &Owner,
+        id: Uuid,
+        sequence: u64,
+        text: &str,
+        context: Option<&str>,
+    ) -> Result<Begun> {
         self.check_owner(owner)?;
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             return Err(Error::InvalidInput("Invalid OpenCode prompt size"));
@@ -189,7 +263,7 @@ impl RouteRuntime {
             if turn.digest != digest {
                 return Err(Error::ConflictingSend);
             }
-            return Ok(turn.receipt());
+            return Ok(Begun::Sent(turn.receipt()));
         }
         let previous = old.map_or(0, |turn| turn.sequence);
         if previous.checked_add(1) != Some(sequence) {
@@ -205,6 +279,9 @@ impl RouteRuntime {
         {
             return Err(Error::TurnInProgress);
         }
+        if let Some(context) = context {
+            self.hosted.adapter.push_context(owner, &native, context)?;
+        }
         let turn = Turn {
             sequence,
             digest,
@@ -212,10 +289,24 @@ impl RouteRuntime {
             phase: Phase::Pending,
         };
         self.store_turn(id, turn.clone())?;
+        Ok(Begun::Ready(Recorded(turn)))
+    }
+
+    /// Send the prompt of a turn from [`RouteRuntime::begin`].
+    pub fn prompt(
+        &mut self,
+        owner: &Owner,
+        id: Uuid,
+        Recorded(turn): &Recorded,
+        text: &str,
+        context: Option<&str>,
+    ) -> Result<Receipt> {
+        self.check_owner(owner)?;
+        let native = self.open(id)?.native.clone();
         if let Err(_error) =
             self.hosted
                 .adapter
-                .push_text(owner, &native, &turn.native_message, text)
+                .push_text(owner, &native, &turn.native_message, text, context)
         {
             // Stock has no idempotency guarantee for a repeated POST carrying
             // a messageID. Leave the receipt pending for reconciliation/Stop.
@@ -370,6 +461,17 @@ impl RouteRuntime {
             }) => Err(Error::UnknownPermission),
             result => result,
         }
+    }
+
+    /// Forget what this process holds for a session. Its registry record and native
+    /// history stay, and the next open reconciles a turn left unfinished.
+    pub fn close(&mut self, id: Uuid) {
+        self.sessions.remove(&id);
+    }
+
+    /// The process group that writes every session of this route.
+    pub fn writer_group(&self) -> u32 {
+        self.hosted.process_group()
     }
 
     /// Fence the specific turn before interacting with stock. A late Stop

@@ -229,7 +229,26 @@ impl Store {
         &self,
         has_tools: bool,
     ) -> (Option<String>, Option<crate::memory::Attachment>) {
-        let mut context = self.sender_context().into_iter().collect::<Vec<_>>();
+        let sender = self.sender_context();
+        let (instructions, attachment) = self.first_turn_session_instructions(has_tools);
+        let mut parts = Vec::new();
+        if let Some(sender) = sender {
+            parts.push(sender);
+        }
+        if let Some(instructions) = instructions {
+            parts.push(instructions);
+        }
+        ((!parts.is_empty()).then(|| parts.join("\n\n")), attachment)
+    }
+
+    /// Session-scoped OX guidance and Tier-1 pinned memory brief (without per-turn
+    /// sender context). Passed through ACP `_meta.antigravity.systemPrompt.append`
+    /// when supported, or combined into the first turn context otherwise.
+    pub(super) fn first_turn_session_instructions(
+        &self,
+        has_tools: bool,
+    ) -> (Option<String>, Option<crate::memory::Attachment>) {
+        let mut context: Vec<String> = Vec::new();
         let hosted = std::env::var_os("OX_HOST_LIFETIME_SOCKET").is_some();
         if has_tools && hosted {
             context.push("Use list_ox_hosts to discover paired worker hosts and their capabilities when choosing where to run a worker.".into());
@@ -238,9 +257,11 @@ impl Store {
             context.push(ox_memory::agent_guidance().into());
             context.push(ox_memory::ROUTINE_DISCOVERY_HINT.into());
         }
+        let sender_reserve = self.sender_context().map_or(0, |s| s.len() + 2);
         let attachment = self.memory.as_ref().and_then(|config| {
-            let budget = crate::links::claude::context::CONTEXT_LIMIT
-                .saturating_sub(context.iter().map(|part| part.len() + 2).sum());
+            let budget = crate::links::claude::context::CONTEXT_LIMIT.saturating_sub(
+                sender_reserve + context.iter().map(|part| part.len() + 2).sum::<usize>(),
+            );
             if budget < 8 {
                 return None;
             }
@@ -824,6 +845,9 @@ impl Store {
         if self.is_antigravity() {
             return self.antigravity_stop(id);
         }
+        if self.is_opencode() {
+            return self.opencode_dispatch(crate::actions::Action::Stop(id.into()));
+        }
         if self.is_session_scoped() {
             return self.claude_stop(id);
         }
@@ -857,6 +881,9 @@ impl Store {
         }
         if self.is_antigravity() {
             return self.antigravity_end(id);
+        }
+        if self.is_opencode() {
+            return self.opencode_end(id);
         }
         if self.is_session_scoped() {
             self.claude_end(id)?;
@@ -944,8 +971,11 @@ impl Store {
     /// Threads with a live process or subscription in this local store. A
     /// Claude process is one session; the blank draft process is not listed.
     pub fn live_threads(&self) -> Vec<String> {
-        if self.is_opencode() || self.remote().is_some() {
+        if self.remote().is_some() {
             return vec![];
+        }
+        if self.is_opencode() {
+            return self.opencode_live();
         }
         if self.is_antigravity() {
             return self.antigravity_live();
@@ -1046,8 +1076,11 @@ impl Store {
     }
     /// This thread has a live process or subscription to end.
     pub fn has_live_session(&self, id: &str) -> bool {
-        if self.is_opencode() || self.remote().is_some() {
+        if self.remote().is_some() {
             return false;
+        }
+        if self.is_opencode() {
+            return self.opencode_has_live(id);
         }
         if self.is_antigravity() {
             return self.antigravity_has_live(id);

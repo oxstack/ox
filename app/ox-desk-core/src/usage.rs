@@ -5,7 +5,7 @@ use reported::{Observation, Reporter, WorkerReport};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenCounts {
     pub total_tokens: i64,
@@ -14,7 +14,7 @@ pub struct TokenCounts {
     pub cached_input_tokens: i64,
     pub reasoning_output_tokens: i64,
 }
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
     pub total: TokenCounts,

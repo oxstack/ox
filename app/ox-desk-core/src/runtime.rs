@@ -28,9 +28,14 @@ impl Runtime {
     pub fn supports_api(self) -> bool {
         self != Self::Antigravity
     }
-    /// Antigravity's native account integration is for interactive work initiated by a user.
+    /// Whether a worker can run on this runtime, and its sessions can start and
+    /// manage workers with the OX tools. Codex, Claude Code, Antigravity (Terms §6),
+    /// and hosted OpenCode all support OX workers.
     pub fn supports_workers(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(
+            self,
+            Self::Codex | Self::Claude | Self::Antigravity | Self::OpenCode
+        )
     }
     pub fn route(self, alias: Option<String>) -> Route {
         Route {
@@ -39,7 +44,7 @@ impl Runtime {
         }
     }
     pub fn supports_session_moves(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::OpenCode)
     }
     pub fn executable(self) -> &'static str {
         match self {
@@ -170,8 +175,15 @@ impl Access {
                 Self::Plan,
                 Self::BypassPermissions,
             ],
-            Runtime::Antigravity => &[Self::Default, Self::Plan, Self::AcceptEdits, Self::Yolo],
-            Runtime::OpenCode => &[],
+            Runtime::Antigravity => &[
+                Self::Default,
+                Self::Auto,
+                Self::AcceptEdits,
+                Self::Plan,
+                Self::Yolo,
+            ],
+            // `Default` leaves the session to the operator's own OpenCode rules.
+            Runtime::OpenCode => &[Self::Default, Self::ReadOnly, Self::Workspace, Self::Yolo],
         }
     }
     pub fn bypasses_permissions(self) -> bool {
@@ -195,7 +207,7 @@ impl Access {
     pub fn description(self) -> &'static str {
         match self {
             Self::Default => "Use the agent’s default permission prompts.",
-            Self::Auto => "Let Claude Code’s classifier review tool actions before they run.",
+            Self::Auto => "Let the agent’s classifier review tool actions before they run.",
             Self::AcceptEdits => "Let the agent apply edits without asking about each edit.",
             Self::Plan => "Let the agent explore and plan before making changes.",
             Self::BypassPermissions => "Run Claude Code tools without permission prompts.",
@@ -214,7 +226,11 @@ pub fn terminal_args(route: &Route, provider: &str, thread: Option<&str>) -> Vec
         return Vec::new();
     }
     if route.runtime == Runtime::Antigravity {
-        return vec![route.runtime.executable().into()];
+        let mut args = vec![route.runtime.executable().into()];
+        if let Some(id) = thread {
+            args.extend(["--resume".into(), id.into()]);
+        }
+        return args;
     }
     if route.runtime == Runtime::Claude {
         let mut args = vec!["claude".into()];
