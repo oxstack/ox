@@ -27,8 +27,13 @@ def rpc(method, **params):
 
 
 names = {t["name"] for t in rpc("tools/list")["tools"]}
+routine_tools = {
+    "list_ox_routines", "get_ox_routine", "save_ox_routine",
+    "preview_ox_routine_schedule", "run_ox_routine", "cancel_ox_routine_run",
+    "recover_ox_routine_run",
+}
 if os.environ.get("FIXTURE_MEMORY_ONLY"):
-    assert names == {"recall_ox_memory", "save_ox_memory"}, names
+    assert names == {"recall_ox_memory", "save_ox_memory"} | routine_tools, names
     guidance = rpc("initialize")["instructions"]
     if os.path.basename(sys.argv[0]) == "claude":
         assert "save_ox_memory" in guidance and "project_dir" in guidance
@@ -49,7 +54,7 @@ if os.environ.get("FIXTURE_MEMORY_ONLY"):
         assert recall({"project_dir": "../atlas"}) == {"Use nautical miles.", "Table name: Tide Ledger."}
     sys.exit()
 
-assert names == {"ask_ox_antigravity", "list_ox_models", "recall_ox_memory", "save_ox_memory"}
+assert names == {"ask_ox_antigravity", "list_ox_models", "recall_ox_memory", "save_ox_memory"} | routine_tools
 catalog = rpc("tools/call", name="list_ox_models", arguments={"query": "Neon 4"})
 model, = catalog["structuredContent"]["antigravity_models"]
 assert model["model"] == "gemini-4-neon-high"

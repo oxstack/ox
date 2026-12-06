@@ -156,6 +156,7 @@ impl Engine {
                 selected = Some(original.run.routine.clone());
                 let previous_thread = original.run.thread.clone();
                 let previous_folder = original.run.folder.clone();
+                let event = original.run.event.clone();
                 let previous_attempt = original
                     .run
                     .attempts
@@ -166,7 +167,7 @@ impl Engine {
                     .change(|data| {
                         let Some(id) =
                             data.routines
-                                .claim(recovery.0, format!("recovery:{run}"), now, None)
+                                .claim(recovery.0, format!("recovery:{run}"), now, event)
                         else {
                             return;
                         };
@@ -1218,6 +1219,13 @@ mod tests {
             .change(|data| {
                 let entry = data.routines.get_mut(&run).unwrap();
                 entry.run.status = RoutineStatus::Interrupted;
+                entry.run.event = Some(RoutineEvent {
+                    source: "repository".into(),
+                    name: "updated".into(),
+                    id: "original-occurrence".into(),
+                    project: None,
+                    payload: serde_json::json!({"revision": "reviewed-head"}),
+                });
                 entry.sent = true;
                 entry.recovery_checkpoint = Some(Checkpoint {
                     text: "Reviewed the outstanding decisions.".into(),
@@ -1256,6 +1264,11 @@ mod tests {
             .get(&recovered.runs[0].id)
             .unwrap();
         assert!(routine_prompt(next).contains("Reviewed the outstanding decisions."));
+        assert!(routine_prompt(next).contains("reviewed-head"));
+        assert_eq!(
+            next.run.event,
+            engine.ledger.data.routines.get(&run).unwrap().run.event
+        );
         assert!(
             engine
                 .routine_request(recover(), "device:fixture")

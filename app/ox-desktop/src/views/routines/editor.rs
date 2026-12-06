@@ -57,6 +57,10 @@ impl Agent {
     }
 }
 
+pub(super) fn supports_routine(route: &Route) -> bool {
+    !Access::choices(route.runtime).is_empty()
+}
+
 pub(super) fn default_access(route: &Route) -> Access {
     match route.runtime {
         ox_desk_core::runtime::Runtime::Codex => Access::Workspace,
@@ -742,6 +746,7 @@ impl Library {
             .routes
             .iter()
             .chain((!self.target.routes.contains(&agent.route)).then_some(&agent.route))
+            .filter(|route| supports_routine(route))
             .map(|route| (route.clone(), route.label()))
             .collect();
         let access = Access::choices(agent.route.runtime);

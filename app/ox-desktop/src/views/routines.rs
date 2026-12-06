@@ -478,7 +478,11 @@ fn run_priority(run: &RoutineRun) -> u8 {
 
 impl Library {
     fn create(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let route = self.target.current_route.clone();
+        let route = std::iter::once(&self.target.current_route)
+            .chain(&self.target.routes)
+            .find(|route| editor::supports_routine(route))
+            .cloned()
+            .unwrap_or(Route::CODEX_SUBSCRIPTION);
         self.edit(
             RoutineDefinition {
                 id: String::new(),
