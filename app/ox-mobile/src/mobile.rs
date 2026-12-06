@@ -12649,7 +12649,7 @@ impl Mobile {
                         .map(str::trim)
                         .unwrap_or_default()
                         .to_owned();
-                    let key = key.clone();
+                    let toggle_key = key.clone();
                     column()
                         .py(px(3.))
                         .gap(px(4.))
@@ -12699,7 +12699,7 @@ impl Mobile {
                                 )
                                 .on_click(window.listener_for(entity, move |app, _, _, cx| {
                                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    app.toggle_command(&key, cx);
+                                    app.toggle_command(&toggle_key, cx);
                                 })),
                         )
                         .when(open, |row| {
