@@ -495,7 +495,7 @@ fn modes(runtime: Runtime) -> impl Iterator<Item = (WorkerMode, &'static str)> {
     .into_iter()
     .filter(move |(mode, _)| match mode {
         WorkerMode::Session => true,
-        WorkerMode::Goal => runtime == Runtime::Codex,
+        WorkerMode::Goal => matches!(runtime, Runtime::Codex | Runtime::Antigravity),
         WorkerMode::Workflow => runtime == Runtime::Claude,
     })
 }

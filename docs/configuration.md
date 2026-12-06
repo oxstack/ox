@@ -779,6 +779,7 @@ Approve the tool call when your client prompts.
 | Codex goal on an API model | A stock Codex app-server thread with Goal mode |
 | Claude Code session or workflow on an API model | Stock Claude Code in the project with the selected ox alias |
 | Claude Code session or workflow on your subscription | Stock Claude Code on the host's saved Claude account. Ask for a subscription worker and omit the API alias. |
+| Antigravity session or goal on your Google account | Stock `agy acp` on the host's signed-in Google account, optionally pinned to an account model via `subscription_model`. |
 
 The main agent treats these as choices, not commands. A review it suggests is
 an offer. A question about how to get one asks for an explanation. A second
@@ -850,8 +851,8 @@ without permission prompts. Their YOLO workers and handoffs then start without
 asking, and the session ledger records the project grant as what allowed them.
 
 For a hosted parent session, agent-launched workers inherit the parent’s verified
-permission mode, mapped to the worker's runtime (Codex Read only ↔ Claude Plan,
-Workspace ↔ Accept edits, Auto-review ↔ Auto, YOLO ↔ bypass permissions).
+permission mode, mapped to the worker's runtime (Codex Read only ↔ Claude Plan ↔
+Antigravity Plan, Workspace ↔ Accept edits, Auto-review ↔ Auto, YOLO ↔ bypass permissions).
 The main agent can lower it with `start_ox_worker`'s `permission_mode`
 (`read`, `write`, `classifier` or `yolo`) and can never raise it. A worker that inherits an active YOLO or bypass parent starts without a second confirmation. Explicit YOLO requests use a stored grant or ask on OX Desktop or a paired phone. Without a host, workers start with read access, and write access
 when you tell the main agent a worker may edit files. Claude read workers use
@@ -867,9 +868,9 @@ worker’s OS permissions. Codex read workers use the Read only sandbox.
 
 Give concurrent writers separate working directories. Pass `checkout` to `start_ox_worker` for an existing directory. With a bounded parent, the resolved path must be inside its workspace. The main session and its built-in subagents use your subscription.
 A worker can use a configured API model or the target host’s subscription.
-Choose **ChatGPT subscription** for Codex or **Claude subscription** for Claude Code.
+Choose **ChatGPT subscription** for Codex, **Claude subscription** for Claude Code, or **Antigravity** for the host’s Google account.
 
-For a second opinion from the host’s Google account, follow the [Antigravity design review guide](#ask-antigravity-for-a-design-review).
+For a quick one-turn review from the host’s Google account, follow the [Antigravity design review guide](#ask-antigravity-for-a-design-review). For multi-step coding, tests, or goal work on your Google account, start an Antigravity worker with `start_ox_worker` (`runtime: "antigravity"`, `mode: "session"` or `"goal"`, and optional `subscription_model` from `antigravity_models`).
 
 For a second opinion on a piece of text using an API alias, ask for `delegate_to_ox_model`.
 That tool makes one model request with a 90-second timeout. For development,
@@ -1025,7 +1026,7 @@ ox host project workers OX --json
 | `background_placement` | a named rule or `off` | Suggested placement for long, portable worker jobs. |
 | `results` | `branch`, `ref` or `direct` | Where a remote worker's result is kept. |
 | `result_max_age_days` | 1 or more | When OX retires a result ref. |
-| `default_route` | `codex`, `claude`, `codex:ALIAS`, `claude:ALIAS` | Advice for the agent, reported by `list_ox_hosts`. Never enforced. |
+| `default_route` | `codex`, `claude`, `antigravity`, `codex:ALIAS`, `claude:ALIAS` | Advice for the agent, reported by `list_ox_hosts`. Never enforced. |
 | `default_max_minutes` | 1 to 10080 | Time limit for a worker whose request sets none, remote workers included. |
 | `approvals` | `parent` or `operator` | Who answers worker approvals and questions. Replaces the **Settings** choice for this project. |
 | `allowed_routes` | comma-separated routes | Guardrail: the only routes an agent may start workers on. |
@@ -1152,19 +1153,20 @@ In OX Desktop, use **Continue in…** in the command palette or type one of thes
 /handoff opencode:<alias> <request>
 ```
 
-On the phone, use **Continue in…** in the session menu. The new session receives a budgeted selection of the source's messages and most recent visible plan, followed by your request. Codex, Claude Code and OpenCode can use `read_ox_thread` for remaining source context. Unless you choose a mode with `--mode` or in the sheet, the target starts in the mode saved for new sessions of its runtime (Settings › Accounts › Agents), YOLO included, on the host it starts on. With none saved, it inherits a supported permission mode from its source. An OpenCode session on **OpenCode default** follows its project's own rules, which OX cannot verify, so it passes on no mode: choose a preset for that session, or save one under **New OpenCode sessions**. The source must be idle with no pending requests. OX identifies the receiving provider before sending a conversation to it.
+On the phone, use **Continue in…** in the session menu. The new session receives a budgeted selection of the source's messages and most recent visible plan, followed by your request. Codex, Claude Code, hosted Antigravity and OpenCode can use `read_ox_thread` for remaining source context. Unless you choose a mode with `--mode` or in the sheet, the target starts in the mode saved for new sessions of its runtime (Settings › Accounts › Agents), YOLO included, on the host it starts on. With none saved, it inherits a supported permission mode from its source. An OpenCode session on **OpenCode default** follows its project's own rules, which OX cannot verify, so it passes on no mode: choose a preset for that session, or save one under **New OpenCode sessions**. The source must be idle with no pending requests. OX identifies the receiving provider before sending a conversation to it.
 
 #### Antigravity
 
-Install the official Antigravity CLI on the OX host and check that `agy acp --help` lists the ACP server options. Run `agy acp --login` on that host to sign in with Google. Choose **Antigravity** when starting a session or continuing a plan. For example, `/handoff antigravity --mode plan Review this approach` opens the new session in Plan mode. Use **Accept edits** when you want Antigravity to apply edits without asking about each one.
+Install the official Antigravity CLI on the OX host and check that `agy acp --help` lists the ACP server options. Run `agy acp --login` on that host to sign in with Google. Choose **Antigravity** when starting a session, worker, routine or handoff. For example, `/handoff antigravity --mode plan Review this approach` opens the new session in Plan mode, and `/worker antigravity --goal Fix the failing parser tests` launches an Antigravity goal worker.
 
-OX launches `agy acp` over standard input and output for interactive sessions on your Google account. Antigravity handles sign-in, model availability and conversation history. OX indexes sessions it starts so you can reopen them from the sidebar, then reads their conversation through ACP. [Antigravity CLI and ACP setup](https://antigravity.google/docs/cli/acp/)
+OX launches the unmodified `agy acp` binary over standard input and output on your Google account (permitted under [Google’s Antigravity terms, §6](https://antigravity.google/terms)). Antigravity handles sign-in, model availability and conversation history. OX indexes sessions it starts so you can reopen them from the sidebar, reads their conversation through ACP, and surfaces ACP capabilities advertised by the installed `agy` build:
 
-New and reopened Antigravity sessions on an OX host receive `ox_workers` over ACP. Use `list_ox_hosts` to find paired hosts, `start_ox_worker` to launch a Codex or Claude Code worker, and `recall_ox_memory` or `save_ox_memory` to use OX Memory. Workers launched from Antigravity use the host's existing project rules and permission policy.
-
-Choose **YOLO** before starting a session or handoff to launch with Antigravity's `--dangerously-skip-permissions` option. It auto-approves tool permission requests for that process. Antigravity's implementation-plan review still applies when running in Plan mode. [Antigravity ACP flags](https://antigravity.google/docs/ide/extensions/acp/#flags)
-
-On a new session's first turn, OX includes its sender context and eligible pinned OX memory when the CLI advertises ACP embedded context. OX applies its existing project, host and size limits. Antigravity's Google account route can receive at most `private` memory. Antigravity manages its own conversation history alongside this attached context. [ACP prompt content](https://agentclientprotocol.com/protocol/prompt-turn)
+- **Permission modes.** Default, **Auto** (classifier review), **Accept edits**, **Plan**, and **YOLO** (`--dangerously-skip-permissions`, which auto-approves tool permission requests for that process; implementation-plan review still applies in Plan mode). [Antigravity ACP flags](https://antigravity.google/docs/ide/extensions/acp/#flags)
+- **Models and thinking level.** Model selection and the `thought_level` config option appear in the composer when advertised. Routines and workers can pin an account model listed by `agy models`.
+- **Slash commands and native fork.** Slash commands advertised by `available_commands_update` (such as `/goal`, `/compact`, `/plan`, `/swarm`, `/boost`) appear in the composer, and **Fork** uses ACP `session/fork` when advertised. `/terminal` resumes the session with `agy --resume <session-id>`.
+- **Background workers.** Antigravity runs as both parent and worker (session or `/goal` mode) on the host or standalone CLI via `start_ox_worker` and `/worker antigravity[:<model>]`, obeying project worker rules and permission ceilings.
+- **MCP tools and OX Memory.** New, reopened and forked Antigravity sessions on an OX host receive `ox_workers` over ACP (`list_ox_hosts`, `start_ox_worker`, `read_ox_thread`, `recall_ox_memory`, `save_ox_memory`, `list_ox_sessions`, `message_ox_session`). When `agy` advertises `_meta.antigravity.systemPrompt.append`, OX appends session instructions and the budgeted Tier-1 pinned OX memory brief via ACP `_meta` on session creation, load and fork, keeping only per-turn sender context in `ox://turn-context`. Older builds fall back to `ox://turn-context` on the first turn. Antigravity’s Google account route can receive at most `private` memory.
+- **Handoffs.** Carried `<ox-handoff>` history escapes slash commands inside quoted source turns so Antigravity does not execute old slash commands from the source transcript while still honoring any slash command in your new request. [Antigravity CLI and ACP setup](https://antigravity.google/docs/cli/acp/) · [ACP prompt content](https://agentclientprotocol.com/protocol/prompt-turn)
 
 ### Ask Antigravity for a design review
 

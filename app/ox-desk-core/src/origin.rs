@@ -286,7 +286,7 @@ impl WorkerStart {
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             return None;
         }
-        let usage = "Use /worker [@host] codex[:<model>] [--mode <mode>] [--placement <rule>] [--goal] <task>, /worker [@host] claude[:<model>] [--mode <mode>] [--placement <rule>] [--workflow] <task> or /worker [@host] opencode:<model> [--mode <mode>] [--placement <rule>] <task>.";
+        let usage = "Use /worker [@host] codex[:<model>] [--mode <mode>] [--placement <rule>] [--goal] <task>, /worker [@host] claude[:<model>] [--mode <mode>] [--placement <rule>] [--workflow] <task>, /worker [@host] antigravity[:<model>] [--mode <mode>] [--placement <rule>] [--goal] <task>, or /worker [@host] opencode:<model> [--mode <mode>] [--placement <rule>] <task>.";
         let rest = rest.trim_start();
         let (host, rest) = match rest.strip_prefix('@') {
             Some(named) => {
@@ -346,6 +346,11 @@ impl WorkerStart {
         if host.is_some() && placement.is_some() {
             return Some(Err("Choose a worker host or a named placement rule.".into()));
         }
+        let (model, subscription_model) = if runtime == Runtime::Antigravity {
+            (None, model)
+        } else {
+            (model, None)
+        };
         let start = Self {
             host,
             needs: None,
@@ -360,7 +365,7 @@ impl WorkerStart {
             checkout: None,
             yolo_confirmed: false,
             max_minutes: None,
-            subscription_model: None,
+            subscription_model,
         };
         Some(start.validate().map(|()| start))
     }
@@ -373,8 +378,15 @@ impl WorkerStart {
             );
         }
         if !self.runtime.supports_workers() {
+            return Err(format!(
+                "{} does not accept worker launches.",
+                self.runtime.name()
+            ));
+        }
+        if self.model.is_some() && !self.runtime.supports_api() {
             return Err(
-                "Antigravity sessions start from the composer or an operator handoff.".into(),
+                "Antigravity uses your Google account. Use subscription_model to pin an Antigravity model instead of an OX API alias."
+                    .into(),
             );
         }
         if self
@@ -401,10 +413,12 @@ impl WorkerStart {
             return Err("Provide a task of up to 32 KiB.".into());
         }
         if self.mode == WorkerMode::Goal
-            && (self.runtime != Runtime::Codex || self.task.chars().count() > 4000)
+            && (!matches!(self.runtime, Runtime::Codex | Runtime::Antigravity)
+                || self.task.chars().count() > 4000)
         {
             return Err(
-                "Goal mode requires Codex and an objective of at most 4,000 characters.".into(),
+                "Goal mode requires Codex or Antigravity and an objective of at most 4,000 characters."
+                    .into(),
             );
         }
         if self.mode == WorkerMode::Workflow && self.runtime != Runtime::Claude {
@@ -416,15 +430,16 @@ impl WorkerStart {
             return Err("Provide an ox model alias of up to 256 bytes.".into());
         }
         if let Some(pinned) = &self.subscription_model {
-            if self.runtime != Runtime::Claude {
-                return Err("subscription_model pins a Claude subscription model. Leave it out to use the ChatGPT subscription with Codex.".into());
+            if !matches!(self.runtime, Runtime::Claude | Runtime::Antigravity) {
+                return Err("subscription_model pins a Claude or Antigravity account model. Leave it out to use the ChatGPT subscription with Codex.".into());
             }
             if self.model.is_some() {
-                return Err("Choose either an ox API model alias (billed by its provider) or a subscription_model (billed to the Claude subscription), not both.".into());
+                return Err("Choose either an ox API model alias (billed by its provider) or a subscription_model (billed to the runtime account), not both.".into());
             }
             if !crate::claude_models::valid_model(pinned) {
                 return Err(
-                    "Provide a Claude subscription model ID such as claude-fable-5-2.".into(),
+                    "Provide an account model ID such as claude-fable-5-2 or gemini-4-neon-high."
+                        .into(),
                 );
             }
         }
@@ -616,6 +631,28 @@ mod tests {
         );
         assert!(WorkerStart::parse_command("p", "/workers x").is_none());
         assert!(WorkerStart::parse_command("p", "hello").is_none());
+
+        let agy = WorkerStart::parse_command(
+            "p",
+            "/worker antigravity:gemini-4-neon-high --mode auto --goal finish the audit",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(agy.runtime, Runtime::Antigravity);
+        assert_eq!(agy.route(), Runtime::Antigravity.route(None));
+        assert_eq!(agy.model, None);
+        assert_eq!(
+            agy.subscription_model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(agy.mode, WorkerMode::Goal);
+        assert_eq!(agy.mode_request(), ModeRequest::Level(Ceiling::Classifier));
+        assert_eq!(agy.prompt(), "/goal finish the audit");
+        assert!(
+            WorkerStart::parse_command("p", "/worker antigravity --workflow x")
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]

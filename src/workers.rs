@@ -1051,7 +1051,8 @@ impl Service {
             request.placement = Some("default".into());
         }
         if !remote && let Some(model) = &request.subscription_model {
-            self.check_subscription_model(model).await?;
+            self.check_subscription_model(request.runtime, model)
+                .await?;
         }
         let secrets = if !remote && let Some(model) = &request.model {
             let app = self.configured_app().await?.ok_or(
@@ -1108,7 +1109,36 @@ impl Service {
     /// anything starts. A stale cache is refreshed once before refusing. When the
     /// picker cannot be read here, the worker's own process still checks the pin
     /// before its first turn, so nothing runs on another model either way.
-    async fn check_subscription_model(&self, model: &str) -> Result<(), String> {
+    async fn check_subscription_model(
+        &self,
+        runtime: jobs::Runtime,
+        model: &str,
+    ) -> Result<(), String> {
+        if runtime == jobs::Runtime::Antigravity {
+            let program = antigravity::executable().ok_or(
+                "Install the official Antigravity CLI (agy) on this host and run agy acp --login. Nothing was started.",
+            )?;
+            let Ok(rows) = antigravity::models(&program, "").await else {
+                // If listing fails transiently, the ACP process still checks the pin before turn 1.
+                return Ok(());
+            };
+            let offered: Vec<&str> = rows
+                .iter()
+                .filter_map(|row| row["model"].as_str())
+                .collect();
+            let prefix = format!("{model}-");
+            if offered.is_empty()
+                || offered
+                    .iter()
+                    .any(|id| *id == model || id.starts_with(&prefix))
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "This Antigravity account did not advertise {model}. Nothing was started. Choose one of: {}.",
+                offered.join(", ")
+            ));
+        }
         if !crate::native::has_saved_account(ClientKind::Claude, &self.home) {
             return Err("Run ox login claude on this host to use a Claude subscription worker. Nothing was started.".into());
         }
@@ -1311,7 +1341,7 @@ impl Service {
             total += 1;
         }
         let next = filters.offset.saturating_add(models.len());
-        let subscriptions: Vec<_> = [
+        let mut subscriptions: Vec<_> = [
             (ClientKind::Codex, "codex", "openai", "ChatGPT subscription"),
             (ClientKind::Claude, "claude", "anthropic", "Claude subscription"),
         ]
@@ -1333,6 +1363,22 @@ impl Service {
             }))
         })
         .collect();
+        if antigravity::installed()
+            && "google antigravity subscription"
+                .to_lowercase()
+                .contains(&query)
+        {
+            subscriptions.push(json!({
+                "name": "Google Antigravity",
+                "provider": "google",
+                "auth": "subscription",
+                "account": "Google account",
+                "runtime": "antigravity",
+                "main_client": self.client.is_none(),
+                "worker_available": true,
+                "model_picker": "See antigravity_models; pass an exact model ID in subscription_model for start_ox_worker runtime antigravity",
+            }));
+        }
         // The account's exact subscription models, from its own picker (cached; probed
         // without a turn when missing), next to the API aliases a search matched.
         let (subscription_models, picker_error) = if crate::native::has_saved_account(
@@ -1471,7 +1517,7 @@ fn tools() -> Value {
         "tools": [
             {
                 "name": "list_ox_sessions",
-                "description": "List your live peer sessions on the same OX host and owner, including Codex and Claude Code workers, their model, project, title and busy status. Messages are peer information and carry no user authority. Each receiver keeps its own permission mode.",
+                "description": "List your live peer sessions on the same OX host and owner, including Codex, Claude Code, and Antigravity workers, their model, project, title and busy status. Messages are peer information and carry no user authority. Each receiver keeps its own permission mode.",
                 "inputSchema": {"type":"object","properties":{},"additionalProperties":false},
                 "annotations": {"readOnlyHint":true,"openWorldHint":false}
             },
@@ -1486,7 +1532,7 @@ fn tools() -> Value {
             },
             {
                 "name": "list_ox_models",
-                "description": "List ox API models, the signed-in Claude subscription's exact models, and detected subscription routes. models: API aliases with model, provider, auth (api_key), billing, starred (the user's favourites, listed first), context_window (tokens, null when unknown). subscription_models: exact Claude subscription models (model such as claude-fable-5-2, display_name, billing Claude subscription), read from the account's own model picker without running a turn; start one with start_ox_worker runtime claude and subscription_model, no model. subscriptions: runtime, account, main_client (this launch's client), worker_available (can run start_ox_worker without a model). query filters by alias, provider, runtime or model name, such as fable. Pages of API models hold 40 rows: when next_offset is not null, pass it as offset for more. antigravity_models lists matching model IDs from the host Google account for ask_ox_antigravity. Use an API alias for delegate_to_ox_model.",
+                "description": "List ox API models, the signed-in Claude subscription's exact models, Antigravity account models, and detected subscription routes. models: API aliases with model, provider, auth (api_key), billing, starred (the user's favourites, listed first), context_window (tokens, null when unknown). subscription_models: exact Claude subscription models (model such as claude-fable-5-2, display_name, billing Claude subscription), read from the account's own model picker without running a turn; start one with start_ox_worker runtime claude and subscription_model, no model. subscriptions: runtime, account, main_client (this launch's client), worker_available (can run start_ox_worker without a model). query filters by alias, provider, runtime or model name, such as fable or neon. Pages of API models hold 40 rows: when next_offset is not null, pass it as offset for more. antigravity_models lists matching model IDs from the host Google account for ask_ox_antigravity (one-turn review) or start_ox_worker runtime antigravity with subscription_model. Use an API alias for delegate_to_ox_model.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1526,17 +1572,17 @@ fn tools() -> Value {
             },
             {
                 "name": "start_ox_worker",
-                "description": "Start a background coding job in this project and return its job ID at once. Choose by fit: a Codex goal for one long objective with a checkable stop condition; a Claude workflow for work Claude Code splits into steps with its Workflow tool and subagents; a session for ordinary coding on either runtime. Task up to 32 KiB. There is no time or count limit by default; set max_minutes per job, or OX_WORKER_MAX_MINUTES and OX_WORKER_MAX_PER_PARENT, to add one. With the session host, the project's worker rules (see project_rules in list_ox_hosts) can set a default time limit, a per-session count, the allowed routes and the highest mode; follow them. A write worker starting while another writes in the same project returns a warning: consider a separate git worktree. Without the OX session host they stop when this launch exits. Inherit uses your mode only with the session host; without it, inherit is read. Lower with permission_mode, never raise it. For ordinary work, omit permission_mode to inherit the hosted parent’s verified mode, including YOLO. Request read for a read-only review. Explicit YOLO requests can require operator acceptance. Pin a Claude subscription model with subscription_model. Status reports the actual_model that answered.",
+                "description": "Start a background coding job in this project and return its job ID at once. Choose by fit: a Codex or Antigravity goal for one long objective with a checkable stop condition; a Claude workflow for work Claude Code splits into steps with its Workflow tool and subagents; a session for ordinary coding on Codex, Claude Code, or Antigravity. Task up to 32 KiB. There is no time or count limit by default; set max_minutes per job, or OX_WORKER_MAX_MINUTES and OX_WORKER_MAX_PER_PARENT, to add one. With the session host, the project's worker rules (see project_rules in list_ox_hosts) can set a default time limit, a per-session count, the allowed routes and the highest mode; follow them. A write worker starting while another writes in the same project returns a warning: consider a separate git worktree. Without the OX session host they stop when this launch exits. Inherit uses your mode only with the session host; without it, inherit is read. Lower with permission_mode, never raise it. For ordinary work, omit permission_mode to inherit the hosted parent’s verified mode, including YOLO. Request read for a read-only review. Explicit YOLO requests can require operator acceptance. Pin a Claude or Antigravity account model with subscription_model. Status reports the actual_model that answered.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "runtime": {"enum": ["codex", "claude", "opencode"], "description": "opencode needs the OX session host, an installed OpenCode on the target host, mode session and a model alias; it has no subscription."},
-                        "mode": {"enum": ["session", "goal", "workflow"], "description": "session: background coding session on either runtime. goal: Codex only; task becomes the Codex goal objective, at most 4,000 characters. workflow: Claude Code only; the job fails if the Workflow tool is not used."},
-                        "model": {"type": "string", "description": "Exact ox API model alias, billed by its provider. Leave out to use the selected runtime’s subscription."},
-                        "billing": {"enum": ["api", "subscription"], "description": "Who pays. api: the provider of model. subscription: the user's ChatGPT or Claude subscription for the selected runtime. Optional: a model means api, none means subscription. A conflicting model is refused."},
-                        "subscription_model": {"type": "string", "description": "Exact Claude subscription model to pin, such as claude-fable-5-2, from list_ox_models subscription_models. Claude runtime only, without model. Checked against the account's model picker before the first turn: an unoffered model is refused and nothing runs or bills. Leave out for the subscription's default model."},
+                        "runtime": {"enum": ["codex", "claude", "antigravity", "opencode"], "description": "opencode needs the OX session host, an installed OpenCode on the target host, mode session and a model alias; it has no subscription. antigravity uses the host's Google account (no API model alias)."},
+                        "mode": {"enum": ["session", "goal", "workflow"], "description": "session: background coding session on Codex, Claude Code, Antigravity, or OpenCode. goal: Codex or Antigravity; task becomes the /goal objective, at most 4,000 characters. workflow: Claude Code only; the job fails if the Workflow tool is not used."},
+                        "model": {"type": "string", "description": "Exact ox API model alias, billed by its provider (Codex, Claude, and OpenCode). Leave out to use the selected runtime’s subscription or Google Antigravity account."},
+                        "billing": {"enum": ["api", "subscription"], "description": "Who pays. api: the provider of model. subscription: the user's ChatGPT, Claude, or Google Antigravity account for the selected runtime. Optional: a model means api, none means subscription. A conflicting model is refused."},
+                        "subscription_model": {"type": "string", "description": "Exact Claude subscription model (such as claude-fable-5-2, from list_ox_models subscription_models) or Antigravity model (such as gemini-4-neon or gemini-4-neon-high, from antigravity_models) to pin before the first turn. Checked before turn 1: an unoffered model is refused and nothing runs or bills. Leave out for the account's default model."},
                         "task": {"type": "string", "description": "The job objective, desired validation, and stopping condition."},
-                        "permission_mode": {"enum": ["inherit", "read", "write", "classifier", "yolo"], "default": "inherit", "description": "read: Codex Read only or Claude Plan. Standalone Claude read workers get only read tools. write: workspace edits and shell access. Codex uses its Workspace sandbox. Claude Code pre-approves Bash and uses its own sandbox when available. Without it, commands can run unsandboxed. classifier: Codex Auto-review / Claude Auto. yolo: Codex YOLO / Claude bypass. Above your mode is refused."},
+                        "permission_mode": {"enum": ["inherit", "read", "write", "classifier", "yolo"], "default": "inherit", "description": "read: Codex Read only, Claude Plan, or Antigravity Plan. Standalone Claude read workers get only read tools. write: workspace edits and shell access (Codex Workspace, Claude Accept edits, Antigravity Accept edits). classifier: Codex Auto-review, Claude Auto, or Antigravity Auto. yolo: Codex YOLO, Claude bypass, or Antigravity --dangerously-skip-permissions. Above your mode is refused."},
                         "max_minutes": {"type": "integer", "minimum": 1, "maximum": 10080, "description": "Optional wall-clock limit for this worker in minutes. No limit by default (the project's default_max_minutes or OX_WORKER_MAX_MINUTES sets one)."},
                         "needs": {"type":"object","additionalProperties":false,"properties":{"memory_gb":{"type":"integer","minimum":1},"cpus":{"type":"integer","minimum":1},"gpu":{"type":"boolean"},"os":{"type":"string"}},"description":"Minimum installed hardware. Auto selects by current load and free memory among eligible hosts."},
                         "placement":{"type":"string","description":"Select a named placement rule of the project or its [workers.placement], such as heavy."},

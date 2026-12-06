@@ -227,7 +227,12 @@ impl Engine {
             .workers
             .in_scope(scope)
             .filter_map(|(id, entry)| {
-                let models = live.store.claude_answering_models(id);
+                let models = if entry.origin.runtime == ox_desk_core::runtime::Runtime::Antigravity
+                {
+                    live.store.antigravity_answering_models(id)
+                } else {
+                    live.store.claude_answering_models(id)
+                };
                 (!models.is_empty() && !entry.marks.has_models(models))
                     .then(|| (id.to_owned(), models.to_vec()))
             })
@@ -894,8 +899,11 @@ impl Engine {
                 handoff::claude_turn(&source, &selection, &start.request),
                 vec![],
             ),
-            ox_desk_core::runtime::Runtime::Antigravity
-            | ox_desk_core::runtime::Runtime::OpenCode => (
+            ox_desk_core::runtime::Runtime::Antigravity => (
+                handoff::antigravity_turn(&source, &selection, &start.request),
+                vec![],
+            ),
+            ox_desk_core::runtime::Runtime::OpenCode => (
                 handoff::context_turn(&source, &selection, &start.request, true),
                 vec![],
             ),

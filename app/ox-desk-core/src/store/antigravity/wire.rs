@@ -2,18 +2,24 @@
 use crate::{
     runtime::Access,
     slash::Capabilities,
-    store::routes_thread::ModelInfo,
+    store::routes_thread::{Effort, ModelInfo},
     transcript::item::{FileChange, Item},
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(super) struct SessionOptions {
     modes: Option<Selector>,
     models: Option<Selector>,
+    efforts: Option<Selector>,
     legacy_modes: Option<Selector>,
     legacy_models: Option<Selector>,
+    commands: Option<Arc<BTreeMap<String, String>>>,
 }
 
 struct Selector {
@@ -93,6 +99,7 @@ fn select_config(options: &[Value], category: &str) -> Option<Selector> {
 fn native_access(id: &str) -> Option<Access> {
     Some(match id {
         "default" => Access::Default,
+        "auto" => Access::Auto,
         "plan" => Access::Plan,
         "accept-edits" => Access::AcceptEdits,
         _ => return None,
@@ -105,6 +112,7 @@ impl SessionOptions {
             // The response always carries the entire set, including unrelated options.
             self.modes = select_config(options, "mode");
             self.models = select_config(options, "model");
+            self.efforts = select_config(options, "thought_level");
         }
         if let Some(modes) = response.get("modes") {
             self.legacy_modes =
@@ -132,6 +140,10 @@ impl SessionOptions {
         }
     }
 
+    pub(super) fn apply_commands(&mut self, commands: BTreeMap<String, String>) {
+        self.commands = (!commands.is_empty()).then(|| Arc::new(commands));
+    }
+
     fn modes(&self) -> Option<&Selector> {
         self.modes.as_ref().or(self.legacy_modes.as_ref())
     }
@@ -142,6 +154,13 @@ impl SessionOptions {
 
     pub(super) fn access(&self) -> Option<Access> {
         native_access(&self.modes()?.current)
+    }
+
+    pub(super) fn effort(&self) -> Option<String> {
+        self.efforts
+            .as_ref()
+            .map(|efforts| efforts.current.clone())
+            .filter(|value| !value.is_empty())
     }
 
     pub(super) fn available_access(&self) -> Vec<Access> {
@@ -155,8 +174,24 @@ impl SessionOptions {
     pub(super) fn capabilities(&self) -> Capabilities {
         let mut caps = Capabilities {
             provider: super::PROVIDER.into(),
+            session_commands: self.commands.clone(),
             ..Capabilities::default()
         };
+        let active_efforts: Vec<Effort> = self
+            .efforts
+            .as_ref()
+            .map(|efforts| {
+                efforts
+                    .values
+                    .iter()
+                    .map(|(id, label)| Effort {
+                        reasoning_effort: id.clone(),
+                        description: label.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_effort = self.effort();
         if let Some(models) = self.models() {
             caps.model.clone_from(&models.current);
             caps.models = Arc::new(
@@ -165,10 +200,21 @@ impl SessionOptions {
                     .iter()
                     .enumerate()
                     .map(|(rank, (id, label))| {
+                        let is_active = *id == models.current;
                         (
                             id.clone(),
                             ModelInfo {
                                 label: label.clone(),
+                                efforts: if is_active {
+                                    active_efforts.clone()
+                                } else {
+                                    vec![]
+                                },
+                                default_effort: if is_active {
+                                    active_effort.clone()
+                                } else {
+                                    None
+                                },
                                 rank: u32::try_from(rank).ok(),
                                 ..ModelInfo::default()
                             },
@@ -194,8 +240,49 @@ impl SessionOptions {
     }
 
     pub(super) fn set_model(&self, session: &str, model: &str) -> Option<(&'static str, Value)> {
-        self.models()?
-            .setting(session, model, "session/set_model", "modelId")
+        if let Some(call) = self
+            .models()
+            .and_then(|models| models.setting(session, model, "session/set_model", "modelId"))
+        {
+            return Some(call);
+        }
+        // `agy models` emits combined model+effort IDs (such as `gemini-4-neon-high`)
+        // which appear in `models.availableModels` while `configOptions` lists base IDs.
+        let legacy = self.legacy_models.as_ref()?;
+        if !legacy.values.iter().any(|(value, _)| value == model) {
+            return None;
+        }
+        if let Some(config) = self.models.as_ref().and_then(|m| m.config_id.as_deref()) {
+            Some((
+                "session/set_config_option",
+                json!({"sessionId": session, "configId": config, "value": model}),
+            ))
+        } else {
+            legacy.setting(session, model, "session/set_model", "modelId")
+        }
+    }
+
+    pub(super) fn set_effort(&self, session: &str, effort: &str) -> Option<(&'static str, Value)> {
+        self.efforts.as_ref()?.setting(
+            session,
+            effort,
+            "session/set_config_option",
+            "thought_level",
+        )
+    }
+
+    pub(super) fn matches_model(&self, requested: &str) -> bool {
+        if let Some(models) = &self.models {
+            if models.current == requested {
+                return true;
+            }
+            return self
+                .effort()
+                .is_some_and(|effort| format!("{}-{effort}", models.current) == requested);
+        }
+        self.legacy_models
+            .as_ref()
+            .is_some_and(|models| models.current == requested)
     }
 
     pub(super) fn confirm_legacy_access(&mut self, access: Access) {
@@ -233,6 +320,7 @@ pub(super) enum Update {
     Plan(String),
     Tool(ToolUpdate),
     Options(Value),
+    Commands(BTreeMap<String, String>),
     Metadata {
         title: Option<String>,
     },
@@ -289,6 +377,30 @@ pub(super) fn update(params: Value) -> Option<(String, Update)> {
         "tool_call" | "tool_call_update" => Update::Tool(ToolUpdate::new(update)?),
         "config_option_update" | "current_mode_update" | "current_model_update" => {
             Update::Options(update)
+        }
+        "available_commands_update" => {
+            let mut commands = BTreeMap::new();
+            for entry in update["availableCommands"].as_array()? {
+                let Some(raw_name) = entry["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+                else {
+                    continue;
+                };
+                let name = if raw_name.starts_with('/') {
+                    raw_name.to_owned()
+                } else {
+                    format!("/{raw_name}")
+                };
+                let description = entry["description"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned();
+                commands.insert(name, description);
+            }
+            Update::Commands(commands)
         }
         "session_info_update" => Update::Metadata {
             title: match update.get("title")? {
@@ -804,5 +916,137 @@ mod tests {
             request.choices[2].detail.as_deref(),
             Some("Apply to later commands too")
         );
+    }
+
+    #[test]
+    fn auto_mode_thought_level_combined_models_and_commands_decode() {
+        let mut options = SessionOptions::default();
+        options.apply(&json!({
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                    {"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"}
+                ]
+            },
+            "configOptions": [
+                {
+                    "type": "select", "id": "mode", "category": "mode", "currentValue": "auto",
+                    "options": [
+                        {"value": "default", "name": "Default"},
+                        {"value": "auto", "name": "Auto"},
+                        {"value": "accept-edits", "name": "Accept edits"},
+                        {"value": "plan", "name": "Plan"}
+                    ]
+                },
+                {
+                    "type": "select", "id": "model", "category": "model", "currentValue": "gemini-4-neon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                        {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}
+                    ]
+                },
+                {
+                    "type": "select", "id": "thought_level", "category": "thought_level", "currentValue": "high",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "medium", "name": "Medium"},
+                        {"value": "high", "name": "High"},
+                        {"value": "xhigh", "name": "Extra"}
+                    ]
+                }
+            ]
+        }));
+        assert_eq!(options.access(), Some(Access::Auto));
+        assert!(options.available_access().contains(&Access::Auto));
+        assert_eq!(options.effort().as_deref(), Some("high"));
+        assert!(options.matches_model("gemini-4-neon"));
+        assert!(options.matches_model("gemini-4-neon-high"));
+        assert!(!options.matches_model("gemini-4-carbon-low"));
+        assert_eq!(
+            options.set_effort("s", "xhigh"),
+            Some((
+                "session/set_config_option",
+                json!({"sessionId": "s", "configId": "thought_level", "value": "xhigh"})
+            ))
+        );
+        assert_eq!(
+            options.set_model("s", "gemini-4-carbon-low"),
+            Some((
+                "session/set_config_option",
+                json!({"sessionId": "s", "configId": "model", "value": "gemini-4-carbon-low"})
+            ))
+        );
+        let (_, cmds) = update(json!({
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    {"name": "goal", "description": "Run until done"},
+                    {"name": "/compact", "description": "Summarize context"}
+                ]
+            }
+        }))
+        .unwrap();
+        let Update::Commands(commands) = cmds else {
+            panic!("expected commands update")
+        };
+        options.apply_commands(commands);
+        let caps = options.capabilities();
+        assert_eq!(
+            caps.models["gemini-4-neon"]
+                .efforts
+                .iter()
+                .map(|e| e.reasoning_effort.as_str())
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            caps.models["gemini-4-neon"].default_effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            caps.session_commands
+                .as_ref()
+                .unwrap()
+                .get("/goal")
+                .map(String::as_str),
+            Some("Run until done")
+        );
+        assert_eq!(
+            caps.session_commands
+                .as_ref()
+                .unwrap()
+                .get("/compact")
+                .map(String::as_str),
+            Some("Summarize context")
+        );
+        // A config-only update supersedes stale legacy_models.current.
+        options.apply(&json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-carbon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                        {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "low",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]
+        }));
+        assert!(!options.matches_model("gemini-4-neon-high"));
+        assert!(!options.matches_model("gemini-4-neon"));
+        assert!(options.matches_model("gemini-4-carbon"));
+        assert!(options.matches_model("gemini-4-carbon-low"));
     }
 }

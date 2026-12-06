@@ -70,9 +70,16 @@ impl Lease {
                 _ => (),
             }
         };
-        let command = TerminalCommand {
-            program: super::remote_settings::binary().map_err(io::Error::other)?,
-            args: argv.iter().map(Into::into).collect(),
+        let command = if argv.first().map(String::as_str) == Some("agy") {
+            TerminalCommand {
+                program: "agy".into(),
+                args: argv[1..].iter().map(Into::into).collect(),
+            }
+        } else {
+            TerminalCommand {
+                program: super::remote_settings::binary().map_err(io::Error::other)?,
+                args: argv.iter().map(Into::into).collect(),
+            }
         };
         Ok((
             Self {

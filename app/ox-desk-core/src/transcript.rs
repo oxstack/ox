@@ -22,10 +22,12 @@ pub struct ItemKey {
     pub item: String,
 }
 
+#[derive(Clone)]
 pub enum Row {
     Message(ItemKey),
     Tools(VecDeque<ItemKey>),
 }
+#[derive(Clone)]
 pub struct Entry {
     pub item: Item,
     pub revision: u64,
@@ -126,6 +128,27 @@ impl ItemLog {
 }
 
 impl Transcript {
+    /// Copy the completed conversation history for a forked session, leaving
+    /// turn-execution state (`active_turn`, `error`, `loading`) clean and marking
+    /// the item log reshaped so subscribers receive the inherited timeline.
+    pub(crate) fn clone_history(&self) -> Self {
+        let mut log = ItemLog::default();
+        if !self.order.is_empty() {
+            log.reshape();
+        }
+        Self {
+            reviews: self.reviews.clone_for_fork(),
+            usage: self.usage.clone(),
+            order: self.order.clone(),
+            entries: self.entries.clone(),
+            front: self.front,
+            ready: true,
+            verified: true,
+            items: std::sync::Mutex::new(log),
+            ..Self::default()
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }

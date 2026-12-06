@@ -2452,7 +2452,7 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|l| l.stage == Stage::Sent)
             {
-                let l = live.launching.take().expect("launching");
+                let mut l = live.launching.take().expect("launching");
                 let allowed = live
                     .store
                     .applied_access(Some(thread))
@@ -2473,6 +2473,15 @@ impl Engine {
                         launch: l,
                     });
                 } else {
+                    if l.origin.runtime == ox_desk_core::runtime::Runtime::Antigravity
+                        && l.origin.pinned_model.is_none()
+                        && let Some(requested) = l.origin.requested_model.as_deref()
+                        && let Some(confirmed) = live
+                            .store
+                            .antigravity_confirmed_model(thread, Some(requested))
+                    {
+                        l.origin.pinned_model = Some(confirmed);
+                    }
                     self.workers.stamp(scope, thread, l.origin.clone());
                     if let Payload::Worker(w) = &l.payload
                         && let Some(entry) = self.workers.get_mut(scope, thread)
@@ -2741,10 +2750,19 @@ impl Engine {
             live.fork_origin = None;
         }
         for (client, frame) in &created {
-            if *client == routines::ROUTINE_CLIENT
-                && let Server::Opened { id, thread, .. } = frame
-            {
-                self.record_routine_thread(id, scope, thread)?;
+            if *client == routines::ROUTINE_CLIENT {
+                match frame {
+                    Server::Opened { id, thread, .. } => {
+                        self.record_routine_thread(id, scope, thread)?;
+                    }
+                    Server::Error {
+                        id: Some(id),
+                        message,
+                    } => {
+                        self.record_routine_open_error(id, message)?;
+                    }
+                    _ => {}
+                }
             }
         }
         if changes.is_empty() {
@@ -4542,6 +4560,39 @@ fn advance_launch(live: &mut Live) -> Option<String> {
             live.store.set_memory_brief_override(None);
             return result;
         }
+    }
+    if l.origin.runtime == ox_desk_core::runtime::Runtime::Antigravity {
+        if l.stage == Stage::Sent || !live.store.can_send(None) {
+            return None;
+        }
+        l.stage = Stage::Sent;
+        let sender = l.payload.sender();
+        live.store.set_memory_brief_override(l.memory_brief.clone());
+        let result = match &mut l.payload {
+            Payload::Worker(start) => live
+                .store
+                .start_antigravity_worker_as(
+                    start.prompt(),
+                    preset,
+                    start.subscription_model.clone(),
+                    sender,
+                )
+                .err()
+                .map(|e| e.to_string()),
+            Payload::Handoff { text, items, .. } => live
+                .store
+                .dispatch(Action::SetNextAccess(preset))
+                .and_then(|_| {
+                    live.store.dispatch_as(
+                        Action::InjectHandoff(std::mem::take(text), std::mem::take(items)),
+                        sender,
+                    )
+                })
+                .err()
+                .map(|e| e.to_string()),
+        };
+        live.store.set_memory_brief_override(None);
+        return result;
     }
     let goal = matches!(&l.payload, Payload::Worker(w) if w.mode == WorkerMode::Goal);
     match l.stage {

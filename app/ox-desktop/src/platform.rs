@@ -111,6 +111,12 @@ pub fn launch_runtime_terminal(project: &Path, args: Vec<String>) -> Result<(), 
     let client = match args.first().map(String::as_str) {
         Some("codex") => "codex",
         Some("claude") => "claude",
+        Some("agy") => {
+            let path = child_path();
+            let program = find("agy", &path)
+                .ok_or_else(|| "Install Antigravity CLI and add agy to PATH.".to_owned())?;
+            return open_program_in_terminal(project, program, args[1..].to_vec(), &path);
+        }
         _ => {
             return Err(
                 "The host did not supply a native terminal route. Update OX and retry.".into(),

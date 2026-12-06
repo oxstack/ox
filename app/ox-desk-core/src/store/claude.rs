@@ -57,6 +57,7 @@ pub struct Project {
     worker_model: Option<String>,
     serial: u64,
     native: native::Native,
+    failed_before_send: HashMap<String, String>,
 }
 #[derive(Default)]
 struct Process {
@@ -418,6 +419,15 @@ impl Store {
         )
     }
     /// The models that answered top-level turns of a live Claude session, first one first.
+    /// If a Claude session closed during startup before its queued first turn
+    /// was ever written to the stock CLI, return that startup diagnostic.
+    pub fn failed_before_send(&self, id: &str) -> Option<&str> {
+        let links::Link::Claude(project) = &self.link else {
+            return None;
+        };
+        project.failed_before_send.get(id).map(String::as_str)
+    }
+
     pub fn claude_answering_models(&self, id: &str) -> &[String] {
         if !matches!(self.link, links::Link::Claude(_)) {
             return &[];
@@ -656,6 +666,7 @@ impl Store {
             worker_model: None,
             serial: 0,
             native: Default::default(),
+            failed_before_send: Default::default(),
         };
         let mut store = Self::with_link(profile, links::Link::Claude(Box::new(project)));
         store.claude_list();
@@ -806,6 +817,7 @@ impl Store {
         if self.claude().sessions.contains_key(&owner) {
             return Ok(owner);
         }
+        self.claude_mut().failed_before_send.remove(&owner);
         // The journal as OX found it: only a write after this, by a client that is not
         // OX's headless one, names a foreign owner.
         let baseline = stock_id(&owner).ok().and_then(|raw| {
@@ -1593,10 +1605,10 @@ impl Store {
         self.claude_response(id, answer)
     }
     pub fn terminal_session_id<'a>(&self, id: &'a str) -> io::Result<&'a str> {
-        if self.profile.route.runtime == Runtime::Claude {
-            stock_id(id)
-        } else {
-            Ok(id)
+        match self.profile.route.runtime {
+            Runtime::Claude => stock_id(id),
+            Runtime::Antigravity => Ok(id.strip_prefix("antigravity:").unwrap_or(id)),
+            _ => Ok(id),
         }
     }
 }
