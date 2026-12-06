@@ -441,6 +441,12 @@ impl Render for Hosts {
         for host in &self.hosts {
             let host = host.clone();
             let address = ox_host_web::short_address(&host.origin);
+            // While this desktop is connected to the host: whether the
+            // traffic goes directly or through a relay, and how fast.
+            let address = match ox_host_web::iroh_link::reach(&host.origin) {
+                Some(reach) => format!("{address} · {}", reach.label()),
+                None => address,
+            };
             let origin = host.origin.clone();
             if host.is_legacy_tailscale() {
                 // An old pairing cannot be opened; it can only be removed.
