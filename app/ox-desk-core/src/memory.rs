@@ -298,8 +298,8 @@ mod tests {
         assert!(brief.contains("Custom brief."));
         let antigravity =
             first_turn_brief(&override_cfg, dir.path(), &Runtime::Antigravity.route(None)).unwrap();
-        assert!(antigravity.contains("Use Claude subscription for private work."));
-        assert!(!antigravity.contains("Custom brief."));
+        assert!(antigravity.contains("Custom brief."));
+        assert!(!antigravity.contains("Local-only GPU calibration note."));
     }
 
     #[test]

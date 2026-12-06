@@ -9,11 +9,15 @@ from contextlib import contextmanager
 
 
 SESSION = "fixture-antigravity-session"
+FORK_SESSION = "fixture-antigravity-fork"
+WORKER_SESSION = "fixture-antigravity-worker"
 PLAN = "Review the workspace before editing"
 FIRST_REPLY = "The plan is ready for review."
 REOPEN_REPLY = "Continuing the same Antigravity session."
 mode = "default"
 model = "fixture-gemini-a"
+effort = "high"
+active_session = SESSION
 prompt_id = None
 permission_id = None
 first_rejection = None
@@ -55,7 +59,7 @@ def reply(key, **result):
 
 
 def update(update_type, **fields):
-    send(method="session/update", params={"sessionId": SESSION,
+    send(method="session/update", params={"sessionId": active_session,
          "update": dict(sessionUpdate=update_type, **fields)})
 
 
@@ -67,11 +71,25 @@ def config_options():
     return [
         {"type": "select", "id": "mode", "name": "Mode", "category": "mode", "currentValue": mode,
          "options": [{"value": value, "name": name} for value, name in
-                     (("default", "Default"), ("plan", "Plan"), ("accept-edits", "Accept edits"))]},
+                     (("default", "Default"), ("auto", "Auto"), ("plan", "Plan"), ("accept-edits", "Accept edits"))]},
         {"type": "select", "id": "model", "name": "Model", "category": "model", "currentValue": model,
          "options": [{"value": "fixture-gemini-a", "name": "Fixture Gemini A"},
                      {"value": "fixture-gemini-b", "name": "Fixture Gemini B"}]},
+        {"type": "select", "id": "thought_level", "name": "Thinking Level", "category": "thought_level",
+         "currentValue": effort,
+         "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}, {"value": "xhigh", "name": "Extra"}]},
     ]
+
+
+def legacy_models():
+    return {
+        "currentModelId": f"{model}-{effort}",
+        "availableModels": [
+            {"modelId": "fixture-gemini-a-high", "name": "Fixture Gemini A (High)"},
+            {"modelId": "fixture-gemini-b-high", "name": "Fixture Gemini B (High)"},
+            {"modelId": "fixture-gemini-b-xhigh", "name": "Fixture Gemini B (XHigh)"},
+        ],
+    }
 
 
 def ask(key):
@@ -81,7 +99,7 @@ def ask(key):
     options = [{"optionId": "allow-once", "kind": "allow_once", "name": "Allow once"},
                {"optionId": "reject-once", "kind": "reject_once", "name": "Reject once"}]
     send(id=key, method="session/request_permission",
-         params={"sessionId": SESSION, "toolCall": tool, "options": options})
+         params={"sessionId": active_session, "toolCall": tool, "options": options})
 
 
 # This program is installed in the fixture's private bin directory.
@@ -110,7 +128,7 @@ for line in sys.stdin:
     key = frame.get("id")
     method = frame.get("method")
     params = frame.get("params", {})
-    if method in ("session/new", "session/load"):
+    if method in ("session/new", "session/load", "session/fork"):
         [worker_gateway] = params["mcpServers"]
         assert worker_gateway["name"] == "ox_workers"
         assert {entry["name"] for entry in worker_gateway["env"]} == {
@@ -120,40 +138,70 @@ for line in sys.stdin:
     if method == "initialize":
         assert params["protocolVersion"] == 1, params
         assert params["clientInfo"]["name"] == "ox", params
-        reply(key, protocolVersion=1, agentInfo={"name": "Antigravity ACP Server", "version": "1.5.19"},
-              agentCapabilities={"loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}},
-                                 "promptCapabilities": {"embeddedContext": True, "image": not (root / "text-only").exists()}},
+        agent_caps = {
+            "loadSession": True,
+            "sessionCapabilities": {"resume": {}, "load": {}, "fork": {}},
+            "promptCapabilities": {"embeddedContext": True, "image": not (root / "text-only").exists()},
+        }
+        if (root / "system-prompt-append").exists():
+            agent_caps["_meta"] = {"antigravity": {"systemPrompt": {"append": True}, "autoReview": True}}
+        reply(key, protocolVersion=1, agentInfo={"name": "Antigravity ACP Server", "version": "1.5.25"},
+              agentCapabilities=agent_caps,
               authMethods=[{"id": "oauth-personal", "name": "Log in with Google"}])
     elif method == "session/new":
         if (root / "signed-out").exists():
             send(id=key, error={"code": -32000, "message": "Authentication required"})
         else:
-            reply(key, sessionId=SESSION, configOptions=config_options())
+            if (root / "worker-session").exists():
+                active_session = WORKER_SESSION
+            reply(key, sessionId=active_session, configOptions=config_options(), models=legacy_models())
+            update("available_commands_update", availableCommands=[
+                {"name": "goal", "description": "Run until the goal is finished"},
+                {"name": "compact", "description": "Compact the session context"},
+            ])
+    elif method == "session/fork":
+        assert params["sessionId"] == SESSION, params["sessionId"]
+        active_session = FORK_SESSION
+        reply(key, sessionId=FORK_SESSION, configOptions=config_options(), models=legacy_models())
     elif method == "session/load":
         assert params["sessionId"] == SESSION, params["sessionId"]
         mode = "accept-edits"
         model = "fixture-gemini-b"
         chunk("user", saved_prompt.read_text(), "user-original")
         chunk("agent", FIRST_REPLY, "agent-original")
-        reply(key, configOptions=config_options())
+        reply(key, configOptions=config_options(), models=legacy_models())
     elif method == "session/set_config_option":
-        assert params["sessionId"] == SESSION, params
+        assert params["sessionId"] == active_session, params
         if params["configId"] == "mode":
-            assert params["value"] == "plan", params
-            mode = "plan"
+            assert params["value"] in ("default", "auto", "plan", "accept-edits"), params
+            mode = params["value"]
+        elif params["configId"] == "thought_level":
+            assert params["value"] in ("low", "high", "xhigh"), params
+            effort = params["value"]
         else:
-            assert params["configId"] == "model" and params["value"] == "fixture-gemini-b", params
-            model = "fixture-gemini-b"
-        reply(key, configOptions=config_options())
+            val = params["value"]
+            if val == "fixture-gemini-b-xhigh":
+                model, effort = "fixture-gemini-b", "xhigh"
+            elif val == "fixture-gemini-b-high":
+                model, effort = "fixture-gemini-b", "high"
+            else:
+                assert val in ("fixture-gemini-a", "fixture-gemini-b"), params
+                model = val
+        reply(key, configOptions=config_options(), models=legacy_models())
     elif method == "session/prompt":
-        assert params["sessionId"] == SESSION, params
+        assert params["sessionId"] == active_session, params
         prompt = params["prompt"]
         assert all(p["type"] in ("resource", "text", "image") for p in prompt), params
         text = next((p["text"] for p in prompt if p["type"] == "text"), "")
         if any(p["type"] == "image" for p in prompt):
             assert not (root / "text-only").exists()
 
-        if text.startswith("<ox-handoff>"):
+        if text.startswith("/goal "):
+            assert mode == "plan", f"expected read worker in plan mode, got {mode}"
+            assert model == "fixture-gemini-b" and effort == "xhigh", (model, effort)
+            chunk("agent", "Antigravity goal worker finished.", "worker-goal-reply")
+            reply(key, stopReason="end_turn")
+        elif text.startswith("<ox-handoff>"):
             assert mode == "plan", "the plan must be applied before the first prompt"
             with worker_mcp(worker_gateway) as call:
                 hosts = call("tools/call", name="list_ox_hosts", arguments={},
@@ -228,8 +276,9 @@ for line in sys.stdin:
                 assert MCP_MEMORY in [m["text"] for m in recalled["structuredContent"]["memories"]]
             chunk("agent", REOPEN_REPLY, "agent-continuation")
             reply(key, stopReason="end_turn")
-        elif text in ("Start in explicit YOLO", ""):
-            assert expect_yolo, expected_args
+        elif text in ("Start in explicit YOLO", "Start with system prompt", ""):
+            if text == "Start in explicit YOLO":
+                assert expect_yolo, expected_args
             chunk("agent", "YOLO fixture response", str(key))
             reply(key, stopReason="end_turn")
         else:

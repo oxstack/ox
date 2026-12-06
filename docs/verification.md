@@ -140,7 +140,7 @@ uses loopback vendors and Brave fixtures.
 
 The official Linux x86_64 Antigravity CLI 1.5.19 advertised its stdio server with `agy acp --help` and accepted ACP `initialize` using OX’s client identity. The signed-out probe used an isolated temporary profile. Session creation, listing, loading and resume returned `Authentication required`. Authenticated requests require a Google sign-in on the host. [Google's ACP documentation](https://antigravity.google/docs/cli/acp/)
 
-The host fixture exercises a Claude Code plan handoff, mode selection, permission replies, cancellation, and history replay over ACP. Pass the Linux Antigravity CLI as the third argument to exercise the real signed-out launch through `ox-host` as well.
+The host fixture exercises a Claude Code plan handoff (with slash-command quoting in carried context), mode selection including `auto`, thinking-level (`thought_level`) selection, advertised slash commands (`available_commands_update`), native `session/fork`, `_meta.antigravity.systemPrompt.append` and `ox://turn-context` fallback, pinned-model Antigravity goal workers, permission replies, cancellation, and history replay over ACP. Pass the Linux Antigravity CLI as the third argument to exercise the real signed-out launch through `ox-host` as well.
 
 ```sh
 python3 app/tests/host_antigravity_session.py /path/to/ox-host /path/to/ox /path/to/agy

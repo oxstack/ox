@@ -1593,10 +1593,10 @@ impl Store {
         self.claude_response(id, answer)
     }
     pub fn terminal_session_id<'a>(&self, id: &'a str) -> io::Result<&'a str> {
-        if self.profile.route.runtime == Runtime::Claude {
-            stock_id(id)
-        } else {
-            Ok(id)
+        match self.profile.route.runtime {
+            Runtime::Claude => stock_id(id),
+            Runtime::Antigravity => Ok(id.strip_prefix("antigravity:").unwrap_or(id)),
+            _ => Ok(id),
         }
     }
 }

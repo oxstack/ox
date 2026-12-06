@@ -62,20 +62,38 @@ struct Session {
     link: pipe::Link,
     worker_gateway: Option<WorkerGateway>,
     owner: Option<String>,
+    fork_from: Option<(String, String)>,
     first_prompt: Option<PromptInput>,
     start_mode: Option<Access>,
+    start_model: Option<String>,
     embedded_context: bool,
+    system_prompt_append: bool,
+    system_prompt_sent: bool,
+    session_fork: bool,
     image_input: bool,
     opening_image_request: Option<String>,
     prompts: BTreeMap<i64, SentPrompt>,
     turn_result: Option<PromptOutcome>,
-    first_context: Option<String>,
+    first_sender: Option<String>,
+    session_instructions: Option<String>,
     first_attachment: Option<crate::memory::Attachment>,
     handoff: bool,
+    worker: bool,
     routine: bool,
     pending: Option<(i64, Pending, Instant)>,
     options: SessionOptions,
     stream: Stream,
+}
+
+#[derive(Default)]
+struct SpawnOptions {
+    saved: Option<SavedSession>,
+    fork_from: Option<(String, String)>,
+    first_prompt: Option<PromptInput>,
+    start_mode: Option<Access>,
+    start_model: Option<String>,
+    handoff: bool,
+    worker: bool,
 }
 
 struct WorkerGateway {
@@ -111,8 +129,10 @@ enum Pending {
     Initialize,
     Open,
     StartMode(Access),
+    StartModel(String),
     Mode(Access),
     Model(String),
+    Effort,
 }
 
 struct SentPrompt {
@@ -331,10 +351,10 @@ impl Store {
                 .agy()
                 .sessions
                 .values()
-                .any(|s| s.first_prompt.is_some())
+                .any(|s| s.first_prompt.is_some() || s.fork_from.is_some())
     }
 
-    /// A cancelled or expired handoff must not send its delayed first turn.
+    /// A cancelled or expired handoff or worker launch must not send its delayed first turn.
     pub fn drop_antigravity_handoff(&mut self) {
         if !self.is_antigravity() {
             return;
@@ -344,12 +364,44 @@ impl Store {
             .sessions
             .iter()
             .find_map(|(generation, session)| {
-                (session.handoff && session.first_prompt.is_some()).then_some(*generation)
+                ((session.handoff || session.worker) && session.first_prompt.is_some())
+                    .then_some(*generation)
             });
         if let Some(generation) = generation {
             self.antigravity_remove(generation);
             self.changed.mark(Changed::THREADS);
         }
+    }
+
+    pub(super) fn antigravity_can_fork(&self, id: &str) -> bool {
+        self.agy_generation(id).is_some_and(|generation| {
+            let session = &self.agy().sessions[&generation];
+            session.session_fork && session.pending.is_none() && session.prompts.is_empty()
+        })
+    }
+
+    pub(super) fn antigravity_fork(&mut self, id: &str) -> io::Result<()> {
+        if !self.antigravity_can_fork(id) {
+            return Err(io::Error::other(
+                "This Antigravity session cannot be forked right now.",
+            ));
+        }
+        let native = native_id(id)
+            .ok_or_else(|| io::Error::other("Unknown Antigravity session ID."))?
+            .to_owned();
+        let preview = self
+            .catalog
+            .get(id)
+            .map(|row| row.title().to_owned())
+            .unwrap_or_default();
+        let start_mode = self
+            .host_start_access(id)
+            .or_else(|| self.antigravity_access(Some(id)));
+        self.antigravity_spawn(SpawnOptions {
+            fork_from: Some((native, preview)),
+            start_mode,
+            ..SpawnOptions::default()
+        })
     }
 
     pub(super) fn antigravity_live(&self) -> Vec<String> {
@@ -417,18 +469,25 @@ impl Store {
         let mode = self
             .routine_resume_access(id)
             .map_or(fixed, |access| self.starting_access(fixed, Some(access)));
-        self.antigravity_spawn(Some(saved), None, mode, false)?;
+        self.antigravity_spawn(SpawnOptions {
+            saved: Some(saved),
+            start_mode: mode,
+            ..SpawnOptions::default()
+        })?;
         self.mark_loading(id);
         Ok(())
     }
 
-    fn antigravity_spawn(
-        &mut self,
-        saved: Option<SavedSession>,
-        first_prompt: Option<PromptInput>,
-        start_mode: Option<Access>,
-        handoff: bool,
-    ) -> io::Result<()> {
+    fn antigravity_spawn(&mut self, opts: SpawnOptions) -> io::Result<()> {
+        let SpawnOptions {
+            saved,
+            fork_from,
+            first_prompt,
+            start_mode,
+            start_model,
+            handoff,
+            worker,
+        } = opts;
         self.seq += 1;
         let generation = self.seq;
         let deliver = Arc::clone(&self.agy().deliver);
@@ -439,8 +498,10 @@ impl Store {
             start_mode == Some(Access::Yolo),
             move |event| deliver(LinkEvent::Antigravity(Event { generation, event })),
         )?;
-        let (first_context, first_attachment) = if first_prompt.is_some() {
-            self.first_turn_context_with_tools(worker_gateway.is_some())
+        let (session_instructions, session_attachment) =
+            self.first_turn_session_instructions(worker_gateway.is_some());
+        let (first_sender, first_attachment) = if first_prompt.is_some() {
+            (self.sender_context(), session_attachment)
         } else {
             (None, None)
         };
@@ -450,16 +511,23 @@ impl Store {
             link,
             worker_gateway,
             owner,
+            fork_from,
             first_prompt,
             start_mode,
+            start_model,
             handoff,
+            worker,
             routine: self.routine_input(),
             embedded_context: false,
+            system_prompt_append: false,
+            system_prompt_sent: false,
+            session_fork: false,
             image_input: false,
             opening_image_request: None,
             prompts: BTreeMap::new(),
             turn_result: None,
-            first_context,
+            first_sender,
+            session_instructions,
             first_attachment,
             pending: None,
             options: SessionOptions::default(),
@@ -500,17 +568,71 @@ impl Store {
         if !self.can_send(None) {
             return Err(io::Error::other("Wait for Antigravity to be ready."));
         }
-        self.antigravity_spawn(
-            None,
-            Some(PromptInput {
+        self.antigravity_spawn(SpawnOptions {
+            first_prompt: Some(PromptInput {
                 text,
                 images: vec![],
             }),
-            self.next_access(),
-            true,
-        )?;
+            start_mode: self.next_access(),
+            handoff: true,
+            ..SpawnOptions::default()
+        })?;
         self.next_preset = None;
         Ok(())
+    }
+
+    /// Start a host-owned Antigravity background worker without disturbing any operator draft.
+    pub fn start_antigravity_worker_as(
+        &mut self,
+        text: String,
+        access: Access,
+        model: Option<String>,
+        sender: crate::surface::Sender,
+    ) -> io::Result<()> {
+        let previous = self.sender.replace(sender);
+        let result = self.start_antigravity_worker(text, access, model);
+        self.sender = previous;
+        result
+    }
+
+    pub fn start_antigravity_worker(
+        &mut self,
+        text: String,
+        access: Access,
+        model: Option<String>,
+    ) -> io::Result<()> {
+        if !self.is_antigravity() {
+            return Err(io::Error::other("Not an Antigravity store."));
+        }
+        if !self.can_send(None) {
+            return Err(io::Error::other("Wait for Antigravity to be ready."));
+        }
+        self.antigravity_spawn(SpawnOptions {
+            first_prompt: Some(PromptInput {
+                text,
+                images: vec![],
+            }),
+            start_mode: Some(access),
+            start_model: model,
+            worker: true,
+            ..SpawnOptions::default()
+        })
+    }
+
+    /// The confirmed model for a live Antigravity session. When a caller pinned a
+    /// combined `agy models` ID (such as `gemini-4-neon-high`) and the session
+    /// confirmed that base model plus effort, report that exact ID so `model_state`
+    /// stays `confirmed`.
+    pub fn antigravity_confirmed_model(&self, id: &str, requested: Option<&str>) -> Option<String> {
+        let generation = self.agy_generation(id)?;
+        let options = &self.agy().sessions[&generation].options;
+        if let Some(requested) = requested
+            && options.matches_model(requested)
+        {
+            return Some(requested.to_owned());
+        }
+        let model = options.capabilities().model;
+        (!model.is_empty()).then_some(model)
     }
 
     pub(super) fn antigravity_submit(&mut self, owner: Option<&str>) -> io::Result<()> {
@@ -531,7 +653,17 @@ impl Store {
             self.antigravity_prompt(generation, input, self.sender_context(), None)?;
             self.restored_drafts.remove(id);
         } else {
-            self.antigravity_spawn(None, Some(input), self.next_access(), false)?;
+            let start_model = self
+                .next_options
+                .take()
+                .map(|options| options.model)
+                .filter(|model| !model.is_empty());
+            self.antigravity_spawn(SpawnOptions {
+                first_prompt: Some(input),
+                start_mode: self.next_access(),
+                start_model,
+                ..SpawnOptions::default()
+            })?;
             self.next_preset = None;
         }
         self.drafts
@@ -556,7 +688,12 @@ impl Store {
             .expect("active session");
         let id = session.owner.clone().expect("prompt needs a session");
         let mut prompt = Vec::new();
-        let mut sent_attachment = None;
+        let mut attachment = attachment;
+        let mut sent_attachment = if session.system_prompt_sent {
+            attachment.take()
+        } else {
+            None
+        };
         if session.embedded_context
             && let Some(context) = context
         {
@@ -565,7 +702,9 @@ impl Store {
                 "resource": {"uri":TURN_CONTEXT_URI, "mimeType":"text/plain", "text":context},
                 "annotations": {"audience":["assistant"]}
             }));
-            sent_attachment = attachment;
+            if sent_attachment.is_none() {
+                sent_attachment = attachment.take();
+            }
         }
         if !session.image_input && !input.images.is_empty() {
             return Err(io::Error::other(IMAGE_UNSUPPORTED));
@@ -774,7 +913,7 @@ impl Store {
         self.agy_generation(id).is_some_and(|generation| {
             matches!(
                 self.agy().sessions[&generation].pending,
-                Some((_, Pending::Mode(_) | Pending::Model(_), _))
+                Some((_, Pending::Mode(_) | Pending::Model(_) | Pending::Effort, _))
             )
         })
     }
@@ -804,19 +943,48 @@ impl Store {
         owner: Option<&str>,
         choice: super::routes_thread::Choice,
     ) -> io::Result<()> {
-        let (Some(id), super::routes_thread::Choice::Model(model)) = (owner, choice) else {
+        let Some(id) = owner else {
+            if let super::routes_thread::Choice::Model(model) = choice {
+                if !crate::claude_models::valid_model(&model) {
+                    return Err(io::Error::other(
+                        "Provide a valid Antigravity model ID such as gemini-4-neon or gemini-4-neon-high.",
+                    ));
+                }
+                self.next_options = Some(super::routes_thread::Options {
+                    model,
+                    ..super::routes_thread::Options::default()
+                });
+                return Ok(());
+            }
             return Err(io::Error::other(
-                "Choose an advertised model in an open Antigravity session.",
+                "Choose an advertised model or effort in an open Antigravity session.",
             ));
         };
         let generation = self
             .agy_generation(id)
             .ok_or_else(|| io::Error::other("Open an Antigravity session first."))?;
-        let (method, params) = self.agy().sessions[&generation]
-            .options
-            .set_model(native_id(id).expect("session ID"), &model)
-            .ok_or_else(|| io::Error::other("Antigravity did not advertise this model."))?;
-        self.antigravity_request(generation, Pending::Model(model), method, params)
+        let native = native_id(id).expect("session ID");
+        match choice {
+            super::routes_thread::Choice::Model(model) => {
+                let (method, params) = self.agy().sessions[&generation]
+                    .options
+                    .set_model(native, &model)
+                    .ok_or_else(|| io::Error::other("Antigravity did not advertise this model."))?;
+                self.antigravity_request(generation, Pending::Model(model), method, params)
+            }
+            super::routes_thread::Choice::Effort(effort) => {
+                let (method, params) = self.agy().sessions[&generation]
+                    .options
+                    .set_effort(native, &effort)
+                    .ok_or_else(|| {
+                        io::Error::other("Antigravity did not advertise this thinking level.")
+                    })?;
+                self.antigravity_request(generation, Pending::Effort, method, params)
+            }
+            super::routes_thread::Choice::Speed(_) => Err(io::Error::other(
+                "Antigravity does not advertise speed tiers.",
+            )),
+        }
     }
 
     fn antigravity_request(
@@ -895,6 +1063,7 @@ impl Store {
         }
         if let Some(input) = session.first_prompt
             && !session.handoff
+            && !session.worker
             && !session.routine
         {
             if self.next_preset.is_none() {
@@ -957,7 +1126,7 @@ impl Store {
     ) -> io::Result<()> {
         let get_owner = |store: &Self| store.agy().sessions[&generation].owner.clone();
         let response = match (pending, result) {
-            (Pending::Mode(_) | Pending::Model(_), Err(error)) => {
+            (Pending::Mode(_) | Pending::Model(_) | Pending::Effort, Err(error)) => {
                 self.post_notice(&error);
                 self.changed.mark(Changed::THREADS);
                 return Ok(());
@@ -972,8 +1141,13 @@ impl Store {
                         "Antigravity did not negotiate ACP protocol version 1.",
                     ));
                 }
-                let caps = &value["agentCapabilities"]["promptCapabilities"];
+                let agent_caps = &value["agentCapabilities"];
+                let caps = &agent_caps["promptCapabilities"];
                 let images = caps["image"] == true;
+                let system_prompt_append =
+                    agent_caps["_meta"]["antigravity"]["systemPrompt"]["append"] == true;
+                let session_fork = agent_caps["sessionCapabilities"]["fork"].is_object()
+                    || agent_caps["session_capabilities"]["fork"].is_object();
                 let owner = get_owner(self);
                 let resumed_images = owner.as_ref().is_some_and(|id| {
                     self.resume_sends.contains(id) && !self.draft_images(Some(id)).is_empty()
@@ -985,6 +1159,8 @@ impl Store {
                     .get_mut(&generation)
                     .expect("active session");
                 session.embedded_context = caps["embeddedContext"] == true;
+                session.system_prompt_append = system_prompt_append;
+                session.session_fork = session_fork;
                 session.image_input = images;
                 if !images
                     && (resumed_images
@@ -995,15 +1171,37 @@ impl Store {
                 {
                     return Err(io::Error::other(IMAGE_UNSUPPORTED));
                 }
-                let id = get_owner(self);
-                let servers: Vec<_> = self.agy().sessions[&generation]
+                let fork_source = session.fork_from.as_ref().map(|(native, _)| native.clone());
+                let servers: Vec<Value> = session
                     .worker_gateway
                     .iter()
-                    .map(|gateway| &gateway.config)
+                    .map(|gateway| gateway.config.clone())
                     .collect();
+                let instructions = if system_prompt_append {
+                    let text = session.session_instructions.clone();
+                    if text.is_some() {
+                        session.system_prompt_sent = true;
+                    }
+                    text
+                } else {
+                    None
+                };
+                let id = get_owner(self);
                 let mut params = json!({"cwd": self.profile.project, "mcpServers":servers});
-                let method = if let Some(id) = id.as_deref() {
-                    if value["agentCapabilities"]["loadSession"] != true {
+                if let Some(instructions) = instructions {
+                    params["_meta"] =
+                        json!({"antigravity": {"systemPrompt": {"append": instructions}}});
+                }
+                let method = if let Some(source) = fork_source {
+                    if !session_fork {
+                        return Err(io::Error::other(
+                            "This Antigravity CLI cannot fork sessions. Update agy and retry.",
+                        ));
+                    }
+                    params["sessionId"] = json!(source);
+                    "session/fork"
+                } else if let Some(id) = id.as_deref() {
+                    if agent_caps["loadSession"] != true {
                         return Err(io::Error::other(
                             "This Antigravity CLI cannot load saved sessions. Update agy and retry.",
                         ));
@@ -1062,7 +1260,7 @@ impl Store {
                         params,
                     );
                 }
-                self.antigravity_ready(generation)?;
+                self.antigravity_apply_start_model_or_ready(generation)?;
             }
             Pending::Mode(access) | Pending::StartMode(access) => {
                 let session = self
@@ -1080,10 +1278,27 @@ impl Store {
                     ));
                 }
                 if matches!(pending, Pending::StartMode(_)) {
-                    self.antigravity_ready(generation)?;
+                    self.antigravity_apply_start_model_or_ready(generation)?;
                 } else if let Some(id) = get_owner(self) {
                     self.changed.transcript(&id);
                 }
+            }
+            Pending::StartModel(model) => {
+                let session = self
+                    .agy_mut()
+                    .sessions
+                    .get_mut(&generation)
+                    .expect("active session");
+                session.options.apply(&value);
+                if value.get("configOptions").is_none() {
+                    session.options.confirm_legacy_model(&model);
+                }
+                if !session.options.matches_model(&model) {
+                    return Err(io::Error::other(format!(
+                        "Antigravity did not confirm the requested model \"{model}\". Nothing was run."
+                    )));
+                }
+                self.antigravity_ready(generation)?;
             }
             Pending::Model(model) => {
                 let session = self
@@ -1098,9 +1313,51 @@ impl Store {
                 let id = session.owner.clone().expect("model session");
                 self.antigravity_publish_options(&id);
             }
+            Pending::Effort => {
+                let session = self
+                    .agy_mut()
+                    .sessions
+                    .get_mut(&generation)
+                    .expect("active session");
+                session.options.apply(&value);
+                let id = session.owner.clone().expect("effort session");
+                self.antigravity_publish_options(&id);
+            }
         }
         self.changed.mark(Changed::THREADS);
         Ok(())
+    }
+
+    fn antigravity_apply_start_model_or_ready(&mut self, generation: i64) -> io::Result<()> {
+        let request = {
+            let session = &self.agy().sessions[&generation];
+            if let Some(model) = session.start_model.as_deref()
+                && !session.options.matches_model(model)
+            {
+                let native = session
+                    .owner
+                    .as_deref()
+                    .and_then(native_id)
+                    .expect("known session");
+                let (method, params) = session.options.set_model(native, model).ok_or_else(|| {
+                    io::Error::other(format!(
+                        "Antigravity did not advertise the requested model \"{model}\". Nothing was run."
+                    ))
+                })?;
+                Some((model.to_owned(), method, params))
+            } else {
+                None
+            }
+        };
+        if let Some((model, method, params)) = request {
+            return self.antigravity_request(
+                generation,
+                Pending::StartModel(model),
+                method,
+                params,
+            );
+        }
+        self.antigravity_ready(generation)
     }
 
     fn antigravity_ready(&mut self, generation: i64) -> io::Result<()> {
@@ -1111,8 +1368,23 @@ impl Store {
             .expect("active session");
         let id = session.owner.clone().expect("open session");
         let first = session.first_prompt.clone();
-        let first_context = session.first_context.take();
+        let forked = session.fork_from.take();
+        let first_sender = session.first_sender.take();
+        let session_instructions = session.session_instructions.take();
+        let system_prompt_sent = session.system_prompt_sent;
         let first_attachment = session.first_attachment.take();
+        let first_context = if system_prompt_sent {
+            first_sender
+        } else {
+            let mut parts = Vec::new();
+            if let Some(sender) = first_sender {
+                parts.push(sender);
+            }
+            if let Some(instructions) = session_instructions {
+                parts.push(instructions);
+            }
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        };
         session.stream.chunk = None;
         let t = self.transcripts.entry(id.clone()).or_default();
         t.loading = false;
@@ -1120,7 +1392,21 @@ impl Store {
         t.verified = true;
         t.error = None;
         self.ended_threads.remove(&id);
-        if let Some(input) = first {
+        if let Some((_, preview)) = forked {
+            let row: ThreadRow = serde_json::from_value(json!({
+                "id":id, "cwd":self.profile.project, "modelProvider":PROVIDER,
+                "preview":preview.chars().take(120).collect::<String>(),
+                "updatedAt":now_secs()
+            }))
+            .map_err(io::Error::other)?;
+            if let Err(e) = save_row(&self.agy().index, &row, 0) {
+                self.post_notice(format!("Could not save Antigravity session metadata: {e}"));
+            }
+            self.catalog.insert(row);
+            self.catalog_revision += 1;
+            self.host_opened = Some(id.clone());
+            self.selected = Some(id.clone());
+        } else if let Some(input) = first {
             let request = crate::handoff::split_claude_turn(&input.text)
                 .map_or(input.text.as_str(), |(_, request)| request);
             let row: ThreadRow = serde_json::from_value(json!({
@@ -1136,13 +1422,15 @@ impl Store {
                 self.catalog.remove(&id);
                 return Err(err);
             }
-            self.agy_mut()
+            let session = self
+                .agy_mut()
                 .sessions
                 .get_mut(&generation)
-                .expect("active session")
-                .first_prompt = None;
+                .expect("active session");
+            session.first_prompt = None;
+            let background = session.routine || session.worker;
             self.host_opened = Some(id.clone());
-            if !self.agy().sessions[&generation].routine {
+            if !background {
                 self.selected = Some(id.clone());
             }
         }
@@ -1156,8 +1444,12 @@ impl Store {
 
     fn antigravity_publish_options(&mut self, id: &str) {
         let caps = self.antigravity_caps(Some(id));
+        let effort = self
+            .agy_generation(id)
+            .and_then(|generation| self.agy().sessions[&generation].options.effort());
         if let Some(t) = self.transcripts.get_mut(id) {
             t.model = (!caps.model.is_empty()).then_some(caps.model);
+            t.effort = effort;
         }
         self.changed.transcript(id);
         self.changed.mark(Changed::THREADS);
@@ -1262,6 +1554,10 @@ impl Store {
         match update {
             wire::Update::Options(value) => {
                 session.options.apply(&value);
+                self.antigravity_publish_options(&id);
+            }
+            wire::Update::Commands(commands) => {
+                session.options.apply_commands(commands);
                 self.antigravity_publish_options(&id);
             }
             wire::Update::Metadata { title: name } => {

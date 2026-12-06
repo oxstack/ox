@@ -1,7 +1,7 @@
 use super::*;
 use crate::routines::{Calendar, Checkpoint, Execution, Lead};
 use ox_desk_core::routines::*;
-use ox_desk_core::runtime::{Billing, Runtime};
+use ox_desk_core::runtime::Billing;
 
 pub(super) const ROUTINE_CLIENT: u64 = u64::MAX;
 const INTERVAL: Duration = Duration::from_secs(2);
@@ -555,9 +555,6 @@ impl Engine {
                     }
                 }
             }
-            if route.model.is_some() && route.route.runtime == Runtime::Antigravity {
-                return Err("Antigravity selects its account model when creating a native session. Leave the model unset for this route.".into());
-            }
             if let Billing::Api(alias) = &route.route.billing
                 && route.model.as_ref().is_some_and(|model| model != alias)
             {
@@ -891,15 +888,19 @@ impl Engine {
         error: String,
         before_send: bool,
     ) -> io::Result<()> {
+        let mut queued = false;
         self.ledger.change(|data| {
             let entry = data.routines.get_mut(&entry.run.id).expect("known run");
+            if before_send {
+                entry.sent = false;
+            }
             entry.run.status = if before_send
                 && entry.run.attempts.len() == 1
                 && entry.definition.backup.is_some()
                 && entry.run.recovered_from.is_none()
             {
-                entry.sent = false;
                 entry.run.thread = None;
+                queued = true;
                 RoutineStatus::Queued
             } else if entry.sent {
                 RoutineStatus::Interrupted
@@ -911,7 +912,11 @@ impl Engine {
             } else {
                 error
             });
-        })
+        })?;
+        if queued {
+            self.routine_clock.next = Instant::now();
+        }
+        Ok(())
     }
 
     pub(super) fn observe_routine_threads(&mut self, scope: &Scope) -> io::Result<()> {
@@ -1029,6 +1034,32 @@ impl Engine {
             self.routine_clock.next = Instant::now();
         }
         Ok(lead.is_some())
+    }
+
+    pub(super) fn record_routine_open_error(
+        &mut self,
+        dispatch: &str,
+        message: &str,
+    ) -> io::Result<()> {
+        let Some(entry) = self
+            .ledger
+            .data
+            .routines
+            .runs
+            .iter()
+            .find(|entry| {
+                entry.run.thread.is_none()
+                    && entry
+                        .run
+                        .attempts
+                        .last()
+                        .is_some_and(|attempt| attempt.dispatch == dispatch)
+            })
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.fail_routine(&entry, message.to_owned(), true)
     }
 
     pub(super) fn record_routine_thread(

@@ -227,9 +227,21 @@ impl Engine {
             .workers
             .in_scope(scope)
             .filter_map(|(id, entry)| {
-                let models = live.store.claude_answering_models(id);
-                (!models.is_empty() && !entry.marks.has_models(models))
-                    .then(|| (id.to_owned(), models.to_vec()))
+                let mut models = live.store.claude_answering_models(id).to_vec();
+                if models.is_empty()
+                    && entry.origin.runtime == ox_desk_core::runtime::Runtime::Antigravity
+                    && live.state.transcripts.get(id).is_some_and(|t| {
+                        !t.detail["last_finished"].is_null()
+                            || t.items.iter().any(|item| item.role == "assistant")
+                    })
+                    && let Some(model) = live
+                        .store
+                        .antigravity_confirmed_model(id, entry.origin.pinned_model.as_deref())
+                {
+                    models.push(model);
+                }
+                (!models.is_empty() && !entry.marks.has_models(&models))
+                    .then(|| (id.to_owned(), models))
             })
             .collect();
         for (id, models) in &answered {
@@ -898,7 +910,7 @@ impl Engine {
                 vec![],
             ),
             ox_desk_core::runtime::Runtime::Antigravity => (
-                handoff::context_turn(&source, &selection, &start.request, true),
+                handoff::antigravity_turn(&source, &selection, &start.request),
                 vec![],
             ),
             ox_desk_core::runtime::Runtime::OpenCode => {

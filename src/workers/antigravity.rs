@@ -122,7 +122,8 @@ pub(super) async fn models(program: &Path, query: &str) -> Result<Vec<Value>, St
         {
             rows.push(json!({
                 "model": id, "display_name": display, "runtime": "antigravity",
-                "billing": "Antigravity account", "tool": "ask_ox_antigravity",
+                "billing": "Antigravity account", "tools": ["ask_ox_antigravity", "start_ox_worker"],
+                "tool": "ask_ox_antigravity",
             }));
         }
     }

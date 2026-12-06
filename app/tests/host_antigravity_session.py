@@ -146,11 +146,11 @@ def run(root, host, helper, log):
         source.act(source_scope, "api", {"start_handoff": dict(handoff, model="fixture/api")})
         api = response(source, "api", {"error"})
         assert "Google account" in api["message"], api
-        source.act(source_scope, "worker", {"start_worker": {"parent": source_id,
-                   "runtime": "antigravity", "mode": "session", "task": "Run unattended"}})
-        worker = response(source, "worker", {"error", "worker_reply"})
-        assert "operator handoff" in (worker.get("message") or worker.get("error") or ""), worker
-        assert not frames_path.exists(), "A rejected API or worker request spawned agy"
+        source.act(source_scope, "worker-api", {"start_worker": {"parent": source_id,
+                   "runtime": "antigravity", "model": "fixture/api", "mode": "session", "task": "Run on API"}})
+        worker_api = response(source, "worker-api", {"error", "worker_reply"})
+        assert "Google account" in (worker_api.get("message") or worker_api.get("error") or ""), worker_api
+        assert not frames_path.exists(), "A rejected API handoff or worker request spawned agy"
 
         source.act(source_scope, "handoff", {"start_handoff": handoff})
         result = response(source, "handoff", {"worker_reply"})
@@ -167,11 +167,22 @@ def run(root, host, helper, log):
         assert origin["relation"] == "handoff" and origin["parent"]["session"] == source_id, origin
         assert origin["started"] == "plan" and row["detail"]["access"] == "plan", row
         assert set(row["detail"]["command_caps"]["models"]) == {"fixture-gemini-a", "fixture-gemini-b"}, row
+        assert "/goal" in (row["detail"]["command_caps"].get("session_commands") or {}), row
+        assert "auto" in row["detail"].get("access_choices", []), row
         target.act(target_scope, "reject", {"answer_ask": [first_ask["id"], 1]}, first_ask["token"])
         finished(target, session)
 
         target.act(target_scope, "select-model", {"model_options": [session, {"model": "fixture-gemini-b"}]})
         target.until(lambda f: (t := timeline_detail(f, session)) and t["model"] == "fixture-gemini-b")
+        target.act(target_scope, "select-effort", {"model_options": [session, {"effort": "xhigh"}]})
+        target.until(lambda f: (t := timeline_detail(f, session)) and t["effort"] == "xhigh")
+        target.act(target_scope, "select-auto", {"set_access": [session, "auto"]})
+        target.until(lambda f: any(
+            c.get("session", {}).get("id") == session and c["session"]["detail"].get("access") == "auto"
+            for c in f.get("changes", [])))
+        target.act(target_scope, "fork-session", {"fork_thread": session})
+        fork_id = response(target, "fork-session", {"opened"})["thread"]
+        assert fork_id == "antigravity:fixture-antigravity-fork", fork_id
         target.act(target_scope, "second-prompt", {"send_text": [session, "Cancel this turn"]})
         second_ask = target.until(ask)
         assert second_ask["id"] != first_ask["id"] and second_ask["thread"] == session, second_ask
@@ -204,9 +215,11 @@ def run(root, host, helper, log):
     assert frames[-1]["params"]["prompt"][-1] == ACP_IMAGE
     methods = [frame["method"] for frame in frames if "method" in frame]
     assert methods == ["initialize", "session/new", "session/set_config_option", "session/prompt",
-                       "session/set_config_option", "session/prompt", "session/cancel", "initialize",
+                       "session/set_config_option", "session/set_config_option", "session/set_config_option",
+                       "initialize", "session/fork", "session/set_config_option",
+                       "session/prompt", "session/cancel", "initialize",
                        "session/load", "session/set_config_option", "session/prompt"], methods
-    print("PASS: Google account handoff carries the plan and ACP streams, changes model, answers, cancels and reopens")
+    print("PASS: Google account handoff carries the plan and ACP streams, changes model/effort/auto, forks, answers, cancels and reopens")
 
 
 def steer(root, host, helper, log):
@@ -453,6 +466,58 @@ def worker_launch(root, host, helper, log):
     print("PASS: Antigravity uses a host-only API key, starts a worker, and receives its result")
 
 
+def antigravity_worker_and_system_prompt(root, host, helper, log):
+    env = setup(root, host, helper)
+    env["CLAUDE_CONFIG_DIR"] = str(root / "project/native")
+    env["OX_MEMORY_PATH"] = str(root / "memory.json")
+    subprocess.run([helper, "memory", "add", PINNED_MEMORY, "--scope", "global", "--pin",
+                    "--sensitivity", "private"], env=env, cwd=root / "project",
+                   stdout=subprocess.DEVNULL, check=True, timeout=8)
+    install_claude(root)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    (root / "system-prompt-append").touch()
+    (root / "worker-session").touch()
+    source_scope = scope(root, "claude")
+    target_scope = scope(root, "antigravity")
+    with session_host(root / "bin/ox-host", root, env, log), \
+            closing(Client(env["OX_HOST_SOCKET"])) as source, \
+            closing(Client(env["OX_HOST_SOCKET"])) as target:
+        ready(source, source_scope)
+        ready(target, target_scope)
+        source.act(source_scope, "source", {"send_text": [None, SOURCE_PLAN]})
+        source_id = response(source, "source", {"opened"})["thread"]
+        finished(source, source_id)
+
+        source.act(source_scope, "agy-worker", {"start_worker": {
+            "parent": source_id,
+            "runtime": "antigravity",
+            "mode": "goal",
+            "permission": "read",
+            "subscription_model": "fixture-gemini-b-xhigh",
+            "task": "Verify the repository state",
+        }})
+        started = response(source, "agy-worker", {"worker_reply"})
+        assert not started.get("error"), started
+        worker_session = started["result"]["session"]
+        assert worker_session == "antigravity:fixture-antigravity-worker", started
+        finished(target, worker_session)
+        state = snapshot(target, target_scope)
+        row = next(r for r in state["sessions"] if r["id"] == worker_session)
+        assert row["detail"]["worker_model"]["pinned_model"] == "fixture-gemini-b-xhigh", row
+        assert row["detail"]["worker_model"]["actual_model"] == "fixture-gemini-b-xhigh", row
+        assert row["detail"]["worker_model"]["model_state"] == "confirmed", row
+        assert row["detail"]["memory_attachment"] == {"entries": 1, "from_parent_host": False}, row
+        assert "Antigravity goal worker finished." in texts(state["transcripts"][worker_session], "assistant")
+
+    frames = [json.loads(line) for line in (root / "agy.jsonl").read_text().splitlines()]
+    new_req = next(f for f in frames if f.get("method") == "session/new")
+    appended = new_req["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+    assert PINNED_MEMORY in appended and "recall_ox_memory" in appended, appended
+    prompt_req = next(f for f in frames if f.get("method") == "session/prompt")
+    assert all(PINNED_MEMORY not in json.dumps(part) for part in prompt_req["params"]["prompt"]), prompt_req
+    print("PASS: Antigravity runs a pinned-model goal worker and delivers OX memory via systemPrompt.append")
+
+
 def check(test, *paths):
     with tempfile.TemporaryDirectory(prefix="ox-host-agy-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
@@ -475,6 +540,7 @@ if __name__ == "__main__":
     paths = [Path(value).resolve(strict=True) for value in sys.argv[1:]]
     check(run, *paths[:2])
     check(worker_launch, *paths[:2])
+    check(antigravity_worker_and_system_prompt, *paths[:2])
     check(steer, *paths[:2])
     check(yolo_with_memory, *paths[:2])
     check(text_only, *paths[:2])

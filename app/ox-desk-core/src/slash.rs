@@ -223,6 +223,18 @@ impl Capabilities {
     }
 
     pub fn choices(&self) -> Vec<(String, String)> {
+        if self.provider == crate::store::antigravity::PROVIDER {
+            return self
+                .session_commands
+                .as_ref()
+                .map(|commands| {
+                    commands
+                        .iter()
+                        .map(|(cmd, hint)| (cmd.clone(), hint.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         let mut rows = vec![
             ("/new", "Start a new session"),
             ("/clear", "Start a new session with empty context"),
