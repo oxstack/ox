@@ -57,6 +57,9 @@ def run(gui, root):
         window.key("Return")
         state = window.wait(lambda s: (t := terminal(s)) is not None and t["exited"], "the shell to exit")
         assert terminal(state)["status"] == "Exited with status 7", terminal(state)
+        window.press("new-terminal", "OX Desktop")
+        window.wait(lambda s: (t := terminal(s)) is not None and t["running"],
+                    "a new shell to start from the exited tab")
         window.press("terminal-back", "OX Desktop")
         window.wait(lambda s: terminal(s) is None, "the workbench to return")
         assert app.poll() is None
