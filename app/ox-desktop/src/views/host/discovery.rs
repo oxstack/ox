@@ -1847,7 +1847,21 @@ impl Host {
                 for row in rows {
                     match row {
                         TimelineRow::Day { day, count, folded } => {
-                            catalog.push(CatalogEntry::Day { day, count, folded })
+                            // In the ordinary Home timeline, the first day disclosure can
+                            // share Activity's keyline and bring a session into view sooner.
+                            let starts_activity = matches!(
+                                catalog.last(),
+                                Some(CatalogEntry::NavigatorHeading("Activity"))
+                            );
+                            if starts_activity {
+                                catalog.pop();
+                            }
+                            catalog.push(CatalogEntry::Day {
+                                day,
+                                count,
+                                folded,
+                                starts_activity,
+                            })
                         }
                         TimelineRow::Thread {
                             key: Branch::Thread(key),

@@ -83,6 +83,7 @@ enum CatalogEntry {
     },
     /// A day group header: its thread count and whether it is folded.
     Day {
+        starts_activity: bool,
         day: Option<chrono::NaiveDate>,
         count: usize,
         folded: bool,
@@ -2930,14 +2931,7 @@ impl Host {
         for entry in entries {
             let (loc, depth, is_last_child, timestamp, result, in_finished_shelf) = match &entry {
                 CatalogEntry::NavigatorHeading(label) => {
-                    rows.push(
-                        row()
-                            .w(width)
-                            .h(px(crate::kit::ROW_HEIGHT))
-                            .px(px(crate::kit::GUTTER))
-                            .child(crate::kit::micro_label(p, *label))
-                            .into_any_element(),
-                    );
+                    rows.push(Self::navigator_section(p, width, label).into_any_element());
                     continue;
                 }
                 CatalogEntry::ProjectShortcut(project) => {
@@ -3396,26 +3390,58 @@ impl Host {
                     ));
                     continue;
                 }
-                CatalogEntry::Day { day, count, folded } => {
+                CatalogEntry::Day {
+                    day,
+                    count,
+                    folded,
+                    starts_activity,
+                } => {
                     let day_val = *day;
                     let title = day_label(day_val, now.date_naive());
-                    rows.push(Self::render_section_header(
-                        p,
-                        width,
-                        SharedString::from(format!("day-{title}")),
-                        SharedString::from(title),
-                        *count,
-                        *folded,
-                        0,
-                        0,
-                        None,
-                        false,
-                        None,
-                        cx.listener(move |s, _, _, cx| {
-                            s.discovery.toggle_day(day_val);
-                            cx.notify();
-                        }),
-                    ));
+                    let id = SharedString::from(format!("day-{title}"));
+                    let toggle = cx.listener(move |s, _, _, cx| {
+                        s.discovery.toggle_day(day_val);
+                        cx.notify();
+                    });
+                    rows.push(if *starts_activity {
+                        let label = format!(
+                            "{title}, {count} {}",
+                            if *count == 1 { "thread" } else { "threads" }
+                        );
+                        Self::navigator_section(p, width, "Activity")
+                            .child(
+                                crate::kit::nav_row(id, label, 24., true, toggle)
+                                    .w_auto()
+                                    .max_w(width * 0.58)
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(p.text(Step::Meta))
+                                            .text_color(rgb(p.muted))
+                                            .child(format!(
+                                                "{title}  {count}  {}",
+                                                if *folded { "▸" } else { "▾" }
+                                            )),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        Self::render_section_header(
+                            p,
+                            width,
+                            id,
+                            title.into(),
+                            *count,
+                            *folded,
+                            0,
+                            0,
+                            None,
+                            false,
+                            None,
+                            toggle,
+                        )
+                    });
                     continue;
                 }
             };
@@ -4385,7 +4411,6 @@ impl Host {
                 ),
             )
             .children(self.defined_notice(p, gutter, cx))
-            .child(self.navigator_menu(p, cx))
             .child(
                 row()
                     .px(gutter)

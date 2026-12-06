@@ -15,6 +15,7 @@ pub(super) struct Navigator {
 pub(super) struct ProjectShortcut {
     pub scope: Group,
     pub name: String,
+    pub location: String,
     pub pinned: bool,
     pub waiting: usize,
 }
@@ -79,19 +80,27 @@ impl Host {
         }
         let mut shortcuts = Vec::new();
         for (scope, (newest, waiting)) in groups {
-            let (name, pinned_at, order) = match &scope {
+            let (name, location, pinned_at, order) = match &scope {
                 Group::Project(id) => {
                     let Some(project) = defined.and_then(|d| d.find(id)) else {
                         continue;
                     };
                     (
                         project.name.clone(),
+                        project.repository.clone().unwrap_or_else(|| {
+                            project
+                                .folders
+                                .first()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_default()
+                        }),
                         project.pinned_at,
                         self.sidebar.defined_project(id, &project.folders).order,
                     )
                 }
                 Group::Folder(path) => (
                     ox_desk_core::projects::folder_name(path),
+                    path.display().to_string(),
                     self.sidebar
                         .project_starred_at(path)
                         .and_then(|at| at.try_into().ok()),
@@ -105,6 +114,7 @@ impl Host {
                 ProjectShortcut {
                     scope,
                     name,
+                    location,
                     pinned,
                     waiting,
                 },
@@ -140,6 +150,24 @@ impl Host {
         rows
     }
 
+    pub(super) fn navigator_section(p: Palette, width: Pixels, label: &str) -> Div {
+        row()
+            .w(width)
+            .h(px(crate::kit::ROW_HEIGHT))
+            .px(px(crate::kit::GUTTER))
+            .gap(px(SPACE_S))
+            .child(div().flex_shrink_0().w(px(10.)).h(px(2.)).bg(rgb(p.accent)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(p.text(Step::Meta))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.muted))
+                    .child(label.to_uppercase()),
+            )
+            .child(div().min_w_0().flex_1().h(px(1.)).bg(rgb(p.line)))
+    }
+
     pub(super) fn project_shortcut_row(
         &self,
         project: &ProjectShortcut,
@@ -148,11 +176,6 @@ impl Host {
         cx: &Context<Self>,
     ) -> AnyElement {
         let scope = project.scope.clone();
-        let detail = if project.waiting == 0 {
-            "›".to_owned()
-        } else {
-            format!("{} waiting  ›", project.waiting)
-        };
         let id = match &scope {
             Group::Project(id) => format!("hub-project-{id}"),
             Group::Folder(path) => format!("hub-folder-{}", path.display()),
@@ -178,23 +201,66 @@ impl Host {
         let button = crate::kit::nav_row(
             id,
             format!("Open project {}", project.name),
-            crate::kit::ROW_HEIGHT,
+            crate::kit::ROW_HEIGHT - 2.,
             true,
             cx.listener(move |s, _, w, cx| s.set_navigator_project(Some(scope.clone()), w, cx)),
         )
+        .border_1()
+        .border_color(rgb(p.line))
+        .bg(rgb(p.surface()))
+        .tooltip(if project.location.is_empty() {
+            project.name.clone()
+        } else {
+            project.location.clone()
+        })
         .child(
             row()
                 .w_full()
                 .gap(px(SPACE_S))
-                .when(project.pinned, |r| r.child(small(p, "★")))
                 .child(
-                    div()
+                    gpui_component::Icon::new(gpui_component::IconName::Folder)
+                        .size(px(16.))
+                        .text_color(rgb(p.accent)),
+                )
+                .child(
+                    col()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .child(project.name.clone()),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(p.text(Step::Ui))
+                                .line_height(p.text(Step::Ui))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.fg))
+                                .child(project.name.clone()),
+                        )
+                        .when(!project.location.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_size(p.text(Step::Meta))
+                                    .line_height(p.text(Step::Meta))
+                                    .text_color(rgb(p.muted))
+                                    .child(project.location.clone()),
+                            )
+                        }),
                 )
-                .child(small(p, detail)),
+                .when(project.waiting > 0, |r| {
+                    r.child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.warning))
+                            .child(format!("{} waiting", project.waiting)),
+                    )
+                })
+                .when(project.pinned, |r| r.child(small(p, "★")))
+                .child(
+                    gpui_component::Icon::new(gpui_component::IconName::ChevronRight)
+                        .size(px(13.))
+                        .text_color(rgb(p.muted)),
+                ),
         );
         let button = if let Some(menu) = menu {
             button
@@ -206,6 +272,8 @@ impl Host {
         div()
             .w(width)
             .h(px(crate::kit::ROW_HEIGHT))
+            .flex()
+            .items_center()
             .px(px(crate::kit::GUTTER))
             .child(button)
             .into_any_element()
@@ -245,14 +313,16 @@ impl Host {
             .gap(px(SPACE_XS))
             .when(scoped, |d| {
                 d.child(
-                    crate::kit::toolbar_button(
-                        p,
-                        "navigator-home",
-                        "‹ Home",
-                        true,
-                        cx.listener(|s, _, w, cx| s.set_navigator_project(None, w, cx)),
-                    )
-                    .self_start(),
+                    row()
+                        .justify_between()
+                        .child(crate::kit::toolbar_button(
+                            p,
+                            "navigator-home",
+                            "‹ Home",
+                            true,
+                            cx.listener(|s, _, w, cx| s.set_navigator_project(None, w, cx)),
+                        ))
+                        .children(self.navigator_project_settings(p, cx)),
                 )
             })
             .child(
@@ -268,6 +338,7 @@ impl Host {
                             .text_size(p.text(Step::Ui) * 1.25)
                             .child(title.clone()),
                     )
+                    .child(self.navigator_tools(p, cx))
                     .child(
                         crate::kit::button(
                             p,
@@ -343,80 +414,69 @@ impl Host {
         }
     }
 
-    pub(super) fn navigator_menu(
-        &self,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn navigator_project_settings(&self, p: Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        let Group::Project(id) = self.navigator.project.as_ref()? else {
+            return None;
+        };
+        let project = self.discovery.defined.as_ref()?.find(id)?.clone();
+        let id = project.id.clone();
         let host = cx.weak_entity();
-        let project = self
-            .navigator
-            .project
-            .as_ref()
-            .and_then(|scope| match scope {
-                Group::Project(id) => self.discovery.defined.as_ref()?.find(id).cloned(),
-                _ => None,
-            });
-        row()
-            .px(px(crate::kit::GUTTER))
-            .gap(px(SPACE_XS))
-            .flex_wrap()
-            .when_some(project, |bar, project| {
-                let id = project.id.clone();
-                let host = host.clone();
-                let meta = self.sidebar.defined_project(&id, &project.folders);
-                let actions = self.defined_project_menu(
-                    &id,
-                    &project.folders,
-                    project.pinned_at.is_some(),
-                    meta.color,
-                    cx,
+        let meta = self.sidebar.defined_project(&id, &project.folders);
+        let actions = self.defined_project_menu(
+            &id,
+            &project.folders,
+            project.pinned_at.is_some(),
+            meta.color,
+            cx,
+        );
+        let settings = crate::kit::toolbar_button(
+            p,
+            "project-settings",
+            "Project settings",
+            true,
+            |_, _, _| {},
+        )
+        .dropdown_menu(move |menu, w, cx| {
+            let mut menu = actions(menu, w, cx).separator();
+            for folder in &project.folders {
+                let (h, pid, folder) = (host.clone(), id.clone(), folder.clone());
+                menu = menu.item(
+                    crate::kit::menu_item(format!("New thread in {}", folder.display())).on_click(
+                        move |_, w, cx| {
+                            let _ = h.update(cx, |s, cx| {
+                                if s.discovery
+                                    .defined
+                                    .as_ref()
+                                    .and_then(|d| d.find(&pid))
+                                    .is_some_and(|p| p.folders.contains(&folder))
+                                {
+                                    s.start_scoped_thread(folder.clone(), None, w, cx);
+                                }
+                            });
+                        },
+                    ),
                 );
-                let settings = crate::kit::toolbar_button(
-                    p,
-                    "project-settings",
-                    "Project settings",
-                    true,
-                    |_, _, _| {},
-                )
-                .dropdown_menu(move |menu, w, cx| {
-                    let mut menu = actions(menu, w, cx).separator();
-                    for folder in &project.folders {
-                        let (h, pid, folder) = (host.clone(), id.clone(), folder.clone());
-                        menu = menu.item(
-                            crate::kit::menu_item(format!("New thread in {}", folder.display()))
-                                .on_click(move |_, w, cx| {
-                                    let _ = h.update(cx, |s, cx| {
-                                        if s.discovery
-                                            .defined
-                                            .as_ref()
-                                            .and_then(|d| d.find(&pid))
-                                            .is_some_and(|p| p.folders.contains(&folder))
-                                        {
-                                            s.start_scoped_thread(folder.clone(), None, w, cx);
-                                        }
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                });
-                bar.child(settings)
+            }
+            menu
+        });
+        Some(settings.into_any_element())
+    }
+
+    fn navigator_tools(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let host = cx.weak_entity();
+        gpui_component::popover::Popover::new("navigator-tools")
+            .trigger(crate::kit::icon(
+                p,
+                "navigator-tools-button",
+                gpui_component::IconName::Ellipsis,
+                "Project & session tools",
+                true,
+                |_, _, _| {},
+            ))
+            .content(move |_, _, cx| {
+                host.update(cx, |s, cx| s.checkout_controls(p, cx))
+                    .unwrap_or_else(|_| div().into_any_element())
             })
-            .child(
-                gpui_component::popover::Popover::new("navigator-tools")
-                    .trigger(crate::kit::toolbar_button(
-                        p,
-                        "navigator-tools-button",
-                        "Project & session tools",
-                        true,
-                        |_, _, _| {},
-                    ))
-                    .content(move |_, _, cx| {
-                        host.update(cx, |s, cx| s.checkout_controls(p, cx))
-                            .unwrap_or_else(|_| div().into_any_element())
-                    }),
-            )
     }
 
     pub(super) fn navigator_footer(

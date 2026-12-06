@@ -18,11 +18,12 @@ use std::{
 };
 
 /// Three control heights on the 4 px grid: inline pills 24, secondary and icon
-/// controls 28, primary buttons and inputs 32. List rows share the primary height.
+/// controls 28, primary buttons and inputs 32.
 pub const CHIP_HEIGHT: f32 = 24.;
 pub const ICON_SIZE: f32 = 28.;
 pub const CONTROL_HEIGHT: f32 = 32.;
-pub const ROW_HEIGHT: f32 = 32.;
+/// One fixed pitch for every item in the virtual session catalog.
+pub const ROW_HEIGHT: f32 = 40.;
 /// A choice toggle is always this tall, so selecting one never changes the
 /// height of the row it sits in or competes with the screen's primary CTA.
 pub const CHOICE_HEIGHT: f32 = ICON_SIZE;
@@ -621,13 +622,6 @@ pub enum SubordinateKind {
 }
 
 impl SubordinateKind {
-    pub const fn badge(self) -> &'static str {
-        match self {
-            Self::Worker => "WKR",
-            Self::Subagent => "SUB",
-        }
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Worker => "Worker",
@@ -649,11 +643,15 @@ impl BranchBadge {
     pub fn label(&self) -> String {
         let chevron = if self.expanded { "▾" } else { "▸" };
         if self.waiting > 0 {
-            format!("{chevron} {} · {} needs", self.count, self.waiting)
+            format!("{chevron} {} · {} waiting", self.count, self.waiting)
         } else if self.running > 0 {
             format!("{chevron} {} · {} live", self.count, self.running)
         } else {
-            format!("{chevron} {}", self.count)
+            format!(
+                "{chevron} {} {}",
+                self.count,
+                if self.count == 1 { "worker" } else { "workers" }
+            )
         }
     }
 }
@@ -719,11 +717,8 @@ impl ListRow {
         }
         label
     }
-    /// A 32 px row: muted pixel glyph, title, an exception marker and a quiet age. Only
-    /// exceptions (running, needs you, error, unread) get a marker; the rest of the
-    /// status (such as "Ended") lives in the tooltip.
-    /// Renders the row with an optional context menu (available on right-click and via an
-    /// explicit `⋯` action button on the trailing edge).
+    /// The title owns the first line. Project, exceptions, worker disclosure and age
+    /// share a second baseline. The square action also opens from the context menu.
     pub fn render_with_menu(
         self,
         p: Palette,
@@ -739,85 +734,38 @@ impl ListRow {
         });
         let is_subordinate = self.depth > 0 || self.subordinate.is_some();
         let running = self.status == Some("Running");
-        let show_waiting = self.status == Some("Needs you");
         let marker = match self.status {
-            Some("Needs you") => Some(p.warning),
-            Some("Error") => Some(p.error),
-            Some("Running") => Some(p.success),
-            Some("Unread") => Some(p.accent),
+            Some("Needs you") => Some((p.warning, "Needs you")),
+            Some("Error") => Some((p.error, "Error")),
+            Some("Running") => Some((p.success, "Live")),
+            Some("Unread") => Some((p.accent, "Unread")),
+            Some("Live in Codex" | "Live in Claude Code") => Some((p.success, "Live")),
             _ => None,
         };
         let stripe_color = self
             .accent
             .map(|c| p.thread_accent(c))
             .or(self.selected.then_some(p.accent));
-        let indent = self.depth.min(3) as f32 * 16.0;
-        let has_result = self.result.is_some();
-        let stacked_result = has_result && p.text_base <= 18;
-        let result_color = if self.result == Some("Failed") {
-            p.error
-        } else {
-            p.accent
-        };
-        let lead_ink = crate::appearance::mix(p.fg, p.muted, 18);
-        let title_ink = if self.selected {
-            p.fg
-        } else if is_subordinate {
-            p.quiet()
-        } else {
-            lead_ink
-        };
-        let title_step = if is_subordinate { Step::Meta } else { Step::Ui };
+        let indent = self.depth.min(3) as f32 * 12.;
         let title = gpui::div()
+            .w_full()
+            .min_w_0()
             .truncate()
-            .text_size(p.text(title_step))
-            .text_color(rgb(title_ink))
-            .when(self.selected, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+            .text_size(p.text(Step::Ui))
+            .line_height(p.text(Step::Ui) + px(1.))
+            .text_color(rgb(if is_subordinate && !self.selected {
+                p.muted
+            } else {
+                p.fg
+            }))
+            .font_weight(if self.selected {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
             .child(self.title);
-        let secondary_project = self.project_tag.as_ref().filter(|_| p.text_base <= 18);
-        let stacked_project = secondary_project.is_some();
-        let title = if let Some(result) = self.result.filter(|_| stacked_result) {
-            let mut detail = result.to_owned();
-            for part in self
-                .project_tag
-                .as_deref()
-                .into_iter()
-                .chain(Some(self.age.as_str()))
-            {
-                if !part.is_empty() {
-                    detail.push_str(" · ");
-                    detail.push_str(part);
-                }
-            }
-            crate::col()
-                .child(title.line_height(p.text(title_step) + px(1.)))
-                .child(
-                    gpui::div()
-                        .truncate()
-                        .text_size(p.text(Step::Label))
-                        .line_height(p.text(Step::Label) + px(1.))
-                        .text_color(rgb(result_color))
-                        .child(detail),
-                )
-        } else if let Some(detail) = self
-            .search_detail
-            .filter(|_| p.text_base <= 18)
-            .or_else(|| secondary_project.map(|project| project.to_string()))
-        {
-            crate::col()
-                .child(title.line_height(p.text(title_step) + px(1.)))
-                .child(
-                    gpui::div()
-                        .truncate()
-                        .text_size(p.text(Step::Label))
-                        .line_height(p.text(Step::Label) + px(1.))
-                        .text_color(rgb(p.quiet()))
-                        .child(detail),
-                )
-        } else {
-            title
-        };
         let id = id.into();
+        let action_group = SharedString::from(format!("session-actions-{id}"));
         let rail_color = match self.status {
             Some("Needs you") => p.warning,
             Some("Running") => p.success,
@@ -826,22 +774,13 @@ impl ListRow {
         let branch_chip = self.branch.map(|branch| {
             let label = branch.label();
             let toggle = branch.toggle;
-            let (bg, border, ink) = if branch.waiting > 0 {
-                (
-                    crate::appearance::mix(p.nav, p.warning, 16),
-                    p.warning,
-                    p.warning,
-                )
+            let ink = if branch.waiting > 0 {
+                p.warning
             } else if branch.running > 0 {
-                (
-                    crate::appearance::mix(p.nav, p.success, 14),
-                    p.success,
-                    p.success,
-                )
+                p.success
             } else {
-                (p.surface(), p.line, p.muted)
+                p.muted
             };
-            let hover_bg = crate::appearance::mix(bg, p.accent, 18);
             let branch_id = ElementId::Name(format!("branch-{id}").into());
             let tip = format!(
                 "{} {} worker{}",
@@ -853,15 +792,10 @@ impl ListRow {
                 .id(branch_id)
                 .flex_shrink_0()
                 .cursor_pointer()
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(CONTROL_RADIUS))
-                .bg(rgb(bg))
-                .border_1()
-                .border_color(rgb(border))
-                .text_size(p.text(Step::Label))
+                .text_size(p.text(Step::Meta))
+                .line_height(p.text(Step::Meta))
                 .text_color(rgb(ink))
-                .hover(move |d| d.bg(rgb(hover_bg)))
+                .hover(move |d| d.text_color(rgb(p.fg)).underline())
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                 })
@@ -874,27 +808,66 @@ impl ListRow {
                 })
                 .child(label)
         });
-        let subordinate_chip = self.subordinate.map(|kind| {
-            gpui::div()
-                .flex_shrink_0()
-                .px(px(4.))
-                .py(px(1.))
-                .rounded(px(CONTROL_RADIUS))
-                .bg(rgb(crate::appearance::mix(p.nav, p.panel, 65)))
-                .border_1()
-                .border_color(rgb(p.line))
-                .text_size(p.text(Step::Label))
-                .text_color(rgb(p.quiet()))
-                .child(kind.badge())
-        });
+        // Metadata stays on one baseline even for deeply nested workers in a narrow tile.
+        // Search matches and results remain available in full in the row tooltip.
+        let context = self.search_detail.or(self.project_tag);
+        let metadata = row()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(SPACE_XS))
+            .text_size(p.text(Step::Meta))
+            .line_height(p.text(Step::Meta))
+            .text_color(rgb(p.muted))
+            .child(crate::activity::cartridge(
+                p,
+                self.cartridge,
+                self.selected || running,
+            ))
+            .when_some(marker, |meta, (ink, state)| {
+                meta.child(
+                    row()
+                        .flex_shrink_0()
+                        .gap(px(3.))
+                        .text_color(rgb(ink))
+                        .child(gpui::div().size(px(4.)).bg(rgb(ink)))
+                        .child(state),
+                )
+            })
+            .when_some(self.result, |meta, result| {
+                meta.child(
+                    gpui::div()
+                        .flex_shrink_0()
+                        .text_color(rgb(if result == "Failed" {
+                            p.error
+                        } else {
+                            p.accent
+                        }))
+                        .child(result),
+                )
+            })
+            .when(self.pinned, |meta| {
+                meta.child(gpui::div().text_color(rgb(p.accent)).child("★"))
+            })
+            .when_some(branch_chip, |meta, chip| meta.child(chip))
+            .when_some(self.subordinate, |meta, kind| meta.child(kind.label()))
+            .child(gpui::div().flex_1().min_w_0().truncate().children(context))
+            .when(!self.age.is_empty(), |meta| {
+                meta.child(
+                    gpui::div()
+                        .flex_shrink_0()
+                        .when(menu_builder.is_some(), |age| {
+                            age.group_hover(action_group.clone(), |s| s.opacity(0.))
+                        })
+                        .child(self.age),
+                )
+            });
         let track = row()
             .relative()
             .w_full()
             .h(px(ROW_HEIGHT))
-            .gap(px(SPACE_S))
-            .pl(px(indent))
-            .when(menu_builder.is_some(), |track| track.pr(px(20.)))
-            .when_some(stripe_color.filter(|_| !is_subordinate), |track, color| {
+            .pl(px(indent + SPACE_XS))
+            .when_some(stripe_color, |track, color| {
                 track.child(
                     gpui::div()
                         .absolute()
@@ -934,86 +907,15 @@ impl ListRow {
                             .bg(rgb(rail_color)),
                     )
             })
-            .child(crate::activity::cartridge(
-                p,
-                self.cartridge,
-                self.selected || running,
-            ))
-            .child(title.flex_1().min_w_0())
-            .when_some(branch_chip, |d, chip| d.child(chip))
-            .when_some(subordinate_chip.filter(|_| !has_result), |d, chip| {
-                d.child(chip)
-            })
-            .when_some(self.result.filter(|_| !stacked_result), |d, result| {
-                d.child(
-                    gpui::div()
-                        .flex_shrink_0()
-                        .text_size(p.text(Step::Label))
-                        .text_color(rgb(result_color))
-                        .child(result),
-                )
-            })
-            .when(self.pinned, |d| {
-                d.child(
-                    gpui::div()
-                        .flex_shrink_0()
-                        .text_size(p.text(Step::Label))
-                        .text_color(rgb(p.accent))
-                        .child("★"),
-                )
-            })
-            .when_some(
-                self.project_tag.filter(|_| !has_result && !stacked_project),
-                |d, tag| {
-                    d.child(
-                        gpui::div()
-                            .flex_shrink_0()
-                            .max_w(px(64.))
-                            .truncate()
-                            .px(px(4.))
-                            .py(px(1.))
-                            .rounded(px(2.))
-                            .bg(rgb(p.surface()))
-                            .text_size(p.text(Step::Label))
-                            .text_color(rgb(p.quiet()))
-                            .child(tag),
-                    )
-                },
-            )
-            .when(show_waiting, |d| {
-                d.child(
-                    gpui::div()
-                        .flex_shrink_0()
-                        .text_size(p.text(Step::Label))
-                        .text_color(rgb(p.warning))
-                        .child("Needs you"),
-                )
-            })
-            .when_some(
-                marker.filter(|_| self.status != Some("Needs you")),
-                |d, color| {
-                    d.child(
-                        gpui::div()
-                            .flex_shrink_0()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(rgb(color)),
-                    )
-                },
-            )
-            .when(!has_result && !self.age.is_empty(), |d| {
-                d.child(
-                    gpui::div()
-                        .flex_shrink_0()
-                        .min_w(px(22.))
-                        .flex()
-                        .justify_end()
-                        .text_size(p.text(Step::Label))
-                        .text_color(rgb(p.quiet()))
-                        .child(self.age),
-                )
-            });
-        let subordinate_bg = crate::appearance::mix(p.nav, p.bg, 48);
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(title)
+                    .child(metadata),
+            );
+        let selected_bg = crate::appearance::mix(p.nav, p.accent, 16);
         let button = Button::new(id.clone())
             .ghost()
             .tab_stop(true)
@@ -1021,16 +923,12 @@ impl ListRow {
             .h(px(ROW_HEIGHT))
             .px(px(SPACE_S))
             .rounded(px(CONTROL_RADIUS))
-            .when(is_subordinate && !self.selected, |b| {
-                b.bg(rgb(subordinate_bg))
-            })
-            .when(self.selected, |b| b.bg(rgb(p.surface())))
+            .when(self.selected, |b| b.bg(rgb(selected_bg)))
             .child(track)
             .accessibility_label(name.clone())
             .tooltip(hint)
             .on_click(click);
         let button = crate::platform::layout_probe::mark(button, &id, &name, true);
-        let action_group = SharedString::from(format!("session-actions-{id}"));
         let action_button: Option<AnyElement> = menu_builder.as_ref().map(|build| {
             let build = build.clone();
             let menu_id = ElementId::Name(format!("row-menu-{id}").into());
@@ -1042,14 +940,15 @@ impl ListRow {
                 |_, _, _| {},
             )
             .size(px(20.))
+            .bg(rgb(if self.selected { selected_bg } else { p.nav }))
+            .opacity(0.)
+            .group_hover(action_group.clone(), |s| s.opacity(1.))
+            .focus(|s| s.opacity(1.))
             .dropdown_menu(move |menu, window, cx| build(menu, window, cx));
             gpui::div()
                 .absolute()
                 .right(px(4.))
-                .top(px((ROW_HEIGHT - 20.) / 2.))
-                .opacity(0.)
-                .group_hover(action_group.clone(), |s| s.opacity(1.))
-                .in_focus(|s| s.opacity(1.))
+                .bottom(px(1.))
                 .child(menu_btn)
                 .into_any_element()
         });
