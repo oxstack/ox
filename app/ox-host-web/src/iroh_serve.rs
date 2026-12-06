@@ -59,7 +59,7 @@ impl Default for Limits {
 /// What a connection the host closes is told.
 const BUSY: u32 = 1;
 const UNPAIRED: u32 = 2;
-/// iroh's own limit of streams open at once, restored when a device pairs.
+/// iroh's own limit of streams open at once, given to a paired device.
 const STREAMS: u32 = 100;
 
 /// The endpoint key of the peer a request arrived from: the connection's
@@ -231,10 +231,10 @@ impl ProtocolHandler for Remote {
                 connection.close(BUSY.into(), b"busy");
                 return Ok(());
             };
+            connection.set_max_concurrent_bi_streams(STREAMS.into());
             serve.await;
             return Ok(());
         }
-        connection.set_max_concurrent_bi_streams(self.limits.unpaired_streams.into());
         let place = self.enter(&connection);
         let since = Instant::now();
         tokio::pin!(serve);
@@ -285,7 +285,16 @@ pub(crate) async fn start_with(app: App, limits: Limits) -> io::Result<(String, 
             crate::relay::Setting::Public
         }))
     };
-    let mut builder = iroh_link::builder().secret_key(key);
+    // Every connection starts with the streams an unpaired key may have: a
+    // limit lowered after the handshake does not take back what was granted.
+    // The API uses no one-way streams.
+    let transport = iroh::endpoint::QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(limits.unpaired_streams.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .build();
+    let mut builder = iroh_link::builder()
+        .secret_key(key)
+        .transport_config(transport);
     let start = setting.as_ref().and_then(crate::relay::home);
     if let Some(setting) = &setting {
         builder = builder.relay_mode(crate::relay::relay_mode(start.as_ref()));

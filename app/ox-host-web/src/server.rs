@@ -1812,6 +1812,21 @@ mod tests {
         assert!(reply.starts_with(b"HTTP/1.1 200"));
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(device.1.close_reason().is_none());
+        // An unpaired key has 8 streams from the handshake on; the ninth
+        // waits. The device that paired has room for more.
+        let many = |connection: iroh::endpoint::Connection, count: usize| async move {
+            let mut open = Vec::new();
+            for _ in 0..count {
+                match tokio::time::timeout(Duration::from_millis(300), connection.open_bi()).await {
+                    Ok(Ok(stream)) => open.push(stream),
+                    _ => break,
+                }
+            }
+            open.len()
+        };
+        let crowd = connect().await;
+        assert_eq!(many(crowd.1.clone(), 12).await, 8);
+        assert_eq!(many(device.1.clone(), 12).await, 12);
         // A device whose key the host knows is not among the unpaired at all.
         let stranger = connect().await;
         let again = device
@@ -1826,6 +1841,47 @@ mod tests {
         listener.stop().await;
         // Stopping closes every connection.
         assert!(closed(again).await && closed(device.1.clone()).await);
+    }
+
+    /// A session socket is opened while its proof is fetched, and the host
+    /// waits 5 seconds for a socket's first message. A proof that took
+    /// longer still opens a session: it goes on a socket opened for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proof_that_came_late_still_opens_a_session() {
+        use futures_util::StreamExt as _;
+        let live = live::start().await;
+        let (origin, listener) = key_listener(&live).await;
+        let invite = live
+            .app
+            .state
+            .lock()
+            .unwrap()
+            .invite(crate::admin::Grants::DEVICE)
+            .unwrap();
+        let invitation = crate::client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = crate::client::register(invitation, "Desktop")
+            .await
+            .unwrap();
+        let paired = crate::client::PairedClient::new(&origin, &credential).unwrap();
+        let mut socket = paired
+            .websocket_with("socket", async {
+                tokio::time::sleep(Duration::from_millis(5500)).await;
+                paired.proof("connect", None).await
+            })
+            .await
+            .unwrap();
+        // The host has not closed it: nothing arrives, or a frame does.
+        let next = tokio::time::timeout(Duration::from_millis(700), socket.next()).await;
+        assert!(
+            !matches!(
+                next,
+                Ok(None
+                    | Some(Err(_))
+                    | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))))
+            ),
+            "{next:?}"
+        );
+        listener.stop().await;
     }
 
     /// Nothing a peer sends on the host key names its identity, only the API
