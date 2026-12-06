@@ -8,6 +8,7 @@
 //! devices) are never readable remotely.
 use ox_desk_core::{file_links::percent_decode_utf8, host_protocol::WorkspaceFile};
 use std::{
+    collections::BinaryHeap,
     fs::{self, File},
     io::Read as _,
     path::{Path, PathBuf},
@@ -219,18 +220,31 @@ fn resolve_candidate(
 fn read_directory(dir: &Path, matched_literal: bool) -> Result<WorkspaceFile, String> {
     let entries =
         fs::read_dir(dir).map_err(|e| format!("Could not read this workspace folder: {e}"))?;
-    let mut names = Vec::new();
+    let mut top: BinaryHeap<String> = BinaryHeap::with_capacity(MAX_DIRECTORY_ENTRIES);
+    let mut total: u64 = 0;
     for entry in entries.flatten() {
+        total = total.saturating_add(1);
         let mut name = entry.file_name().to_string_lossy().into_owned();
+        // Since `name + "/"` always sorts after `name`, any entry whose bare name
+        // already sorts at or after the current maximum of a full bounded heap
+        // cannot enter the preview set; skip `file_type()` for it too.
+        if top.len() == MAX_DIRECTORY_ENTRIES
+            && top.peek().is_some_and(|max| name.as_str() >= max.as_str())
+        {
+            continue;
+        }
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             name.push('/');
         }
-        names.push(name);
+        if top.len() < MAX_DIRECTORY_ENTRIES {
+            top.push(name);
+        } else if top.peek().is_some_and(|max| name < *max) {
+            top.pop();
+            top.push(name);
+        }
     }
-    names.sort_unstable();
-    let total = names.len() as u64;
-    let truncated = names.len() > MAX_DIRECTORY_ENTRIES;
-    names.truncate(MAX_DIRECTORY_ENTRIES);
+    let truncated = total > MAX_DIRECTORY_ENTRIES as u64;
+    let names = top.into_sorted_vec();
     Ok(WorkspaceFile {
         path: dir.to_path_buf(),
         content: Some(names.join("\n")),
@@ -678,5 +692,47 @@ mod tests {
         assert!(!got.is_binary);
         assert!(got.truncated);
         assert_eq!(got.content.as_ref().unwrap().len(), MAX_PREVIEW_BYTES - 1);
+    }
+
+    #[test]
+    fn bounds_large_directory_preview_to_sorted_prefix() {
+        let root = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let big_dir = root.path().join("dataset");
+        fs::create_dir_all(&big_dir).unwrap();
+
+        let mut expected = Vec::new();
+        // Mix directories and files around `/` (ASCII 47) vs `-` (ASCII 45) boundaries.
+        for name in ["item-000", "item-001", "item"] {
+            let p = big_dir.join(name);
+            if name == "item" {
+                fs::create_dir(&p).unwrap();
+                expected.push(format!("{name}/"));
+            } else {
+                fs::write(&p, "x").unwrap();
+                expected.push(name.to_owned());
+            }
+        }
+        for i in 0..260 {
+            let name = format!("entry_{i:04}");
+            if i % 10 == 0 {
+                fs::create_dir(big_dir.join(&name)).unwrap();
+                expected.push(format!("{name}/"));
+            } else {
+                fs::write(big_dir.join(&name), "x").unwrap();
+                expected.push(name);
+            }
+        }
+        expected.sort_unstable();
+        let total_expected = expected.len() as u64;
+        expected.truncate(MAX_DIRECTORY_ENTRIES);
+
+        let got = read(root.path(), &big_dir, None, state.path(), None, None, false).unwrap();
+        assert!(got.is_directory);
+        assert!(got.truncated);
+        assert_eq!(got.total_bytes, total_expected);
+        let actual: Vec<&str> = got.content.as_deref().unwrap().lines().collect();
+        assert_eq!(actual.len(), MAX_DIRECTORY_ENTRIES);
+        assert_eq!(actual, expected);
     }
 }
