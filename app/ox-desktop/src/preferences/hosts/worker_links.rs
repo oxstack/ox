@@ -164,11 +164,11 @@ impl Hosts {
     pub(super) fn worker_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let mut section = crate::kit::col().gap_2();
         let Some(links) = &self.links else {
-            return section.child(button(
+            return section.child(overview::setting(
                 p,
                 "worker-links",
-                "Manage worker hosts…",
-                false,
+                "Worker hosts",
+                "Manage",
                 !self.busy,
                 cx.listener(|s, _, _, cx| s.link_action(Action::WorkerLinks, cx)),
             ));
@@ -287,32 +287,34 @@ impl Hosts {
             };
             let id = incoming.id.clone();
             let grant = before.clone();
-            section = section.child(incoming.label.clone()).child(button(
-                p,
-                ("worker-enabled", i),
-                if grant.may_launch {
-                    "Allow worker launches · On"
-                } else {
-                    "Allow worker launches · Off"
-                },
-                grant.may_launch,
-                !self.busy,
-                cx.listener(move |s, _, _, cx| {
-                    s.worker_access(
-                        id.clone(),
-                        grant.clone(),
-                        WorkerGrant {
-                            may_launch: !grant.may_launch,
-                            ..grant.clone()
-                        },
-                        cx,
-                    )
-                }),
-            ));
+            section = section
+                .child(incoming.label.clone())
+                .child(kit::choice_button(
+                    p,
+                    ("worker-enabled", i),
+                    if grant.may_launch {
+                        "Allow worker launches · On"
+                    } else {
+                        "Allow worker launches · Off"
+                    },
+                    grant.may_launch,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.worker_access(
+                            id.clone(),
+                            grant.clone(),
+                            WorkerGrant {
+                                may_launch: !grant.may_launch,
+                                ..grant.clone()
+                            },
+                            cx,
+                        )
+                    }),
+                ));
             if links.supports_session_moves {
                 let id = incoming.id.clone();
                 let grant = before.clone();
-                section = section.child(button(
+                section = section.child(kit::choice_button(
                     p,
                     ("worker-accept-moves", i),
                     if grant.may_accept_moves { "Accept session moves · On" } else { "Accept session moves · Off" },
@@ -327,7 +329,7 @@ impl Hosts {
             }
             let id = incoming.id.clone();
             let grant = before.clone();
-            section = section.child(button(
+            section = section.child(kit::choice_button(
                 p,
                 ("worker-memory-sync", i),
                 if grant.may_sync_memory {
@@ -353,7 +355,7 @@ impl Hosts {
                 let id = incoming.id.clone();
                 let grant = before.clone();
                 section = section.child(
-                    button(
+                    kit::choice_button(
                         p,
                         ("worker-routine-access", i),
                         if grant.may_manage_routines {
@@ -384,7 +386,7 @@ impl Hosts {
             for level in Level::ALL {
                 let id = incoming.id.clone();
                 let before = before.clone();
-                limits = limits.child(button(
+                limits = limits.child(kit::choice_button(
                     p,
                     format!("worker-ceiling-{i}-{}", level.name()),
                     match level {

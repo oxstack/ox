@@ -1,8 +1,9 @@
 mod add;
+mod overview;
 mod worker_links;
 use crate::{
     appearance::{Palette, Step},
-    kit::{button, field},
+    kit::{self, button, col, field, row},
     platform::hosts::{self, KeyReview, SavedHost},
 };
 use gpui::{prelude::*, *};
@@ -27,6 +28,7 @@ pub(crate) struct Hosts {
     selected: Option<SavedHost>,
     policy: Option<HostPolicy>,
     push: Option<PushService>,
+    pairing: bool,
     pair_policy: Option<HostPolicy>,
     choosing_pair_policy: bool,
     host_service: Option<HostServiceStatus>,
@@ -70,6 +72,8 @@ impl Hosts {
                 .err()
                 .map(ToString::to_string)
                 .unwrap_or_default(),
+            pairing: cx.global::<crate::app::ClientOnly>().0
+                && loaded.as_ref().is_ok_and(Vec::is_empty),
             hosts: loaded.unwrap_or_default(),
             selected: None,
             policy: None,
@@ -509,6 +513,7 @@ impl Hosts {
                 s.busy = false;
                 match result {
                     Ok((host, notice, policy)) => {
+                        s.pairing = false;
                         s.pair_policy = None;
                         s.choosing_pair_policy = false;
                         if clear_fields {
@@ -559,19 +564,22 @@ where
 {
     let installed = service.installed;
     let can_toggle = !busy && service.managed;
-    let status_label = if !service.managed {
-        "User-managed"
-    } else if installed {
-        "On"
-    } else {
-        "Off"
-    };
-    let mut row = div()
-        .flex()
-        .flex_wrap()
-        .gap_2()
-        .items_center()
-        .child(format!("Background host (start at login) · {status_label}"));
+    let mut row = row().w_full().flex_wrap().gap(px(kit::SPACE_S)).child(
+        col()
+            .flex_1()
+            .min_w(px(150.))
+            .max_w_full()
+            .child(
+                div()
+                    .text_size(p.text(Step::Ui))
+                    .text_color(rgb(p.fg))
+                    .child("Start background host at login"),
+            )
+            .child(kit::small(p, service.summary())),
+    );
+    if !service.managed {
+        row = row.child(kit::small(p, "User-managed"));
+    }
     if service.managed {
         for (index, (label, target)) in [("On", true), ("Off", false)].into_iter().enumerate() {
             let click = on_toggle(target);
@@ -589,12 +597,7 @@ where
             ));
         }
     }
-    div().flex().flex_col().gap_1().child(row).child(
-        div()
-            .text_size(p.text(Step::Label))
-            .text_color(rgb(p.muted))
-            .child(service.summary()),
-    )
+    row.p(px(kit::SPACE_S))
 }
 
 /// The paired hosts this desktop can open. Pairings made through Tailscale
@@ -636,21 +639,64 @@ pub(crate) fn host_renamed(host: &SavedHost, name: &str, cx: &mut App) {
 impl Render for Hosts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(super::layout::heading(p, "Hosts"))
-            .child(crate::kit::small(p, "Paired with this desktop"));
-        if !cx.global::<crate::app::ClientOnly>().0 {
-            list = list.child(crate::kit::choice_button(
-                p,
-                "local-host",
-                "This computer",
-                self.selected.is_none(),
-                !self.busy,
-                cx.listener(|s, _, _, cx| s.select(None, cx)),
-            ));
+        let local = !cx.global::<crate::app::ClientOnly>().0;
+        let machines = self.hosts.len() + usize::from(local);
+        let header = row()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(kit::SPACE_S))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(super::layout::heading(p, "Hosts"))
+                    .child(kit::small(
+                        p,
+                        match (local, self.hosts.len()) {
+                            (true, 0) => "Local host".to_owned(),
+                            (true, n) => format!("1 local · {n} paired"),
+                            (false, 1) => "1 paired host".to_owned(),
+                            (false, n) => format!("{n} paired hosts"),
+                        },
+                    )),
+            )
+            .when(!self.pairing, |bar| {
+                bar.child(button(
+                    p,
+                    "show-pair-host",
+                    "Pair a host",
+                    self.review.is_none(),
+                    !self.busy,
+                    cx.listener(|s, _, window, cx| {
+                        s.pairing = true;
+                        let field = s.address.clone();
+                        window.on_next_frame(move |window, cx| {
+                            field.read(cx).focus_handle(cx).focus(window, cx)
+                        });
+                        cx.notify();
+                    }),
+                ))
+            });
+        let mut roster = kit::inline_sheet(p, "host-directory");
+        if local {
+            roster = roster.child(
+                overview::MachineRow {
+                    name: "This computer".into(),
+                    detail: format!(
+                        "Local · {} · {}",
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    ),
+                    icon: gpui_component::IconName::SquareTerminal,
+                }
+                .button(
+                    p,
+                    "local-host",
+                    self.selected.is_none(),
+                    !self.busy,
+                    cx.listener(|s, _, _, cx| s.select(None, cx)),
+                ),
+            );
         }
         for host in &self.hosts {
             let host = host.clone();
@@ -664,10 +710,9 @@ impl Render for Hosts {
             let origin = host.origin.clone();
             if host.is_legacy_tailscale() {
                 // An old pairing cannot be opened; it can only be removed.
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_col()
+                roster = roster.child(
+                    col()
+                        .p(px(kit::SPACE_S))
                         .gap_1()
                         .child(host.name.clone())
                         .child(
@@ -687,38 +732,35 @@ impl Render for Hosts {
                 );
                 continue;
             }
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        crate::kit::choice_button(
-                            p,
-                            format!("host-{}", host.id),
-                            host.name.clone(),
-                            self.selected.as_ref().is_some_and(|h| h.id == host.id),
-                            !self.busy,
-                            cx.listener(move |s, _, _, cx| s.select(Some(host.clone()), cx)),
-                        )
-                        .tooltip(origin),
-                    )
-                    .child(
-                        div()
-                            .text_size(p.text(Step::Label))
-                            .text_color(rgb(p.muted))
-                            .child(address),
-                    ),
+            roster = roster.child(
+                overview::MachineRow {
+                    name: host.name.clone().into(),
+                    detail: address,
+                    icon: gpui_component::IconName::Globe,
+                }
+                .button(
+                    p,
+                    format!("host-{}", host.id),
+                    self.selected.as_ref().is_some_and(|h| h.id == host.id),
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| s.select(Some(host.clone()), cx)),
+                )
+                .tooltip(origin),
             );
         }
-        let fleet = list;
-        let mut list = crate::kit::col().gap_3();
-        if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
+        let mut list = col().min_w_0().gap(px(kit::SPACE_XS));
+        if self.selected.is_some() || local {
             let name = self
                 .selected
                 .as_ref()
                 .map_or("This computer", |host| host.name.as_str());
-            list = list.child(super::layout::section(p, format!("Manage · {name}")));
+            list = list.child(
+                col()
+                    .gap(px(kit::SPACE_XS))
+                    .py(px(kit::SPACE_S))
+                    .child(kit::micro_label(p, "HOST SETTINGS"))
+                    .child(super::layout::heading(p, name.to_owned())),
+            );
             list = list.child(self.worker_controls(p, cx));
         }
         if let Some(host) = self.selected.clone() {
@@ -734,7 +776,11 @@ impl Render for Hosts {
                         .items_center()
                         .child(
                             div()
-                                .text_size(p.text(Step::Label))
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(crate::appearance::LABEL_FONT)
+                                .text_size(p.text(Step::Meta))
                                 .text_color(rgb(p.muted))
                                 .child(host.origin.clone()),
                         )
@@ -774,21 +820,19 @@ impl Render for Hosts {
                                 );
                             }),
                         ))
-                        .child(button(
+                        .child(kit::danger_button(
                             p,
                             "revoke-desktop",
                             "Revoke this desktop",
-                            false,
                             !self.busy,
                             cx.listener(move |s, _, _, cx| {
                                 s.remove(revoke.clone(), true, cx);
                             }),
                         ))
-                        .child(button(
+                        .child(kit::danger_button(
                             p,
                             "forget-host",
                             "Forget on this desktop",
-                            false,
                             !self.busy,
                             cx.listener(move |s, _, _, cx| s.remove(forget.clone(), false, cx)),
                         )),
@@ -832,11 +876,11 @@ impl Render for Hosts {
                             )),
                     );
             } else {
-                list = list.child(button(
+                list = list.child(overview::setting(
                     p,
                     "edit-host-details",
-                    "Edit host name and labels…",
-                    false,
+                    "Host name and labels",
+                    "Edit",
                     !self.busy,
                     cx.listener(|s, _, w, cx| s.edit_profile(w, cx)),
                 ));
@@ -917,11 +961,11 @@ impl Render for Hosts {
                     cx.listener(move |s, _, _, cx| s.edit_host_service(Some(target), cx))
                 })
             } else {
-                div().child(button(
+                div().child(overview::setting(
                     p,
                     "check-host-login-service",
-                    "Background host (start at login)…",
-                    false,
+                    "Background host at login",
+                    "Configure",
                     !self.busy,
                     cx.listener(|s, _, _, cx| s.edit_host_service(None, cx)),
                 ))
@@ -947,11 +991,11 @@ impl Render for Hosts {
                 }
                 list = list.child("Host mode policy").child(choices);
             } else {
-                list = list.child(button(
+                list = list.child(overview::setting(
                     p,
                     "edit-host-mode",
-                    "Host mode policy…",
-                    false,
+                    "Host mode policy",
+                    "Configure",
                     !self.busy,
                     cx.listener(|s, _, _, cx| s.edit_policy(None, cx)),
                 ));
@@ -967,7 +1011,7 @@ impl Render for Hosts {
                         enabled,
                         ..current.clone()
                     };
-                    choices = choices.child(button(
+                    choices = choices.child(kit::choice_button(
                         p,
                         ("host-push", index),
                         label,
@@ -1006,11 +1050,11 @@ impl Render for Hosts {
                         }
                     ));
             } else {
-                list = list.child(button(
+                list = list.child(overview::setting(
                     p,
                     "edit-host-push",
-                    "Push alerts…",
-                    false,
+                    "Phone push alerts",
+                    "Configure",
                     !self.busy,
                     cx.listener(|s, _, _, cx| s.edit_push(None, cx)),
                 ));
@@ -1057,7 +1101,7 @@ impl Render for Hosts {
                     ("Update when idle", Command::UpdateWhenIdle, false),
                     ("Refresh", Command::Status, false),
                 ] {
-                    controls = controls.child(button(
+                    controls = controls.child(kit::choice_button(
                         p,
                         label,
                         label,
@@ -1080,21 +1124,40 @@ impl Render for Hosts {
             }
         }
         let detail = list;
-        let mut list = super::layout::section(p, "Pair host")
-            .child("Run ox host pair on the other machine and paste the invitation here. Add --terminal there to allow shells and subscription sign-in from this desktop, and --worker-host to let this computer run workers on it. Enter only the address when that host is waiting in a pairing window.")
-            .child(super::layout::field(p, "Invitation or address", super::rail::form_input(&self.address, self.busy)));
+        let mut page = col().min_w_0().gap(px(kit::SPACE_M)).child(header);
+        if self.busy {
+            page = page.child(kit::small(p, "Contacting host…"));
+        }
+        if !self.notice.is_empty() {
+            page = page.child(kit::banner_tone(
+                p,
+                "host-management-result",
+                if self.failed { p.error } else { p.success },
+                self.notice.clone(),
+            ));
+        }
+        if machines != 0 {
+            page = page.child(roster);
+        }
+        if !self.pairing {
+            return page.child(detail);
+        }
+        let mut list = kit::inline_sheet(p, "host-pairing-form").p(px(kit::SPACE_M)).gap(px(kit::SPACE_S))
+            .child(super::layout::heading(p, "Pair a host"))
+            .child(kit::small(p, "Run ox host pair on the other machine and paste its invitation here. You can also use its address during a pairing window."))
+            .child(super::rail::form_input(&self.address, self.busy));
+        let mut options = row().flex_wrap().gap(px(kit::SPACE_S));
         if !cx.global::<crate::app::ClientOnly>().0 {
             let entry = add::Entry::parse(&self.address.read(cx).value());
             let window = !entry.address.is_empty() && entry.is_window();
             let ticked = self.link_workers && !window;
-            list = list.child(button(
+            options = options.child(kit::toolbar_button(
                 p,
                 "add-host-workers",
                 format!(
-                    "{} Also let this computer run workers on it",
+                    "{} Allow workers from this computer",
                     if ticked { "☑" } else { "☐" }
                 ),
-                false,
                 !self.busy && !window,
                 cx.listener(|s, _, _, cx| {
                     s.link_workers = !s.link_workers;
@@ -1110,7 +1173,7 @@ impl Render for Hosts {
                 );
             }
         }
-        list = list.child(button(
+        options = options.child(kit::toolbar_button(
             p,
             "pair-mode",
             format!(
@@ -1118,13 +1181,13 @@ impl Render for Hosts {
                 self.pair_policy
                     .map_or("Use host setting", HostPolicy::label)
             ),
-            false,
             !self.busy,
             cx.listener(|s, _, _, cx| {
                 s.choosing_pair_policy = !s.choosing_pair_policy;
                 cx.notify();
             }),
         ));
+        list = list.child(options);
         if self.choosing_pair_policy {
             let mut modes = div().flex().gap_2().flex_wrap();
             for (index, choice) in std::iter::once(None)
@@ -1146,29 +1209,16 @@ impl Render for Hosts {
             }
             list = list.child(modes);
         }
-        list = list.child(button(
-            p,
-            "add-host",
-            "Pair host",
-            true,
-            !self.busy,
-            cx.listener(|s, _, w, cx| s.add(w, cx)),
-        ));
-        crate::kit::col()
-            .gap_3()
-            .when(self.busy, |view| {
-                view.child(crate::kit::small(p, "Contacting host…"))
-            })
-            .when(!self.notice.is_empty(), |view| {
-                view.child(crate::kit::banner_tone(
-                    p,
-                    "host-management-result",
-                    if self.failed { p.error } else { p.success },
-                    self.notice.clone(),
-                ))
-            })
-            .child(fleet)
-            .child(list)
-            .child(detail)
+        list = list
+            .child(kit::small(p, "For shell access or subscription sign-in, add --terminal to the command. Add --worker-host to allow worker jobs."))
+            .child(row().flex_wrap().gap(px(kit::SPACE_S)).child(button(
+                p, "add-host", "Pair host", self.review.is_none(), !self.busy,
+                cx.listener(|s, _, w, cx| s.add(w, cx)),
+            )).child(kit::toolbar_button(p, "cancel-pair-host", "Cancel", !self.busy,
+                cx.listener(|s, _, _, cx| {
+                    s.pairing = false;
+                    cx.notify();
+                }))));
+        page.child(list).child(detail)
     }
 }
