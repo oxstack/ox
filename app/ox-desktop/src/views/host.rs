@@ -3976,6 +3976,7 @@ impl Host {
     pub(crate) fn workspace_brand(
         &self,
         p: Palette,
+        show_tools: bool,
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -3992,23 +3993,30 @@ impl Host {
                 .flex_shrink_0()
                 .gap(px(SPACE_XS))
                 .child(activity::horizon(p, &crate::sky::now(cx)))
-                .child(
-                    div()
-                        .id("host-strip-marquee")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
-                        .child(activity::marquee(p, hot, true)),
-                )
+                .when(show_tools, |bar| {
+                    bar.child(
+                        div()
+                            .id("host-strip-marquee")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
+                            .child(activity::marquee(p, hot, true)),
+                    )
+                })
+                .when(!show_tools, |bar| {
+                    bar.child(activity::marquee(p, false, true))
+                })
                 .child(div().flex_1())
-                .child(crate::kit::icon(
-                    p,
-                    "hide-sidebar",
-                    gpui_component::IconName::PanelLeftClose,
-                    "Hide sidebar",
-                    true,
-                    cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
-                ))
-                .child(self.palette_button(cx))
+                .when(show_tools, |bar| {
+                    bar.child(crate::kit::icon(
+                        p,
+                        "hide-sidebar",
+                        gpui_component::IconName::PanelLeftClose,
+                        "Hide sidebar",
+                        true,
+                        cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
+                    ))
+                    .child(self.palette_button(cx))
+                })
                 .into_any_element(),
         )
     }

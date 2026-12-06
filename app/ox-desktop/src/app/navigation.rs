@@ -2,6 +2,7 @@
 use super::{Workspace, fleet::Page};
 use crate::{appearance::Palette, chrome, kit};
 use gpui::{prelude::*, *};
+use gpui_component::IconName;
 
 impl Workspace {
     fn show_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -42,6 +43,15 @@ impl Workspace {
     ) -> impl IntoElement {
         let radii = gpui_component::window_corner_radii(window, cx);
         let workbench = self.page.is_none() && self.settings.is_none() && !self.searching;
+        let tab = |button: gpui_component::button::Button, selected, icon| {
+            button
+                .icon(icon)
+                .flex_shrink_0()
+                .rounded(px(kit::CONTROL_RADIUS))
+                .border_0()
+                .border_b(px(2.))
+                .border_color(rgb(if selected { p.accent } else { p.nav }))
+        };
         let mut tabs = kit::row()
             .id("workspace-host-tabs")
             .flex_1()
@@ -49,7 +59,7 @@ impl Workspace {
             .overflow_x_scroll()
             .gap(px(kit::SPACE_XS));
         if self.local.is_some() {
-            tabs = tabs.child(
+            tabs = tabs.child(tab(
                 kit::choice_button(
                     p,
                     "choose-local",
@@ -62,9 +72,10 @@ impl Workspace {
                         s.page = None;
                         cx.notify();
                     }),
-                )
-                .flex_shrink_0(),
-            );
+                ),
+                workbench && self.active.is_none(),
+                IconName::SquareTerminal,
+            ));
         }
         let saved = &cx.global::<crate::preferences::HostDirectory>().0;
         let paired = !saved.is_empty();
@@ -77,7 +88,7 @@ impl Workspace {
             };
             let selected = self.active == id && workbench;
             let host = host.clone();
-            tabs = tabs.child(
+            tabs = tabs.child(tab(
                 kit::choice_button(
                     p,
                     format!("select-host-{}", host.id),
@@ -85,14 +96,21 @@ impl Workspace {
                     selected,
                     true,
                     cx.listener(move |s, _, w, cx| s.select(host.clone(), w, cx)),
-                )
-                .flex_shrink_0(),
-            );
+                ),
+                selected,
+                IconName::Globe,
+            ));
         }
         let waiting: usize = self.inventory.values().map(|h| h.read(cx).waiting()).sum();
+        let visible = self.visible_host().is_some();
         let brand = self
-            .visible_host()
-            .and_then(|host| host.update(cx, |host, cx| host.workspace_brand(p, window, cx)));
+            .active
+            .as_ref()
+            .and_then(|id| self.hosts.get(id))
+            .or(self.local.as_ref())
+            .and_then(|host| {
+                host.update(cx, |host, cx| host.workspace_brand(p, visible, window, cx))
+            });
         let leading = chrome::leading_controls(p, window, cx);
         let trailing = chrome::trailing_controls(p, window, cx);
         chrome::drag_strip("workspace-titlebar", window, cx)
@@ -108,16 +126,21 @@ impl Workspace {
             .gap(px(kit::SPACE_XS))
             .children(leading)
             .children(brand)
-            .child(kit::choice_button(
-                p,
-                "manage-hosts",
-                "Hosts",
-                self.settings.is_some(),
-                true,
-                cx.listener(|s, _, w, cx| s.show_hosts(w, cx)),
-            ))
-            .child(chrome::control_separator(p))
             .child(tabs)
+            .child(chrome::control_separator(p))
+            .child(
+                kit::choice_button(
+                    p,
+                    "manage-hosts",
+                    "Hosts",
+                    self.settings.is_some()
+                        || self.page == Some(Page::Projects)
+                        || self.page == Some(Page::Sessions),
+                    true,
+                    cx.listener(|s, _, w, cx| s.show_hosts(w, cx)),
+                )
+                .icon(IconName::Globe),
+            )
             .when(
                 paired || waiting > 0 || self.page == Some(Page::Inbox),
                 |bar| {

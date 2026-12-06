@@ -1,19 +1,31 @@
-//! The friendly empty state: what the main area shows before any thread is selected.
-//! Composer first: the ox, the greeting and the project, then the composer itself.
+//! The draft and its host, repository and agent share one reading column.
 use super::Workbench;
 use crate::appearance::{Palette, Step};
-use crate::kit::{SPACE_L, button, col, row};
+use crate::kit::{SPACE_S, col, row, toolbar_button};
 use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::runtime::{Billing, Runtime};
+use std::sync::{Arc, LazyLock};
+
+// All panes share one GPUI image identity, including after a tab switch.
+static WORKSTATION: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../../assets/workstation.png").to_vec(),
+    ))
+});
 
 /// Ask the host to open its folder picker, so a user with no thread can open a project.
 pub(in crate::views) struct OpenProject;
 impl EventEmitter<OpenProject> for Workbench {}
 
 impl Workbench {
-    /// The empty main area: the ox above "What shall we work on?", the project name and
-    /// `dock`, the centred composer column. Typing in it starts the new session.
-    pub(super) fn empty_state(&mut self, p: Palette, dock: Div, cx: &mut Context<Self>) -> Div {
+    pub(super) fn empty_state(
+        &mut self,
+        p: Palette,
+        dock: Div,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let project = self
             .project
             .file_name()
@@ -28,10 +40,8 @@ impl Workbench {
             .link
             .remote()
             .map_or("This computer", |host| host.name.as_str());
-        let connection = format!(
-            "{project} · {} · {billing} · {host}",
-            self.route.runtime.name()
-        );
+        let roomy = self.pane_width >= px(575.) && height >= px(565.);
+        let tiny = height < px(430.);
         let frame = self.mascot_frame;
         let choose_project =
             self.link.remote().is_none() && crate::platform::onboarding::is_home(&self.project);
@@ -41,56 +51,97 @@ impl Workbench {
                     && store.selected().is_none()
                     && store.draft(None).trim().is_empty()
             });
-        col()
+        let heading = col()
             .flex_1()
-            .min_h_0()
-            .items_center()
-            .justify_center()
+            .min_w_0()
+            .gap(px(7.))
+            .child(
+                row()
+                    .gap(px(SPACE_S))
+                    .child(div().w(px(18.)).h(px(2.)).bg(rgb(p.accent)))
+                    .child(
+                        div()
+                            .font_family(crate::appearance::LABEL_FONT)
+                            .text_size(p.text(Step::Label))
+                            .text_color(rgb(p.muted))
+                            .truncate()
+                            .child(project),
+                    ),
+            )
             .child(
                 div()
-                    .id("empty-mascot")
-                    .cursor_pointer()
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new("READY PLAYER ONE · Click to trot")
-                            .build(window, cx)
+                    .text_size(if tiny {
+                        p.text(Step::Title)
+                    } else {
+                        p.text(Step::Display) * 1.22
                     })
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.mascot_frame = (s.mascot_frame + 1) % 8;
-                        cx.notify();
-                    }))
-                    .child(crate::activity::ox(p, frame, 4.)),
-            )
-            .child(
-                div()
-                    .mt(px(SPACE_L))
-                    .text_size(p.text(Step::Title) * 1.1)
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.fg))
-                    .child("What shall we work on?"),
+                    .child("Start a thread"),
             )
-            .child(
-                div()
-                    .mt(px(6.))
-                    .max_w_full()
-                    .text_align(TextAlign::Center)
-                    .text_size(p.text(Step::Meta))
-                    .text_color(rgb(p.muted))
-                    .child(connection),
-            )
-            .child(div().mt(px(24.)).w_full().child(dock))
+            .when(!tiny, |v| {
+                v.child(
+                    row()
+                        .min_w_0()
+                        .gap(px(SPACE_S))
+                        .child(crate::activity::cartridge(
+                            p,
+                            crate::activity::cartridge_for_route(&self.route),
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(p.text(Step::Ui))
+                                .text_color(rgb(p.muted))
+                                .child(format!(
+                                    "{} · {billing} · {host}",
+                                    self.route.runtime.name()
+                                )),
+                        ),
+                )
+            });
+        let art_width = if roomy { 220. } else { 57. };
+        let hero = row().w_full().gap(px(12.)).child(heading).child(
+            div()
+                .id("empty-mascot")
+                .relative()
+                .w(px(art_width))
+                .h(px(art_width * (300. / 441.)))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .tooltip(|window, cx| {
+                    gpui_component::tooltip::Tooltip::new("Click to trot").build(window, cx)
+                })
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.mascot_frame = (s.mascot_frame + 1) % 8;
+                    cx.notify();
+                }))
+                .when(roomy, |v| v.child(img(WORKSTATION.clone()).size_full()))
+                .when(!roomy || frame != 0, |v| {
+                    v.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(if roomy { f32::from(frame) * 6. } else { 0. }))
+                            .child(crate::activity::ox(p, frame, 2.)),
+                    )
+                }),
+        );
+        let actions = row().w_full().flex_wrap().gap(px(SPACE_S))
             .when(choose_project, |view| {
-                view.child(row().mt_2().child(button(
+                view.child(toolbar_button(
                     p,
                     "choose-project",
                     "Choose project folder…",
-                    false,
                     true,
                     cx.listener(|_, _, _, cx| cx.emit(OpenProject)),
-                )))
+                ))
             })
             .when(offer_setup, |view| {
-                view.child(row().mt_2().child(button(
-                    p, "project-setup-starter", "Get project setup help", false, true,
+                view.child(toolbar_button(
+                    p, "project-setup-starter", "Get project setup help", true,
                     cx.listener(|s, _, _, cx| {
                         if let Some(store) = s.store.as_mut()
                             && store.selected().is_none()
@@ -101,19 +152,31 @@ impl Workbench {
                             cx.notify();
                         }
                     }),
-                )))
+                ))
             })
-            .child(
-                div()
-                    .mt(px(12.))
-                    .font_family(crate::appearance::LABEL_FONT)
-                    .text_size(p.text(Step::Label) * 0.9)
-                    .text_color(rgb(p.quiet()))
-                    .child(if self.route.runtime == Runtime::OpenCode {
-                        "Type /model to choose a model"
-                    } else {
-                        "PASTE OR DROP SCREENSHOTS & FILES · @ TO MENTION · / FOR COMMANDS"
-                    }),
-            )
+            .child(div().flex_1())
+            .when(!tiny, |v| v.child(div().text_size(p.text(Step::Meta)).text_color(rgb(p.quiet()))
+                .child(if self.route.runtime == Runtime::OpenCode {
+                    "Type /model to choose a model"
+                } else {
+                    "Drop files   ·   @ mention   ·   / commands"
+                })));
+        col().flex_1().min_h_0().child(
+            col()
+                .id("new-thread-content")
+                .size_full()
+                .overflow_y_scroll()
+                .child(div().flex_1())
+                .child(
+                    col()
+                        .flex_shrink_0()
+                        .w_full()
+                        .gap(px(if tiny { 4. } else { 12. }))
+                        .child(hero)
+                        .child(dock)
+                        .child(actions),
+                )
+                .child(div().flex_1()),
+        )
     }
 }

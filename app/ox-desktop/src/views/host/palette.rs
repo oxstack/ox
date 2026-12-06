@@ -1,4 +1,5 @@
 use super::*;
+use crate::activity::cartridge_for_route;
 use crate::appearance::Step;
 use crate::kit::field;
 use crate::views::worker_sheet::LaunchKind;
@@ -46,18 +47,6 @@ impl Section {
             Self::Settings => "SETTINGS",
             Self::Commands => "COMMANDS",
         }
-    }
-}
-
-fn cartridge_for(route: &Route) -> Cartridge {
-    if route.is_api() {
-        return Cartridge::Api;
-    }
-    match route.runtime {
-        Runtime::Codex => Cartridge::Codex,
-        Runtime::Claude => Cartridge::Claude,
-        Runtime::Antigravity => Cartridge::Antigravity,
-        Runtime::OpenCode => Cartridge::Api,
     }
 }
 
@@ -157,12 +146,12 @@ impl Target {
     fn cartridge(&self) -> Option<Cartridge> {
         match self {
             Self::Project(_, route) | Self::Route(_, route) | Self::NewThreadOn(route) => {
-                Some(cartridge_for(route))
+                Some(cartridge_for_route(route))
             }
             Self::Fleet(destination) => destination
                 .scope
                 .as_ref()
-                .map(|scope| cartridge_for(&scope.route)),
+                .map(|scope| cartridge_for_route(&scope.route)),
             _ => None,
         }
     }
@@ -1114,7 +1103,7 @@ impl Host {
                 } else {
                     Section::Threads
                 };
-                item.icon = route.as_ref().map(cartridge_for);
+                item.icon = route.as_ref().map(cartridge_for_route);
             }
         }
         let mut matches: Vec<_> = items

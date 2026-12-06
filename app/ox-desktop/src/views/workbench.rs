@@ -2164,7 +2164,7 @@ impl Workbench {
                         .when(!source_reserved, |dock| dock.child(composer))
                         .children(usage);
                     if ready {
-                        view.child(self.empty_state(p, dock, cx))
+                        view.child(self.empty_state(p, dock, window.viewport_size().height, cx))
                     } else {
                         view.child(dock.flex_shrink_0().pt(px(SPACE_S)))
                     }
