@@ -54,17 +54,18 @@ matches() {
     fi
 }
 
+partial="$output.partial"
 cache=${OX_DOWNLOAD_CACHE:-}
 if [ -n "$cache" ]; then
     mkdir -p "$cache"
     echo "$sha256" >> "$cache/used"
-    if matches "$cache/$sha256"; then
-        cp "$cache/$sha256" "$output"
+    if [ -f "$cache/$sha256" ] && cp "$cache/$sha256" "$partial" && matches "$partial"; then
+        mv "$partial" "$output"
         echo "Using the kept copy of ${sha256}"
         exit 0
     fi
+    rm -f "$cache/$sha256" "$partial"
 fi
-partial="$output.partial"
 for url in "$@"; do
     # --retry-all-errors: a dropped HTTP/2 stream is not one of the errors --retry repeats.
     if curl --proto '=https' --fail --silent --show-error --location --connect-timeout 10 --max-time 300 \
