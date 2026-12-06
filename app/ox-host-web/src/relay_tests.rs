@@ -683,3 +683,15 @@ fn a_host_that_cannot_vouch_sleeps_until_its_next_admission_check() {
     let later_vouch = now + Duration::from_secs(12 * 60 * 60);
     assert_eq!(super::next_wake(true, later_vouch, check), check);
 }
+
+#[test]
+fn a_renewed_admission_is_passed_on_before_the_peers_lapse() {
+    // Never vouched yet, or not admitted now: nothing to renew.
+    assert!(!super::renewed(None, Some(2_000)));
+    assert!(!super::renewed(Some(1_000), None));
+    // The phone renewed this host past what its peers were given.
+    assert!(super::renewed(Some(1_000), Some(2_000)));
+    // Unchanged or shorter: the 12-hour vouch is soon enough.
+    assert!(!super::renewed(Some(2_000), Some(2_000)));
+    assert!(!super::renewed(Some(2_000), Some(1_500)));
+}

@@ -781,6 +781,9 @@ mod host {
             (state.dir().to_owned(), state.changed.subscribe())
         };
         let mut vouched: Option<(Setting, BTreeSet<String>)> = None;
+        // This host's admission end when it last vouched with the OX relay:
+        // the gate capped its peers' admissions there.
+        let mut passed_until: Option<i64> = None;
         let mut due = Instant::now();
         let mut check_due = Instant::now();
         let mut checked: Option<Instant> = None;
@@ -880,8 +883,9 @@ mod host {
                         }
                         drop(status);
                         HOME.notify_one();
-                        // Newly able to vouch: pass the admission on now.
-                        if !before {
+                        // Newly able to vouch, or the phone renewed this host:
+                        // pass the admission on now, before the peers' lapse.
+                        if !before || renewed(passed_until, STATUS.lock().unwrap().admitted_until) {
                             vouched = None;
                         }
                     }
@@ -903,6 +907,7 @@ mod host {
                             let mut status = STATUS.lock().unwrap();
                             match result {
                                 Ok(_) => {
+                                    passed_until = status.admitted_until;
                                     status.last_vouch = Some(state::now());
                                     status.vouched = ids.len();
                                     status.error = None;
@@ -933,6 +938,13 @@ mod host {
                 _ = tokio::time::sleep_until(next.into()) => {}
             }
         }
+    }
+
+    /// Whether this host's admission now ends later than when it last passed
+    /// it on. Its peers' admissions end where that vouch capped them, so a
+    /// renewal must be passed on at once rather than at the next 12-hour vouch.
+    pub(crate) fn renewed(passed_until: Option<i64>, admitted_until: Option<i64>) -> bool {
+        matches!((passed_until, admitted_until), (Some(passed), Some(now)) if now > passed)
     }
 
     /// When the watcher wakes on its own: at the next admission check, or at
