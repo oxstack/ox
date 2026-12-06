@@ -95,6 +95,10 @@ impl Screen {
         self.engine.scroll(Some(delta))
     }
 
+    pub fn jump_prompt(&mut self, backwards: bool) -> io::Result<()> {
+        self.engine.jump_prompt(backwards)
+    }
+
     pub fn find_history(&mut self, query: &str, backwards: bool) -> io::Result<bool> {
         self.engine.find_history(query, backwards)
     }

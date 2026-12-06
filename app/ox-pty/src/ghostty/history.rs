@@ -8,6 +8,7 @@ use std::{
 
 const DATA_SCROLLBAR: c_int = 9;
 const SCROLL_TO_ROW: c_int = 3;
+const SCROLL_BY_PROMPT: c_int = 4;
 
 #[repr(C)]
 #[derive(Default)]
@@ -72,6 +73,22 @@ pub(super) struct SearchCursor {
 }
 
 impl Engine {
+    pub(crate) fn jump_prompt(&mut self, backwards: bool) -> io::Result<()> {
+        self.history_match = None;
+        let mut value = ScrollValue { padding: [0; 2] };
+        value.delta = if backwards { -1 } else { 1 };
+        // SAFETY: The prompt scroll tag uses a signed row delta.
+        checked("prompt scroll", unsafe {
+            ghostty_terminal_scroll_viewport(
+                self.terminal,
+                Scroll {
+                    tag: SCROLL_BY_PROMPT,
+                    value,
+                },
+            )
+        })
+    }
+
     /// Find the next physical row containing the query and move the viewport there.
     /// Repeating a search wraps around the active screen and its history.
     pub(crate) fn find_history(&mut self, query: &str, backwards: bool) -> io::Result<bool> {
