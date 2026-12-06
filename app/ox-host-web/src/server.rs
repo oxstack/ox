@@ -165,8 +165,26 @@ async fn serve(
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
     tokio::spawn(crate::relay::watch(app.clone()));
     loop {
-        let mut stream = admin.accept().await?.0;
-        if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+        let mut stream = match admin.accept().await {
+            Ok((stream, _)) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        // On macOS, getpeereid fails with ENOTCONN if the peer disconnected
+        // before peer_cred runs; drop that connection instead of exiting serve.
+        let Ok(cred) = stream.peer_cred() else {
+            continue;
+        };
+        if cred.uid() != unsafe { libc::geteuid() } {
             continue;
         }
         let Ok(Ok(req)) =
