@@ -1,0 +1,512 @@
+use super::{Mobile, Screen, button, remote};
+use crate::{
+    arcade::{self, Palette, Tone},
+    host_status::{ActivityCounts, resource_summary},
+};
+use gpui::{
+    App, Context, Div, ParentElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder,
+    rgb,
+};
+use gpui_component::Disableable as _;
+use ox_desk_core::{
+    host_protocol::HostResources,
+    routines::{RoutineRequest, RoutineResponse, RoutineRun, RoutineStatus},
+};
+use ox_host_web::client::{self, PairedClient};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub(super) enum Destination {
+    Home,
+    Activity,
+    Approvals,
+    Routines(Option<(String, String)>),
+}
+
+const POLL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct Fleet {
+    hosts: HashMap<String, Reading>,
+    watches: Vec<Task<()>>,
+    home_routines: Option<(u64, RoutineResponse)>,
+    home_watch: Option<Task<()>>,
+}
+
+impl Fleet {
+    pub(super) fn pause_home(&mut self) {
+        self.home_watch = None;
+        self.home_routines = None;
+    }
+
+    pub(super) fn pause(&mut self) {
+        self.watches.clear();
+        for reading in self.hosts.values_mut() {
+            reading.reachable = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Reading {
+    reachable: Option<bool>,
+    resources: Option<(Instant, HostResources)>,
+    details: Details,
+}
+
+#[derive(Default)]
+struct Details {
+    activity: Option<ActivityCounts>,
+    links: Vec<String>,
+    routines: Option<RoutineResponse>,
+}
+
+#[derive(Deserialize)]
+struct WorkerLinks {
+    hosts: Vec<WorkerLink>,
+}
+
+#[derive(Deserialize)]
+struct WorkerLink {
+    name: String,
+}
+
+async fn routine_list(client: &PairedClient) -> Option<RoutineResponse> {
+    client
+        .settings(json!({
+            "action": "routine",
+            "request": RoutineRequest::List { project: None },
+        }))
+        .await
+        .ok()
+        .and_then(|reply| serde_json::from_value::<RoutineResponse>(reply).ok())
+        .filter(|reply| reply.error.is_none() && reply.refreshed_at > 0)
+}
+
+fn details(client: &PairedClient) -> Details {
+    let Ok(runtime) = client::runtime() else {
+        return Details::default();
+    };
+    let activity = remote::fleet_activity(client).ok();
+    runtime.block_on(async {
+        let links = client
+            .settings(json!({"action": "worker_links"}))
+            .await
+            .ok()
+            .and_then(|reply| serde_json::from_value::<WorkerLinks>(reply).ok())
+            .map_or_else(Vec::new, |reply| {
+                reply.hosts.into_iter().map(|host| host.name).collect()
+            });
+        let routines = routine_list(client).await;
+        Details {
+            activity,
+            links,
+            routines,
+        }
+    })
+}
+
+fn failed_runs(routines: &RoutineResponse) -> impl Iterator<Item = (&str, &RoutineRun)> {
+    routines.definitions.iter().filter_map(|definition| {
+        let latest = routines
+            .runs
+            .iter()
+            .filter(|run| run.routine == definition.id)
+            .max_by_key(|run| run.scheduled_at)?;
+        matches!(
+            latest.status,
+            RoutineStatus::Failed | RoutineStatus::Interrupted
+        )
+        .then_some((definition.title.as_str(), latest))
+    })
+}
+
+impl Mobile {
+    pub(super) fn watch_home_routines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fleet.home_watch = None;
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| self.directory.routines && self.screen == Screen::Projects)
+        else {
+            return;
+        };
+        let epoch = self.pairing_epoch;
+        let executor = cx.background_executor().clone();
+        self.fleet.home_watch = Some(cx.spawn_in(window, async move |view, cx| {
+            loop {
+                let client = client.clone();
+                let routines = executor
+                    .spawn(async move { client::runtime().ok()?.block_on(routine_list(&client)) })
+                    .await;
+                if view
+                    .update_in(cx, |app, _, cx| {
+                        if app.pairing_epoch == epoch && app.screen == Screen::Projects {
+                            app.fleet.home_routines = routines.map(|routines| (epoch, routines));
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                executor.timer(POLL).await;
+            }
+        }));
+    }
+
+    pub(super) fn home_routine_activity(
+        &self,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+    ) -> Option<Div> {
+        let (epoch, routines) = self.fleet.home_routines.as_ref()?;
+        if *epoch != self.pairing_epoch {
+            return None;
+        }
+        let running = routines
+            .runs
+            .iter()
+            .filter(|run| !run.status.terminal())
+            .filter_map(|run| {
+                let routine = routines
+                    .definitions
+                    .iter()
+                    .find(|routine| routine.id == run.routine)?;
+                Some((routine.title.as_str(), "In progress", run))
+            });
+        let failed =
+            failed_runs(routines).map(|(title, run)| (title, routine_failure(run.status), run));
+        let mut items = failed.chain(running).take(3).peekable();
+        items.peek()?;
+        Some(super::column().children(items.map(|(title, status, run)| {
+            let key = (run.routine.clone(), run.id.clone());
+            button(
+                format!("home-routine-run:{}", run.id),
+                format!("{title} · {status}"),
+            )
+            .disabled(self.busy)
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                app.open_routine_run(Some(key.clone()), false, window, cx);
+            }))
+        })))
+    }
+
+    pub(super) fn open_fleet_destination(
+        &mut self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match destination {
+            Destination::Home => self.navigate(Screen::Projects, window, cx),
+            Destination::Activity | Destination::Approvals => {
+                self.open_catalog(window, cx);
+                if self.screen == Screen::Catalog {
+                    self.catalog_back = Screen::Hosts;
+                    if matches!(destination, Destination::Approvals) {
+                        self.catalog.show_needs_approval(window, cx);
+                    }
+                }
+            }
+            Destination::Routines(run) => self.open_routine_run(run, true, window, cx),
+        }
+    }
+
+    pub(super) fn fleet_routines_action(
+        &self,
+        pairing: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<impl gpui::IntoElement> {
+        let current = self.pairing.as_deref() == Some(pairing);
+        let supported = (current && self.directory.routines)
+            || self.fleet.hosts.get(pairing).is_some_and(|reading| {
+                reading.reachable == Some(true) && reading.details.routines.is_some()
+            });
+        let pairing = pairing.to_owned();
+        supported.then(|| {
+            button(("fleet-routines", index), "Routines")
+                .disabled(self.busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.open_paired_host(pairing.clone(), Destination::Routines(None), window, cx)
+                }))
+        })
+    }
+
+    pub(super) fn watch_fleet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fleet.pause();
+        if self.screen != Screen::Hosts {
+            return;
+        }
+        self.fleet.hosts.retain(|pairing, _| {
+            self.hosts
+                .iter()
+                .any(|host| !host.legacy && host.pairing == *pairing)
+        });
+        let executor = cx.background_executor().clone();
+        for host in self.hosts.iter().filter(|host| !host.legacy) {
+            let pairing = host.pairing.clone();
+            let executor = executor.clone();
+            self.fleet
+                .watches
+                .push(cx.spawn_in(window, async move |view, cx| {
+                    loop {
+                        let key = pairing.clone();
+                        let result = executor
+                            .spawn(async move {
+                                let client = remote::paired_read_client(&key)?;
+                                let resources = remote::host_resources(&client)?;
+                                Ok::<_, std::io::Error>((client, resources))
+                            })
+                            .await;
+                        let Ok(()) = view.update_in(cx, |app, _, cx| {
+                            let reading = app.fleet.hosts.entry(pairing.clone()).or_default();
+                            reading.reachable = Some(result.is_ok());
+                            if let Ok((_, resources)) = &result {
+                                reading.resources = resources
+                                    .clone()
+                                    .map(|resources| (Instant::now(), resources));
+                            }
+                            cx.notify();
+                        }) else {
+                            break;
+                        };
+                        if let Ok((client, _)) = result {
+                            let latest = executor.spawn(async move { details(&client) }).await;
+                            if view
+                                .update_in(cx, |app, _, cx| {
+                                    if let Some(reading) = app.fleet.hosts.get_mut(&pairing) {
+                                        reading.details = latest;
+                                    }
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        executor.timer(POLL).await;
+                    }
+                }));
+        }
+    }
+
+    pub(super) fn fleet_overview(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let total = self.hosts.iter().filter(|host| !host.legacy).count();
+        if total == 0 {
+            return None;
+        }
+        let readings = self.fleet.hosts.values();
+        let online = readings
+            .clone()
+            .filter(|reading| reading.reachable == Some(true))
+            .count();
+        let unreachable = readings
+            .filter(|reading| reading.reachable == Some(false))
+            .count();
+        let mut components = vec![format!("{online} reachable")];
+        if unreachable > 0 {
+            components.push(format!("{unreachable} unreachable"));
+        }
+        if total > online + unreachable {
+            components.push(format!("{} checking", total - online - unreachable));
+        }
+        let palette = Palette::get(cx);
+        let mut overview = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(note(components.join(" · "), palette));
+        let mut attention = div().flex().flex_col().gap_2();
+        let mut has_attention = false;
+        for (index, host) in self
+            .hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, host)| !host.legacy)
+        {
+            let reading = self
+                .fleet
+                .hosts
+                .get(&host.pairing)
+                .filter(|reading| reading.reachable == Some(true));
+            let name = host
+                .name
+                .clone()
+                .unwrap_or_else(|| ox_host_web::short_address(&host.origin));
+            let approvals = if self.pairing.as_deref() == Some(host.pairing.as_str())
+                && self.catalog.is_active()
+                && !self.catalog.disconnected()
+            {
+                self.catalog.visible_waiting_count()
+            } else {
+                reading
+                    .and_then(|reading| reading.details.activity.as_ref())
+                    .map_or(0, |activity| activity.approvals)
+            };
+            if approvals > 0 {
+                has_attention = true;
+                let pairing = host.pairing.clone();
+                attention = attention.child(
+                    button(
+                        ("fleet-approvals", index),
+                        format!("{name} · {approvals} awaiting approval"),
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_paired_host(pairing.clone(), Destination::Approvals, window, cx);
+                    })),
+                );
+            }
+            if let Some(routines) = reading.and_then(|reading| reading.details.routines.as_ref()) {
+                for (title, run) in failed_runs(routines) {
+                    has_attention = true;
+                    let pairing = host.pairing.clone();
+                    let destination =
+                        Destination::Routines(Some((run.routine.clone(), run.id.clone())));
+                    let status = routine_failure(run.status);
+                    attention = attention.child(
+                        button(
+                            format!("fleet-routine-attention:{index}:{}", run.id),
+                            format!("{name} · {status} · {title}"),
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.open_paired_host(
+                                    pairing.clone(),
+                                    destination.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
+            }
+        }
+        if has_attention {
+            overview = overview
+                .child(arcade::section_rule(palette, "NEEDS ATTENTION", cx))
+                .child(attention);
+        }
+        Some(overview)
+    }
+
+    pub(super) fn fleet_host_reading(
+        &self,
+        pairing: &str,
+        cx: &App,
+    ) -> impl IntoIterator<Item = Div> {
+        let palette = Palette::get(cx);
+        let reading = self.fleet.hosts.get(pairing);
+        let reachable = reading.and_then(|reading| reading.reachable);
+        let mut rows = vec![note(
+            match reachable {
+                Some(true) => "Online",
+                Some(false) => "Unreachable",
+                None => "Checking connection…",
+            },
+            palette,
+        )];
+        if let Some((at, resources)) = reading.and_then(|reading| reading.resources.as_ref()) {
+            let summary = resource_summary(resources);
+            if !summary.is_empty() {
+                let age = at.elapsed().as_secs();
+                let qualifier = if reachable == Some(true) && age < 2 * POLL.as_secs() {
+                    format!("Checked {age}s ago")
+                } else {
+                    format!("Last known · checked {}m {}s ago", age / 60, age % 60)
+                };
+                rows.push(note(format!("{summary} · {qualifier}"), palette));
+            }
+            if reachable == Some(true) {
+                rows.push(note(
+                    format!("{} workers running", resources.running_workers),
+                    palette,
+                ));
+            }
+        } else if reachable == Some(true) {
+            rows.push(note("Resource readings unavailable", palette));
+        }
+        if let Some(reading) = reading.filter(|reading| reading.reachable == Some(true)) {
+            if let Some(activity) = &reading.details.activity {
+                rows.push(note(
+                    format!("{} active sessions", activity.running),
+                    palette,
+                ));
+            }
+            if !reading.details.links.is_empty() {
+                rows.push(note(
+                    format!("Worker links · {}", reading.details.links.join(", ")),
+                    palette,
+                ));
+            }
+            if let Some(routines) = &reading.details.routines {
+                let running = routines
+                    .runs
+                    .iter()
+                    .filter(|run| !run.status.terminal())
+                    .count();
+                if running > 0 {
+                    rows.push(note(format!("{running} routine runs in progress"), palette));
+                }
+                if let Some(next) = routines.next_by_routine.values().min() {
+                    rows.push(note(
+                        format!("Next routine · {}", super::routines::format_time(*next)),
+                        palette,
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
+    pub(super) fn fleet_current_host_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.client.as_ref()?;
+        let palette = Palette::get(cx);
+        let one_host = self.hosts.iter().filter(|host| !host.legacy).count() == 1;
+        Some(
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "CURRENT HOST", cx))
+                .when(one_host, |view| {
+                    view.child(note(
+                        "Link a worker to offload builds and tests or use another platform.",
+                        palette,
+                    ))
+                })
+                .child(
+                    button(
+                        "fleet-worker-links",
+                        if one_host {
+                            "Link a worker"
+                        } else {
+                            "Worker links"
+                        },
+                    )
+                    .on_click(cx.listener(|app, _, window, cx| app.open_worker_links(window, cx))),
+                ),
+        )
+    }
+}
+
+fn routine_failure(status: RoutineStatus) -> &'static str {
+    if status == RoutineStatus::Interrupted {
+        "Interrupted"
+    } else {
+        "Failed"
+    }
+}
+
+fn note(text: impl Into<gpui::SharedString>, palette: Palette) -> Div {
+    div()
+        .text_sm()
+        .text_color(rgb(palette.muted))
+        .child(text.into())
+}

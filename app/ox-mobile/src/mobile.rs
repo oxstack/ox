@@ -99,6 +99,7 @@ use ox_host_web::{
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
+mod fleet;
 mod linked_worker;
 mod memory_view;
 mod projects_view;
@@ -524,12 +525,15 @@ pub(crate) struct Mobile {
     pairing: Option<String>,
     /// Saved hosts read from this phone's storage, never from a host.
     hosts: Vec<PairedHost>,
+    fleet: fleet::Fleet,
     /// Where the pair screen came from, so adding a host can be abandoned
     /// without losing the host list.
     pair_back: Option<Screen>,
     /// Where the Paired hosts screen returns. It is Settings when the host was
     /// changed from Settings, Projects otherwise.
     hosts_back: Screen,
+    catalog_back: Screen,
+    worker_links_back: Screen,
     /// True while a host switch or pairing request has already been sent and
     /// its reply is pending. The header Back is held for that wait so the
     /// screen the reply belongs to cannot be left underneath it.
@@ -1050,8 +1054,11 @@ impl Mobile {
             devices: devices::Devices::default(),
             pairing: None,
             hosts: Vec::new(),
+            fleet: fleet::Fleet::default(),
             pair_back: None,
             hosts_back: Screen::Projects,
+            catalog_back: Screen::Projects,
+            worker_links_back: Screen::Settings,
             navigation_locked: false,
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
@@ -2573,6 +2580,9 @@ impl Mobile {
         if self.screen == Screen::Devices && screen != Screen::Devices {
             self.devices.leave();
         }
+        if self.screen == Screen::Hosts && screen != Screen::Hosts {
+            self.fleet.pause();
+        }
         if self.screen == Screen::WorkerLinks && screen != Screen::WorkerLinks {
             self.worker_links = None;
         }
@@ -2594,6 +2604,14 @@ impl Mobile {
             }
         }
         self.screen = screen;
+        if screen == Screen::Projects && from != Screen::Projects {
+            self.watch_home_routines(window, cx);
+        } else if from == Screen::Projects && screen != Screen::Projects {
+            self.fleet.pause_home();
+        }
+        if screen == Screen::Hosts && from != Screen::Hosts {
+            self.watch_fleet(window, cx);
+        }
         if from == Screen::Routines && screen != Screen::Routines {
             self.leave_routines();
         } else if from == Screen::Conversation && screen == Screen::Routines {
@@ -3005,6 +3023,7 @@ impl Mobile {
         #[cfg(target_os = "android")]
         self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
+        self.fleet.pause_home();
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.temporary_host = false;
         self.clear_move_offer();
@@ -3152,7 +3171,11 @@ impl Mobile {
                     return;
                 }
                 match result {
-                    Ok(hosts) => app.hosts = hosts,
+                    Ok(hosts) if app.hosts != hosts => {
+                        app.hosts = hosts;
+                        app.watch_fleet(window, cx);
+                    }
+                    Ok(_) => {}
                     Err(error) => app.failure(error, cx),
                 }
                 cx.notify();
@@ -3165,6 +3188,16 @@ impl Mobile {
     /// two hosts can never be confused for one another even if they share a
     /// display name.
     fn choose_host(&mut self, pairing: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_paired_host(pairing, fleet::Destination::Home, window, cx);
+    }
+
+    fn open_paired_host(
+        &mut self,
+        pairing: String,
+        destination: fleet::Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
@@ -3172,7 +3205,7 @@ impl Mobile {
             && self.client.is_some()
             && !self.temporary_host
         {
-            self.navigate(Screen::Projects, window, cx);
+            self.open_fleet_destination(destination, window, cx);
             return;
         }
         self.busy = true;
@@ -3189,7 +3222,13 @@ impl Mobile {
                 app.navigation_locked = false;
                 match result {
                     Ok((origin, client, identity)) => {
-                        app.connected(selected.clone(), origin, client, identity, None, window, cx)
+                        app.connected(selected.clone(), origin, client, identity, None, window, cx);
+                        if !matches!(destination, fleet::Destination::Home)
+                            && app.pairing.as_deref() == Some(selected.as_str())
+                            && app.client.is_some()
+                        {
+                            app.open_fleet_destination(destination, window, cx);
+                        }
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -4090,13 +4129,16 @@ impl Mobile {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if self.screen != Screen::Catalog {
+            self.catalog_back = Screen::Projects;
+        }
         self.navigate(Screen::Catalog, window, cx);
         if !self.catalog.is_active() {
             self.catalog.start(client, window, cx);
         }
     }
 
-    /// Home's "N conversations need you": the Activity tab's ordinary
+    /// Home's "N conversations need you": the Activity screen's ordinary
     /// navigation, with its existing Needs approval filter chosen and the old
     /// search cleared. It approves nothing, opens no session and switches no
     /// host; the sort and the running catalog watch are left alone.
@@ -5979,7 +6021,7 @@ impl Render for Mobile {
             Screen::Project => "Project",
             Screen::NewProject => "New project",
             Screen::AddToProject => "Add to project",
-            Screen::Hosts => "Paired hosts",
+            Screen::Hosts => "Hosts",
             Screen::Folders => "Choose a folder",
             Screen::Routes => self.route_pick.title(),
             Screen::ProjectMemory => "OX Memory",
@@ -6889,7 +6931,7 @@ impl Mobile {
             && (self.client.is_none()
                 || !matches!(
                     self.screen,
-                    Screen::Projects | Screen::Catalog | Screen::Settings
+                    Screen::Projects | Screen::Catalog | Screen::Hosts | Screen::Settings
                 ))
         {
             return None;
@@ -6987,8 +7029,9 @@ impl Mobile {
                         "tab-projects",
                         TabIcon::Home,
                         "HOME",
-                        self.screen == Screen::Projects || gallery_projects,
-                        None,
+                        matches!(self.screen, Screen::Projects | Screen::Catalog)
+                            || gallery_projects,
+                        Some(approvals),
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if !locked
@@ -7003,20 +7046,20 @@ impl Mobile {
                 )
                 .child(
                     tab(
-                        "tab-live",
-                        TabIcon::Activity,
-                        "ACTIVITY",
-                        self.screen == Screen::Catalog,
-                        Some(approvals),
+                        "tab-hosts",
+                        TabIcon::Hosts,
+                        "HOSTS",
+                        self.screen == Screen::Hosts,
+                        None,
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if !locked
-                            && app.screen != Screen::Catalog
+                            && app.screen != Screen::Hosts
                             && app.screen != Screen::ArcadeGallery
                         {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
-                            app.open_catalog(window, cx);
+                            app.open_hosts(window, cx);
                         }
                     })),
                 )
@@ -7116,7 +7159,8 @@ impl Mobile {
             Screen::Project | Screen::NewProject | Screen::AddToProject | Screen::Sessions => {
                 Some(Screen::Projects)
             }
-            Screen::Catalog | Screen::Settings => self.client.is_none().then_some(Screen::Projects),
+            Screen::Catalog => Some(self.catalog_back),
+            Screen::Settings => self.client.is_none().then_some(Screen::Projects),
             Screen::Conversation => Some(self.conversation_back),
             Screen::Terminal => Some(self.host_terminal_back),
             Screen::AdvancedConfiguration => self
@@ -7124,8 +7168,8 @@ impl Mobile {
                 .as_ref()
                 .is_none_or(|view| !view.read(cx).editing())
                 .then_some(Screen::Settings),
+            Screen::WorkerLinks => Some(self.worker_links_back),
             Screen::StarredModels
-            | Screen::WorkerLinks
             | Screen::Connection
             | Screen::ChatGpt
             | Screen::KeyTransfer
@@ -7159,6 +7203,7 @@ impl Mobile {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
+        self.worker_links_back = self.screen;
         self.navigate(Screen::WorkerLinks, window, cx);
         self.worker_links =
             Some(cx.new(|cx| crate::worker_links::WorkerLinks::new(client, window, cx)));
@@ -7917,13 +7962,8 @@ impl Mobile {
     fn hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         scroll("paired-hosts")
+            .when_some(self.fleet_overview(cx), |view, overview| view.child(overview))
             .child(arcade::section_rule(palette, "PAIRED HOSTS", cx))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette.muted))
-                    .child("This phone keeps a separate device pairing for each host."),
-            )
             .when(self.busy, |view| {
                 view.child(arcade::card(palette).child("Loading hosts…"))
             })
@@ -7970,6 +8010,7 @@ impl Mobile {
                 }
                 let current = self.pairing.as_deref() == Some(host.pairing.as_str());
                 let open = current && self.client.is_some();
+                let activity_pairing = pairing.clone();
                 arcade::card(palette)
                     .border_color(rgb(if open {
                         palette.success
@@ -8017,25 +8058,39 @@ impl Mobile {
                                 ))
                             }),
                     )
+                    .children(self.fleet_host_reading(&host.pairing, cx))
                     .child(
-                        button(
-                            ("host", index),
-                            if open {
-                                "Open Home"
-                            } else {
-                                "Switch to this host"
-                            },
-                        )
-                        .disabled(self.busy)
-                        .on_click(cx.listener(
-                            move |app, _, window, cx| {
-                                app.choose_host(pairing.clone(), window, cx);
-                            },
-                        )),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button(("host", index), if open { "Open Home" } else { "Switch to host" })
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.choose_host(pairing.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                button(("host-activity", index), "Activity")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.open_paired_host(
+                                            activity_pairing.clone(), fleet::Destination::Activity, window, cx,
+                                        );
+                                    })),
+                            )
+                            .children(self.fleet_routines_action(&host.pairing, index, cx)),
                     )
             }))
+            .children(self.fleet_current_host_actions(cx))
+            .when(self.hosts.iter().filter(|host| !host.legacy).count() == 1, |view| {
+                view.child(arcade::card(palette).child(
+                    "Pair an always-on machine so you can check work and run routines while your laptop sleeps.",
+                ))
+            })
             .child(
-                arcade::primary_keycap(button("add-host", "Add a host"), palette)
+                arcade::primary_keycap(button("add-host", "Pair a host"), palette)
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.add_host(window, cx))),
             )

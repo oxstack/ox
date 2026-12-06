@@ -2207,6 +2207,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "cpu_usage_percent": {
+          "description": "Host-wide CPU utilization since the preceding sample.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "cpus": {
           "format": "uint",
           "minimum": 0,

@@ -286,6 +286,9 @@ pub struct HostResources {
     pub total_memory: u64,
     pub available_memory: u64,
     pub load_one_minute: f64,
+    /// Host-wide CPU utilization since the preceding sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_percent: Option<f32>,
     pub running_workers: usize,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

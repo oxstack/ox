@@ -31,7 +31,7 @@ pub(crate) enum Status {
 }
 
 impl Status {
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
             Self::NeedsApproval => 2,
             Self::Live => 1,
@@ -183,17 +183,10 @@ pub(crate) struct Recent {
     pub parent_hint: Option<String>,
 }
 
-/// Sessions outside every project, newest first. A session both the live catalog
-/// and the history list is kept once, with the live row's facts.
-pub(crate) fn recent_unassigned(
-    projects: &[Project],
-    rows: impl IntoIterator<Item = Recent>,
-) -> Vec<Recent> {
+/// Order threads by recency, preferring live catalog state over disk history.
+pub(crate) fn recent_activity(rows: impl IntoIterator<Item = Recent>) -> Vec<Recent> {
     let mut kept: HashMap<(Scope, String), Recent> = HashMap::new();
     for row in rows {
-        if projects::owner(projects, &row.scope.project).is_some() {
-            continue;
-        }
         let key = (row.scope.clone(), row.id.clone());
         match kept.get(&key) {
             Some(old) if old.live && !row.live => {}
@@ -702,8 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_lists_only_unassigned_sessions_once_newest_first() {
-        let projects = [project("ox", &["/w/ox"])];
+    fn activity_lists_project_and_unassigned_sessions_once_newest_first() {
         let rows = vec![
             recent("/w/ox/sub", "owned", 99, true),
             recent("/tmp/a", "t1", 5, false),
@@ -712,14 +704,21 @@ mod tests {
             recent("/home/me", "t3", 6, false),
             recent("/home/me", "t3", 8, false),
         ];
-        let out = recent_unassigned(&projects, rows);
+        let out = recent_activity(rows);
         let got: Vec<_> = out
             .iter()
             .map(|r| (r.id.as_str(), r.updated_at, r.live))
             .collect();
         // The live row wins over history; between two history rows the newer one.
-        assert_eq!(got, [("t3", 8, false), ("t2", 7, false), ("t1", 3, true)]);
-        assert!(recent_unassigned(&projects, [recent("/w/ox", "x", 1, false)]).is_empty());
+        assert_eq!(
+            got,
+            [
+                ("owned", 99, true),
+                ("t3", 8, false),
+                ("t2", 7, false),
+                ("t1", 3, true)
+            ]
+        );
         // Home shows a first page and offers the rest behind "Show more".
         assert_eq!(recent_shown(3, 0), 3);
         assert_eq!(recent_shown(30, 0), RECENT_PAGE);

@@ -8,6 +8,7 @@ pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(crate) struct Resources {
     cached: Option<(Instant, HostResources)>,
+    system: System,
     gpus: std::sync::OnceLock<Vec<String>>,
 }
 impl Resources {
@@ -17,8 +18,10 @@ impl Resources {
     pub fn sample(&mut self, running_workers: usize) -> HostResources {
         let now = Instant::now();
         if self.next_sample().is_none_or(|next| now >= next) {
-            let mut system = System::new();
-            system.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+            let warmed_up = self.cached.is_some();
+            self.system.refresh_cpu_usage();
+            self.system
+                .refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
             self.cached = Some((
                 now,
                 HostResources {
@@ -26,8 +29,10 @@ impl Resources {
                     arch: std::env::consts::ARCH.into(),
                     gpus: self.gpus.get_or_init(gpus).clone(),
                     cpus: std::thread::available_parallelism().ok().map(usize::from),
-                    total_memory: system.total_memory(),
-                    available_memory: system.available_memory(),
+                    total_memory: self.system.total_memory(),
+                    available_memory: self.system.available_memory(),
+                    cpu_usage_percent: (warmed_up && !self.system.cpus().is_empty())
+                        .then(|| self.system.global_cpu_usage()),
                     load_one_minute: System::load_average().one,
                     running_workers,
                 },

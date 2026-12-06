@@ -132,6 +132,7 @@ pub(crate) struct Inventory {
     pub named_placements: BTreeMap<String, String>,
     pub background_placement: Option<String>,
     parent_routes: Vec<Route>,
+    pub(crate) parent_resources: Option<HostResources>,
     parent_os: Option<String>,
     parent_id: Option<Uuid>,
     parent_name: Option<String>,
@@ -234,6 +235,8 @@ impl Inventory {
                 .flatten()
                 .filter_map(|route| serde_json::from_value(route.clone()).ok())
                 .collect(),
+            parent_resources: parent
+                .and_then(|row| serde_json::from_value(row["host"]["resources"].clone()).ok()),
             parent_os: parent
                 .and_then(|row| row["host"]["resources"]["os"].as_str())
                 .map(str::to_owned),
@@ -556,6 +559,35 @@ mod tests {
             "total_memory": 64_000_000_000u64, "available_memory": 1_000_000u64,
             "load_one_minute": 20.0, "running_workers": 5,
         })
+    }
+
+    #[test]
+    fn parent_telemetry_does_not_change_placement_eligibility() {
+        let parent = |telemetry| {
+            Inventory::read(json!({
+                "hosts": [{
+                    "parent_host": true,
+                    "host": {"id": OTHER, "resources": telemetry},
+                    "routes": [Route::CODEX_SUBSCRIPTION],
+                }],
+                "named_placements": {"local": "parent"},
+                "project_placement": {"os": "linux"}
+            }))
+            .unwrap()
+        };
+        let older = parent(json!({"os": "Linux"}));
+        let current = parent(resources());
+
+        assert!(older.parent_resources.is_none());
+        assert!(current.parent_resources.is_some());
+        assert_eq!(
+            older.placement_routes("local"),
+            vec![Route::CODEX_SUBSCRIPTION]
+        );
+        assert_eq!(
+            current.placement_routes("local"),
+            older.placement_routes("local")
+        );
     }
 
     #[test]
