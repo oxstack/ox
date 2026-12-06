@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{self, Read};
 
+mod github;
+
 const USAGE: &str = "Usage: ox routine [--host HOST] [--json] COMMAND
 
   list [--project ID]          List routines, optionally in a registered project
@@ -20,6 +22,8 @@ const USAGE: &str = "Usage: ox routine [--host HOST] [--json] COMMAND
   recover RUN                 Continue from a checkpoint on the backup route
   preview                     Preview a calendar schedule from JSON on stdin
   emit                        Publish a structured event from JSON on stdin
+  github-webhook PROJECT OWNER/REPO PORT
+                              Receive signed GitHub events on loopback
 
 Reuse the definition returned by inspect for an edit. Keep its current revision
 so the host can detect concurrent changes. Review any outstanding actions
@@ -64,6 +68,12 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
         print_usage();
         return Ok(0);
     }
+    if command[0] == "github-webhook" {
+        if host.is_some() {
+            return Err("Run the GitHub webhook receiver on the routine owner.".into());
+        }
+        return github::serve(&command).await;
+    }
     let json_input = matches!(command.as_slice(), ["create" | "edit" | "emit" | "preview"]);
     let input = if json_input {
         let mut input = Vec::new();
@@ -80,8 +90,8 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
     };
     let (request, follow_up) = request(&command, input)?;
     let response = tokio::task::spawn_blocking(move || {
-        let mut connection =
-            crate::ps::Host::connect()?.ok_or("OX host is not running. Run `ox host install`.")?;
+        let mut connection = crate::ps::Host::connect_for_routines()?
+            .ok_or("OX host is not running. Run `ox host install`.")?;
         let response = connection.routine(host.as_deref(), request)?;
         follow_up.apply(response, |request| {
             connection.routine(host.as_deref(), request)

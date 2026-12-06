@@ -825,6 +825,11 @@ impl PairedClient {
             ) => Duration::from_secs(75),
             _ => Duration::from_secs(12),
         };
+        let path = if action["action"] == "routine" {
+            "settings?routine_intervals=true"
+        } else {
+            "settings"
+        };
         let request = action.to_string();
         let _slot = self
             .settings_slots
@@ -836,7 +841,7 @@ impl PairedClient {
             let attempt = async {
                 let proof = self.proof("settings", Some(&request)).await?;
                 self.post(
-                    "settings",
+                    path,
                     json!({"request":request,"proof":proof}),
                     "The host refused this settings request.",
                     timeout,

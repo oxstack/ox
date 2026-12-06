@@ -1026,12 +1026,14 @@ fn route_caption(route: &RoutineRoute) -> String {
 
 fn trigger_caption(definition: &RoutineDefinition, next: Option<i64>) -> String {
     let calendar = definition.schedule.as_ref().map(|schedule| {
-        let (name, hour, minute) = match schedule.time {
-            RoutineTime::Once { hour, minute, .. } => ("Once", hour, minute),
-            RoutineTime::Daily { hour, minute } => ("Daily", hour, minute),
-            RoutineTime::Weekly { hour, minute, .. } => ("Weekly", hour, minute),
+        let clock =
+            |name, hour, minute| format!("{name} at {hour:02}:{minute:02} {}", schedule.timezone);
+        let mut timing = match schedule.time {
+            RoutineTime::Interval { hours } => format!("Every {hours} h"),
+            RoutineTime::Once { hour, minute, .. } => clock("Once", hour, minute),
+            RoutineTime::Daily { hour, minute } => clock("Daily", hour, minute),
+            RoutineTime::Weekly { hour, minute, .. } => clock("Weekly", hour, minute),
         };
-        let mut timing = format!("{name} at {hour:02}:{minute:02} {}", schedule.timezone);
         if let Some(time) = next {
             timing.push_str(&format!(" · Next {}", format_time(time)));
         }

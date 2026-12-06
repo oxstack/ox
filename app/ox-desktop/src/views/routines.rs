@@ -416,6 +416,7 @@ fn trigger(definition: &RoutineDefinition) -> String {
     let mut triggers = Vec::new();
     if let Some(schedule) = &definition.schedule {
         let calendar = match &schedule.time {
+            RoutineTime::Interval { hours } => format!("Every {hours} h"),
             RoutineTime::Once { date, hour, minute } => format!("{date} · {hour:02}:{minute:02}"),
             RoutineTime::Daily { hour, minute } => format!("Daily · {hour:02}:{minute:02}"),
             RoutineTime::Weekly {

@@ -313,6 +313,46 @@ mod tests {
     }
 
     #[test]
+    fn legacy_clients_can_decode_routines_when_an_interval_exists() {
+        use ox_desk_core::host_protocol::{ROUTINE_INTERVAL_VERSION, Server};
+
+        let mut interval = definition("interval");
+        interval.id = "interval".into();
+        interval.schedule = Some(RoutineSchedule {
+            timezone: "UTC".into(),
+            skip_missed: false,
+            time: RoutineTime::Interval { hours: 1 },
+        });
+        let frame = |version| {
+            let packet = crate::transport::encode_for(
+                Server::Routines {
+                    id: "routine-test".into(),
+                    response: RoutineResponse {
+                        definitions: vec![interval.clone(), definition("manual")],
+                        next_by_routine: [("interval".into(), 3600)].into(),
+                        ..Default::default()
+                    },
+                },
+                version,
+            )
+            .unwrap()
+            .unwrap();
+            serde_json::from_slice::<Server>(&packet).unwrap()
+        };
+        assert!(matches!(
+            frame(ROUTINE_INTERVAL_VERSION - 1),
+            Server::Routines { response, .. }
+                if response.definitions.len() == 1 && response.definitions[0].title == "manual"
+                    && response.next_by_routine.is_empty()
+        ));
+        assert!(matches!(
+            frame(ROUTINE_INTERVAL_VERSION),
+            Server::Routines { response, .. }
+                if response.definitions.len() == 2 && response.next_by_routine["interval"] == 3600
+        ));
+    }
+
+    #[test]
     fn calendar_coalesces_missed_wakes_and_preserves_the_claimed_revision() {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::open(dir.path()).unwrap();

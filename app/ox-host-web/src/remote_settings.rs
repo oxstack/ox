@@ -3,7 +3,7 @@
 use super::{App, DENY, ErrCode, Proof, device};
 use axum::{
     Json,
-    extract::State as Extract,
+    extract::{RawQuery, State as Extract},
     http::{HeaderMap, StatusCode},
 };
 use ox_desk_core::{
@@ -291,6 +291,7 @@ impl MemoryAction {
 
 pub(super) async fn settings(
     Extract(app): Extract<App>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Result<Json<Envelope>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ErrCode> {
@@ -720,7 +721,12 @@ pub(super) async fn settings(
         let _slot = HELPERS
             .try_acquire()
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-        return super::project_edits::routine(&app, &id, request).await;
+        let intervals = query.is_some_and(|query| {
+            query
+                .split('&')
+                .any(|param| param == "routine_intervals=true")
+        });
+        return super::project_edits::routine(&app, &id, request, intervals).await;
     }
     if let Ok(request) = serde_json::from_str::<super::project_edits::ProjectRequest>(text) {
         let _slot = HELPERS
@@ -1401,7 +1407,13 @@ mod lookup_tests {
     }
 
     async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
-        settings(Extract(app), headers(cookie), Ok(Json(envelope))).await
+        settings(
+            Extract(app),
+            RawQuery(None),
+            headers(cookie),
+            Ok(Json(envelope)),
+        )
+        .await
     }
 
     /// A paired phone reads the host's relay and chooses the OX relay or the

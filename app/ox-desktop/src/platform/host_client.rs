@@ -722,7 +722,14 @@ impl HostLink {
                 .map_err(io::Error::other)?;
             return serde_json::from_value(reply).map_err(io::Error::other);
         }
-        let (mut input, mut stream, caps, _) = self.handshake()?;
+        let (mut input, mut stream, caps, version) = self.handshake()?;
+        if request.uses_interval()
+            && version < ox_desk_core::host_protocol::ROUTINE_INTERVAL_VERSION
+        {
+            return Err(io::Error::other(
+                "Update this host to use interval schedules.",
+            ));
+        }
         if !caps
             .iter()
             .any(|cap| cap == ox_desk_core::routines::CAPABILITY)

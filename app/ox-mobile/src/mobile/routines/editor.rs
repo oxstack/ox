@@ -9,14 +9,16 @@ enum Frequency {
     Once,
     Daily,
     Weekly,
+    Interval,
 }
 
 impl Frequency {
-    const OPTIONS: [(Self, &'static str); 4] = [
+    const OPTIONS: [(Self, &'static str); 5] = [
         (Self::Manual, "Off"),
         (Self::Once, "Once"),
         (Self::Daily, "Daily"),
         (Self::Weekly, "Weekly"),
+        (Self::Interval, "Every X hours"),
     ];
 }
 
@@ -31,6 +33,7 @@ pub(super) struct Draft {
     date: Field,
     clock: Field,
     timezone: Field,
+    hours: Field,
     weekdays: [bool; 7],
     skip_missed: bool,
     event: bool,
@@ -83,6 +86,7 @@ impl Draft {
                 timezone = &schedule.timezone;
                 skip_missed = schedule.skip_missed;
                 match &schedule.time {
+                    RoutineTime::Interval { .. } => Frequency::Interval,
                     RoutineTime::Once {
                         date: value,
                         hour,
@@ -139,6 +143,15 @@ impl Draft {
             cx,
         );
         let timezone = Field::new("Europe/Oslo", timezone, window, cx);
+        let hours = Field::new(
+            "1",
+            &match base.schedule.as_ref().map(|s| &s.time) {
+                Some(RoutineTime::Interval { hours }) => hours.to_string(),
+                _ => "1".into(),
+            },
+            window,
+            cx,
+        );
         let source = Field::new(
             "monitor",
             base.event
@@ -185,6 +198,7 @@ impl Draft {
             date,
             clock,
             timezone,
+            hours,
             weekdays,
             skip_missed,
             event: base.event.is_some(),
@@ -205,6 +219,21 @@ impl Draft {
         if self.frequency == Frequency::Manual {
             return Ok(None);
         }
+        if self.frequency == Frequency::Interval {
+            let hours = self
+                .hours
+                .text(cx)
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|hours| *hours > 0)
+                .ok_or("Enter a positive number of hours.")?;
+            return Ok(Some(RoutineSchedule {
+                timezone: "UTC".into(),
+                skip_missed: self.skip_missed,
+                time: RoutineTime::Interval { hours },
+            }));
+        }
         let clock = self.clock.text(cx);
         let (hour, minute) = clock
             .trim()
@@ -213,7 +242,7 @@ impl Draft {
             .filter(|(hour, minute)| *hour < 24 && *minute < 60)
             .ok_or("Enter the time in 24-hour format, such as 09:30.")?;
         let time = match self.frequency {
-            Frequency::Manual => return Ok(None),
+            Frequency::Manual | Frequency::Interval => return Ok(None),
             Frequency::Once => RoutineTime::Once {
                 date: optional(self.date.text(cx)).ok_or("Enter a date as YYYY-MM-DD.")?,
                 hour,
@@ -525,11 +554,18 @@ impl Mobile {
                     ),
                 );
             }
+            schedule = if draft.frequency == Frequency::Interval {
+                schedule
+                    .child(label("Hours between runs"))
+                    .child(draft.hours.view(cx))
+            } else {
+                schedule
+                    .child(label("Local time"))
+                    .child(draft.clock.view(cx))
+                    .child(label("Time zone"))
+                    .child(draft.timezone.view(cx))
+            };
             schedule = schedule
-                .child(label("Local time"))
-                .child(draft.clock.view(cx))
-                .child(label("Time zone"))
-                .child(draft.timezone.view(cx))
                 .child(label("After the host wakes"))
                 .child(
                     actions().children(

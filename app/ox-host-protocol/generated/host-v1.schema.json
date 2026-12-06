@@ -3996,6 +3996,24 @@
       "oneOf": [
         {
           "properties": {
+            "hours": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "interval",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "hours"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "date": {
               "type": "string"
             },
