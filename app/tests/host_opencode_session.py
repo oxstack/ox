@@ -502,13 +502,15 @@ def exercise(root, host, ox, stock, provider, network):
             assert row["detail"]["access"] == "read_only", row
             # The model starts a worker with the OX tools. It runs under the
             # session whose turn called the tool, in the mode it asked for.
+            with provider.requests_lock:
+                prior_results = len(provider.tool_results)
             client.act(route, "agent-worker", {"send_text": [thread, "start a worker"]})
             await_result(client, "agent-worker")
             state = state_with(client, route, thread, lambda tl, rows: any(
                 row.get("parent") == thread and row["id"] != worker for row in rows)
-                and outcome(rows, thread) == "completed")
+                and completed(tl, rows, thread, "start a worker"))
             with provider.requests_lock:
-                results = list(provider.tool_results)
+                results = provider.tool_results[prior_results:]
             assert results and not any(result.get("is_error") for result in results), results
             started = next(row for row in state["sessions"] if row.get("parent") == thread and row["id"] != worker)
             state = state_with(client, route, started["id"], lambda tl, rows:
