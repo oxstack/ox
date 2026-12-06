@@ -335,7 +335,10 @@ impl Mobile {
                     });
                     true
                 }
-                Event::Unknown(_) => false,
+                Event::Session { .. }
+                | Event::Sessions { .. }
+                | Event::Closed { .. }
+                | Event::Unknown(_) => false,
             }
         };
         if ended {

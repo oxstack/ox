@@ -19,7 +19,7 @@ use ox_host_web::{
     client::{Operator, PairedClient},
     terminal_protocol::{
         Event, Grid, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal, TerminalKey,
-        normalize_keyboard_text,
+        TerminalSession, normalize_keyboard_text,
     },
 };
 use std::{io, ops::Range, path::PathBuf, sync::Arc};
@@ -38,6 +38,7 @@ const TERMINAL_KEYS: [(&str, &str, &str, &str); 6] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Connecting,
+    Choosing,
     Review,
     Starting,
     Running,
@@ -54,11 +55,12 @@ struct Review {
 
 /// One terminal on the paired host, bound to the selected target.
 ///
-/// Dropping this view cancels its receive task and drops the operator socket,
-/// which is how the host learns to reap the process after back or disconnect.
+/// Dropping this view detaches from the host-owned PTY.
 pub(crate) struct Terminal {
     client: PairedClient,
     request: OpenTerminal,
+    session: Option<String>,
+    available: Vec<TerminalSession>,
     context: String,
     focus: FocusHandle,
     copied_command: Option<Review>,
@@ -137,6 +139,8 @@ impl Terminal {
         let mut terminal = Self {
             client,
             request,
+            session: None,
+            available: Vec::new(),
             context,
             focus,
             copied_command,
@@ -152,7 +156,7 @@ impl Terminal {
             pump: None,
             _blur: blur,
         };
-        terminal.open(window, cx);
+        terminal.open(None, true, window, cx);
         terminal
     }
 
@@ -173,9 +177,17 @@ impl Terminal {
     }
 
     /// Open (or re-open) the operator socket for the exact reviewed target.
-    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open(
+        &mut self,
+        session: Option<String>,
+        choose: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.opening = None;
         self.pump = None;
+        self.session = session.clone();
+        self.available.clear();
         self.operator = None;
         self.review = None;
         self.grid = None;
@@ -204,6 +216,36 @@ impl Terminal {
                     return;
                 }
             }
+            if choose {
+                let listing_client = client.clone();
+                let target = request.clone();
+                let available = executor
+                    .spawn(async move {
+                        ox_host_web::client::runtime()?
+                            .block_on(listing_client.list_terminals())
+                            .map(|sessions| {
+                                sessions
+                                    .into_iter()
+                                    .filter(|session| {
+                                        matches!(target, OpenTerminal::HostShell)
+                                            || session.matches(&target)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                    })
+                    .await;
+                if let Ok(available) = available
+                    && !available.is_empty()
+                {
+                    let _ = this.update_in(cx, |terminal, _, cx| {
+                        terminal.available = available;
+                        terminal.phase = Phase::Choosing;
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let request = session.map_or(request, |session| OpenTerminal::Attach { session });
             let result = executor
                 .spawn(async move { remote::operator(client, request) })
                 .await;
@@ -270,16 +312,19 @@ impl Terminal {
             }
             Event::Error { error } => {
                 self.error = Some(error);
+                self.session = None;
                 self.operator = None;
                 self.phase = Phase::Failed;
                 window.blur(cx);
             }
             Event::Exit { exit } => {
+                self.session = None;
                 self.operator = None;
                 self.phase = Phase::Exited(exit);
                 window.blur(cx);
             }
-            Event::Unknown(_) => {}
+            Event::Session { session } => self.session = Some(session.id),
+            Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => {}
         }
         cx.notify();
     }
@@ -466,8 +511,14 @@ impl Terminal {
         self.error.is_none()
     }
 
-    /// Drop the socket without leaving the screen, so the host reaps the shell.
-    fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(operator) = &self.operator
+            && matches!(self.phase, Phase::Running | Phase::Starting)
+        {
+            self.error = operator.close().err().map(|error| error.to_string());
+            cx.notify();
+            return;
+        }
         window.blur(cx);
         self.opening = None;
         self.pump = None;
@@ -478,11 +529,15 @@ impl Terminal {
     }
 
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open(window, cx);
+        self.open(self.session.clone(), self.session.is_none(), window, cx);
     }
 
     fn status(&self) -> (SharedString, bool) {
         match self.phase {
+            Phase::Choosing => (
+                "Choose a running terminal or start a new one.".into(),
+                false,
+            ),
             Phase::Connecting => ("Verifying terminal access…".into(), false),
             Phase::Review => ("Review before running.".into(), false),
             Phase::Starting => ("Starting…".into(), false),
@@ -492,11 +547,32 @@ impl Terminal {
             }
             Phase::Exited(None) => ("Process exited.".into(), false),
             Phase::Failed => ("The terminal could not start.".into(), true),
-            Phase::Closed => (
-                "Terminal disconnected. Reconnect to open a new one.".into(),
-                true,
-            ),
+            Phase::Closed => ("Terminal disconnected.".into(), true),
         }
+    }
+
+    fn session_picker(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .id("terminal-sessions")
+            .overflow_y_scroll()
+            .children(self.available.iter().enumerate().map(|(index, session)| {
+                let id = session.id.clone();
+                arcade::tappable_card(("resume-terminal", index), palette, false)
+                    .child(format!(
+                        "Terminal {} · {}",
+                        index + 1,
+                        session.cwd.display()
+                    ))
+                    .on_click(cx.listener(move |terminal, _, window, cx| {
+                        terminal.open(Some(id.clone()), false, window, cx);
+                    }))
+            }))
+            .child(button("new-terminal", "New terminal").on_click(
+                cx.listener(|terminal, _, window, cx| terminal.open(None, false, window, cx)),
+            ))
     }
 
     fn copied_command_review(
@@ -738,7 +814,7 @@ impl Render for Terminal {
         let (status, danger) = self.status();
         let running = self.phase == Phase::Running;
         let reconnect = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
-        let active = !reconnect;
+        let active = !reconnect && self.phase != Phase::Choosing;
         let review = self.review.clone().filter(|_| self.phase == Phase::Review);
         let reviewing = review.is_some();
         div()
@@ -772,6 +848,9 @@ impl Render for Terminal {
                         ),
                 )
             })
+            .when(self.phase == Phase::Choosing, |view| {
+                view.child(self.session_picker(palette, cx))
+            })
             .when_some(self.error.clone(), |view, error| {
                 view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
             })
@@ -783,7 +862,7 @@ impl Render for Terminal {
                         .overflow_y_scroll(),
                 )
             })
-            .when(!reviewing, |view| {
+            .when(!reviewing && self.phase != Phase::Choosing, |view| {
                 view.child(self.screen(palette, cx))
                     .when_some(
                         self.copied_command.clone().filter(|_| running),
@@ -890,16 +969,23 @@ impl Render for Terminal {
                             })
                             .when(active, |row| {
                                 row.child(
-                                    button("terminal-disconnect", "Close")
-                                        .accessibility_label(
-                                            "Close the socket and end the terminal",
-                                        )
-                                        .on_click(cx.listener(|terminal, _, window, cx| {
+                                    button(
+                                        "terminal-disconnect",
+                                        if running || self.phase == Phase::Starting {
+                                            "Close terminal"
+                                        } else {
+                                            "Cancel"
+                                        },
+                                    )
+                                    .accessibility_label("End the terminal process")
+                                    .on_click(cx.listener(
+                                        |terminal, _, window, cx| {
                                             arcade::haptics::trigger(
                                                 arcade::haptics::Haptic::Warning,
                                             );
-                                            terminal.disconnect(window, cx);
-                                        })),
+                                            terminal.close(window, cx);
+                                        },
+                                    )),
                                 )
                             })
                             .when(reconnect, |row| {
@@ -908,7 +994,7 @@ impl Render for Terminal {
                                         button("terminal-reconnect", "Reconnect"),
                                         palette,
                                     )
-                                    .accessibility_label("Open a new terminal on this host")
+                                    .accessibility_label("Reconnect to the host terminal")
                                     .on_click(cx.listener(
                                         |terminal, _, window, cx| {
                                             arcade::haptics::trigger(

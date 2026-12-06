@@ -71,7 +71,7 @@ impl HostLink {
                 ox_host_web::terminal_protocol::OpenTerminal::Shell { project },
                 cx,
             ),
-            Self::Local => crate::terminal::open(project, None, |_, _| {}, cx),
+            Self::Local => crate::terminal::open_host_shell(project, cx),
         }
     }
     pub fn settings(&self) -> Result<crate::settings::Settings, String> {

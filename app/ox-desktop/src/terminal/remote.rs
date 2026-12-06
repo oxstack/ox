@@ -2,56 +2,62 @@
 use super::{FONT, LINE, dimensions, display};
 use crate::{
     appearance::{Palette, Step},
-    kit::{button, col, small},
+    kit::{button, col, danger_button, small},
     platform::hosts::SavedHost,
 };
 use gpui::{prelude::*, *};
-use gpui_component::Root;
-use ox_host_web::terminal_protocol::{
-    Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal, TerminalKey,
+use ox_host_web::{
+    client,
+    terminal_protocol::{
+        Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal, TerminalKey,
+    },
 };
+use std::io;
 
-pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Result<(), String> {
-    let title = format!("OX Terminal · {}", host.name);
-    let bounds = Bounds::centered(None, size(px(800.), px(490.)), cx);
-    cx.open_window(
-        crate::chrome::window_options(
-            title.clone(),
-            bounds,
-            Some(size(px(360.), px(230.))),
-            Some("dev.ox.desktop"),
-        ),
-        move |w, cx| {
-            crate::appearance::observe_window(w);
-            crate::chrome::observe_window(w);
-            let panel = cx.new(|cx| {
-                cx.observe_window_activation(w, |_, _, cx| cx.notify())
-                    .detach();
-                let focus = cx.focus_handle();
-                focus.focus(w, cx);
-                let mut panel = Panel {
-                    title,
-                    focus,
-                    input: None,
-                    preview: None,
-                    running: false,
-                    grid: None,
-                    scroll_remainder: 0.,
-                    status: format!("Connecting to {}", host.name),
-                    size: None,
-                };
-                panel.connect(host, request, cx);
-                panel
-            });
-            cx.new(|cx| Root::new(panel, w, cx))
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+#[derive(Clone)]
+enum Host {
+    Local,
+    Paired(SavedHost),
 }
+
+impl Host {
+    async fn terminal(self, request: OpenTerminal) -> io::Result<Channels> {
+        match self {
+            Self::Paired(host) => host.client()?.terminal(request).await,
+            Self::Local => {
+                let paths = ox_host_service::Paths::discover()?;
+                ox_host_service::ensure_running(&paths)?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    match client::local_terminal(&paths.state_dir, request.clone()).await {
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                            ) && std::time::Instant::now() < deadline =>
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        result => return result,
+                    }
+                }
+            }
+        }
+    }
+}
+
+type Channels = (flume::Sender<Input>, flume::Receiver<Event>);
+
+#[path = "workspace.rs"]
+mod workspace;
+pub(crate) use workspace::{open, open_local};
+
 struct Panel {
-    title: String,
     focus: FocusHandle,
+    session: Option<String>,
+    finished: bool,
+    split: bool,
+    managed: bool,
     input: Option<flume::Sender<Input>>,
     preview: Option<String>,
     running: bool,
@@ -61,16 +67,16 @@ struct Panel {
     size: Option<(u16, u16)>,
 }
 impl Panel {
-    fn connect(&mut self, host: SavedHost, request: OpenTerminal, cx: &mut Context<Self>) {
-        let task = cx.background_spawn(async move {
-            ox_host_web::client::runtime()?.block_on(host.client()?.terminal(request))
-        });
+    fn connect(&mut self, host: Host, request: OpenTerminal, cx: &mut Context<Self>) {
+        let task =
+            cx.background_spawn(async move { client::runtime()?.block_on(host.terminal(request)) });
         cx.spawn(async move |this, cx| {
             let (input, events) = match task.await {
                 Ok(pair) => pair,
                 Err(e) => {
                     let _ = this.update(cx, |s, cx| {
                         s.status = e.to_string();
+                        s.finished = true;
                         cx.notify()
                     });
                     return;
@@ -85,7 +91,10 @@ impl Panel {
                 if this
                     .update(cx, |s, cx| {
                         match v {
-                            Event::Unknown(_) => return,
+                            Event::Session { session } => s.session = Some(session.id),
+                            Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => {
+                                return;
+                            }
                             Event::Review { review, cwd } => {
                                 s.preview = Some(review);
                                 s.status = format!("Run on host · {}", cwd.display());
@@ -121,6 +130,7 @@ impl Panel {
                     s.status = "Host terminal disconnected".into();
                 }
                 s.running = false;
+                s.finished = true;
                 s.preview = None;
                 s.input = None;
                 cx.notify()
@@ -177,6 +187,14 @@ impl Panel {
 }
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::platform::layout_probe::begin_frame(w, "OX Terminal", || {
+            serde_json::json!({
+                "reviewing": self.preview.is_some(),
+                "running": self.running,
+                "exited": self.finished,
+                "status": self.status,
+            })
+        });
         let p = Palette::get(cx);
         let mut content = col()
             .flex_1()
@@ -205,11 +223,48 @@ impl Render for Panel {
                 }),
             ));
         }
+        if self.finished {
+            content = content.child(button(
+                p,
+                "terminal-close",
+                "Close",
+                false,
+                true,
+                |_, w, _| {
+                    w.remove_window();
+                },
+            ));
+        }
+        if self.managed && self.running {
+            content = content.child(danger_button(
+                p,
+                "close-terminal",
+                "Close terminal",
+                true,
+                cx.listener(|s, _, _, cx| {
+                    if !s.send(Input::Close) {
+                        s.status = "Could not send Close to the host.".into();
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
         let font = font(FONT);
         let font_size = p.text(Step::Ui);
         let width = display::cell_advance(cx, &font, font_size);
         if self.running {
             let (rows, cols) = dimensions(w, width);
+            // A split allocates half of the workspace width to each pane.
+            let cols = if self.split {
+                cols.saturating_sub(2) / 2
+            } else {
+                cols
+            };
+            let rows = if self.managed {
+                rows.saturating_sub(4)
+            } else {
+                rows
+            };
             let sz = (
                 rows.clamp(MIN_ROWS, MAX_ROWS),
                 cols.clamp(MIN_COLS, MAX_COLS),
@@ -223,53 +278,41 @@ impl Render for Panel {
                 self.size = Some(sz);
             }
         }
-        col()
-            .size_full()
-            .bg(rgb(p.bg))
-            .text_color(rgb(p.fg))
-            .child(crate::chrome::secondary_titlebar(
-                p,
-                "remote-terminal-titlebar",
-                self.title.clone(),
-                None,
-                w,
-                cx,
-            ))
-            .child(
-                content.child(
-                    col()
-                        .id("remote-terminal-grid")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .font_family(FONT)
-                        .text_size(p.text(Step::Ui))
-                        .line_height(px(LINE))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
+        col().size_full().child(
+            content.child(
+                col()
+                    .id("remote-terminal-grid")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .font_family(FONT)
+                    .text_size(p.text(Step::Ui))
+                    .line_height(px(LINE))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
+                    )
+                    .on_scroll(cx.listener(|s, e: &ScrollEvent, _, _| {
+                        if !s.running {
+                            return;
+                        }
+                        s.scroll_remainder -= f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE;
+                        let rows =
+                            (s.scroll_remainder as i16).clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
+                        if rows != 0 && s.send(Input::Scroll { rows }) {
+                            s.scroll_remainder = s.scroll_remainder.fract();
+                        }
+                    }))
+                    .children(self.grid.as_ref().map(|grid| {
+                        display::view(
+                            grid,
+                            [p.fg, p.bg, p.accent],
+                            font,
+                            font_size,
+                            size(width, px(LINE)),
                         )
-                        .on_scroll(cx.listener(|s, e: &ScrollEvent, _, _| {
-                            if !s.running {
-                                return;
-                            }
-                            s.scroll_remainder -= f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE;
-                            let rows = (s.scroll_remainder as i16)
-                                .clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
-                            if rows != 0 && s.send(Input::Scroll { rows }) {
-                                s.scroll_remainder = s.scroll_remainder.fract();
-                            }
-                        }))
-                        .children(self.grid.as_ref().map(|grid| {
-                            display::view(
-                                grid,
-                                [p.fg, p.bg, p.accent],
-                                font,
-                                font_size,
-                                size(width, px(LINE)),
-                            )
-                        })),
-                ),
-            )
+                    })),
+            ),
+        )
     }
 }

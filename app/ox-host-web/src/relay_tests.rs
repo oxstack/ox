@@ -424,6 +424,7 @@ fn a_vouch_names_the_host_its_devices_and_its_linked_hosts() {
         slots: Arc::new(tokio::sync::Semaphore::new(1)),
         inventory: Default::default(),
         discovered: Default::default(),
+        terminals: Default::default(),
         push_relay: None,
     };
     let ids = known_ids(&app);

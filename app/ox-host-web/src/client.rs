@@ -946,7 +946,7 @@ impl PairedClient {
         Ok(socket)
     }
 
-    /// The PTY belongs to the remote operator endpoint. Closing its input owner closes the socket.
+    /// Dropping the input detaches from a host-owned session and ends a provider login.
     pub async fn terminal(
         &self,
         request: OpenTerminal,
@@ -959,107 +959,22 @@ impl PairedClient {
         let socket = self
             .websocket("operator", json!({"proof":proof,"request":request}))
             .await?;
-        let (keys, input) = flume::bounded::<Input>(64);
-        let (updates, events) = flume::bounded(8);
-        // Recovery does not enqueue behind user input or keep its owner alive.
-        let (resync, recovery) = flume::bounded(1);
-        let (mut out, mut incoming) = socket.split();
-        tokio::spawn(async move {
-            let send = async {
-                loop {
-                    let frame = tokio::select! {
-                        biased;
-                        request = recovery.recv_async() => {
-                            if request.is_err() { break; }
-                            Input::Resync
-                        }
-                        frame = input.recv_async() => {
-                            let Ok(frame) = frame else { break; };
-                            frame
-                        }
-                    };
-                    out.send(Message::text(serde_json::to_string(&frame)?))
-                        .await
-                        .map_err(io::Error::other)?;
-                }
-                Ok::<(), io::Error>(())
-            };
-            let receive = async {
-                let mut started = false;
-                let mut selected = false;
-                let mut viewport = operator::RemoteViewport::default();
-                while let Some(frame) = incoming.next().await {
-                    let frame = match frame {
-                        Ok(frame) => frame,
-                        Err(_) if !started => break,
-                        Err(error) => return Err(io::Error::other(error)),
-                    };
-                    let event = match frame {
-                        Message::Text(text) => {
-                            let Ok(control) = serde_json::from_str::<Control>(&text) else {
-                                break;
-                            };
-                            match control {
-                                Control::Selected {
-                                    version,
-                                    capability,
-                                } if !selected
-                                    && TERMINAL_PROTOCOLS.iter().any(|protocol| {
-                                        protocol.version == version
-                                            && protocol.capability == capability
-                                    }) =>
-                                {
-                                    selected = true;
-                                    continue;
-                                }
-                                Control::Error { error } => Event::Error { error },
-                                _ if !selected => break,
-                                Control::Review { review, cwd } => Event::Review { review, cwd },
-                                Control::Running { running } => Event::Running { running },
-                                Control::Exit { exit } => Event::Exit { exit },
-                                Control::Unknown => Event::Unknown(serde::de::IgnoredAny),
-                                Control::Selected { .. } => break,
-                            }
-                        }
-                        Message::Binary(bytes) if selected && started => {
-                            let Some(frame) = WireViewport::decode(&bytes) else {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "Invalid terminal viewport",
-                                ));
-                            };
-                            match viewport.apply(frame) {
-                                operator::ViewportAction::Show(viewport) => {
-                                    Event::Viewport(viewport)
-                                }
-                                operator::ViewportAction::Resync => {
-                                    resync.send_async(()).await.map_err(io::Error::other)?;
-                                    continue;
-                                }
-                                operator::ViewportAction::Wait => continue,
-                            }
-                        }
-                        Message::Ping(_) | Message::Pong(_) => continue,
-                        _ => break,
-                    };
-                    started |= matches!(
-                        event,
-                        Event::Review { .. } | Event::Running { .. } | Event::Error { .. }
-                    );
-                    updates.send_async(event).await.map_err(io::Error::other)?;
-                }
-                if !started {
-                    let _ = updates
-                        .send_async(Event::Error {
-                            error: "The host closed the terminal before startup. Check that OX on the host and this device are both up to date.".into(),
-                        })
-                        .await;
-                }
-                Ok::<(), io::Error>(())
-            };
-            tokio::select! {_=send=>(),_=receive=>()}
-        });
-        Ok((keys, events))
+        Ok(terminal_channels(socket))
+    }
+
+    pub async fn list_terminals(
+        &self,
+    ) -> io::Result<Vec<crate::terminal_protocol::TerminalSession>> {
+        let (input, events) = self.terminal(OpenTerminal::List).await?;
+        list_terminal_reply(input, events).await
+    }
+
+    pub async fn close_terminal(&self, session: String) -> io::Result<()> {
+        let (_input, events) = self.terminal(OpenTerminal::Close { session }).await?;
+        match terminal_reply(&events).await? {
+            Event::Closed { closed: true } => Ok(()),
+            _ => Err(io::Error::other("Invalid terminal close reply")),
+        }
     }
 
     /// The same signed operator channel, as a typed session.
@@ -1069,7 +984,7 @@ impl PairedClient {
     /// [`PairedClient::terminal`] already has. Commands with a preview wait
     /// for [`Operator::run`].
     pub async fn operator(&self, request: OpenTerminal) -> io::Result<Operator> {
-        let review = !request.is_shell();
+        let review = !request.is_shell() && !matches!(request, OpenTerminal::Attach { .. });
         let (input, events) = self.terminal(request).await?;
         Ok(Operator::with_review(input, events, review))
     }
@@ -1298,3 +1213,167 @@ mod fixture_transport;
 pub use fixture_transport::enable as enable_fixture_transport;
 #[cfg(test)]
 mod fixture;
+
+async fn terminal_reply(events: &flume::Receiver<Event>) -> io::Result<Event> {
+    match tokio::time::timeout(Duration::from_secs(8), events.recv_async()).await? {
+        Ok(Event::Error { error }) => Err(io::Error::other(error)),
+        Ok(event) => Ok(event),
+        Err(_) => Err(io::Error::other("The host disconnected")),
+    }
+}
+
+pub async fn list_terminal_reply(
+    _input: flume::Sender<Input>,
+    events: flume::Receiver<Event>,
+) -> io::Result<Vec<crate::terminal_protocol::TerminalSession>> {
+    match terminal_reply(&events).await? {
+        Event::Sessions { sessions } => Ok(sessions),
+        _ => Err(io::Error::other("Invalid terminal list reply")),
+    }
+}
+
+/// Same-user terminal API on the host's private admin socket.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub async fn local_terminal(
+    state_dir: &std::path::Path,
+    request: OpenTerminal,
+) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
+    let request = serde_json::to_string(&VersionedOpenTerminal {
+        protocols: Offers::local(),
+        request,
+    })?;
+    let mut conn = tokio::net::UnixStream::connect(crate::admin::socket_path(state_dir)).await?;
+    if conn.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid host peer",
+        ));
+    }
+    let mut open = serde_json::to_vec(&crate::admin::Request::Terminal { request })?;
+    open.push(b'\n');
+    conn.write_all(&open).await?;
+    let socket = WebSocketStream::from_raw_socket(
+        conn,
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        Some(
+            WebSocketConfig::default()
+                .max_frame_size(Some(MAX_OUTPUT_BYTES))
+                .max_message_size(Some(MAX_OUTPUT_BYTES)),
+        ),
+    )
+    .await;
+    Ok(terminal_channels(socket))
+}
+
+pub(crate) fn terminal_channels<S>(
+    socket: WebSocketStream<S>,
+) -> (flume::Sender<Input>, flume::Receiver<Event>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (keys, input) = flume::bounded::<Input>(64);
+    let (updates, events) = flume::bounded(8);
+    // Recovery does not enqueue behind user input or keep its owner alive.
+    let (resync, recovery) = flume::bounded(1);
+    let (mut out, mut incoming) = socket.split();
+    tokio::spawn(async move {
+        let send = async {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    request = recovery.recv_async() => {
+                        if request.is_err() { break; }
+                        Input::Resync
+                    }
+                    frame = input.recv_async() => {
+                        let Ok(frame) = frame else { break; };
+                        frame
+                    }
+                };
+                out.send(Message::text(serde_json::to_string(&frame)?))
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            Ok::<(), io::Error>(())
+        };
+        let receive = async {
+            let mut started = false;
+            let mut selected = false;
+            let mut viewport = operator::RemoteViewport::default();
+            while let Some(frame) = incoming.next().await {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(_) if !started => break,
+                    Err(error) => return Err(io::Error::other(error)),
+                };
+                let event = match frame {
+                    Message::Text(text) => {
+                        let Ok(control) = serde_json::from_str::<Control>(&text) else {
+                            break;
+                        };
+                        match control {
+                            Control::Selected {
+                                version,
+                                capability,
+                            } if !selected
+                                && TERMINAL_PROTOCOLS.iter().any(|protocol| {
+                                    protocol.version == version && protocol.capability == capability
+                                }) =>
+                            {
+                                selected = true;
+                                continue;
+                            }
+                            Control::Error { error } => Event::Error { error },
+                            _ if !selected => break,
+                            Control::Review { review, cwd } => Event::Review { review, cwd },
+                            Control::Running { running } => Event::Running { running },
+                            Control::Exit { exit } => Event::Exit { exit },
+                            Control::Session { session } => Event::Session { session },
+                            Control::Sessions { sessions } => Event::Sessions { sessions },
+                            Control::Closed { closed } => Event::Closed { closed },
+                            Control::Unknown => Event::Unknown(serde::de::IgnoredAny),
+                            Control::Selected { .. } => break,
+                        }
+                    }
+                    Message::Binary(bytes) if selected && started => {
+                        let Some(frame) = WireViewport::decode(&bytes) else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Invalid terminal viewport",
+                            ));
+                        };
+                        match viewport.apply(frame) {
+                            operator::ViewportAction::Show(viewport) => Event::Viewport(viewport),
+                            operator::ViewportAction::Resync => {
+                                resync.send_async(()).await.map_err(io::Error::other)?;
+                                continue;
+                            }
+                            operator::ViewportAction::Wait => continue,
+                        }
+                    }
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => break,
+                };
+                started |= matches!(
+                    event,
+                    Event::Review { .. }
+                        | Event::Running { .. }
+                        | Event::Error { .. }
+                        | Event::Sessions { .. }
+                        | Event::Closed { .. }
+                );
+                updates.send_async(event).await.map_err(io::Error::other)?;
+            }
+            if !started {
+                let _ = updates
+                    .send_async(Event::Error {
+                        error: "The host closed the terminal before startup. Check that OX on the host and this device are both up to date.".into(),
+                    })
+                    .await;
+            }
+            Ok::<(), io::Error>(())
+        };
+        tokio::select! {_=send=>(),_=receive=>()}
+    });
+    (keys, events)
+}

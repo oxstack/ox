@@ -164,6 +164,7 @@ fn app(dir: &Path, state: State, service: Arc<Service>) -> App {
         slots: Arc::new(tokio::sync::Semaphore::new(1)),
         inventory: Default::default(),
         discovered: Default::default(),
+        terminals: Default::default(),
         push_relay: Some(service),
     }
 }

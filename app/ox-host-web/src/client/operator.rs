@@ -44,7 +44,7 @@ impl RemoteViewport {
 
 /// One connection to `/api/operator`, opened with a signed terminal proof.
 ///
-/// Dropping this value closes the terminal and lets the host reap the process.
+/// Dropping this value detaches a running session. Provider login ends with its connection.
 pub struct Operator {
     input: flume::Sender<Input>,
     events: flume::Receiver<Event>,
@@ -125,6 +125,11 @@ impl Operator {
         self.input.try_send(Input::Run).map_err(queue_error)?;
         gate.phase = Phase::Starting;
         Ok(())
+    }
+
+    /// End the PTY explicitly and continue receiving until the host reports its exit.
+    pub fn close(&self) -> io::Result<()> {
+        self.input.try_send(Input::Close).map_err(queue_error)
     }
 
     /// Keys for the running process. The host closes the socket on a frame

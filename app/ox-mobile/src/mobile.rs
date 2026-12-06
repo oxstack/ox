@@ -2535,7 +2535,7 @@ impl Mobile {
             self.session_details_open = None;
         }
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
-            // Back drops the operator socket; the host reaps the shell.
+            // Back detaches the view while the host keeps the terminal running.
             self.host_terminal = None;
         }
         if screen != Screen::Settings {
@@ -4637,7 +4637,6 @@ impl Mobile {
             || !store.has_capability(thread, "send")
             || store.sending(Some(thread))
             || store.has_capability(thread, "stop")
-            || store.in_terminal(thread)
             || row.worker
             || row.parent_thread_id.is_some()
             || store.origin(thread).is_some()
@@ -9474,7 +9473,7 @@ impl Mobile {
         let host_terminal = Self::settings_disclosure(
             "settings-host-terminal",
             "Host terminal",
-            "Interactive shell in the host home folder",
+            "Resume or start a terminal on this host",
             None,
             host_terminal_enabled,
             palette,

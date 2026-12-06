@@ -255,7 +255,7 @@ pub fn normalize_keyboard_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {
@@ -267,6 +267,13 @@ pub enum OpenTerminal {
     NativeSession {
         scope: ox_desk_core::host_protocol::Scope,
         thread: String,
+    },
+    List,
+    Attach {
+        session: String,
+    },
+    Close {
+        session: String,
     },
     CodexLogin,
     ClaudeLogin,
@@ -300,6 +307,7 @@ pub(crate) struct VersionedOpenTerminal {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Input {
     Run,
+    Close,
     Keys { text: String },
     Key { event: TerminalKey },
     Paste { text: String },
@@ -336,6 +344,42 @@ impl TerminalKey {
         self.name.len() <= 64 && self.text.as_ref().is_none_or(|text| text.len() <= 128)
     }
 }
+/// A running host-owned PTY. IDs are valid for the lifetime of this host process.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalSession {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub target: TerminalTarget,
+}
+
+impl TerminalSession {
+    pub fn matches(&self, request: &OpenTerminal) -> bool {
+        match (&self.target, request) {
+            (TerminalTarget::ProjectShell, OpenTerminal::Shell { project }) => self.cwd == *project,
+            (TerminalTarget::HostShell, OpenTerminal::HostShell) => true,
+            (
+                TerminalTarget::NativeSession { scope, thread },
+                OpenTerminal::NativeSession {
+                    scope: target,
+                    thread: target_thread,
+                },
+            ) => scope == target && thread == target_thread,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalTarget {
+    ProjectShell,
+    HostShell,
+    NativeSession {
+        scope: ox_desk_core::host_protocol::Scope,
+        thread: String,
+    },
+}
+
 /// Text frames have an explicit tag. Binary frames carry only viewport updates.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -350,6 +394,15 @@ pub(crate) enum Control {
     },
     Running {
         running: bool,
+    },
+    Session {
+        session: TerminalSession,
+    },
+    Sessions {
+        sessions: Vec<TerminalSession>,
+    },
+    Closed {
+        closed: bool,
     },
     Error {
         error: String,
@@ -370,6 +423,10 @@ pub enum Event {
     Review { review: String, cwd: PathBuf },
     Running { running: bool },
     Viewport(Viewport),
+    Session { session: TerminalSession },
+    Sessions { sessions: Vec<TerminalSession> },
+    Closed { closed: bool },
+
     Error { error: String },
     Exit { exit: Option<i32> },
     Unknown(serde::de::IgnoredAny),
