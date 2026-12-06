@@ -46,7 +46,6 @@ impl Workbench {
             .min_h_0()
             .items_center()
             .justify_center()
-            .px(px(SPACE_L))
             .child(
                 div()
                     .id("empty-mascot")

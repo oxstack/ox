@@ -190,11 +190,8 @@ impl Workbench {
                 .is_some_and(|id| store.origin(id).is_some())
             {
                 "Send an instruction to this worker…".to_owned()
-            } else if store.profile().route.runtime == Runtime::OpenCode {
-                "Message OpenCode…".to_owned()
             } else {
-                // The model and route show in the chips below; the placeholder teaches.
-                "Ask anything · @ files · / commands".to_owned()
+                format!("Message {}…", store.profile().route.runtime.name())
             };
             let editor = cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -457,13 +454,17 @@ impl Workbench {
             .is_some_and(|(id, paths)| *id == selected && !paths.is_empty());
         col()
             .flex_shrink_0()
-            .gap(px(crate::kit::SPACE_M))
-            .pt(px(crate::kit::SPACE_M))
-            .pb(px(crate::kit::SPACE_M))
-            .px(px(crate::kit::SPACE_M))
+            .gap(px(crate::kit::SPACE_S))
+            .p(px(crate::kit::SPACE_S))
             .rounded(px(crate::kit::OVERLAY_RADIUS))
             .border_1()
-            .border_color(rgb(if hovering_files { p.accent } else { p.line }))
+            .border_color(rgb(if hovering_files {
+                p.accent
+            } else if editor.read(cx).focus_handle(cx).is_focused(window) {
+                p.line_strong
+            } else {
+                p.line
+            }))
             .bg(rgb(if hovering_files { p.raised } else { p.panel }))
             .when(hovering_files, |panel| {
                 panel.child(
@@ -474,7 +475,7 @@ impl Workbench {
                                 .font_family(crate::appearance::LABEL_FONT)
                                 .text_size(p.text(Step::Label))
                                 .text_color(rgb(p.accent))
-                                .child("DROP FILES · INSERT CARTRIDGE"),
+                                .child("DROP FILES"),
                         )
                         .child(
                             div()

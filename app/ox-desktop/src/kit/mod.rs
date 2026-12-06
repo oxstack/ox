@@ -351,9 +351,9 @@ pub fn star_column(p: Palette, starred: bool) -> gpui::Div {
         .child(if starred { "★" } else { "" })
 }
 
-pub fn copy_message(p: Palette, id: &'static str, message: &str) -> Button {
+pub fn copy_message(p: Palette, id: &'static str, key: String, message: &str) -> Button {
     let text = message.to_owned();
-    let copied = copied_recently(id);
+    let copied = copied_recently(&key);
     toolbar_button(
         p,
         id,
@@ -361,11 +361,11 @@ pub fn copy_message(p: Palette, id: &'static str, message: &str) -> Button {
         true,
         move |_, _, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-            mark_copied(id, cx);
+            mark_copied(key.clone(), cx);
         },
     )
-    .accessibility_label("Copy message")
-    .tooltip("Copy message")
+    .accessibility_label("Copy request")
+    .tooltip("Copy request")
 }
 
 /// Error text and its paired recovery actions. Copy keeps the original text.
@@ -581,18 +581,18 @@ pub fn nav_row(
         .on_click(click);
     crate::platform::layout_probe::mark(button, &id, &label, enabled)
 }
-pub fn sheet(p: Palette, id: &'static str) -> gpui::Stateful<gpui::Div> {
+/// Docked surface. The caller owns scrolling so actions can stay pinned.
+pub fn inline_sheet(p: Palette, id: &'static str) -> gpui::Stateful<gpui::Div> {
     col()
         .id(id)
-        .overflow_y_scroll()
-        .flex_shrink_0()
-        .gap(px(SPACE_S))
-        .p(px(SPACE_M))
-        .border_l_1()
+        .w_full()
+        .min_w_0()
+        .gap(px(SPACE_XS))
+        .p(px(SPACE_S))
+        .rounded(px(OVERLAY_RADIUS))
+        .border_1()
         .border_color(rgb(p.line))
         .bg(rgb(p.panel))
-        .w(px(325.))
-        .h_full()
 }
 pub fn field(
     initial: &str,

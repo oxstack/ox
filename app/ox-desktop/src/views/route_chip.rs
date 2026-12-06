@@ -332,7 +332,13 @@ impl Workbench {
                 move |s: &mut Workbench, picker, event: &ModelPickerEvent, window, cx| match event {
                     ModelPickerEvent::Choose(id) => {
                         let runtime = picker.read(cx).runtime();
-                        s.choose_model(chosen_owner.clone(), id.clone(), runtime, cx)
+                        s.choose_model(chosen_owner.clone(), id.clone(), runtime, cx);
+                        if s.model_picker.is_none()
+                            && s.store.as_ref().and_then(Store::selected) == chosen_owner.as_deref()
+                        {
+                            s.focus_editor_for = Some(chosen_owner.clone());
+                            cx.notify();
+                        }
                     }
                     ModelPickerEvent::HandOff(id) => {
                         let runtime = picker.read(cx).runtime();
@@ -341,6 +347,7 @@ impl Workbench {
                     ModelPickerEvent::AddProvider => cx.emit(OpenProviders),
                     ModelPickerEvent::Close => {
                         s.model_picker = None;
+                        s.focus_editor_for = Some(chosen_owner.clone());
                         cx.notify();
                     }
                     ModelPickerEvent::Starred(_) => {}
@@ -366,7 +373,7 @@ impl Workbench {
         let route = route_value(store, owner);
         let mut chips = Vec::new();
         for (index, (kind, name, value)) in [
-            (Kind::Model, "Model", route),
+            (Kind::Model, "Route", route),
             (
                 Kind::Effort,
                 "Effort",
@@ -382,7 +389,7 @@ impl Workbench {
         .enumerate()
         {
             let label = match (kind, value.is_empty()) {
-                (Kind::Model, _) => format!("Model · {value}"),
+                (Kind::Model, _) => format!("Change model or route · {value}"),
                 (_, true) => name.to_owned(),
                 (_, false) => format!("{name} · {value}"),
             };
@@ -408,20 +415,20 @@ impl Workbench {
                 crate::kit::chip(
                     p,
                     ("model-setting", index),
-                    if kind == Kind::Model { "" } else { name },
+                    name,
                     value,
                     opened.is_some(),
                     enabled,
                     cx.listener(move |s, _, w, cx| s.open_model_picker(kind, w, cx)),
                 )
-                .max_w((width - px(56.)).clamp(px(84.), px(400.)))
+                .max_w((width - px(120.)).clamp(px(84.), px(400.)))
                 .tooltip(label),
             );
             if let Some(picker) = opened {
                 let caps = store.command_caps(owner);
                 let mut panel = col()
                     .id("model-picker-list")
-                    .w(px(390.).min(width - px(20.)))
+                    .w((width - px(16.)).clamp(px(160.), px(420.)))
                     .max_h(px(380.))
                     .overflow_y_scroll()
                     .p_2()

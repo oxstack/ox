@@ -452,7 +452,7 @@ impl Workbench {
         };
         let view = self.transcript_views.get_mut(id).unwrap();
         let owner = id.to_owned();
-        let mut frame = col().w_full().min_w_0().px_3().py_1().gap_1();
+        let mut frame = col().w_full().min_w_0().py_1().gap_1();
         use crate::platform::restore_probe::{self, Milestone};
         if self.front && restore_probe::wants(id, Milestone::TranscriptVisible) {
             frame = frame.relative().child(
@@ -584,28 +584,24 @@ impl Workbench {
                             );
                             text = shown;
                         }
-                        frame.items_end().py_2().child(
-                            col()
-                                .min_w_0()
-                                .max_w(relative(0.88))
-                                .gap_1()
-                                .rounded_lg()
-                                .border_r_2()
-                                .border_color(rgb(p.accent))
-                                .bg(rgb(crate::appearance::mix(p.panel, p.accent, 16)))
-                                .px_3()
-                                .py_2()
-                                .child(
-                                    small(p, "You")
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(p.fg)),
-                                )
-                                .children(carried)
-                                .child(markdown(id, key, text, p)),
-                        )
+                        frame
+                            .pt_3()
+                            .pb_2()
+                            .child(
+                                small(p, "You")
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.fg)),
+                            )
+                            .children(carried)
+                            .child(markdown(id, key, text, p))
                     }
                     Item::AgentMessage { text, is_update } => frame
-                        .child(small(p, if *is_update { "Progress" } else { runtime }))
+                        .pt_2()
+                        .child(
+                            small(p, if *is_update { "Progress" } else { runtime })
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(!*is_update, |label| label.text_color(rgb(p.accent))),
+                        )
                         .child(view.message(
                             id,
                             key,
@@ -666,9 +662,9 @@ impl Workbench {
                     .id(("tool-card", index))
                     .min_w_0()
                     .w_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(p.line));
+                    .when(expanded || matched, |group| {
+                        group.rounded_md().border_1().border_color(rgb(p.line))
+                    });
                 if matched {
                     group = group
                         .bg(rgb(crate::appearance::mix(p.panel, p.accent, 14)))
@@ -994,7 +990,7 @@ fn handoff_banner(
         };
         lines.push(card);
     }
-    (!lines.is_empty()).then(|| col().gap_2().px_3().py_2().children(lines))
+    (!lines.is_empty()).then(|| col().gap_2().py_2().children(lines))
 }
 
 fn markdown(owner: &str, key: &ItemKey, text: String, p: Palette) -> impl IntoElement {

@@ -294,6 +294,7 @@ pub struct Workbench {
     browser_preview: Option<browser_preview::BrowserPreview>,
     pub(super) review_width: u32,
     pub(super) pane_width: Pixels,
+    session_tools_open: bool,
     pub(super) top_chrome: bool,
     pub(super) host_caption: Option<String>,
     pub(super) worker_update: Option<String>,
@@ -345,6 +346,8 @@ pub struct Workbench {
     waiting_frame: Option<flume::Sender<()>>,
     pub(super) focus_editor_for: Option<Option<String>>,
     pub(super) editors: HashMap<Option<String>, Entity<gpui_component::input::TextareaState>>,
+    pub(super) approval_focus: FocusHandle,
+    visible_request: Option<ox_desk_core::runtime::RequestId>,
     pub(super) focused_ask: Option<ox_desk_core::runtime::RequestId>,
     pub(super) answer_fields:
         HashMap<ox_desk_core::runtime::RequestId, Vec<super::ask_sheet::AnswerField>>,
@@ -516,6 +519,7 @@ impl Workbench {
             browser_preview: None,
             review_width: 360,
             pane_width: window.viewport_size().width,
+            session_tools_open: false,
             top_chrome: false,
             host_caption: None,
             worker_update: None,
@@ -562,6 +566,8 @@ impl Workbench {
             finale_watch: None,
             runner_play: None,
             fire: None,
+            approval_focus: cx.focus_handle(),
+            visible_request: None,
             focused_ask: None,
             mascot_frame: 0,
             focus_editor_for: None,
@@ -1480,11 +1486,6 @@ impl Workbench {
         let title = self
             .store
             .as_ref()
-            .filter(|store| {
-                self.launch_error.is_none()
-                    && !self.connecting
-                    && store.state() == &Connection::Ready
-            })
             .and_then(|store| store.catalog_row(store.selected()?))
             .map(|row| row.title().to_owned());
         let live = self.activity_scene();
@@ -1556,10 +1557,9 @@ impl Workbench {
             });
         let ready = self.launch_error.is_none()
             && !self.connecting
-            && self
-                .store
-                .as_ref()
-                .is_some_and(|s| s.state() == &Connection::Ready && s.selected().is_none());
+            && self.store.as_ref().is_some_and(|s| {
+                s.state() == &Connection::Ready && s.selected().is_none() && s.asks().is_empty()
+            });
         let transcript = (!ready).then(|| self.transcript_panel(cx));
         if self.pending_row_action.is_some() {
             self.finish_pending_row_action(window, cx);
@@ -1567,14 +1567,52 @@ impl Workbench {
         let move_button = self.live_move_button(p, cx);
         let source_reserved = self.live_move_locked();
         let move_pending = self.live_move_pending();
-        let controls = (!move_pending).then(|| self.thread_menu(cx)).flatten();
         let start_worker = (!move_pending)
             .then(|| self.start_worker_button(p, cx))
             .flatten();
         let review_toggle = self.review_toggle(cx);
         let preview_toggle = self.browser_preview_toggle(cx);
-        let inline_request = self.pane_width < px(825.);
-        let asks = self.ask_sheet(inline_request, window, cx);
+        let phone_thread = self
+            .store
+            .as_ref()
+            .and_then(Store::selected)
+            .filter(|_| self.link.remote().is_none() && self.route.runtime != Runtime::OpenCode)
+            .map(str::to_owned);
+        let has_tools = phone_thread.is_some()
+            || review_toggle.is_some()
+            || preview_toggle.is_some()
+            || start_worker.is_some()
+            || move_button.is_some();
+        let controls = (!move_pending)
+            .then(|| self.thread_menu(has_tools, cx))
+            .flatten();
+        let (thread_actions, thread_edit) = if self.thread_edit.is_some() {
+            (None, controls)
+        } else {
+            (controls, None)
+        };
+        let visible_request = self.store.as_ref().and_then(|store| {
+            store
+                .asks()
+                .get(self.visible_ask_index(store))
+                .map(|ask| ask.id.clone())
+        });
+        if let Some(previous) = &self.visible_request
+            && self.approval_focus.contains_focused(window, cx)
+            && self
+                .store
+                .as_ref()
+                .is_none_or(|store| !store.asks().iter().any(|ask| &ask.id == previous))
+        {
+            self.focus_editor_for = Some(
+                self.store
+                    .as_ref()
+                    .and_then(|store| store.selected())
+                    .map(str::to_owned),
+            );
+        }
+        self.visible_request = visible_request;
+        let asks = self.ask_sheet(self.pane_width, window, cx);
         if self.browser_preview.is_some()
             && (asks.is_some() || self.review.open || !self.browser_preview_is_current())
         {
@@ -1603,12 +1641,17 @@ impl Workbench {
             self.pane_width - review_width
         } else if preview.is_some() && !full_preview {
             self.pane_width - px(browser_preview::WIDTH)
-        } else if asks.is_some() && !inline_request {
-            self.pane_width - px(325.)
         } else {
             self.pane_width
         };
-        let composer = self.composer(detail_width, window, cx);
+        // The title, virtual transcript and dock share the same available measure.
+        let gutter = if detail_width < px(480.) {
+            px(8.)
+        } else {
+            px(16.)
+        };
+        let measure = px(760.);
+        let composer = self.composer((detail_width - gutter * 2.).min(measure), window, cx);
         use crate::platform::restore_probe::{self, Milestone};
         if self.front
             && let Some(store) = &self.store
@@ -1642,11 +1685,10 @@ impl Workbench {
             && !source_reserved)
             .then(|| {
                 let project = self.project.clone();
-                crate::kit::icon(
+                crate::kit::toolbar_button(
                     p,
                     "open-terminal",
-                    gpui_component::IconName::SquareTerminal,
-                    "Open a terminal in this project",
+                    "Terminal",
                     true,
                     cx.listener(move |s, _, _, cx| {
                         if let Err(error) = s.link.open_shell(project.clone(), cx) {
@@ -1655,19 +1697,14 @@ impl Workbench {
                         }
                     }),
                 )
+                .icon(gpui_component::IconName::SquareTerminal)
             });
-        let (inline_sheet, side_sheet) = if inline_request {
-            (asks, None)
-        } else {
-            (None, asks)
-        };
         let radii = gpui_component::window_corner_radii(window, cx);
         let window_active = window.is_window_active();
         let trailing_window_controls = self
             .top_chrome
             .then(|| crate::chrome::trailing_controls(p, window, cx))
             .flatten();
-        let narrow_header = self.pane_width < px(500.);
         let header_state = HeaderState::of(self.store.as_ref(), self.connecting);
         let header_row = if self.top_chrome {
             crate::chrome::drag_strip("workbench-titlebar", window, cx)
@@ -1678,35 +1715,63 @@ impl Workbench {
                 .flex_row()
                 .items_center()
         };
+        let project = self
+            .project
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let project = if project.is_empty() {
+            self.project.display().to_string()
+        } else {
+            project
+        };
+        let host = self.host_caption.as_deref().unwrap_or_else(|| {
+            self.link
+                .remote()
+                .map_or("This computer", |host| host.name.as_str())
+        });
+        let route = match &self.route.billing {
+            ox_desk_core::runtime::Billing::Api(alias) => format!("API · {alias}"),
+            ox_desk_core::runtime::Billing::Subscription => "subscription".into(),
+        };
+        let scope = SharedString::from(format!(
+            "Runs on {host} · {} · {route}",
+            self.route.runtime.name()
+        ));
+        let location = format!("{project} / {host}");
+        let location_detail = format!("{} · {scope}", self.project.display());
+        let leaf = title.clone().unwrap_or_else(|| "New session".into());
         let breadcrumb = col()
             .flex_1()
             .min_w_0()
-            .child({
-                let project = self
-                    .project
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let leaf = title.clone().unwrap_or_else(|| "New session".into());
+            .gap_1()
+            .child(
+                div()
+                    .id("conversation-location")
+                    .min_w_0()
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(location_detail.clone())
+                            .build(window, cx)
+                    })
+                    .child(crate::platform::layout_probe::mark_element(
+                        crate::small(p, location).truncate(),
+                        &"session-host-route".into(),
+                        &scope,
+                        false,
+                    )),
+            )
+            .child(
                 row()
-                    .h(px(crate::kit::ICON_SIZE))
                     .min_w_0()
                     .gap(px(SPACE_S))
-                    .text_size(p.text(Step::Ui))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(if window_active { p.muted } else { p.quiet() }))
-                            .child(project),
-                    )
-                    .child(div().flex_shrink_0().text_color(rgb(p.quiet())).child("/"))
                     .child(
                         div()
                             .id("current-thread-title")
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(p.text(Step::Title))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(if window_active { p.fg } else { p.muted }))
                             .child(leaf.clone())
                             .tooltip(move |window, cx| {
@@ -1714,26 +1779,8 @@ impl Workbench {
                                     .build(window, cx)
                             }),
                     )
-                    .child(header_pill(p, header_state))
-            })
-            .when_some(self.host_caption.as_ref(), |view, host| {
-                let route = match &self.route.billing {
-                    ox_desk_core::runtime::Billing::Api(alias) => {
-                        format!("API · {alias}")
-                    }
-                    ox_desk_core::runtime::Billing::Subscription => "subscription".into(),
-                };
-                let label = SharedString::from(format!(
-                    "Runs on {host} · {} · {route}",
-                    self.route.runtime.name()
-                ));
-                view.child(crate::platform::layout_probe::mark_element(
-                    crate::small(p, label.clone()).truncate(),
-                    &"session-host-route".into(),
-                    &label,
-                    false,
-                ))
-            })
+                    .child(header_pill(p, header_state)),
+            )
             .when_some(
                 self.store.as_ref().and_then(|store| {
                     serde_json::from_value::<ox_desk_core::memory::Attachment>(
@@ -1750,84 +1797,96 @@ impl Workbench {
             .flex_wrap()
             .min_w_0()
             .gap(px(SPACE_XS))
-            .when_some(
-                self.store
-                    .as_ref()
-                    .and_then(|store| store.selected())
-                    .filter(|_| {
-                        self.link.remote().is_none() && self.route.runtime != Runtime::OpenCode
-                    })
-                    .map(str::to_owned),
-                |tools, thread| {
-                    let title = title.clone().unwrap_or_else(|| "this session".to_owned());
-                    tools.child(crate::kit::button(
-                        p,
-                        "session-open-on-phone",
-                        "Open on phone",
-                        false,
-                        true,
-                        cx.listener(move |s, _, _, cx| {
-                            cx.emit(OpenOnPhone {
-                                scope: ox_desk_core::host_protocol::Scope {
-                                    project: s.project.clone(),
-                                    route: s.route.clone(),
-                                },
-                                thread: thread.clone(),
-                                title: title.clone(),
-                            })
-                        }),
-                    ))
-                },
-            )
+            .when_some(phone_thread, |tools, thread| {
+                let title = title.clone().unwrap_or_else(|| "this session".to_owned());
+                tools.child(crate::kit::button(
+                    p,
+                    "session-open-on-phone",
+                    "Open on phone",
+                    false,
+                    true,
+                    cx.listener(move |s, _, _, cx| {
+                        cx.emit(OpenOnPhone {
+                            scope: ox_desk_core::host_protocol::Scope {
+                                project: s.project.clone(),
+                                route: s.route.clone(),
+                            },
+                            thread: thread.clone(),
+                            title: title.clone(),
+                        })
+                    }),
+                ))
+            })
             .children(review_toggle)
             .children(preview_toggle)
-            .children(terminal)
             .children(start_worker)
-            .children(move_button)
-            .children(controls);
-        let (inline_tools, wrapped_tools) = if narrow_header {
-            (None, Some(session_tools))
-        } else {
-            (Some(session_tools), None)
-        };
+            .children(move_button);
+        let session_tools_open = self.session_tools_open;
+        let disclosure = thread_actions.or_else(|| {
+            has_tools.then(|| {
+                crate::kit::icon(
+                    p,
+                    "session-tools",
+                    gpui_component::IconName::Ellipsis,
+                    "Session tools",
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        s.session_tools_open = !s.session_tools_open;
+                        cx.notify();
+                    }),
+                )
+                .toggled(session_tools_open)
+                .into_any_element()
+            })
+        });
         let header_bar = col()
             .flex_shrink_0()
             .w_full()
             .bg(rgb(p.bg))
-            .border_b_1()
-            .border_color(rgb(crate::appearance::mix(p.bg, p.line, 45)))
             .when(self.top_chrome, |d| d.rounded_tr(radii.top_right))
             .child(
                 header_row
-                    .min_h(px(44.))
                     .w_full()
-                    .px(px(crate::kit::SPACE_M))
-                    .py(px(6.))
-                    .gap(px(SPACE_S))
-                    .justify_between()
-                    .child(breadcrumb)
-                    .children(inline_tools.map(|tools| tools.justify_end()))
-                    .when_some(trailing_window_controls, |bar, controls| {
-                        bar.child(
-                            row()
-                                .flex_shrink_0()
-                                .gap(px(SPACE_XS))
-                                .when(!narrow_header, |r| {
-                                    r.child(crate::chrome::control_separator(p))
-                                })
-                                .child(controls),
-                        )
-                    }),
+                    .when(self.top_chrome, |strip| {
+                        strip.min_h(px(crate::chrome::TITLEBAR_HEIGHT))
+                    })
+                    .children(trailing_window_controls.map(|controls| {
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .px(px(crate::kit::SPACE_M))
+                            .child(crate::chrome::control_separator(p))
+                            .child(controls)
+                    })),
             )
-            .when_some(wrapped_tools, |bar, tools| {
-                bar.child(
-                    row()
-                        .w_full()
-                        .px(px(crate::kit::SPACE_M))
-                        .pb(px(6.))
-                        .child(tools),
-                )
-            });
+            .child(
+                col()
+                    .w(detail_width)
+                    .max_w_full()
+                    .px(gutter)
+                    .items_center()
+                    .child(
+                        col()
+                            .w_full()
+                            .max_w(measure)
+                            .py(px(SPACE_S))
+                            .gap(px(SPACE_XS))
+                            .border_b_1()
+                            .border_color(rgb(p.line))
+                            .child(
+                                row()
+                                    .min_h(px(44.))
+                                    .gap(px(SPACE_S))
+                                    .child(breadcrumb)
+                                    .children(terminal)
+                                    .children(disclosure),
+                            )
+                            .when(session_tools_open && has_tools, |header| {
+                                header.child(session_tools)
+                            })
+                            .children(thread_edit),
+                    ),
+            );
         let mut notices: Vec<AnyElement> = Vec::new();
         if let Some(error) = self.launch_error.as_deref().filter(|_| !self.connecting) {
             let error = if unavailable && unsafe_folder.is_none() {
@@ -1927,207 +1986,204 @@ impl Workbench {
                 );
             }
         }
+        let conversation = (!narrow_review && !full_preview).then(|| {
+            col()
+                .w_full()
+                .max_w(measure)
+                .flex_1()
+                .min_h_0()
+                .pt(px(SPACE_S))
+                .when_some(
+                    self.store.as_ref().and_then(|store| {
+                        store
+                            .session_mark(store.selected()?, "memory_activity")?
+                            .as_array()
+                    }),
+                    |view, activity| {
+                        view.child(
+                            col()
+                                .min_w_0()
+                                .px_3()
+                                .gap_1()
+                                .child(
+                                    row()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(crate::small(p, "Recent memory activity"))
+                                        .when(self.link.remote().is_none(), |line| {
+                                            line.child(crate::kit::button(
+                                                p,
+                                                "manage-session-memory",
+                                                "Manage memory",
+                                                false,
+                                                true,
+                                                cx.listener(|_, _, _, cx| cx.emit(OpenMemory)),
+                                            ))
+                                        }),
+                                )
+                                .children(activity.iter().rev().take(3).filter_map(|entry| {
+                                    Some(crate::small(p, entry["label"].as_str()?.to_owned()))
+                                })),
+                        )
+                    },
+                )
+                .when_some(
+                    self.store
+                        .as_ref()
+                        .and_then(|s| s.selected().filter(|id| s.in_terminal(id)))
+                        .map(str::to_owned),
+                    |view, id| {
+                        view.child(crate::kit::button(
+                            p,
+                            "resume-here",
+                            format!(
+                                "Resume here after closing stock {}",
+                                self.route.runtime.name()
+                            ),
+                            false,
+                            true,
+                            cx.listener(move |s, _, _, cx| {
+                                s.action(cx, DeskAction::ResumeHere(id.clone()))
+                            }),
+                        ))
+                    },
+                )
+                .when(
+                    self.retries.attempted > 0 && header_state == HeaderState::Connecting,
+                    |view| {
+                        view.child(crate::kit::banner_tone(
+                            p,
+                            "workbench-reconnecting",
+                            p.accent,
+                            "Connecting to the session host…",
+                        ))
+                    },
+                )
+                .when(unavailable, |view| {
+                    view.child(match unsafe_folder.clone() {
+                        Some(folder) => row().child(crate::kit::button(
+                            p,
+                            "fix-permissions",
+                            "Fix permissions",
+                            true,
+                            true,
+                            cx.listener(move |s, _, window, cx| {
+                                s.fix_permissions(folder.clone(), window, cx)
+                            }),
+                        )),
+                        None => row().child(crate::kit::button(
+                            p,
+                            "retry-connection",
+                            "Reconnect",
+                            false,
+                            true,
+                            cx.listener(|s, _, window, cx| s.reconnect(window, cx)),
+                        )),
+                    })
+                })
+                .when_some(
+                    self.store.as_ref().and_then(Store::command_notice),
+                    |d, message| {
+                        d.child(
+                            crate::kit::banner_tone(
+                                p,
+                                "workbench-command-notice",
+                                p.accent,
+                                message,
+                            )
+                            .child(crate::kit::diagnostic_actions(
+                                p,
+                                ("copy-command-notice", "Copy"),
+                                message,
+                                ("Desktop → Session notice", None),
+                                |_, report, _, cx| cx.emit(report),
+                                cx,
+                            ))
+                            .child(crate::kit::button(
+                                p,
+                                "dismiss-notice",
+                                "Dismiss",
+                                false,
+                                true,
+                                cx.listener(|s, _, _, cx| s.action(cx, DeskAction::DismissNotice)),
+                            )),
+                        )
+                    },
+                )
+                .when(!notices.is_empty(), |view| {
+                    view.child(
+                        col()
+                            .w_full()
+                            .gap(px(crate::kit::SPACE_XS))
+                            .children(notices),
+                    )
+                })
+                .children(transcript)
+                .when_some(
+                    self.store.as_ref().and_then(|store| {
+                        store.session_mark(store.selected()?, "session_messages")
+                    }),
+                    |view, messages| {
+                        view.child(
+                            col()
+                                .id("sent-session-messages")
+                                .max_h(px(140.))
+                                .flex_shrink_0()
+                                .overflow_y_scroll()
+                                .gap_2()
+                                .px_3()
+                                .children(
+                                    ox_desk_core::session_message::recorded(messages)
+                                        .into_iter()
+                                        .map(|message| {
+                                            col()
+                                                .child(crate::small(p, message.to_label()))
+                                                .child(div().child(message.text))
+                                        }),
+                                ),
+                        )
+                    },
+                )
+                .map(|view| {
+                    let dock = col()
+                        .w_full()
+                        .gap(px(SPACE_S))
+                        .children(activity_status.filter(|_| !source_reserved))
+                        .children(self.workers_line(p, cx))
+                        .when_some(self.worker_update.as_deref(), |line, update| {
+                            line.child(crate::platform::layout_probe::mark_element(
+                                crate::small(p, update.to_owned()).truncate(),
+                                &"worker-update".into(),
+                                &update.into(),
+                                false,
+                            ))
+                        })
+                        .children(launch)
+                        .children(move_panel)
+                        .children(asks)
+                        .when(!source_reserved, |dock| dock.child(composer))
+                        .children(usage);
+                    if ready {
+                        view.child(self.empty_state(p, dock, cx))
+                    } else {
+                        view.child(dock.flex_shrink_0().pt(px(SPACE_S)))
+                    }
+                })
+        });
         let split = row()
             .flex_1()
             .min_h_0()
             .w_full()
-            .when(!narrow_review && !full_preview, |layout| {
+            .when_some(conversation, |layout, conversation| {
                 layout.child(
                     col()
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .when(detail_width < px(480.), |view| view.px_2().pb_2().pt_1())
-                        .when(detail_width >= px(480.), |view| view.px_4().pb_4().pt_2())
-                        .when_some(
-                            self.store.as_ref().and_then(|store| {
-                                store
-                                    .session_mark(store.selected()?, "memory_activity")?
-                                    .as_array()
-                            }),
-                            |view, activity| {
-                                view.child(
-                                    col()
-                                        .min_w_0()
-                                        .px_3()
-                                        .gap_1()
-                                        .child(
-                                            row()
-                                                .flex_wrap()
-                                                .gap_2()
-                                                .child(crate::small(p, "Recent memory activity"))
-                                                .when(self.link.remote().is_none(), |line| {
-                                                    line.child(crate::kit::button(
-                                                        p,
-                                                        "manage-session-memory",
-                                                        "Manage memory",
-                                                        false,
-                                                        true,
-                                                        cx.listener(|_, _, _, cx| {
-                                                            cx.emit(OpenMemory)
-                                                        }),
-                                                    ))
-                                                }),
-                                        )
-                                        .children(activity.iter().rev().take(3).filter_map(
-                                            |entry| {
-                                                Some(crate::small(
-                                                    p,
-                                                    entry["label"].as_str()?.to_owned(),
-                                                ))
-                                            },
-                                        )),
-                                )
-                            },
-                        )
-                        .when_some(
-                            self.store
-                                .as_ref()
-                                .and_then(|s| s.selected().filter(|id| s.in_terminal(id)))
-                                .map(str::to_owned),
-                            |view, id| {
-                                view.child(crate::kit::button(
-                                    p,
-                                    "resume-here",
-                                    format!(
-                                        "Resume here after closing stock {}",
-                                        self.route.runtime.name()
-                                    ),
-                                    false,
-                                    true,
-                                    cx.listener(move |s, _, _, cx| {
-                                        s.action(cx, DeskAction::ResumeHere(id.clone()))
-                                    }),
-                                ))
-                            },
-                        )
-                        .when(
-                            self.retries.attempted > 0 && header_state == HeaderState::Connecting,
-                            |view| {
-                                view.child(crate::kit::banner_tone(
-                                    p,
-                                    "workbench-reconnecting",
-                                    p.accent,
-                                    "Connecting to the session host…",
-                                ))
-                            },
-                        )
-                        .when(unavailable, |view| {
-                            view.child(match unsafe_folder.clone() {
-                                Some(folder) => row().child(crate::kit::button(
-                                    p,
-                                    "fix-permissions",
-                                    "Fix permissions",
-                                    true,
-                                    true,
-                                    cx.listener(move |s, _, window, cx| {
-                                        s.fix_permissions(folder.clone(), window, cx)
-                                    }),
-                                )),
-                                None => row().child(crate::kit::button(
-                                    p,
-                                    "retry-connection",
-                                    "Reconnect",
-                                    false,
-                                    true,
-                                    cx.listener(|s, _, window, cx| s.reconnect(window, cx)),
-                                )),
-                            })
-                        })
-                        .when_some(
-                            self.store.as_ref().and_then(Store::command_notice),
-                            |d, message| {
-                                d.child(
-                                    crate::kit::banner_tone(
-                                        p,
-                                        "workbench-command-notice",
-                                        p.accent,
-                                        message,
-                                    )
-                                    .child(crate::kit::diagnostic_actions(
-                                        p,
-                                        ("copy-command-notice", "Copy"),
-                                        message,
-                                        ("Desktop → Session notice", None),
-                                        |_, report, _, cx| cx.emit(report),
-                                        cx,
-                                    ))
-                                    .child(crate::kit::button(
-                                        p,
-                                        "dismiss-notice",
-                                        "Dismiss",
-                                        false,
-                                        true,
-                                        cx.listener(|s, _, _, cx| {
-                                            s.action(cx, DeskAction::DismissNotice)
-                                        }),
-                                    )),
-                                )
-                            },
-                        )
-                        .when(!notices.is_empty(), |view| {
-                            view.child(
-                                col()
-                                    .w_full()
-                                    .gap(px(crate::kit::SPACE_XS))
-                                    .children(notices),
-                            )
-                        })
-                        .children(transcript)
-                        .when_some(
-                            self.store.as_ref().and_then(|store| {
-                                store.session_mark(store.selected()?, "session_messages")
-                            }),
-                            |view, messages| {
-                                view.child(
-                                    col()
-                                        .id("sent-session-messages")
-                                        .max_h(px(140.))
-                                        .flex_shrink_0()
-                                        .overflow_y_scroll()
-                                        .gap_2()
-                                        .px_3()
-                                        .children(
-                                            ox_desk_core::session_message::recorded(messages)
-                                                .into_iter()
-                                                .map(|message| {
-                                                    col()
-                                                        .child(crate::small(p, message.to_label()))
-                                                        .child(div().child(message.text))
-                                                }),
-                                        ),
-                                )
-                            },
-                        )
-                        .map(|view| {
-                            // One centred column holds the composer and what belongs to it:
-                            // 680 px under the empty-state greeting, 760 px docked.
-                            let dock = col()
-                                .w_full()
-                                .max_w(px(if ready { 680. } else { 760. }))
-                                .gap(px(SPACE_S))
-                                .children(activity_status.filter(|_| !source_reserved))
-                                .children(self.workers_line(p, cx))
-                                .when_some(self.worker_update.as_deref(), |line, update| {
-                                    line.child(crate::platform::layout_probe::mark_element(
-                                        crate::small(p, update.to_owned()).truncate(),
-                                        &"worker-update".into(),
-                                        &update.into(),
-                                        false,
-                                    ))
-                                })
-                                .children(launch)
-                                .children(move_panel)
-                                .children(inline_sheet)
-                                .when(!source_reserved, |dock| dock.child(composer))
-                                .children(usage);
-                            let dock = row().w_full().justify_center().child(dock);
-                            if ready {
-                                view.child(self.empty_state(p, dock, cx))
-                            } else {
-                                view.child(dock.flex_shrink_0().pt(px(SPACE_S)))
-                            }
-                        }),
+                        .items_center()
+                        .px(gutter)
+                        .pb(gutter)
+                        .child(conversation),
                 )
             })
             .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, window, cx| {
@@ -2195,8 +2251,7 @@ impl Workbench {
                         .child(pane),
                 )
             })
-            .children(preview)
-            .children(side_sheet);
+            .children(preview);
         col()
             .size_full()
             .bg(rgb(p.bg))
