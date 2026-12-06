@@ -109,6 +109,21 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             .text_color(rgb(palette.muted))
             .child("Devices reach this host through a relay when they cannot connect directly. The relay cannot read the traffic."),
     );
+    if let Some(reach) = app
+        .client
+        .as_ref()
+        .and_then(|client| ox_host_web::iroh_link::reach(client.origin()))
+    {
+        card = card.child(
+            div()
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child(format!(
+                    "This phone\u{2019}s connection now: {}.",
+                    reach.label()
+                )),
+        );
+    }
     if let Some(current) = &state.current {
         let chosen = current.chosen();
         card = card
