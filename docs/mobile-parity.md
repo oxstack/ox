@@ -120,7 +120,7 @@ Issue #95 tracks these native capabilities and their production verification.
 
 | Capability | Where it stays | Reason |
 | --- | --- | --- |
-| Start, stop, install, uninstall, restart and diagnose the host. | Host CLI and OS service (`ox host install`, `status`, `doctor`, `restart`, `stop`, `uninstall`). | These configure a login service or need an interactive administrator authorization. The phone can trigger and explain them, but cannot be the only way to bootstrap or repair a host that is down. |
+| Bootstrap, stop, restart, purge and diagnose a host that is down. | Host CLI and OS service (`ox host install`, `status`, `doctor`, `restart`, `stop`, `uninstall --purge`). | A phone or desktop can enable or disable login startup on a running host under **Settings → HOST & FLEET** (`Background host`), while bootstrapping or repairing a host that is down or purging host state stays on the CLI. |
 | The shell process and the stock client's own `/terminal` menu. | Host PTY and stock CLI. | The phone shows the host's terminal; it must not run a local shell or ship `ox-pty`. |
 | Desktop window workspace: resizable panes, command palette, menu bar, window restoration, multi-window. | OX Desktop. | The phone has its own touch layout and a single conversation view. |
 | Desktop appearance, weather and window preferences. | OX Desktop. | A headless host has no desktop window. |

@@ -163,7 +163,10 @@ async fn serve(
         else {
             continue;
         };
-        if matches!(req, Request::Update { .. } | Request::WorkerLinks { .. }) {
+        if matches!(
+            req,
+            Request::Update { .. } | Request::WorkerLinks { .. } | Request::HostService { .. }
+        ) {
             let active = app.clone();
             tokio::spawn(async move {
                 let result = tokio::task::spawn_blocking(move || -> io::Result<Reply> {
@@ -175,6 +178,13 @@ async fn serve(
                         Request::WorkerLinks { command } => {
                             reply.worker_links =
                                 Some(worker_links::execute(&active, None, command)?)
+                        }
+                        Request::HostService { enabled } => {
+                            let paths = ox_host_service::Paths {
+                                socket: (*active.host).clone(),
+                                state_dir: active.state.lock().unwrap().dir().to_owned(),
+                            };
+                            reply.host_service = Some(crate::host_service::apply(&paths, enabled)?);
                         }
                         _ => unreachable!(),
                     }
@@ -252,7 +262,7 @@ async fn administer(
                 .unwrap()
                 .routine_access(&id, &before, enabled)?;
         }
-        Request::Update { .. } | Request::WorkerLinks { .. } => {
+        Request::Update { .. } | Request::WorkerLinks { .. } | Request::HostService { .. } => {
             unreachable!("handled before remote access administration")
         }
         Request::HostProfile { edit } => {
@@ -338,6 +348,7 @@ async fn administer(
     reply.iroh_sockets = iroh.as_ref().map(|l| l.sockets()).unwrap_or_default();
     reply.iroh_relay = iroh.as_ref().and_then(|l| l.relay());
     reply.relay = Some(crate::relay::status(app.state.lock().unwrap().dir()));
+    reply.host_service = Some(crate::host_service::status_for_reply());
     Ok(reply)
 }
 /// Every route of the remote API, before the guard of the door it is served on.

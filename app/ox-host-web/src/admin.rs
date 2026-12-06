@@ -46,6 +46,11 @@ pub enum Request {
     Relay {
         edit: Option<crate::relay::Edit>,
     },
+    /// Show or change whether this host starts at login (`ox host install`).
+    /// A host of the previous release refuses this request.
+    HostService {
+        enabled: Option<bool>,
+    },
     Update {
         command: crate::host_updates::Command,
     },
@@ -262,6 +267,10 @@ pub struct Reply {
     /// previous release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<crate::relay::Status>,
+    /// Whether this host's login service (`ox host install`) is installed.
+    /// Absent from a host of the previous release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_service: Option<crate::host_service::Status>,
     /// Whether the host answers on its key.
     pub enabled: bool,
     /// Always 0. Desktop of the previous release requires this field in every
@@ -351,6 +360,8 @@ fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> 
     stream.set_read_timeout(Some(Duration::from_secs(
         if matches!(req, Request::WorkerLinks { .. }) {
             75
+        } else if matches!(req, Request::HostService { .. }) {
+            15
         } else {
             8
         },

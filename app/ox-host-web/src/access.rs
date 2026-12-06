@@ -34,6 +34,9 @@ pub enum Operation {
     /// Use the OX relay or the public ones. An own relay is set with
     /// `ox host relay set`, which reads its operator token.
     Relay(crate::relay::Choice),
+    /// Install or disable the per-user login service (`ox host install`)
+    /// without stopping the running host.
+    HostService(bool),
 }
 
 pub struct Report {
@@ -96,6 +99,16 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
         Operation::Relay(choice) => request(Request::Relay {
             edit: Some(crate::relay::Edit::Use { choice }),
         })?,
+        Operation::HostService(enabled) => {
+            let applied = request(Request::HostService {
+                enabled: Some(enabled),
+            })?;
+            let mut full = request(Request::Status)?;
+            if full.host_service.is_none() {
+                full.host_service = applied.host_service;
+            }
+            full
+        }
     };
     host.devices.append(&mut host.worker_hosts);
     crate::devices::sort_by_last_used(&mut host.devices);

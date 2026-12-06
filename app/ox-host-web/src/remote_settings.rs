@@ -43,6 +43,11 @@ enum DeviceAction {
         #[serde(default)]
         choice: Option<crate::relay::Choice>,
     },
+    /// Read or toggle whether this host starts at login (`ox host install`).
+    HostService {
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
     PushPreferences {
         change: Option<crate::push::PreferenceEdit>,
     },
@@ -318,7 +323,7 @@ pub(super) async fn settings(
             }
         } else if let Some(op) = &device_action {
             let data = match op {
-                DeviceAction::HostUpdate { .. } => None,
+                DeviceAction::HostUpdate { .. } | DeviceAction::HostService { .. } => None,
                 DeviceAction::PushPreferences { change } => Some(json!(
                     state.push_preferences(&id, *change).map_err(|error| {
                         if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -750,6 +755,36 @@ pub(super) async fn settings(
             Ok(Json(
                 serde_json::to_value(status).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
             ))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(DeviceAction::HostService { enabled }) = device_action {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let active = app.state.clone();
+        let socket = (*app.host).clone();
+        let requester = id.clone();
+        return tokio::task::spawn_blocking(move || {
+            let state_dir = {
+                let state = active.lock().unwrap();
+                if !state.alive(&requester) {
+                    return Err(DENY);
+                }
+                state.dir().to_owned()
+            };
+            let paths = ox_host_service::Paths { socket, state_dir };
+            let reply = match crate::host_service::apply(&paths, enabled) {
+                Ok(status) => {
+                    serde_json::to_value(status).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                }
+                Err(error) => json!({"error": crate::host_service::safe_error_message(&error)}),
+            };
+            if !active.lock().unwrap().alive(&requester) {
+                return Err(DENY);
+            }
+            Ok(Json(reply))
         })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1469,6 +1504,75 @@ mod lookup_tests {
         assert_eq!(
             crate::relay::Setting::load(dir.path()).unwrap(),
             crate::relay::Setting::Ox
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paired_phone_reads_host_service_and_revoked_or_worker_device_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("host-id"),
+            "00000000-0000-0000-0000-000000000002",
+        )
+        .unwrap();
+        let app = app(dir.path(), dir.path().join("host.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &key,
+            "Phone",
+            crate::admin::DeviceClass::Phone,
+        );
+        let read_req = crate::host_service::request(None);
+        let envelope = signed(&app, &id, &key, &read_req.to_string());
+        let reply = call(app.clone(), &cookie, envelope).await.unwrap().0;
+        let status: crate::host_service::Status = serde_json::from_value(reply).unwrap();
+        assert!(matches!(
+            status.manager.as_deref(),
+            Some("systemd" | "launchd")
+        ));
+
+        // Sign a valid challenge before revoking so the revocation itself is what denies it.
+        let valid_before_revoke = signed(&app, &id, &key, &read_req.to_string());
+        app.state.lock().unwrap().revoke(&id).unwrap();
+        assert_eq!(
+            call(app.clone(), &cookie, valid_before_revoke)
+                .await
+                .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+
+        // A linked worker host cannot call /api/settings at all.
+        let worker_key = SigningKey::random(&mut OsRng);
+        let worker_cookie = {
+            let mut state = app.state.lock().unwrap();
+            let invite = state.invite(crate::admin::WORKER_HOST).unwrap();
+            let code = invite.url.split_once("#pair=").unwrap().1;
+            let source = "00000000-0000-0000-0000-000000000001";
+            state
+                .pair(
+                    code,
+                    &public(&worker_key),
+                    &sign(&worker_key, &format!("{code}.host.{source}")),
+                    "Worker host",
+                    crate::state::Enrollment {
+                        class: crate::admin::DeviceClass::Host,
+                        client: Default::default(),
+                        source: Some(source),
+                    },
+                )
+                .unwrap()
+        };
+        let worker_env = Envelope {
+            proof: Proof {
+                nonce: "unused".into(),
+                signature: "unused".into(),
+            },
+            request: read_req.to_string().into(),
+        };
+        assert_eq!(
+            call(app, &worker_cookie, worker_env).await.unwrap_err(),
+            StatusCode::FORBIDDEN
         );
     }
 

@@ -509,6 +509,7 @@ impl State {
             worker_hosts,
             update: None,
             relay: None,
+            host_service: None,
             profile: None,
             push_service: None,
             enabled: self.iroh.is_some(),

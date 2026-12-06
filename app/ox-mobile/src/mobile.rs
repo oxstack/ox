@@ -2573,6 +2573,11 @@ impl Mobile {
         if self.screen == Screen::HostDetails && screen != Screen::HostDetails {
             self.details.cancel();
         }
+        if matches!(self.screen, Screen::Settings | Screen::HostDetails)
+            && !matches!(screen, Screen::Settings | Screen::HostDetails)
+        {
+            self.details.leave_service();
+        }
         // The process list is a snapshot too. A reply for the screen that was
         // left must not land on the one now showing.
         if self.screen == Screen::Running && screen != Screen::Running {
@@ -2672,6 +2677,7 @@ impl Mobile {
         }
         if screen == Screen::Settings {
             self.interrupt_tap();
+            host_details::service::refresh_in_background(self, window, cx);
         }
         if leaving_project_memory && screen == Screen::Conversation {
             self.refresh_conversation(window, cx);
@@ -3006,6 +3012,9 @@ impl Mobile {
         self.pairing = Some(pairing);
         self.origin = origin;
         self.client = Some(client);
+        if matches!(self.screen, Screen::Settings | Screen::HostDetails) {
+            host_details::service::read_if_needed(self, window, cx);
+        }
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         {
             self.recovering_tap_startup = false;
@@ -9778,6 +9787,7 @@ impl Mobile {
         scroll("host-settings")
             .child(switch_host)
             .child(arcade::section_rule(palette, "HOST & FLEET", cx))
+            .child(host_details::service::settings_card(self, cx))
             .child(host_details_row)
             .child(host_connection_row)
             .child(running_row)

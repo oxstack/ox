@@ -247,6 +247,21 @@ impl Remote {
                 }),
             ))
     }
+    /// Whether this host starts automatically at login (`ox host install`).
+    fn login_service(
+        &self,
+        p: Palette,
+        service: &ox_host_web::host_service::Status,
+        cx: &Context<Self>,
+    ) -> Div {
+        super::hosts::login_service_control(
+            p,
+            "remote-login-service",
+            service,
+            self.busy,
+            |target| cx.listener(move |s, _, _, cx| s.submit(Operation::HostService(target), cx)),
+        )
+    }
     /// Which relay the host uses, and whether the OX gate admits it. An own
     /// relay needs its operator token, so it is set in a terminal.
     fn relay(&self, p: Palette, status: &RelayStatus, cx: &Context<Self>) -> Div {
@@ -567,6 +582,9 @@ impl Render for Remote {
         };
         toggle = toggle.child(self.action(p, "remote-refresh", "Refresh", Operation::Status, cx));
         view = view.child(toggle);
+        if let Some(service) = &host.host_service {
+            view = view.child(self.login_service(p, service, cx));
+        }
         if let Some(origin) = address.clone() {
             let copy = origin.clone();
             view = view.child(

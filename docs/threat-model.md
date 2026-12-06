@@ -148,7 +148,7 @@ install code that is not ours.
 - Open a terminal on the host only if the user granted that device terminal
   access, which is off by default. Each terminal start is previewed and
   confirmed.
-- Change host settings with a signed request.
+- Change host settings (including enabling or disabling the host's login service for future logins) with a signed request; worker host links cannot call `/api/settings`.
 
 A paired device doing any of this is the user acting remotely.
 
