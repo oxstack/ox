@@ -76,7 +76,7 @@ def run(gui, stock, root):
                                  str(app.pid), "--name", "OX Desktop").splitlines()[-1]
                 command("xdotool", "windowfocus", window)
 
-                def word(wanted, *, sidebar=False, between_rows=None):
+                def word(wanted):
                     end = time.monotonic() + 14
                     shot = str(root / "window.png")
                     while time.monotonic() < end:
@@ -93,14 +93,9 @@ def run(gui, stock, root):
                                 if len(fields) < 12:
                                     continue
                                 value = fields[-1].strip(" .↓↑▾‘’\'\"“”()").lower()
-                                if value == wanted or (wanted.startswith("/") and wanted in value):
-                                    center = ((int(fields[6]) + int(fields[8]) // 2) // scale,
-                                              (int(fields[7]) + int(fields[9]) // 2) // scale)
-                                    if sidebar and center[0] >= 245:
-                                        continue
-                                    if between_rows and not (between_rows[0] < center[1] < between_rows[1]):
-                                        continue
-                                    return center
+                                if value == wanted:
+                                    return ((int(fields[6]) + int(fields[8]) // 2) // scale,
+                                            (int(fields[7]) + int(fields[9]) // 2) // scale)
                         time.sleep(0.15)
                     visible = command("tesseract",shot,"stdout","--psm","11")
                     raise AssertionError(f"Missing {wanted!r} in the visible window: {visible}")
@@ -203,12 +198,30 @@ def run(gui, stock, root):
                 def enter(prompt):
                     command("xdotool", "key", "ctrl+l")
                     command("xdotool", "type", prompt)
+                    # The X server can finish typing before GPUI has presented the
+                    # selected thread's edited draft and enabled its Send/Steer action.
+                    wait_view(lambda s: s["draft"] == prompt and any(
+                        c["id"] == "send-message" and c["enabled"] for c in s["layout"]))
                     command("xdotool", "key", "ctrl+Return")
 
                 def send(prompt):
                     wait_view(lambda state: state["connected"])
                     enter(prompt)
                     word("once")
+
+                def switch_checkout(project):
+                    press("navigator-tools-button")
+                    press("project-picker")
+                    # A recent checkout is named by its path. An open pane adds its route
+                    # and pending requests after the path.
+                    def checkout(view):
+                        return next((c for c in view["layout"] if c["enabled"]
+                                     and c["id"].startswith("menu-item ")
+                                     and c["label"].partition(" · ")[0] == str(project)), None)
+                    press(checkout(wait_view(checkout))["id"])
+                    active = wait_view(lambda view: view["project"] == str(project))
+                    if any(c["id"] == "project-picker" for c in active["layout"]):
+                        press("navigator-tools-button")
 
                 def switch_to_waiting(project, thread):
                     def project_control(view):
@@ -219,8 +232,7 @@ def run(gui, stock, root):
 
                 send("Alpha approval")
                 alpha_thread = wait_view(lambda s: s["selected_requests"])["selected_thread"]
-                click(*word("alpha", sidebar=True))
-                click(*word("/beta"))
+                switch_checkout(beta)
                 send("Beta approval")
                 beta_thread = wait_view(lambda s: s["selected_requests"])["selected_thread"]
                 for p in (alpha, beta):
@@ -272,9 +284,9 @@ def run(gui, stock, root):
                 press("stop-turn")
                 wait_view(lambda s: s["selected_thread"] == worker and not s["visible_turn"])
                 click(*word("once"))  # Alpha parent's remaining approval
-                click(*word("alpha", sidebar=True))
-                click(*word("/beta"))
-                beta_thread = wait_view(lambda s: s["selected_thread"] and not s["visible_turn"])["selected_thread"]
+                switch_checkout(beta)
+                wait_view(lambda s: s["selected_thread"] == beta_thread and not s["visible_turn"])
+
                 def control_label(control_id):
                     probe.sendto(b"snapshot", child["OX_DESK_STATS_SOCKET"])
                     view = json.loads(probe.recv(1 << 20))
