@@ -309,8 +309,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     if request.session.is_some() && !matches!(request.preset, Preset::ShellFrom) {
         return;
     }
-    let target = match request.preset {
-        Preset::Shell if request.project.is_some() => Some(TerminalTarget::ProjectShell),
+    let mut target = match request.preset {
         Preset::Shell | Preset::ShellFrom => Some(TerminalTarget::HostShell),
         Preset::NativeSession => request
             .scope
@@ -333,20 +332,23 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             if request.project.is_some() || request.scope.is_some() || request.thread.is_some() {
                 return;
             }
-            let Some(cwd) = request
+            let Some(source) = request
                 .session
                 .as_deref()
                 .and_then(|id| app.terminals.get(id))
-                .and_then(|session| {
-                    let info = session.info()?;
-                    Some(info.working_directory.unwrap_or(info.cwd))
-                })
+                .and_then(|session| session.info())
             else {
                 ws.send_error("That terminal has ended or its directory is unavailable.")
                     .await;
                 return;
             };
-            (cwd, TerminalCommand::shell())
+            if matches!(source.target, TerminalTarget::ProjectShell { .. }) {
+                target = Some(source.target);
+            }
+            (
+                source.working_directory.unwrap_or(source.cwd),
+                TerminalCommand::shell(),
+            )
         }
         Preset::NativeSession => {
             let (Some(scope), Some(thread), None) =
@@ -395,6 +397,11 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
                 return;
             };
             let cmd = if shell {
+                if request.project.is_some() {
+                    target = Some(TerminalTarget::ProjectShell {
+                        project: cwd.clone(),
+                    });
+                }
                 TerminalCommand::shell()
             } else if matches!(mode, Preset::AntigravityLogin) {
                 TerminalCommand {
@@ -1129,6 +1136,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shell_from_keeps_its_project_after_changing_directory() {
+        let (_directory, path, app) = app();
+        let project = OpenTerminal::Shell {
+            project: path.clone(),
+        };
+        let (mut first, _task) = connect(&app, project.clone()).await;
+        let original = session(&mut first).await;
+        let subdirectory = path.join("nested");
+        std::fs::create_dir(&subdirectory).unwrap();
+        keys(
+            &mut first,
+            concat!(
+                r#"cd nested && printf '\033]7;file://localhost%s\007' "$PWD""#,
+                "\r"
+            ),
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            let original = app.terminals.get(&original.id).unwrap();
+            while original.info().unwrap().working_directory.as_ref() != Some(&subdirectory) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (mut second, _task) = connect(
+            &app,
+            OpenTerminal::ShellFrom {
+                session: original.id,
+            },
+        )
+        .await;
+        let second = session(&mut second).await;
+        assert_eq!(second.cwd, subdirectory);
+        assert!(second.matches(&project));
+        assert!(
+            list(&app)
+                .await
+                .iter()
+                .any(|session| { session.id == second.id && session.matches(&project) })
+        );
+    }
+
+    #[tokio::test]
     async fn persistent_terminal_keeps_pty_and_snapshot_until_close_or_exit() {
         let (_directory, path, app) = app();
         let project = OpenTerminal::Shell {
@@ -1137,7 +1188,7 @@ mod tests {
         let (mut first, first_task) = connect(&app, project.clone()).await;
         let original = session(&mut first).await;
         assert_eq!(original.cwd, path);
-        assert_eq!(original.target, TerminalTarget::ProjectShell);
+        assert!(original.matches(&project));
         keys(&mut first,
             "stty -echo; export OX_TERMINAL_FIXTURE=continuity; printf '%s\\n' READY; while [ ! -f release ]; do sleep 0.05; done; printf 'DETACHED-%s\\n' \"$OX_TERMINAL_FIXTURE\"\r"
         ).await;

@@ -528,7 +528,9 @@ pub struct TerminalSession {
 impl TerminalSession {
     pub fn matches(&self, request: &OpenTerminal) -> bool {
         match (&self.target, request) {
-            (TerminalTarget::ProjectShell, OpenTerminal::Shell { project }) => self.cwd == *project,
+            (TerminalTarget::ProjectShell { project: owner }, OpenTerminal::Shell { project }) => {
+                owner == project
+            }
             (TerminalTarget::HostShell, OpenTerminal::HostShell) => true,
             (
                 TerminalTarget::NativeSession { scope, thread },
@@ -545,7 +547,9 @@ impl TerminalSession {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TerminalTarget {
-    ProjectShell,
+    ProjectShell {
+        project: PathBuf,
+    },
     HostShell,
     NativeSession {
         scope: ox_desk_core::host_protocol::Scope,
