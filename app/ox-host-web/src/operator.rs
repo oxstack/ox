@@ -498,6 +498,9 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         working_directory: None,
     });
     let active_effects = effects::Effects::default();
+    let attachment =
+        active_effects.launch_attachment(grant.as_ref().map(|(device, _)| device.as_str()));
+    let notices = attachment.subscribe();
     let (hooks, effects) = effects::hooks(&active_effects);
     let started = Terminal::start_with_options(
         cwd,
@@ -531,12 +534,53 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     let _effects = tokio::spawn(async move {
         active_effects.watch(&effects_app, effects).await;
     });
-    let updates = session.changed.subscribe();
-    attach(&app, &grant, &mut ws, &session, updates, &mut revoked).await;
+    attach(
+        &app,
+        &grant,
+        &mut ws,
+        &session,
+        attachment,
+        notices,
+        &mut revoked,
+    )
+    .await;
     if session.info.is_none() {
         // Login commands remain bound to their original operator connection.
         session.close();
     }
+}
+
+fn encode_key(
+    screen: &mut ox_pty::Screen,
+    event: &crate::terminal_protocol::TerminalKey,
+) -> Option<Vec<u8>> {
+    let bytes = screen
+        .encode_key(ox_pty::KeyEvent {
+            key: &event.name,
+            utf8: event.text.as_deref(),
+            shift: event.shift,
+            control: event.control,
+            alt: event.alt,
+            platform: false,
+            repeat: event.repeat,
+        })
+        .ok()?;
+    Some(if event.additional_presses == 0 {
+        bytes
+    } else {
+        bytes.repeat(usize::from(event.additional_presses) + 1)
+    })
+}
+
+fn encode_keys(
+    screen: &mut ox_pty::Screen,
+    events: &[crate::terminal_protocol::TerminalKey],
+) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    for event in events {
+        output.append(&mut encode_key(screen, event)?);
+    }
+    Some(output)
 }
 
 const PASTE_IDLE: Duration = Duration::from_secs(5);
@@ -561,14 +605,12 @@ async fn attach(
     grant: &Grant,
     ws: &mut Transport,
     session: &Session,
-    mut updates: watch::Receiver<()>,
+    attachment: effects::Attachment,
+    mut notices: tokio::sync::broadcast::Receiver<effects::Notice>,
     revoked: &mut watch::Receiver<u64>,
 ) {
     let screen = &session.screen;
-    let attachment = session
-        .effects
-        .attach(grant.as_ref().map(|(device, _)| device.as_str()));
-    let mut notices = attachment.subscribe();
+    let mut updates = session.changed.subscribe();
     let mut last = None;
     let mut sequence = 0u64;
     let mut announced_running = false;
@@ -645,7 +687,7 @@ async fn attach(
                         }
                         match &frame {
                             Ok(Input::Focus { focused: false }) => attachment.deactivate(),
-                            Ok(Input::Focus { focused: true } | Input::Keys { .. } | Input::Key { .. } | Input::Paste { .. }
+                            Ok(Input::Focus { focused: true } | Input::Keys { .. } | Input::Key { .. } | Input::KeySequence { .. } | Input::Paste { .. }
                                 | Input::PasteChunk { first: true, .. } | Input::Mouse {
                                     pointer: Pointer { action: PointerAction::Press, .. },
                                 }) => attachment.activate(),
@@ -655,20 +697,14 @@ async fn attach(
                         let bytes = match frame {
                             Ok(Input::Keys { text }) if text.len() <= MAX_KEY_BYTES => text.into_bytes(),
                             Ok(Input::Key { event }) if event.fits_frame() => {
-                                let Ok(bytes) = screen.lock().unwrap().encode_key(ox_pty::KeyEvent {
-                                    key: &event.name,
-                                    utf8: event.text.as_deref(),
-                                    shift: event.shift,
-                                    control: event.control,
-                                    alt: event.alt,
-                                    platform: false,
-                                    repeat: event.repeat,
-                                }) else { break };
-                                if event.additional_presses == 0 {
-                                    bytes
-                                } else {
-                                    bytes.repeat(usize::from(event.additional_presses) + 1)
-                                }
+                                let Some(bytes) = encode_key(&mut screen.lock().unwrap(), &event)
+                                else { break };
+                                bytes
+                            }
+                            Ok(Input::KeySequence { events }) if crate::terminal_protocol::key_sequence_fits(&events) => {
+                                let Some(bytes) = encode_keys(&mut screen.lock().unwrap(), &events)
+                                else { break };
+                                bytes
                             }
                             Ok(Input::Paste { text }) if text.len() <= MAX_KEY_BYTES =>
                                 screen.lock().unwrap().input_modes().encode_paste(&text),
@@ -868,7 +904,6 @@ async fn manage(
                     .await;
                 return;
             };
-            let mut updates = session.changed.subscribe();
             if matches!(request.preset, Preset::Attach) {
                 if let Some(client_theme) = request.protocols.theme {
                     if session
@@ -883,8 +918,13 @@ async fn manage(
                     }
                     session.refresh();
                 }
-                attach(app, grant, ws, &session, updates, revoked).await;
+                let attachment = session
+                    .effects
+                    .attach(grant.as_ref().map(|(device, _)| device.as_str()));
+                let notices = attachment.subscribe();
+                attach(app, grant, ws, &session, attachment, notices, revoked).await;
             } else {
+                let mut updates = session.changed.subscribe();
                 session.close();
                 // Acknowledge only after the existing supervisor has reaped the process.
                 while session.screen.lock().unwrap().outcome.is_none() {

@@ -69,22 +69,29 @@ struct Panel {
     pending_paste: Option<String>,
     clipboard_request: Option<u64>,
     theme: Option<ClientTheme>,
-    focused: bool,
+    focused: Option<bool>,
+    reporting_focus: Option<Task<()>>,
     title: Option<String>,
     pointer: Pointer,
 }
 impl Panel {
-    fn connect(&mut self, host: Host, request: OpenTerminal, cx: &mut Context<Self>) {
+    fn connect(
+        &mut self,
+        host: Host,
+        request: OpenTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let theme = client_theme(Palette::get(cx));
         self.theme = Some(theme);
         let task = cx.background_spawn(async move {
             client::runtime()?.block_on(host.terminal_with_theme(request, Some(theme)))
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (input, events) = match task.await {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let _ = this.update(cx, |s, cx| {
+                    let _ = this.update_in(cx, |s, _, cx| {
                         s.status = e.to_string();
                         s.finished = true;
                         cx.notify()
@@ -93,7 +100,7 @@ impl Panel {
                 }
             };
             if this
-                .update(cx, |s, _| {
+                .update_in(cx, |s, _, _| {
                     s.input = Some(input);
                 })
                 .is_err()
@@ -104,13 +111,13 @@ impl Panel {
             while let Ok(v) = events.recv_async().await {
                 let end = matches!(v, Event::Exit { .. } | Event::Error { .. });
                 if this
-                    .update(cx, |s, cx| {
+                    .update_in(cx, |s, window, cx| {
                         match v {
                             Event::Session { session } => {
                                 s.session = Some(session.id);
                                 s.title = session.title;
                             }
-                            Event::Notice { notice } => s.notice(notice, cx),
+                            Event::Notice { notice } => s.notice(notice, window, cx),
                             Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => {
                                 return;
                             }
@@ -121,6 +128,10 @@ impl Panel {
                             Event::Running { running } => {
                                 s.running = running;
                                 s.status.clear();
+                                s.report_focus(
+                                    s.focus.is_focused(window) && window.is_window_active(),
+                                    cx,
+                                );
                             }
                             Event::Viewport(viewport) => {
                                 s.grid_sequence = viewport.sequence;
@@ -145,7 +156,7 @@ impl Panel {
                     break;
                 }
             }
-            let _ = this.update(cx, |s, cx| {
+            let _ = this.update_in(cx, |s, _, cx| {
                 if !finished {
                     s.status = "Host terminal disconnected".into();
                 }
@@ -159,17 +170,19 @@ impl Panel {
         })
         .detach()
     }
-    fn notice(&mut self, notice: TerminalNotice, cx: &mut Context<Self>) {
+    fn notice(&mut self, notice: TerminalNotice, window: &Window, cx: &mut Context<Self>) {
+        let focused = self.focus.is_focused(window) && window.is_window_active();
         match notice {
             TerminalNotice::Bell => self.status = "Terminal bell".into(),
             TerminalNotice::CopyUnavailable => {
                 self.status = "The command output could not be copied from this selection.".into()
             }
             TerminalNotice::Title { title } => self.title = (!title.is_empty()).then_some(title),
-            TerminalNotice::ClipboardWrite { text } => {
+            TerminalNotice::ClipboardWrite { text } if focused => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
             }
-            TerminalNotice::ClipboardRead { id } => self.clipboard_request = Some(id),
+            TerminalNotice::ClipboardRead { id } if focused => self.clipboard_request = Some(id),
+            TerminalNotice::ClipboardWrite { .. } | TerminalNotice::ClipboardRead { .. } => {}
             TerminalNotice::SearchResult { found } => {
                 self.status = if found {
                     String::new()
@@ -228,6 +241,19 @@ impl Panel {
             self.send(reply);
         }
         cx.notify();
+    }
+
+    fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if !self.running || self.focused == Some(focused) {
+            return;
+        }
+        let Some(input) = self.input.clone() else {
+            return;
+        };
+        self.focused = Some(focused);
+        self.reporting_focus = Some(cx.background_spawn(async move {
+            let _ = input.send_async(Input::Focus { focused }).await;
+        }));
     }
 
     fn send(&mut self, frame: Input) -> bool {
@@ -311,8 +337,8 @@ impl Render for Panel {
                 self.theme = Some(theme);
             }
             let focused = self.focus.is_focused(w) && w.is_window_active();
-            if self.focused != focused && self.send(Input::Focus { focused }) {
-                self.focused = focused;
+            if self.focused != Some(focused) {
+                self.report_focus(focused, cx);
                 if focused {
                     self.size = None;
                 }

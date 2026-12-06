@@ -567,15 +567,13 @@ impl Terminal {
         cx.stop_propagation();
     }
 
-    fn send_key(&mut self, mut key: TerminalKey) -> bool {
+    fn send_key(&mut self, mut key: TerminalKey) {
         key.control |= self.sticky_control;
         key.alt |= self.sticky_alt;
-        if !self.send_input(|operator| operator.key(key)) {
-            return false;
+        if self.send_input(|operator| operator.key(key)) {
+            self.sticky_control = false;
+            self.sticky_alt = false;
         }
-        self.sticky_control = false;
-        self.sticky_alt = false;
-        true
     }
 
     fn paste(&mut self, text: String, from_review: bool, cx: &mut Context<Self>) {
@@ -1263,28 +1261,33 @@ impl EntityInputHandler for Terminal {
                     .end
                     .saturating_sub(ANDROID_SURROUNDING_TEXT)
                     .min(ANDROID_SURROUNDING_TEXT);
+                let mut events = Vec::with_capacity(3);
                 for (name, mut presses) in [("backspace", backspaces), ("delete", deletes)] {
                     if presses == 0 {
                         continue;
                     }
-                    if self.sticky_control || self.sticky_alt {
-                        if !self.send_key(TerminalKey {
+                    if events.is_empty() && (self.sticky_control || self.sticky_alt) {
+                        events.push(TerminalKey {
                             name: name.into(),
+                            control: self.sticky_control,
+                            alt: self.sticky_alt,
                             ..Default::default()
-                        }) {
-                            break;
-                        }
+                        });
                         presses -= 1;
                     }
-                    if presses != 0
-                        && !self.send_key(TerminalKey {
+                    if presses != 0 {
+                        events.push(TerminalKey {
                             name: name.into(),
                             additional_presses: (presses - 1) as u8,
                             ..Default::default()
-                        })
-                    {
-                        break;
+                        });
                     }
+                }
+                if !events.is_empty()
+                    && self.send_input(|operator| operator.operate(Input::KeySequence { events }))
+                {
+                    self.sticky_control = false;
+                    self.sticky_alt = false;
                 }
                 cx.notify();
             }

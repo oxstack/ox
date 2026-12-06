@@ -195,13 +195,14 @@ impl Workspace {
                 pending_paste: None,
                 clipboard_request: None,
                 theme: None,
-                focused: false,
+                focused: None,
+                reporting_focus: None,
                 title: None,
                 pointer: Default::default(),
                 split: false,
                 managed: self.persisted(),
             };
-            panel.connect(host, request, cx);
+            panel.connect(host, request, window, cx);
             panel
         });
         cx.observe(&panel, |_, _, cx| cx.notify()).detach();
@@ -215,11 +216,8 @@ impl Workspace {
             && let Some(previous) = self.tabs.get(self.active)
         {
             previous.update(cx, |panel, cx| {
-                if panel.focused {
-                    panel.send(super::Input::Focus { focused: false });
-                    panel.focused = false;
-                    cx.notify();
-                }
+                panel.report_focus(false, cx);
+                cx.notify();
             });
         }
         if self.split == Some(index) {

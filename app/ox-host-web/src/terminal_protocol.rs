@@ -344,6 +344,9 @@ pub enum Input {
     Key {
         event: TerminalKey,
     },
+    KeySequence {
+        events: Vec<TerminalKey>,
+    },
     Paste {
         text: String,
     },
@@ -394,6 +397,11 @@ pub enum Input {
 
 impl Input {
     pub fn fits_frame(&self) -> bool {
+        if let Self::KeySequence { events } = self
+            && !key_sequence_fits(events)
+        {
+            return false;
+        }
         if let Self::Paste { text } | Self::PasteChunk { text, .. } | Self::Keys { text } = self
             && text.len() > MAX_KEY_BYTES
         {
@@ -401,6 +409,13 @@ impl Input {
         }
         serde_json::to_vec(self).is_ok_and(|encoded| encoded.len() <= MAX_FRAME_BYTES)
     }
+}
+
+pub(crate) fn key_sequence_fits(events: &[TerminalKey]) -> bool {
+    (1..=3).contains(&events.len())
+        && events.iter().all(|event| {
+            matches!(event.name.as_str(), "backspace" | "delete") && event.fits_frame()
+        })
 }
 
 /// Split only at UTF-8 boundaries and budget for worst-case JSON escaping.

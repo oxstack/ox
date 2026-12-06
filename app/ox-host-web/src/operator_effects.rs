@@ -160,6 +160,12 @@ impl Drop for Attachment {
 }
 
 impl Effects {
+    pub(super) fn launch_attachment(&self, device: Option<&str>) -> Attachment {
+        let attachment = self.attach(device);
+        attachment.activate();
+        attachment
+    }
+
     pub(super) fn attach(&self, device: Option<&str>) -> Attachment {
         if let Some(device) = device {
             self.0.phones.lock().unwrap().insert(device.to_owned());
@@ -309,8 +315,7 @@ mod tests {
     #[test]
     fn clipboard_effects_capture_the_operator_and_ignore_a_passive_attach() {
         let effects = Effects::default();
-        let first = effects.attach(Some("first"));
-        first.activate();
+        let first = effects.launch_attachment(Some("first"));
         let (mut hooks, queue) = hooks(&effects);
         let other = effects.attach(Some("other"));
         let accepted = hooks.clipboard_write.as_mut().unwrap()(ClipboardWrite {
