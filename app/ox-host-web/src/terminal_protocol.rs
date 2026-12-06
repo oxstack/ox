@@ -529,7 +529,7 @@ impl TerminalSession {
     pub fn matches(&self, request: &OpenTerminal) -> bool {
         match (&self.target, request) {
             (TerminalTarget::ProjectShell { project: owner }, OpenTerminal::Shell { project }) => {
-                owner == project
+                owner.as_ref().unwrap_or(&self.cwd) == project
             }
             (TerminalTarget::HostShell, OpenTerminal::HostShell) => true,
             (
@@ -548,7 +548,8 @@ impl TerminalSession {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TerminalTarget {
     ProjectShell {
-        project: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
     },
     HostShell,
     NativeSession {
@@ -635,6 +636,19 @@ mod tests {
             joined.push_str(&text);
         }
         assert_eq!(joined, text);
+    }
+
+    #[test]
+    fn a_project_shell_without_an_explicit_project_uses_its_starting_directory() {
+        let session: TerminalSession = serde_json::from_value(serde_json::json!({
+            "id": "test",
+            "cwd": "/workspace",
+            "target": { "kind": "project_shell" }
+        }))
+        .unwrap();
+        assert!(session.matches(&OpenTerminal::Shell {
+            project: "/workspace".into(),
+        }));
     }
 
     #[test]

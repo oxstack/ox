@@ -342,8 +342,10 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
                     .await;
                 return;
             };
-            if matches!(source.target, TerminalTarget::ProjectShell { .. }) {
-                target = Some(source.target);
+            if let TerminalTarget::ProjectShell { project } = source.target {
+                target = Some(TerminalTarget::ProjectShell {
+                    project: project.or_else(|| Some(source.cwd.clone())),
+                });
             }
             (
                 source.working_directory.unwrap_or(source.cwd),
@@ -399,7 +401,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             let cmd = if shell {
                 if request.project.is_some() {
                     target = Some(TerminalTarget::ProjectShell {
-                        project: cwd.clone(),
+                        project: Some(cwd.clone()),
                     });
                 }
                 TerminalCommand::shell()
