@@ -11,6 +11,8 @@ pub(super) struct NewThreads {
     /// The host's listing, once read. None until then or when the host lacks projects.
     pub defined: Option<crate::defined::Defined>,
     pub busy: bool,
+    saved: bool,
+    failed_route: Option<Option<Route>>,
     pub error: Option<String>,
 }
 
@@ -46,7 +48,10 @@ impl Preferences {
         }
         let revision = self.new_threads.defined.as_ref().and_then(|d| d.revision);
         self.new_threads.busy = true;
+        self.new_threads.saved = false;
+        self.new_threads.failed_route = None;
         self.new_threads.error = None;
+        let attempted = route.clone();
         let link = self.link.clone();
         let task = cx.background_spawn(async move {
             link.edit_project(crate::defined::set_thread_route(route), revision)
@@ -57,12 +62,14 @@ impl Preferences {
                 s.new_threads.busy = false;
                 match result {
                     Ok(edited) => {
+                        s.new_threads.saved = true;
                         if let Some(defined) = &mut s.new_threads.defined {
                             defined.take(&edited);
                         }
                     }
                     Err(e) => {
                         s.new_threads.error = Some(e.to_string());
+                        s.new_threads.failed_route = Some(attempted);
                         // A stale refusal means another device changed it: read it again.
                         s.load_new_threads(cx);
                     }
@@ -75,7 +82,10 @@ impl Preferences {
     }
 
     pub(super) fn new_threads_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut view = div().flex().flex_col().gap_3().child(
+        let mut view = crate::kit::col()
+            .gap_3()
+            .child(super::layout::heading(p, "New threads"))
+            .child(
             div()
                 .text_size(p.text(Step::Ui))
                 .text_color(rgb(p.muted))
@@ -88,48 +98,66 @@ impl Preferences {
         };
         let current = defined.new_thread_route.clone();
         let routes = crate::defined::thread_routes(defined);
-        view = view.child(div().child(match &current {
-            Some(route) if routes.iter().any(|(r, _)| r == route) => {
-                format!("Default: {}", route.label())
-            }
-            Some(route) => format!(
-                "Default: {} · not available on this host now. New thread asks which route to use.",
-                route.label()
-            ),
-            None => "No default".to_owned(),
-        }));
+        view = view.child(crate::kit::small(
+            p,
+            match &current {
+                Some(route) if routes.iter().any(|(r, _)| r == route) => {
+                    format!("Current default · {}", route.label())
+                }
+                Some(route) => format!(
+                    "Current default · {} is unavailable. New thread asks which route to use.",
+                    route.label()
+                ),
+                None => "No default".to_owned(),
+            },
+        ));
         let busy = self.new_threads.busy;
         let mut choices = div().flex().flex_wrap().gap_2();
         for (i, (route, default)) in routes.into_iter().enumerate() {
-            let label = if default {
-                format!("✓ {}", route.label())
-            } else {
-                route.label()
-            };
-            choices = choices.child(crate::kit::button(
+            choices = choices.child(super::rail::segmented_button(
                 p,
                 ("new-thread-route", i),
-                label,
-                false,
+                route.label(),
+                default,
                 !busy && !default,
                 cx.listener(move |s, _, _, cx| s.set_new_thread_route(Some(route.clone()), cx)),
             ));
         }
-        choices = choices.child(crate::kit::button(
+        choices = choices.child(super::rail::segmented_button(
             p,
             "new-thread-route-none",
-            if current.is_none() {
-                "✓ No default"
-            } else {
-                "No default"
-            },
-            false,
+            "No default",
+            current.is_none(),
             !busy && current.is_some(),
             cx.listener(|s, _, _, cx| s.set_new_thread_route(None, cx)),
         ));
-        view = view.child(choices);
+        view = view.child(super::layout::search_target(
+            p,
+            self.anchor_for(super::rail::SearchField::DefaultRoute),
+            super::layout::field(p, "Default model", choices),
+        ));
+        if let Some((label, tone)) =
+            super::rail::settings_save_pill(p, busy, self.new_threads.saved)
+        {
+            view = view.child(super::rail::settings_status_pill(p, label, tone));
+        }
         if let Some(error) = &self.new_threads.error {
-            view = view.child(div().text_color(rgb(p.error)).child(error.clone()));
+            view = view.child(crate::kit::banner_tone(
+                p,
+                "default-route-error",
+                p.error,
+                error.clone(),
+            ));
+        }
+        if let Some(route) = self.new_threads.failed_route.clone() {
+            view = view.child(crate::kit::button(
+                p,
+                "retry-default-route",
+                "Retry save",
+                false,
+                !busy,
+                cx.listener(move |s, _, _, cx| s.set_new_thread_route(route.clone(), cx)),
+            ));
         }
         view
     }

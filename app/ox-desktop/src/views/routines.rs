@@ -529,12 +529,13 @@ impl Library {
             })
     }
 
-    fn list(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn list(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = col()
             .id("routine-list")
-            .w(px(252.))
+            .when(compact, |list| list.w_full().max_h(px(164.)).border_b_1())
+            .when(!compact, |list| list.w(px(252.)).h_full().border_r_1())
+            .border_color(rgb(p.line))
             .flex_shrink_0()
-            .h_full()
             .overflow_y_scroll()
             .gap_2()
             .p_3()
@@ -633,24 +634,21 @@ impl Library {
     }
 
     fn detail(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut detail = col()
+        let pane = col()
             .id("routine-detail")
             .flex_1()
-            .h_full()
+            .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
-            .p_4()
-            .gap_4();
+            .p_4();
+        let mut detail = crate::preferences::layout::measure().gap_4();
         let Some(definition) = self.selected.as_ref().and_then(|id| {
             self.definitions
                 .iter()
                 .find(|definition| &definition.id == id)
         }) else {
-            return detail.child(
-                col().gap_2().p_4()
-                    .child(div().text_size(p.text(Step::Title)).child("Work that starts on its own"))
-                    .child(small(p, "Save an instruction, choose its timing and agent, and follow each run in its thread.")),
-            );
+            return pane
+                .child(detail.child(small(p, "Select a routine to see its schedule and runs.")));
         };
         let id = definition.id.clone();
         let edit = definition.clone();
@@ -670,7 +668,16 @@ impl Library {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(definition.title.clone()),
                     )
-                    .child(small(p, trigger(definition))),
+                    .child(small(p, trigger(definition)))
+                    .when_some(self.next.get(&definition.id), |header, time| {
+                        header.child(small(p, format!("Next run · {}", datetime(*time))))
+                    })
+                    .when_some(self.latest(&definition.id), |header, run| {
+                        header.child(
+                            small(p, format!("Last run · {}", status_label(run.status)))
+                                .text_color(rgb(status_color(p, run.status))),
+                        )
+                    }),
             )
             .child(
                 row()
@@ -818,7 +825,7 @@ impl Library {
         for run in runs {
             history = history.child(self.run(p, run, definition, cx));
         }
-        detail.child(history)
+        pane.child(detail.child(history))
     }
 
     fn run(
@@ -1076,6 +1083,7 @@ impl Render for Library {
         if let Some(draft) = &self.draft {
             return screen.child(self.editor(draft, p, cx));
         }
+        let compact = w.viewport_size().width < px(780.);
         screen
             .child(
                 row()
@@ -1102,11 +1110,13 @@ impl Render for Library {
                     )),
             )
             .child(
-                row()
+                div()
+                    .flex()
+                    .when(compact, |split| split.flex_col())
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.list(p, cx))
+                    .child(self.list(p, compact, cx))
                     .child(self.detail(p, cx)),
             )
     }

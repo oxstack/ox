@@ -29,8 +29,11 @@ pub(super) struct Remote {
     qr: Option<Arc<Image>>,
     session: Option<(String, String)>,
     expiry: Option<Task<()>>,
+    invitation_expired: bool,
     /// Device whose terminal grant awaits a second click.
     confirm_grant: Option<String>,
+    owner: WeakEntity<super::Preferences>,
+    pub(super) search_pairing: Option<(ScrollAnchor, bool)>,
     /// What the next invitation adds to a device pairing.
     terminal: bool,
     worker_host: bool,
@@ -38,8 +41,13 @@ pub(super) struct Remote {
 }
 impl EventEmitter<ox_desk_core::error_report::ErrorReport> for Remote {}
 impl Remote {
-    pub fn new(_project: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        _project: PathBuf,
+        owner: WeakEntity<super::Preferences>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self {
+            owner,
             report: None,
             message: None,
             busy: false,
@@ -47,7 +55,9 @@ impl Remote {
             qr: None,
             session: None,
             expiry: None,
+            invitation_expired: false,
             confirm_grant: None,
+            search_pairing: None,
             terminal: false,
             worker_host: false,
             rename: None,
@@ -99,6 +109,7 @@ impl Remote {
         }
         self.busy = true;
         self.message = None;
+        self.invitation_expired = false;
         self.qr = None;
         self.expiry = None;
         if let Some(r) = &mut self.report {
@@ -140,6 +151,7 @@ impl Remote {
                                 cx.background_executor().timer(duration).await;
                                 let _ = this.update(cx, |s, cx| {
                                     s.qr = None;
+                                    s.invitation_expired = true;
                                     if let Some(r) = &mut s.report {
                                         r.access.host.pairing = None;
                                     }
@@ -225,7 +237,10 @@ impl Remote {
             .flex()
             .flex_col()
             .gap_2()
-            .child(Self::section(p, "New invitation"))
+            .child(super::layout::section(p, "Pair a device"))
+            .when(self.invitation_expired, |form| {
+                form.child(Self::note(p, "Invitation expired. Create another to pair a device."))
+            })
             .child(boxes)
             .child(Self::note(
                 p,
@@ -247,19 +262,42 @@ impl Remote {
                 }),
             ))
     }
-    /// Whether this host starts automatically at login (`ox host install`).
     fn login_service(
         &self,
         p: Palette,
         service: &ox_host_web::host_service::Status,
         cx: &Context<Self>,
     ) -> Div {
-        super::hosts::login_service_control(
+        let enabled = !self.busy
+            && self
+                .owner
+                .read_with(cx, |owner, cx| {
+                    owner.hosts.read(cx).can_open_local_startup()
+                })
+                .unwrap_or(false);
+        let owner = self.owner.clone();
+        super::layout::field(
             p,
-            "remote-login-service",
-            service,
-            self.busy,
-            |target| cx.listener(move |s, _, _, cx| s.submit(Operation::HostService(target), cx)),
+            "Start at login",
+            crate::kit::row()
+                .flex_wrap()
+                .gap_2()
+                .child(Self::note(p, if service.installed { "On" } else { "Off" }))
+                .child(button(
+                    p,
+                    "remote-open-startup",
+                    "Manage background host",
+                    false,
+                    enabled,
+                    move |_, window, cx| {
+                        let _ = owner.update(cx, |owner, cx| {
+                            owner
+                                .hosts
+                                .update(cx, |hosts, cx| hosts.open_local_startup(cx));
+                            owner.open_search_field(super::rail::SearchField::Startup, window, cx);
+                        });
+                    },
+                )),
         )
     }
     /// Which relay the host uses, and whether the OX gate admits it. An own
@@ -494,7 +532,7 @@ fn granted(grants: Grants) -> String {
     format!("This invitation adds {}.", parts.join(" and "))
 }
 impl Render for Remote {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
         let mut view = div()
             .flex()
@@ -628,7 +666,17 @@ impl Render for Remote {
             view = view.child(self.relay(p, relay, cx));
         }
         // An invitation turns remote access on, so it is offered either way.
-        view = view.child(self.invitation(p, cx));
+        let anchor = self.search_pairing.as_mut().map(|(anchor, scroll)| {
+            if std::mem::take(scroll) {
+                anchor.scroll_to(w, cx);
+            }
+            anchor.clone()
+        });
+        view = view.child(super::layout::search_target(
+            p,
+            anchor,
+            self.invitation(p, cx),
+        ));
         if let (Some(image), Some(pair)) = (&self.qr, &host.pairing) {
             let url = pair.url.clone();
             view = view.child(Self::note(p, granted(pair.grants)));
@@ -641,7 +689,7 @@ impl Render for Remote {
                 .child(if self.session.is_some() {
                     "Scan in OX on your phone to pair and open this session."
                 } else {
-                    "Scan on your phone or paste the link in Add host on your desktop. It works once for each role and expires in five minutes."
+                    "Waiting for a scan. Scan on your phone or paste the link in Pair host on your desktop. The invitation works once for each role and expires in five minutes."
                 })
                 .child(img(image.clone()).size(px(224.)).bg(white()))
                 .child(button(

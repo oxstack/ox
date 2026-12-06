@@ -531,7 +531,7 @@ impl Workbench {
                 cx.listener(move |s, _, _, cx| s.set_launch_runtime(runtime, cx)),
             ));
         }
-        field(p, "Runtime", chips)
+        crate::preferences::layout::field(p, "Runtime", chips)
     }
 
     fn model_row(&self, p: Palette, choice: &Choice, cx: &mut Context<Self>) -> Div {
@@ -578,7 +578,7 @@ impl Workbench {
                 cx.listener(|s, _, window, cx| s.toggle_launch_picker(window, cx)),
             ));
         }
-        field(p, "Model", chips)
+        crate::preferences::layout::field(p, "Model", chips)
     }
 
     fn permission_row(&self, p: Palette, choice: &Choice, cx: &mut Context<Self>) -> Div {
@@ -616,7 +616,7 @@ impl Workbench {
         } else {
             p.muted
         };
-        field(
+        crate::preferences::layout::field(
             p,
             "Permission ceiling",
             col().gap_1().child(chips).child(
@@ -647,7 +647,7 @@ impl Workbench {
                 cx.listener(move |s, _, _, cx| s.set_launch_mode(mode, cx)),
             ));
         }
-        field(
+        crate::preferences::layout::field(
             p,
             "Mode",
             col()
@@ -690,6 +690,11 @@ impl Workbench {
                 format!("Starts a new session from {parent} on another runtime or model."),
             ),
         };
+        let source_host = self
+            .host_caption
+            .as_deref()
+            .or_else(|| self.link.remote().map(|host| host.name.as_str()))
+            .unwrap_or("This computer");
         let header = row()
             .justify_between()
             .gap_2()
@@ -704,7 +709,8 @@ impl Workbench {
                             .text_color(rgb(p.fg))
                             .child(heading),
                     )
-                    .child(small(p, context)),
+                    .child(small(p, context))
+                    .child(small(p, format!("Source host · {source_host}"))),
             )
             .child(icon_button(
                 p,
@@ -714,7 +720,7 @@ impl Workbench {
                 cx.listener(|s, _, _, cx| s.close_launch(cx)),
             ));
 
-        let mut body = col().gap_3();
+        let mut body = crate::preferences::layout::measure().gap_3();
         match launch {
             Launch::Worker(draft) => {
                 body = body
@@ -738,7 +744,7 @@ impl Workbench {
                     let mut chips = row().flex_wrap().gap_1().child(choice_button(
                         p,
                         "handoff-same-host",
-                        "This host",
+                        source_host.to_owned(),
                         draft.destination.is_none(),
                         true,
                         cx.listener(|s, _, _, cx| {
@@ -785,12 +791,18 @@ impl Workbench {
                     // the model and permission fields out of the sheet.
                     body = body.child(field(
                         p,
-                        "Host",
+                        "Destination host",
                         div()
                             .id("handoff-hosts")
                             .max_h(px(132.))
                             .overflow_y_scrollbar()
                             .child(chips),
+                    ));
+                } else {
+                    body = body.child(field(
+                        p,
+                        "Destination host",
+                        div().child(source_host.to_owned()),
                     ));
                 }
                 body = body.child(self.model_row(p, &choice, cx));
@@ -837,10 +849,11 @@ impl Workbench {
             )
         });
         let footer = row()
+            .flex_wrap()
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .child(div().flex_1())
+            .justify_end()
             .child(toolbar_button(
                 p,
                 "launch-cancel",
@@ -867,8 +880,8 @@ impl Workbench {
             .max_h(max_height)
             .p_3()
             .gap_3()
-            .border_t_2()
-            .border_color(rgb(p.line_strong))
+            .border_t_1()
+            .border_color(rgb(p.line))
             .bg(rgb(p.panel))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" {
@@ -878,7 +891,11 @@ impl Workbench {
             }));
         Some(
             frame
-                .child(header.flex_shrink_0())
+                .child(
+                    crate::preferences::layout::measure()
+                        .flex_shrink_0()
+                        .child(header),
+                )
                 .child(
                     div()
                         .id("launch-fields")
@@ -887,7 +904,11 @@ impl Workbench {
                         .child(body),
                 )
                 .children(refusal)
-                .child(footer)
+                .child(
+                    crate::preferences::layout::measure()
+                        .flex_shrink_0()
+                        .child(footer),
+                )
                 .into_any_element(),
         )
     }

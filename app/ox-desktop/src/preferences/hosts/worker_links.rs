@@ -162,7 +162,7 @@ impl Hosts {
         );
     }
     pub(super) fn worker_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut section = div().flex().flex_col().gap_2();
+        let mut section = crate::kit::col().gap_2();
         let Some(links) = &self.links else {
             return section.child(button(
                 p,
@@ -231,8 +231,16 @@ impl Hosts {
             ));
         }
         section = section
-            .child(Input::new(&self.worker_address))
-            .child(Input::new(&self.worker_code))
+            .child(crate::preferences::layout::field(
+                p,
+                "Worker invitation",
+                crate::preferences::rail::form_input(&self.worker_address, self.busy),
+            ))
+            .child(crate::preferences::layout::field(
+                p,
+                "Address code",
+                crate::preferences::rail::form_input(&self.worker_code, self.busy),
+            ))
             .child(button(
                 p,
                 "worker-pair",

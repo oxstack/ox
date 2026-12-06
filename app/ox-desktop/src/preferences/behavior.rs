@@ -91,19 +91,7 @@ impl Preferences {
                 cx.listener(move |s, _, _, cx| s.save_behavior(current, next, cx)),
             ));
         }
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .w(px(162.))
-                    .flex_shrink_0()
-                    .text_size(p.text(Step::Ui))
-                    .text_color(rgb(p.muted))
-                    .child(label),
-            )
-            .child(controls.flex_1().min_w_0())
+        super::layout::field(p, label, controls)
     }
     pub(super) fn save_behavior(
         &mut self,
@@ -439,17 +427,6 @@ impl Preferences {
             .flex()
             .flex_col()
             .gap_4()
-            .when_some(idle_override, |view, value| {
-                view.child(
-                    div()
-                        .text_size(p.text(Step::Ui))
-                        .text_color(rgb(p.warning))
-                        .child(format!(
-                            "OX_HOST_IDLE_MINUTES={} overrides End idle sessions for this OX process. Unset it before starting OX to use the saved choice.",
-                            value.trim()
-                        )),
-                )
-            })
             .child(self.preference_choices(
                 "Send messages",
                 &[
@@ -519,7 +496,10 @@ impl Preferences {
                 p,
                 cx,
             ))
-            .child(self.preference_choices(
+            .child(super::layout::search_target(
+                p,
+                self.anchor_for(super::rail::SearchField::Font),
+                self.preference_choices(
                 "Text size",
                 &[
                     ("Small", Behavior { font_size: 14, ..b }),
@@ -530,6 +510,7 @@ impl Preferences {
                 b,
                 p,
                 cx,
+            ),
             ))
             .child(self.preference_choices(
                 "Animation",
@@ -601,6 +582,18 @@ impl Preferences {
                 p,
                 cx,
             ))
+            .child(super::layout::section(p, "Host · This computer"))
+            .when_some(idle_override, |view, value| {
+                view.child(
+                    div()
+                        .text_size(p.text(Step::Ui))
+                        .text_color(rgb(p.warning))
+                        .child(format!(
+                            "OX_HOST_IDLE_MINUTES={} overrides End idle sessions for this OX process. Unset it before starting OX to use the saved choice.",
+                            value.trim()
+                        )),
+                )
+            })
             .child(self.preference_choices(
                 "End idle sessions",
                 &[
@@ -645,6 +638,7 @@ impl Preferences {
                 p,
                 cx,
             ))
+            .child(super::layout::section(p, "Weather on this desktop"))
             .child(self.preference_choices(
                 "Live weather (MET Norway)",
                 &[
@@ -669,28 +663,11 @@ impl Preferences {
                 p,
                 cx,
             ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(162.))
-                            .flex_shrink_0()
-                            .text_size(p.text(Step::Ui))
-                            .text_color(rgb(p.muted))
-                            .child("Weather coordinates"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(div().min_w(px(180.)).flex_1().child(
+            .child(super::layout::field(
+                p,
+                "Weather coordinates",
+                div().flex().flex_wrap().items_center().gap_2()
+                            .child(div().min_w(px(180.)).max_w_full().flex_grow_1().child(
                                 gpui_component::input::Input::new(&self.weather_coordinates),
                             ))
                             .child(crate::kit::button(
@@ -709,11 +686,9 @@ impl Preferences {
                                 !self.saving,
                                 cx.listener(move |s, _, _, cx| s.locate_weather(b, cx)),
                             )),
-                    ),
-            )
+            ))
             .child(
                 div()
-                    .pl(px(174.))
                     .text_size(p.text(Step::Meta))
                     .text_color(rgb(p.muted))
                     .child(match b.weather_coordinates {

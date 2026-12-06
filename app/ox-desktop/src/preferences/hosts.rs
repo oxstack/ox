@@ -6,7 +6,7 @@ use crate::{
     platform::hosts::{self, KeyReview, SavedHost},
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use ox_desk_core::host_policy::HostPolicy;
 use ox_host_web::host_profile::{Edit, HostProfile};
 use ox_host_web::host_service::Status as HostServiceStatus;
@@ -16,6 +16,7 @@ use std::io;
 
 pub(crate) struct Hosts {
     links: Option<worker_links::Directory>,
+    pub(super) search_startup: Option<ScrollAnchor>,
     worker_address: Entity<InputState>,
     worker_code: Entity<InputState>,
     address: Entity<InputState>,
@@ -34,6 +35,7 @@ pub(crate) struct Hosts {
     review: Option<KeyReview>,
     busy: bool,
     notice: String,
+    failed: bool,
     _directory: Subscription,
 }
 impl Hosts {
@@ -41,6 +43,7 @@ impl Hosts {
         let loaded = hosts::list();
         Self {
             links: None,
+            search_startup: None,
             worker_address: field("", "Worker invitation or host URL", false, w, cx),
             worker_code: field("", "Code (for a host URL)", true, w, cx),
             profile_fields: None,
@@ -79,6 +82,7 @@ impl Hosts {
             status: None,
             review: None,
             busy: false,
+            failed: false,
         }
     }
     fn work<T: Send + 'static>(
@@ -92,6 +96,8 @@ impl Hosts {
         }
         self.busy = true;
         self.notice.clear();
+        self.failed = false;
+        let target = self.selected.as_ref().map(|host| host.name.clone());
         let job = cx.background_spawn(async move { job() });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -99,7 +105,13 @@ impl Hosts {
                 s.busy = false;
                 match result {
                     Ok(value) => apply(s, value, cx),
-                    Err(e) => s.notice = e.to_string(),
+                    Err(e) => {
+                        s.failed = true;
+                        s.notice = match target {
+                            Some(host) => format!("{host} · {e}"),
+                            None => e.to_string(),
+                        };
+                    }
                 }
                 cx.notify();
             });
@@ -107,13 +119,23 @@ impl Hosts {
         .detach();
         cx.notify();
     }
+    pub(super) fn can_open_local_startup(&self) -> bool {
+        !self.busy
+    }
+
+    pub(super) fn open_local_startup(&mut self, cx: &mut Context<Self>) {
+        if self.selected.is_some() && !self.busy {
+            self.select(None, cx);
+        }
+    }
+
     pub(super) fn refresh_local_service(&mut self, cx: &mut Context<Self>) {
         if self.selected.is_none() && !cx.global::<crate::app::ClientOnly>().0 {
             self.host_service = Some(ox_host_web::host_service::status_for_reply());
             cx.notify();
         }
     }
-    fn select(&mut self, host: Option<SavedHost>, cx: &mut Context<Self>) {
+    pub(super) fn select(&mut self, host: Option<SavedHost>, cx: &mut Context<Self>) {
         self.links = None;
         self.selected = host;
         self.policy = None;
@@ -335,6 +357,7 @@ impl Hosts {
         let host = self.selected.clone();
         let task = cx.background_spawn(async move { Self::profile(host, None) });
         self.busy = true;
+        self.failed = false;
         self.notice.clear();
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
@@ -466,6 +489,9 @@ impl Hosts {
         paired: impl FnOnce() -> io::Result<(SavedHost, Option<String>)> + Send + 'static,
         clear_fields: bool,
     ) {
+        if self.busy {
+            return;
+        }
         let choice = self.pair_policy;
         let task = cx.background_spawn(async move {
             let (host, notice) = paired()?;
@@ -493,16 +519,26 @@ impl Hosts {
                         s.hosts.push(host.clone());
                         cx.set_global(HostDirectory::new(s.hosts.clone()));
                         s.select(Some(host), cx);
-                        let mut notes: Vec<String> = notice.into_iter().collect();
+                        let mut notes = vec![format!(
+                            "Paired with {}.",
+                            s.selected
+                                .as_ref()
+                                .map_or("host", |host| host.name.as_str())
+                        )];
+                        notes.extend(notice);
                         match policy {
                             Ok(current) => s.policy = current,
-                            Err(error) => notes.push(format!(
-                                "Host paired. Its mode policy could not be changed: {error}"
-                            )),
+                            Err(error) => {
+                                s.failed = true;
+                                notes.push(format!("Could not change its mode policy: {error}"));
+                            }
                         }
                         s.notice = notes.join(" ");
                     }
-                    Err(e) => s.notice = e.to_string(),
+                    Err(e) => {
+                        s.failed = true;
+                        s.notice = format!("Could not pair host: {e}");
+                    }
                 }
                 cx.notify()
             });
@@ -510,9 +546,8 @@ impl Hosts {
         .detach()
     }
 }
-/// Shared Background host (start at login) row for Settings → Hosts and
-/// Settings → Remote access.
-pub(super) fn login_service_control<F>(
+/// Background host (start at login) editor for the inspected host.
+fn login_service_control<F>(
     p: Palette,
     id_prefix: &'static str,
     service: &HostServiceStatus,
@@ -605,9 +640,10 @@ impl Render for Hosts {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_size(p.text(Step::Title)).child("Hosts"));
+            .child(super::layout::heading(p, "Hosts"))
+            .child(crate::kit::small(p, "Paired with this desktop"));
         if !cx.global::<crate::app::ClientOnly>().0 {
-            list = list.child(button(
+            list = list.child(crate::kit::choice_button(
                 p,
                 "local-host",
                 "This computer",
@@ -657,7 +693,7 @@ impl Render for Hosts {
                     .flex_col()
                     .gap_1()
                     .child(
-                        button(
+                        crate::kit::choice_button(
                             p,
                             format!("host-{}", host.id),
                             host.name.clone(),
@@ -675,7 +711,14 @@ impl Render for Hosts {
                     ),
             );
         }
+        let fleet = list;
+        let mut list = crate::kit::col().gap_3();
         if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
+            let name = self
+                .selected
+                .as_ref()
+                .map_or("This computer", |host| host.name.as_str());
+            list = list.child(super::layout::section(p, format!("Manage · {name}")));
             list = list.child(self.worker_controls(p, cx));
         }
         if let Some(host) = self.selected.clone() {
@@ -754,10 +797,16 @@ impl Render for Hosts {
         if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
             if let Some((_, name, labels)) = &self.profile_fields {
                 list = list
-                    .child("Host name")
-                    .child(Input::new(name))
-                    .child("Labels")
-                    .child(Input::new(labels))
+                    .child(super::layout::field(
+                        p,
+                        "Host name",
+                        super::rail::form_input(name, self.busy),
+                    ))
+                    .child(super::layout::field(
+                        p,
+                        "Labels",
+                        super::rail::form_input(labels, self.busy),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -766,7 +815,7 @@ impl Render for Hosts {
                                 p,
                                 "save-host-details",
                                 "Save",
-                                true,
+                                false,
                                 !self.busy,
                                 cx.listener(|s, _, _, cx| s.save_profile(cx)),
                             ))
@@ -863,30 +912,31 @@ impl Render for Hosts {
             );
         }
         if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
-            if let Some(service) = self.host_service.clone() {
-                list = list.child(login_service_control(
-                    p,
-                    "host-login-service",
-                    &service,
-                    self.busy,
-                    |target| cx.listener(move |s, _, _, cx| s.edit_host_service(Some(target), cx)),
-                ));
+            let service = if let Some(service) = self.host_service.clone() {
+                login_service_control(p, "host-login-service", &service, self.busy, |target| {
+                    cx.listener(move |s, _, _, cx| s.edit_host_service(Some(target), cx))
+                })
             } else {
-                list = list.child(button(
+                div().child(button(
                     p,
                     "check-host-login-service",
                     "Background host (start at login)…",
                     false,
                     !self.busy,
                     cx.listener(|s, _, _, cx| s.edit_host_service(None, cx)),
-                ));
-            }
+                ))
+            };
+            list = list.child(super::layout::search_target(
+                p,
+                self.search_startup.clone(),
+                service,
+            ));
         }
         if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
             if let Some(current) = self.policy {
                 let mut choices = div().flex().gap_2().flex_wrap();
                 for (index, mode) in HostPolicy::ALL.into_iter().enumerate() {
-                    choices = choices.child(button(
+                    choices = choices.child(crate::kit::choice_button(
                         p,
                         ("host-mode", index),
                         mode.label(),
@@ -1029,10 +1079,10 @@ impl Render for Hosts {
                 list = list.child(controls);
             }
         }
-        list = list
-            .child(div().text_size(p.text(Step::Title)).child("Add host"))
+        let detail = list;
+        let mut list = super::layout::section(p, "Pair host")
             .child("Run ox host pair on the other machine and paste the invitation here. Add --terminal there to allow shells and subscription sign-in from this desktop, and --worker-host to let this computer run workers on it. Enter only the address when that host is waiting in a pairing window.")
-            .child(Input::new(&self.address));
+            .child(super::layout::field(p, "Invitation or address", super::rail::form_input(&self.address, self.busy)));
         if !cx.global::<crate::app::ClientOnly>().0 {
             let entry = add::Entry::parse(&self.address.read(cx).value());
             let window = !entry.address.is_empty() && entry.is_window();
@@ -1081,7 +1131,7 @@ impl Render for Hosts {
                 .chain(HostPolicy::ALL.into_iter().map(Some))
                 .enumerate()
             {
-                modes = modes.child(button(
+                modes = modes.child(crate::kit::choice_button(
                     p,
                     ("new-host-mode", index),
                     choice.map_or("Use host setting", HostPolicy::label),
@@ -1104,12 +1154,21 @@ impl Render for Hosts {
             !self.busy,
             cx.listener(|s, _, w, cx| s.add(w, cx)),
         ));
-        if self.busy {
-            list = list.child("Contacting host…");
-        }
-        if !self.notice.is_empty() {
-            list = list.child(self.notice.clone());
-        }
-        list
+        crate::kit::col()
+            .gap_3()
+            .when(self.busy, |view| {
+                view.child(crate::kit::small(p, "Contacting host…"))
+            })
+            .when(!self.notice.is_empty(), |view| {
+                view.child(crate::kit::banner_tone(
+                    p,
+                    "host-management-result",
+                    if self.failed { p.error } else { p.success },
+                    self.notice.clone(),
+                ))
+            })
+            .child(fleet)
+            .child(list)
+            .child(detail)
     }
 }
