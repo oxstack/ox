@@ -162,7 +162,7 @@ pub(crate) fn contrast(a: u32, b: u32) -> f32 {
 #[allow(dead_code)]
 pub(crate) enum TabIcon {
     Home,
-    Activity,
+    Hosts,
     Settings,
 }
 
@@ -180,15 +180,8 @@ impl TabIcon {
                 0b0101010, // .#.#.#.
                 0b0111110, // .#####.
             ],
-            // Crisp 7x7 live activity pulse wave.
-            Self::Activity => [
-                0b0010000, // ..#....
-                0b0010000, // ..#....
-                0b0101000, // .#.#...
-                0b1001001, // #..#..#
-                0b0001010, // ...#.#.
-                0b0000100, // ....#..
-                0b0000100, // ....#..
+            Self::Hosts => [
+                0b1111111, 0b1011111, 0b1111111, 0b0000000, 0b1111111, 0b1011111, 0b1111111,
             ],
             // Crisp 7x7 arcade control sliders.
             Self::Settings => [
@@ -1150,7 +1143,7 @@ mod tests {
 
     #[test]
     fn tab_icons_and_pressed_surfaces_stay_legible() {
-        for icon in [TabIcon::Home, TabIcon::Activity, TabIcon::Settings] {
+        for icon in [TabIcon::Home, TabIcon::Hosts, TabIcon::Settings] {
             let pixels = icon.pixels();
             assert!(pixels.iter().any(|&row| row != 0));
             assert!(pixels.iter().all(|&row| row <= 0b111_1111));

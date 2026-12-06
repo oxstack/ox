@@ -186,7 +186,8 @@ pub(super) struct ProjectsUi {
     history_state: History,
     history_task: Option<Task<()>>,
     history_epoch: u64,
-    /// Recent unassigned threads shown, beyond the first page.
+    activity_actions: Option<(Scope, String)>,
+    /// Activity threads shown, beyond the first page.
     shown: usize,
     /// Whether the host could read its projects file, and the last repair's notes.
     health: defined::FileHealth,
@@ -236,6 +237,7 @@ enum HomeRow {
     Section(&'static str, Option<usize>),
     Project(Project, catalog::ProjectStatus),
     Folder(PathBuf, catalog::ProjectStatus),
+    Activity,
     Recent(Recent),
 }
 
@@ -245,6 +247,7 @@ impl HomeRow {
             Self::Section(label, _) => HomeKey::Section(label),
             Self::Project(project, _) => HomeKey::Project(project.id.clone()),
             Self::Folder(path, _) => HomeKey::Folder(path.clone()),
+            Self::Activity => HomeKey::Section("ACTIVITY"),
             Self::Recent(recent) => HomeKey::Recent(recent.scope.clone(), recent.id.clone()),
         }
     }
@@ -275,6 +278,9 @@ impl ProjectsUi {
     /// The folder browser keeps its purpose only while the person stays in
     /// the flow that opened it.
     pub(super) fn navigate(&mut self, screen: Screen) {
+        if screen != Screen::Projects {
+            self.activity_actions = None;
+        }
         if !matches!(
             screen,
             Screen::Folders | Screen::NewProject | Screen::Project
@@ -348,13 +354,13 @@ impl Mobile {
         let error = self.directory.projects_error.clone();
         self.projects_ui.health.listed(error);
         self.refresh_favorites(window, cx);
+        self.watch_home_routines(window, cx);
         if self.directory.support.projects {
             self.load_history(window, cx);
         }
     }
 
-    /// Read the host's session history across every folder, for the recent
-    /// threads that belong to no project.
+    /// Read the host's session history across every folder for Home Activity.
     fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -401,9 +407,15 @@ impl Mobile {
         self.catalog.recent().into_iter().chain(history)
     }
 
-    /// Recent threads outside every project: live ones and the host's history.
-    fn recent_unassigned(&self) -> Vec<Recent> {
-        defined::recent_unassigned(self.defined(), self.recent_sessions())
+    fn home_activity(&self) -> Vec<Recent> {
+        let mut activity = defined::recent_activity(self.recent_sessions());
+        // Workers stay under their leads in the full Activity view. Keep
+        // workers requiring approval visible in this preview as well.
+        activity.retain(|thread| {
+            !thread.role.is_subordinate() || thread.status == catalog::ProjectStatus::NeedsApproval
+        });
+        activity.sort_by_key(|thread| std::cmp::Reverse(thread.status.rank()));
+        activity
     }
 
     /// Open a project's hub. One-folder and multi-folder projects behave the
@@ -949,80 +961,44 @@ impl Mobile {
         self.navigate(Screen::NewProject, window, cx);
     }
 
-    fn host_bar(&self, entity: &gpui::Entity<Self>, window: &Window, cx: &App) -> gpui::Div {
-        let palette = Palette::get(cx);
+    fn host_bar(&self, entity: &gpui::Entity<Self>, window: &Window) -> gpui::Div {
         let host_label = self
             .directory
             .host_name
             .as_deref()
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or(self.origin.as_str())
-            .to_owned();
-        arcade::card(palette)
+            .map(str::to_owned)
+            .unwrap_or_else(|| ox_host_web::short_address(&self.origin));
+        row()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(arcade::status_pill(
-                        palette,
-                        if self.busy {
-                            Tone::Warning
-                        } else {
-                            Tone::Success
-                        },
-                        if self.busy { "SYNCING" } else { "HOST" },
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(host_label),
+                button("paired-hosts", format!("Host · {host_label}"))
+                    .flex_1()
+                    .min_w(px(120.))
+                    .disabled(!self.can_open_hosts())
+                    .accessibility_label(format!("Choose launch host, currently {host_label}"))
+                    .on_click(
+                        window
+                            .listener_for(entity, |app, _, window, cx| app.open_hosts(window, cx)),
                     ),
             )
             .child(
-                row()
-                    .child(
-                        button("paired-hosts", "Hosts")
-                            .flex_1()
-                            .disabled(!self.can_open_hosts())
-                            .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                app.open_hosts(window, cx)
-                            })),
-                    )
-                    .child(
-                        button(
-                            "refresh-projects",
-                            if self.busy { "Loading…" } else { "Refresh" },
-                        )
-                        .flex_1()
+                button(
+                    "refresh-projects",
+                    if self.busy { "Loading…" } else { "Refresh" },
+                )
+                .disabled(self.busy)
+                .on_click(window.listener_for(entity, |app, _, window, cx| {
+                    app.refresh_projects(window, cx)
+                })),
+            )
+            .when(self.client.is_some(), |row| {
+                row.child(
+                    button("paste-session-link", "Paste link")
                         .disabled(self.busy)
-                        .on_click(
-                            window.listener_for(entity, |app, _, window, cx| {
-                                app.refresh_projects(window, cx)
-                            }),
-                        ),
-                    ),
-            )
-            .when(self.client.is_some(), |card| {
-                card.child(
-                    row().child(
-                        button("paste-session-link", "Paste session link")
-                            .flex_1()
-                            .disabled(self.busy)
-                            .accessibility_label(
-                                "Read the clipboard and open a session link for this paired host",
-                            )
-                            .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                app.paste_session_link(window, cx)
-                            })),
-                    ),
+                        .accessibility_label("Open a session link from the clipboard")
+                        .on_click(window.listener_for(entity, |app, _, window, cx| {
+                            app.paste_session_link(window, cx)
+                        })),
                 )
             })
     }
@@ -1122,18 +1098,7 @@ impl Mobile {
                         }));
                     }
                 }
-                let recent = self.recent_unassigned();
-                let mut first_recent = rows.len();
-                if !recent.is_empty() {
-                    first_recent += 1;
-                    rows.push(HomeRow::Section("RECENT · UNASSIGNED", None));
-                    rows.extend(recent.into_iter().map(HomeRow::Recent));
-                }
-                HomeRows {
-                    revision,
-                    rows,
-                    first_recent,
-                }
+                rows
             } else {
                 let mut statuses = std::collections::HashMap::new();
                 for (folder, status) in self.catalog.scope_statuses() {
@@ -1144,8 +1109,7 @@ impl Mobile {
                         })
                         .or_insert(status);
                 }
-                let rows: Vec<_> = self
-                    .directory
+                self.directory
                     .projects
                     .iter()
                     .map(|path| {
@@ -1157,14 +1121,17 @@ impl Mobile {
                                 .unwrap_or(catalog::ProjectStatus::Idle),
                         )
                     })
-                    .collect();
-                HomeRows {
-                    revision,
-                    first_recent: rows.len(),
-                    rows,
-                }
+                    .collect()
             };
-            self.projects_ui.home_rows = Some(rows);
+            let mut rows = rows;
+            rows.push(HomeRow::Activity);
+            let first_recent = rows.len();
+            rows.extend(self.home_activity().into_iter().map(HomeRow::Recent));
+            self.projects_ui.home_rows = Some(HomeRows {
+                revision,
+                rows,
+                first_recent,
+            });
             self.sync_home_list();
         }
         let view = cx.weak_entity();
@@ -1230,6 +1197,18 @@ impl Mobile {
                     HomeRow::Folder(path, status) => self
                         .project_folder_row(path, *status, entity, window, cx)
                         .into_any_element(),
+                    HomeRow::Activity => column()
+                        .child(arcade::section_rule(Palette::get(cx), "ACTIVITY", cx))
+                        .children(self.needs_you_action(entity, window))
+                        .children(self.home_routine_activity(entity, window))
+                        .child(
+                            button("home-activity", "Search and browse activity")
+                                .disabled(self.busy || self.client.is_none())
+                                .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                    app.open_catalog(window, cx)
+                                })),
+                        )
+                        .into_any_element(),
                     HomeRow::Recent(recent) => self
                         .recent_row(index, recent, entity, window, cx)
                         .into_any_element(),
@@ -1256,7 +1235,8 @@ impl Mobile {
                 )
             })
             .child(
-                arcade::primary_keycap(button("new-project", "New project"), palette)
+                button("new-project", "New project")
+                    .min_h(px(arcade::PRIMARY_HEIGHT))
                     .flex_1()
                     .disabled(busy)
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
@@ -1295,10 +1275,9 @@ impl Mobile {
         });
         let mut view = column()
             .pb_2()
-            .child(self.host_bar(entity, window, cx))
+            .child(self.host_bar(entity, window))
             .child(start)
             .children(actions)
-            .children(self.needs_you_action(entity, window))
             .children(self.catalog_reconnect_action(entity, window))
             .child(self.file_health(entity, window, cx));
         if self.directory.defined.is_none() {
@@ -1396,10 +1375,21 @@ impl Mobile {
         let pending = self.catalog.pending().is_some();
         let has_projects = !self.defined().is_empty();
         let folder = recent.scope.project.clone();
+        let unassigned =
+            self.directory.support.projects && projects::owner(self.defined(), &folder).is_none();
         let join = folder.clone();
         let is_subordinate = recent.role.is_subordinate();
         let title = recent.title.clone();
         let opened = recent.clone();
+        let action_key = (recent.scope.clone(), recent.id.clone());
+        let actions_open = self.projects_ui.activity_actions.as_ref() == Some(&action_key);
+        let project = self
+            .defined_owner(&folder)
+            .map(|project| project.name.as_str());
+        let subtitle = project.map_or_else(
+            || defined::compact_path(&folder),
+            |name| format!("{name} · {}", defined::compact_path(&folder)),
+        );
         let disabled = self.busy || pending;
         let active_bg = arcade::pressed_card_bg(palette);
         let card_bg = if is_subordinate {
@@ -1480,10 +1470,31 @@ impl Mobile {
                             .text_xs()
                             .truncate()
                             .text_color(rgb(palette.muted))
-                            .child(defined::compact_path(&folder)),
+                            .child(subtitle),
                     ),
             )
-            .when(!is_subordinate, |card| {
+            .when(unassigned && !is_subordinate, |card| {
+                card.child(
+                    button(
+                        ("recent-project-actions", index),
+                        if actions_open {
+                            "Close project actions"
+                        } else {
+                            "Project actions"
+                        },
+                    )
+                    .disabled(disabled)
+                    .on_click(window.listener_for(
+                        entity,
+                        move |app, _, _, cx| {
+                            app.projects_ui.activity_actions =
+                                (!actions_open).then(|| action_key.clone());
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .when(unassigned && !is_subordinate && actions_open, |card| {
                 card.child(
                     row()
                         .child(
@@ -1548,12 +1559,12 @@ impl Mobile {
         }
         let palette = Palette::get(cx);
         match &self.projects_ui.history_state {
-            History::Loading => note("Loading recent threads…", palette).into_any_element(),
+            History::Loading => note("Loading activity…", palette).into_any_element(),
             History::Failed(message) => arcade::banner(
                 palette,
                 Tone::Warning,
-                "RECENT",
-                format!("Recent threads did not load. {message}"),
+                "ACTIVITY",
+                format!("Thread history did not load. {message}"),
                 cx,
             )
             .into_any_element(),

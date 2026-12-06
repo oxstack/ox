@@ -292,6 +292,19 @@ impl Mobile {
         let Some((snapshot, inventory)) = linked.review.snapshot() else {
             return view;
         };
+        if let Some(reading) = inventory
+            .parent_resources
+            .as_ref()
+            .map(crate::host_status::resource_summary)
+            .filter(|reading| !reading.is_empty())
+        {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child(format!("Current host · {reading}")),
+            );
+        }
         if inventory.incomplete {
             view = view.child(arcade::banner(
                 p,
@@ -369,13 +382,30 @@ impl Mobile {
                             Some(reason) => format!("{} · {reason}", row.name),
                             None => row.name.clone(),
                         };
-                        button(("linked-worker-host", index), name)
-                            .w_full()
-                            .disabled(row.unavailable.is_some())
-                            .selected(linked.target.as_ref() == Some(&target))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.select_worker_target(snapshot, target.clone(), window, cx);
-                            }))
+                        let reading = row
+                            .resources
+                            .as_ref()
+                            .filter(|_| row.unavailable.is_none())
+                            .map(crate::host_status::resource_summary)
+                            .filter(|reading| !reading.is_empty());
+                        column()
+                            .child(
+                                button(("linked-worker-host", index), name)
+                                    .w_full()
+                                    .disabled(row.unavailable.is_some())
+                                    .selected(linked.target.as_ref() == Some(&target))
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.select_worker_target(
+                                            snapshot,
+                                            target.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when_some(reading, |view, reading| {
+                                view.child(div().text_sm().text_color(rgb(p.muted)).child(reading))
+                            })
                     }),
             ),
         );

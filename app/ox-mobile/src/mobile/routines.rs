@@ -44,6 +44,7 @@ enum Outcome {
 
 #[derive(Default)]
 pub(super) struct Routines {
+    from_hosts: bool,
     page: Page,
     project: Option<String>,
     overview: Option<RoutineResponse>,
@@ -71,7 +72,9 @@ impl Routines {
     }
 
     pub(super) fn destination(&self) -> Screen {
-        if self.project.is_some() {
+        if self.from_hosts {
+            Screen::Hosts
+        } else if self.project.is_some() {
             Screen::Project
         } else {
             Screen::Projects
@@ -114,9 +117,26 @@ impl Mobile {
         if project != self.routines.project {
             self.routines = Routines::default();
         }
+        self.routines.from_hosts = self.screen == Screen::Hosts;
         self.routines.project = project;
         self.routines.page = Page::List;
         self.routines.draft = None;
+        self.navigate(Screen::Routines, window, cx);
+        self.refresh_routines(window, cx);
+    }
+
+    pub(super) fn open_routine_run(
+        &mut self,
+        run: Option<(String, String)>,
+        from_hosts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.routines = Routines {
+            from_hosts,
+            page: run.map_or(Page::List, |(routine, run)| Page::Run { routine, run }),
+            ..Routines::default()
+        };
         self.navigate(Screen::Routines, window, cx);
         self.refresh_routines(window, cx);
     }
@@ -687,7 +707,7 @@ impl Mobile {
     }
 }
 
-fn format_time(seconds: i64) -> String {
+pub(super) fn format_time(seconds: i64) -> String {
     // Display an unambiguous timestamp even when viewing a host in another zone.
     let timestamp = seconds as libc::time_t;
     let mut calendar = std::mem::MaybeUninit::<libc::tm>::uninit();
