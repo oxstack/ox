@@ -604,8 +604,17 @@ fn an_endpoint_vouch_is_signed_by_the_host_key_as_the_gate_reads_it() {
     let bodies = endpoint_vouch_bodies(&key, 1_800_000_000_000, &ids);
     assert_eq!(bodies.len(), 2);
     for (body, chunk) in bodies.iter().zip(ids.chunks(64)) {
+        // serde_json keeps insertion order when another crate in the build
+        // enables `preserve_order`, so compare the names, not their order.
+        let mut fields: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
         assert_eq!(
-            body.as_object().unwrap().keys().collect::<Vec<_>>(),
+            fields,
             ["endpointId", "endpointIds", "issuedAt", "signature"]
         );
         assert_eq!(body["endpointId"], id.as_str());
