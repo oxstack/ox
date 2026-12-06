@@ -154,6 +154,8 @@ pub(crate) struct SavedSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access: Option<ox_desk_core::runtime::Access>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_resume_access: Option<ox_desk_core::runtime::Access>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_result: Option<SessionResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory_attachment: Option<ox_desk_core::memory::Attachment>,
@@ -188,6 +190,7 @@ impl SavedScope {
                     origin: serde_json::from_value(r.detail["origin"].clone()).ok(),
                     marks: serde_json::from_value(r.detail["worker_marks"].clone()).ok(),
                     access: access("access").or_else(|| access("resume_access")),
+                    requested_resume_access: access("requested_resume_access"),
                     last_result: r.last_result(),
                     memory_attachment: serde_json::from_value(
                         r.detail["memory_attachment"].clone(),
@@ -236,8 +239,16 @@ impl SavedScope {
                         "worker": s.origin.is_some(),
                         "origin": s.origin,
                         "worker_marks": s.marks,
-                        "resume_access": s.access,
+                        "resume_access": s.requested_resume_access.or(s.access),
+                        "requested_resume_access": s.requested_resume_access,
                     });
+                    use ox_desk_core::runtime::{Access, Runtime};
+                    let runtime = self.scope.route.runtime;
+                    let can_choose_access = s.parent.is_none()
+                        && matches!(runtime, Runtime::Codex | Runtime::Antigravity);
+                    if can_choose_access && runtime == Runtime::Antigravity {
+                        detail["access_choices"] = serde_json::json!(Access::choices(runtime));
+                    }
                     if let Some(attachment) = &s.memory_attachment {
                         detail["memory_attachment"] = serde_json::json!(attachment);
                     }
@@ -262,6 +273,9 @@ impl SavedScope {
                                 "ended".into(),
                                 "attach_file".into(),
                             ];
+                            if can_choose_access {
+                                caps.push("access".into());
+                            }
                             // Images stay attachable to a thread a send reopens.
                             if matches!(
                                 self.scope.route.runtime,
@@ -713,6 +727,7 @@ mod tests {
             origin,
             marks: None,
             access: None,
+            requested_resume_access: None,
             last_result: Some(SessionResult {
                 turn: format!("{id}-turn"),
                 completed_at: 41,

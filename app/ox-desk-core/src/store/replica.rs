@@ -1190,6 +1190,8 @@ impl Store {
         }
         if let Some(opts) = bits(&data["options"]) {
             r.options.insert(id.clone(), opts);
+        } else if data.get("options").is_some_and(Value::is_null) {
+            r.options.remove(&id);
         }
         if let Some(caps) = bits(&data["command_caps"]) {
             r.commands.insert(id.clone(), caps);
@@ -1203,6 +1205,7 @@ impl Store {
             "handed_off_to",
             "handoff_attempts",
             "memory_activity",
+            "queued_access",
             "yolo_grant",
             "yolo_grant_expires",
             "yolo_children",
@@ -1867,6 +1870,98 @@ mod local_command_tests {
             .apply_change(state(vec!["start".into(), "access".into()]))
             .unwrap();
         assert!(store.can_change_next_access());
+    }
+
+    #[test]
+    fn draft_access_never_supplies_an_existing_threads_mode() {
+        use crate::runtime::{Access, Runtime};
+        use serde_json::json;
+
+        for runtime in [
+            Runtime::Codex,
+            Runtime::Claude,
+            Runtime::Antigravity,
+            Runtime::OpenCode,
+        ] {
+            let mut store = Store::remote_client(
+                Profile {
+                    route: runtime.route(None),
+                    ..profile()
+                },
+                |_, _| Ok("id".into()),
+            );
+            let yolo = crate::modes::Level::Yolo.preset(runtime);
+            let read = crate::modes::Level::Read.preset(runtime);
+            store
+                .apply_change(Change::State {
+                    connection: "ready".into(),
+                    capabilities: vec!["start".into(), "access".into()],
+                    detail: json!({"next_access": yolo}),
+                })
+                .unwrap();
+            assert!(store.can_change_next_access());
+            assert_eq!(store.displayed_access(None), Some(yolo));
+
+            let mut session = page(0, 1).remove(0);
+            session.status = "needs_input".into();
+            session.capabilities = vec!["open".into(), "stop".into()];
+            session.detail["access"] = json!(read);
+            store
+                .apply_change(Change::Session {
+                    session: session.clone(),
+                })
+                .unwrap();
+            assert!(!store.can_change_access(&session.id));
+            assert_eq!(store.displayed_access(Some(&session.id)), Some(read));
+
+            session.detail["access"] = Value::Null;
+            store
+                .apply_change(Change::Session {
+                    session: session.clone(),
+                })
+                .unwrap();
+            assert_eq!(store.displayed_access(Some(&session.id)), None);
+
+            if runtime == Runtime::Claude {
+                session.detail["resume_access"] = json!(Access::Plan);
+                let id = session.id.clone();
+                store.apply_change(Change::Session { session }).unwrap();
+                assert_eq!(store.displayed_access(Some(&id)), Some(Access::Plan));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unopened_thread_uses_its_saved_model_and_no_draft_options() {
+        use serde_json::json;
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        let mut session = page(0, 1).remove(0);
+        session.detail["row"]["model"] = json!("saved-model");
+        session.detail["options"] = json!({"model": "live-model", "effort": "low", "tier": null});
+        store.apply_change(Change::State {
+            connection: "ready".into(),
+            capabilities: vec![],
+            detail: json!({"default_options": {"model": "draft-model", "effort": "high", "tier": "fast"}}),
+        }).unwrap();
+        store
+            .apply_change(Change::Session {
+                session: session.clone(),
+            })
+            .unwrap();
+        assert_eq!(store.options(Some(&session.id)).model, "live-model");
+
+        session.detail["options"] = Value::Null;
+        store
+            .apply_change(Change::Session {
+                session: session.clone(),
+            })
+            .unwrap();
+        let options = store.options(Some(&session.id));
+        assert_eq!(options.model, "saved-model");
+        assert_eq!(options.effort, None);
+        assert_eq!(options.tier, None);
+        assert!(store.options(Some("unreported")).model.is_empty());
+        assert_eq!(store.options(None).model, "draft-model");
     }
 
     #[test]

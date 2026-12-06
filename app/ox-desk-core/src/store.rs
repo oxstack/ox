@@ -68,7 +68,10 @@ enum Pending {
     ThreadOp(thread_ops::PendingOp),
     PaletteSearch(u64),
     Mention(u64),
-    Access(String),
+    Access {
+        thread: String,
+        follow_up: Option<Box<compose::Submit>>,
+    },
     Compose(compose::Operation),
     Initialize,
     Account,
@@ -144,6 +147,10 @@ pub struct Store {
     /// session starts it in that mode; opening it from the list does not (see
     /// `claude_resume_send`).
     resume_access: HashMap<String, crate::runtime::Access>,
+    /// An operator's explicit choice for the next reopen of an ended session.
+    requested_resume_access: HashMap<String, crate::runtime::Access>,
+    /// Operator-selected mode to apply when this live session becomes idle.
+    queued_access: HashMap<String, crate::runtime::Access>,
     /// Subscription model chosen while browsing a saved Claude session.
     resume_models: HashMap<String, String>,
     /// OX reserved these new IDs and restored their unacknowledged input on failure.
@@ -275,6 +282,8 @@ impl Store {
             resume_commands: Default::default(),
             resume_senders: Default::default(),
             resume_access: Default::default(),
+            requested_resume_access: Default::default(),
+            queued_access: Default::default(),
             resume_models: Default::default(),
             unsaved_claude_drafts: Default::default(),
             restored_drafts: Default::default(),
@@ -374,6 +383,7 @@ impl Store {
         self.moved_history = std::mem::take(&mut previous.moved_history);
         self.ended_threads = previous.ended_threads.clone();
         self.resume_access = std::mem::take(&mut previous.resume_access);
+        self.requested_resume_access = std::mem::take(&mut previous.requested_resume_access);
         self.resume_models = std::mem::take(&mut previous.resume_models);
         self.unsaved_claude_drafts = std::mem::take(&mut previous.unsaved_claude_drafts);
         self.restored_drafts = std::mem::take(&mut previous.restored_drafts);
@@ -653,11 +663,15 @@ impl Store {
             Pending::Compose(op) => self.compose_failed(op, message),
             Pending::RefreshAccount => (),
             Pending::Initialize | Pending::Account => self.state = Connection::Closed(message),
-            Pending::Access(id) => {
-                if let Some(announced) = self.held_yolo_resumes.get_mut(&id) {
+            Pending::Access { thread, follow_up } => {
+                if let Some(announced) = self.held_yolo_resumes.get_mut(&thread) {
                     *announced = false;
                 }
-                self.transcripts.entry(id).or_default().error = Some(message);
+                if let Some(submit) = follow_up {
+                    self.compose_failed(compose::Operation::Send(*submit), message);
+                } else {
+                    self.transcripts.entry(thread).or_default().error = Some(message);
+                }
             }
             Pending::Resume(id) | Pending::ResumeFullHistory(id)
                 if message.contains(Self::WRITER_LOCK) =>
@@ -704,7 +718,7 @@ impl Store {
             | Pending::Descendants(_) => self.changed.mark(Changed::THREADS),
             Pending::Options(id, _)
             | Pending::LeaveForMove(id)
-            | Pending::Access(id)
+            | Pending::Access { thread: id, .. }
             | Pending::Read(id)
             | Pending::Resume(id)
             | Pending::History(id)
@@ -718,6 +732,7 @@ impl Store {
             self.apply(event);
         }
         self.tick(now);
+        self.flush_access_changes();
         self.flush_resume_sends();
         std::mem::take(&mut self.changed)
     }
@@ -737,6 +752,7 @@ impl Store {
             self.changed.mark(Changed::NOTICE);
             self.notice = Some(err.to_string());
         }
+        self.flush_access_changes();
     }
 
     fn handle(
@@ -841,7 +857,23 @@ impl Store {
                         self.discovered(discovery, page)?
                     }
                     (Pending::Discover(stage), reply) => self.discovery_reply(stage, reply)?,
-                    (Pending::Access(_), Reply::Acknowledged) => (),
+                    (
+                        Pending::Access {
+                            thread,
+                            follow_up: Some(submit),
+                        },
+                        Reply::Acknowledged,
+                    ) => {
+                        if can_start_turn(&thread) {
+                            self.transmit(*submit)?;
+                        } else {
+                            self.compose_failed(
+                                compose::Operation::Send(*submit),
+                                "The next turn is reserved for the host move.".into(),
+                            );
+                        }
+                    }
+                    (Pending::Access { .. }, Reply::Acknowledged) => (),
                     (Pending::Options(id, options), Reply::Acknowledged) => {
                         self.apply_options(&id, options)
                     }
