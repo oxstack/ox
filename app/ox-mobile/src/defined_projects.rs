@@ -177,7 +177,7 @@ pub(crate) struct Recent {
     pub title: String,
     pub updated_at: i64,
     pub status: Status,
-    /// The live catalog lists it, so it opens without a history lookup.
+    /// The row comes from the live catalog, which takes precedence over history.
     pub live: bool,
     pub role: crate::session_tree::Role,
     pub parent_hint: Option<String>,
