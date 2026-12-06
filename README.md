@@ -96,7 +96,7 @@ Installer-managed copies of OX Desktop download and verify a complete release in
 
 For an older installation, rerun the install command once to enable background updates. Include `--desktop` for the full suite or omit it for the standalone CLI. Run `ox update` to apply an update from the terminal, including on a headless machine. A running host gives active turns up to ten minutes to finish. Check the running version with `ox host doctor`.
 
-To disable login startup, turn off **Background host (start at login)** in Settings (keeps the running host active until next login) or run `ox host uninstall` (stops the login service now). Both keep your sessions and pairings. `ox host uninstall --purge` also deletes OX's host state. Neither touches Codex or Claude Code sessions or sign-ins.
+To disable and stop the login service, turn off **Background host (start at login)** in Settings or run `ox host uninstall`. Both keep your sessions and pairings. `ox host uninstall --purge` also deletes OX's host state. Neither touches Codex or Claude Code sessions or sign-ins.
 
 ## When something is wrong
 

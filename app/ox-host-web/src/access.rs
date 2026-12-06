@@ -103,11 +103,21 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
             let applied = request(Request::HostService {
                 enabled: Some(enabled),
             })?;
-            let mut full = request(Request::Status)?;
-            if full.host_service.is_none() {
+            if applied
+                .host_service
+                .as_ref()
+                .is_some_and(|status| status.stopping)
+            {
+                let mut full = prior;
                 full.host_service = applied.host_service;
+                full
+            } else {
+                let mut full = request(Request::Status)?;
+                if full.host_service.is_none() {
+                    full.host_service = applied.host_service;
+                }
+                full
             }
-            full
         }
     };
     host.devices.append(&mut host.worker_hosts);

@@ -132,13 +132,24 @@ async fn serve(
     let local = crate::admin::socket_path(&dir);
     state::private_dir(local.parent().expect("admin socket directory"))?;
     if let Ok(meta) = fs::symlink_metadata(&local) {
-        if !meta.file_type().is_socket()
-            || meta.uid() != unsafe { libc::geteuid() }
-            || std::os::unix::net::UnixStream::connect(&local).is_ok()
-        {
+        if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
             return Err(io::Error::other("Remote administration socket is occupied"));
         }
-        fs::remove_file(&local)?;
+        // A previous ox-host can still be finishing process teardown for a few
+        // milliseconds after dropping owner.lock and host.sock. Wait briefly
+        // for its admin listener to close before refusing to bind.
+        let until = tokio::time::Instant::now() + Duration::from_secs(2);
+        while std::os::unix::net::UnixStream::connect(&local).is_ok() {
+            if tokio::time::Instant::now() >= until {
+                return Err(io::Error::other("Remote administration socket is occupied"));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        match fs::remove_file(&local) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
     let admin = UnixListener::bind(&local)?;
     fs::set_permissions(&local, fs::Permissions::from_mode(0o600))?;
@@ -169,6 +180,7 @@ async fn serve(
         ) {
             let active = app.clone();
             tokio::spawn(async move {
+                let state_dir = active.state.lock().unwrap().dir().to_owned();
                 let result = tokio::task::spawn_blocking(move || -> io::Result<Reply> {
                     let mut reply = active.state.lock().unwrap().reply(None);
                     match req {
@@ -193,10 +205,18 @@ async fn serve(
                 .await
                 .map_err(|_| "Host settings service stopped".to_owned())
                 .and_then(|s| s.map_err(|e| e.to_string()));
+                let should_stop = matches!(
+                    &result,
+                    Ok(reply) if reply.host_service.as_ref().is_some_and(|s| s.stopping)
+                );
                 if let Ok(mut bytes) = serde_json::to_vec(&result) {
                     bytes.push(b'\n');
                     let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(&bytes))
                         .await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), stream.flush()).await;
+                }
+                if should_stop {
+                    crate::host_service::schedule_service_stop(state_dir);
                 }
             });
             continue;

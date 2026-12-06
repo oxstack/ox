@@ -5,7 +5,8 @@ pub mod errlog;
 pub mod managed_install;
 mod manager;
 pub use manager::{
-    LoginServiceState, login_service_state, manage, refresh_update_service, set_login_service,
+    LoginServiceState, login_service_state, manage, refresh_update_service,
+    schedule_stop_loaded_service, set_login_service,
 };
 
 /// Whether the login service (launchd agent or systemd user unit) is installed.
