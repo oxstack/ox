@@ -2,18 +2,30 @@
 use serde::{Deserialize, Serialize};
 
 /// An owned viewport. It remains valid as the terminal writes, resizes or scrolls.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grid {
     pub size: (u16, u16),
     pub cursor: Option<(u16, u16)>,
     pub rows: Vec<Row>,
+    #[serde(default, skip_serializing_if = "CursorShape::is_block")]
+    pub cursor_shape: CursorShape,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cursor_blink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_color: Option<[u8; 3]>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     pub cells: Vec<Cell>,
     #[serde(default, rename = "w", skip_serializing_if = "is_false")]
     pub wrapped: bool,
+    #[serde(default, rename = "p", skip_serializing_if = "PromptMark::is_none")]
+    pub prompt: PromptMark,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -29,8 +41,57 @@ pub enum CellWidth {
     WrapSpacer,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShape {
+    #[default]
+    Block,
+    HollowBlock,
+    Bar,
+    Underline,
+}
+
+impl CursorShape {
+    fn is_block(&self) -> bool {
+        *self == Self::Block
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMark {
+    #[default]
+    None,
+    Prompt,
+    Continuation,
+}
+
+impl PromptMark {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+impl Underline {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
 /// Compact field names and omitted defaults keep full viewport snapshots small.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
     #[serde(default, rename = "t", skip_serializing_if = "String::is_empty")]
     pub text: String,
@@ -46,6 +107,22 @@ pub struct Cell {
     pub italic: bool,
     #[serde(default, rename = "v", skip_serializing_if = "is_false")]
     pub inverse: bool,
+    #[serde(default, rename = "d", skip_serializing_if = "is_false")]
+    pub faint: bool,
+    #[serde(default, rename = "k", skip_serializing_if = "is_false")]
+    pub blink: bool,
+    #[serde(default, rename = "n", skip_serializing_if = "is_false")]
+    pub invisible: bool,
+    #[serde(default, rename = "s", skip_serializing_if = "is_false")]
+    pub strikethrough: bool,
+    #[serde(default, rename = "o", skip_serializing_if = "is_false")]
+    pub overline: bool,
+    #[serde(default, rename = "u", skip_serializing_if = "Underline::is_none")]
+    pub underline: Underline,
+    #[serde(default, rename = "uc", skip_serializing_if = "Option::is_none")]
+    pub underline_color: Option<[u8; 3]>,
+    #[serde(default, rename = "l", skip_serializing_if = "Option::is_none")]
+    pub hyperlink: Option<String>,
 }
 
 impl Grid {
@@ -86,4 +163,69 @@ impl CellWidth {
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TerminalEffect {
+    Bell,
+    TitleChanged(String),
+    WorkingDirectoryChanged(String),
+    Notification { title: String, body: String },
+    Prompt(PromptEvent),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptKind {
+    Primary,
+    Right,
+    Continuation,
+    Secondary,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PromptEvent {
+    Start(PromptKind),
+    InputStart,
+    OutputStart {
+        command: String,
+    },
+    CommandEnd {
+        exit_code: Option<i32>,
+        error: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipboardLocation {
+    Standard,
+    Selection,
+    Primary,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClipboardContent {
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClipboardWrite {
+    pub location: ClipboardLocation,
+    pub program: String,
+    /// Empty means clear the clipboard at this location.
+    pub contents: Vec<ClipboardContent>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClipboardRead {
+    pub location: ClipboardLocation,
+    pub program: String,
+    pub mimes: Vec<String>,
+    pub list_available: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuthorizedClipboardRead {
+    pub contents: Vec<ClipboardContent>,
+    pub available: Vec<String>,
 }

@@ -213,6 +213,23 @@ unsafe extern "C" {
     pub(super) fn ghostty_key_event_set_utf8(event: Handle, utf8: Utf8) -> ResultCode;
 }
 
+pub(super) const DATA_ACTIVE_SCREEN: c_int = 6;
+pub(super) const DATA_MOUSE_TRACKING: c_int = 11;
+pub(super) const DATA_TITLE: c_int = 12;
+pub(super) const DATA_PWD: c_int = 13;
+pub(super) const DATA_FG: c_int = 18;
+pub(super) const DATA_BG: c_int = 19;
+pub(super) const DATA_CURSOR_COLOR: c_int = 20;
+pub(super) const DATA_PALETTE: c_int = 21;
+pub(super) const OPT_FG: c_int = 12;
+pub(super) const OPT_BG: c_int = 13;
+pub(super) const OPT_CURSOR_COLOR: c_int = 14;
+pub(super) const OPT_PALETTE: c_int = 15;
+pub(super) const RENDER_CURSOR_STYLE: c_int = 10;
+pub(super) const RENDER_CURSOR_BLINK: c_int = 12;
+pub(super) const CELL_HAS_HYPERLINK: c_int = 7;
+pub(super) const ROW_PROMPT: c_int = 6;
+
 #[repr(C)]
 pub(super) struct GridRef {
     pub node: Handle,
@@ -244,5 +261,11 @@ unsafe extern "C" {
         terminal: Handle,
         point: Point,
         out: *mut GridRef,
+    ) -> ResultCode;
+    pub(super) fn ghostty_grid_ref_hyperlink_uri(
+        reference: *const GridRef,
+        buf: *mut u8,
+        len: usize,
+        written: *mut usize,
     ) -> ResultCode;
 }

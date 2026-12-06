@@ -383,8 +383,10 @@ mod tests {
                 .map(|_| ox_terminal_grid::Row {
                     cells: (0..cols).map(|_| cell()).collect(),
                     wrapped: false,
+                    ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -400,6 +402,7 @@ mod tests {
             bold: true,
             italic: true,
             inverse: true,
+            ..Cell::default()
         };
         grid.rows[0].cells[1].width = CellWidth::Continuation;
         grid.rows[0].cells[2].text = "e\u{301}".into();
@@ -450,6 +453,7 @@ mod tests {
                 bold: true,
                 italic: true,
                 inverse: true,
+                ..Cell::default()
             }),
             Some(false),
             Some("\0".repeat(MAX_LOGIN_LINE_BYTES)),

@@ -15,13 +15,30 @@ use std::{
 
 mod ghostty;
 
-pub use ghostty::{InputModes, KeyEvent};
-pub use ox_terminal_grid::{Cell, CellWidth, Grid, Row};
+pub use ghostty::{
+    ClipboardReadAuthorizer, ClipboardWriter, EffectHandler, InputModes, KeyEvent, MouseAction,
+    MouseButton, MouseEvent, MouseModifiers, MousePosition, Rgb, ScrollOutcome, TerminalHooks,
+    TerminalTheme,
+};
+pub use ox_terminal_grid::{
+    AuthorizedClipboardRead, Cell, CellWidth, ClipboardContent, ClipboardLocation, ClipboardRead,
+    ClipboardWrite, CursorShape, Grid, PromptEvent, PromptKind, PromptMark, Row, TerminalEffect,
+    Underline,
+};
 
 pub type Size = (u16, u16);
 pub type Check = Box<dyn FnOnce() -> Result<(), String> + Send>;
 pub type Outcome = Result<Option<i32>, String>;
 pub type LineMatcher = Box<dyn Fn(&str) -> bool + Send>;
+/// Terminal configuration installed before the child can emit output.
+#[derive(Default)]
+pub struct TerminalOptions {
+    pub theme: TerminalTheme,
+    pub hooks: TerminalHooks,
+    pub line_matcher: Option<LineMatcher>,
+    pub interactive_shell: bool,
+}
+
 pub struct Screen {
     engine: ghostty::Engine,
     started: bool,
@@ -89,6 +106,50 @@ impl Screen {
 
     pub fn encode_key(&self, key: KeyEvent<'_>) -> io::Result<Vec<u8>> {
         self.engine.encode_key(key)
+    }
+
+    pub fn encode_mouse(&mut self, event: MouseEvent) -> io::Result<Vec<u8>> {
+        self.engine.encode_mouse(event)
+    }
+
+    pub fn encode_focus(&self, focused: bool) -> io::Result<Vec<u8>> {
+        self.engine.encode_focus(focused)
+    }
+
+    /// Route a wheel event and return any bytes the caller should send to the PTY.
+    /// Negative deltas scroll up. Use one unit per wheel detent or viewport row.
+    pub fn route_scroll(
+        &mut self,
+        delta: isize,
+        position: MousePosition,
+        modifiers: MouseModifiers,
+    ) -> io::Result<ScrollOutcome> {
+        self.engine.route_scroll(delta, position, modifiers)
+    }
+
+    pub fn set_theme(&mut self, theme: &TerminalTheme) -> io::Result<()> {
+        self.engine.set_theme(theme)
+    }
+
+    pub fn palette(&self) -> io::Result<[Rgb; 256]> {
+        self.engine.palette()
+    }
+
+    pub fn hyperlink_at(&self, row: u16, column: u16) -> io::Result<Option<String>> {
+        self.engine.hyperlink_at(row, column)
+    }
+
+    pub fn title(&self) -> io::Result<String> {
+        self.engine.title()
+    }
+
+    /// The working directory as reported by the program, commonly an OSC 7 file URI.
+    pub fn working_directory(&self) -> io::Result<String> {
+        self.engine.working_directory()
+    }
+
+    pub fn set_terminal_hooks(&mut self, hooks: TerminalHooks) {
+        self.engine.set_hooks(hooks);
     }
 
     pub fn scroll_viewport(&mut self, delta: isize) -> io::Result<()> {
@@ -159,7 +220,16 @@ impl Terminal {
         check: Check,
         size: Size,
     ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
-        Self::start_process(project, command, check, size, None, true)
+        Self::start_with_options(
+            project,
+            command,
+            check,
+            size,
+            TerminalOptions {
+                interactive_shell: true,
+                ..TerminalOptions::default()
+            },
+        )
     }
 
     pub fn start_with_line_capture(
@@ -169,28 +239,45 @@ impl Terminal {
         size: Size,
         matcher: Option<LineMatcher>,
     ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
-        Self::start_process(project, command, check, size, matcher, false)
+        Self::start_with_options(
+            project,
+            command,
+            check,
+            size,
+            TerminalOptions {
+                line_matcher: matcher,
+                ..TerminalOptions::default()
+            },
+        )
     }
 
-    fn start_process(
+    pub fn start_with_options(
         project: PathBuf,
         command: TerminalCommand,
         check: Check,
         size: Size,
-        matcher: Option<LineMatcher>,
-        interactive_shell: bool,
+        options: TerminalOptions,
     ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
         let (wake, mut listener) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         listener.set_nonblocking(true)?;
         let (input, events) = flume::bounded(64);
         let (changed, updates) = flume::bounded(1);
+        let mut engine = ghostty::Engine::new(size)?;
+        let TerminalOptions {
+            theme,
+            hooks,
+            line_matcher,
+            interactive_shell,
+        } = options;
+        engine.set_theme(&theme)?;
+        engine.set_hooks(hooks);
         let screen = Arc::new(Mutex::new(Screen {
-            engine: ghostty::Engine::new(size)?,
+            engine,
             started: false,
             outcome: None,
             echo: None,
-            line_capture: matcher.map(|matches| LineCapture {
+            line_capture: line_matcher.map(|matches| LineCapture {
                 matches,
                 pending: Vec::new(),
                 overflow: false,

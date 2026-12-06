@@ -1,9 +1,18 @@
+mod effects;
 mod ffi;
 mod history;
 mod key;
-pub use key::KeyEvent;
+mod mouse;
+mod presentation;
 
-use crate::{Cell, CellWidth, Grid, Row, Size};
+pub use effects::{ClipboardReadAuthorizer, ClipboardWriter, EffectHandler, TerminalHooks};
+pub use key::KeyEvent;
+pub use mouse::{
+    MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, ScrollOutcome,
+};
+pub use presentation::{Rgb, TerminalTheme};
+
+use crate::{Cell, CellWidth, CursorShape, Grid, PromptMark, Row, Size, Underline};
 use ffi::*;
 use std::{
     ffi::{c_int, c_void},
@@ -36,10 +45,12 @@ pub(crate) struct Engine {
     cells: Handle,
     effects: NonNull<Effects>,
     history_match: Option<history::SearchCursor>,
+    mouse: Option<mouse::MouseInput>,
 }
 
 struct Effects {
     replies: Vec<u8>,
+    hooks: TerminalHooks,
     size: Size,
 }
 
@@ -121,8 +132,10 @@ impl Engine {
             rows: null_mut(),
             cells: null_mut(),
             history_match: None,
+            mouse: None,
             effects: NonNull::from(Box::leak(Box::new(Effects {
                 replies: Vec::new(),
+                hooks: TerminalHooks::default(),
                 size,
             }))),
         };
@@ -171,6 +184,7 @@ impl Engine {
                 ghostty_render_state_row_cells_new(null(), &mut engine.cells),
             )?;
         }
+        engine.install_effect_callbacks()?;
         Ok(engine)
     }
 
@@ -260,6 +274,7 @@ impl Engine {
             )?;
             let height = read(ghostty_render_state_get, self.render, RENDER_ROWS)?;
             let width = read(ghostty_render_state_get, self.render, RENDER_COLS)?;
+            let palette = self.palette()?;
             let mut rows = Vec::with_capacity(usize::from(height));
             let mut scratch = vec![0; 32];
             while ghostty_render_state_row_iterator_next(self.rows) {
@@ -277,22 +292,61 @@ impl Engine {
                         from_mut(&mut self.cells).cast(),
                     ),
                 )?;
+                let mut prompt = 0;
+                checked(
+                    "row prompt",
+                    ghostty_row_get(raw, ROW_PROMPT, from_mut(&mut prompt).cast()),
+                )?;
+                let prompt = match prompt {
+                    1 => PromptMark::Prompt,
+                    2 => PromptMark::Continuation,
+                    _ => PromptMark::None,
+                };
                 let mut cells = Vec::with_capacity(usize::from(width));
                 while ghostty_render_state_row_cells_next(self.cells) {
-                    cells.push(self.cell(&mut scratch)?);
+                    cells.push(self.cell(
+                        &mut scratch,
+                        &palette,
+                        rows.len() as u16,
+                        cells.len() as u16,
+                    )?);
                 }
-                rows.push(Row { cells, wrapped });
+                rows.push(Row {
+                    cells,
+                    wrapped,
+                    prompt,
+                });
             }
             Ok(Grid {
                 size: (height, width),
                 cursor,
+                cursor_shape: match read::<c_int>(
+                    ghostty_render_state_get,
+                    self.render,
+                    RENDER_CURSOR_STYLE,
+                )? {
+                    0 => CursorShape::Bar,
+                    2 => CursorShape::Underline,
+                    3 => CursorShape::HollowBlock,
+                    _ => CursorShape::Block,
+                },
+                cursor_blink: read(ghostty_render_state_get, self.render, RENDER_CURSOR_BLINK)?,
+                foreground: self.terminal_color(DATA_FG)?,
+                background: self.terminal_color(DATA_BG)?,
+                cursor_color: self.terminal_color(DATA_CURSOR_COLOR)?,
                 rows,
             })
         }
     }
 
     // Called only with the cell iterator positioned on a cell in the current render state.
-    unsafe fn cell(&self, scratch: &mut Vec<u8>) -> io::Result<Cell> {
+    unsafe fn cell(
+        &self,
+        scratch: &mut Vec<u8>,
+        palette: &[Rgb; 256],
+        row: u16,
+        column: u16,
+    ) -> io::Result<Cell> {
         let get = ghostty_render_state_row_cells_get;
         let raw = unsafe { read(get, self.cells, CELLS_RAW)? };
         let style: Style = unsafe { read(get, self.cells, CELLS_STYLE)? };
@@ -328,6 +382,10 @@ impl Engine {
         let text = std::str::from_utf8(&scratch[..buffer.len])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
             .to_owned();
+        let mut has_hyperlink = false;
+        checked("cell hyperlink flag", unsafe {
+            ghostty_cell_get(raw, CELL_HAS_HYPERLINK, from_mut(&mut has_hyperlink).cast())
+        })?;
         Ok(Cell {
             text,
             width: match wide {
@@ -341,6 +399,29 @@ impl Engine {
             bold: style.flags & (1 << 0) != 0,
             italic: style.flags & (1 << 1) != 0,
             inverse: style.flags & (1 << 4) != 0,
+            faint: style.flags & (1 << 2) != 0,
+            blink: style.flags & (1 << 3) != 0,
+            invisible: style.flags & (1 << 5) != 0,
+            strikethrough: style.flags & (1 << 6) != 0,
+            overline: style.flags & (1 << 7) != 0,
+            underline: match (style.flags >> 8) & 7 {
+                1 => Underline::Single,
+                2 => Underline::Double,
+                3 => Underline::Curly,
+                4 => Underline::Dotted,
+                5 => Underline::Dashed,
+                _ => Underline::None,
+            },
+            underline_color: match style.underline {
+                [1, index, _, _] => Some(palette[usize::from(index)]),
+                [2, r, g, b] => Some([r, g, b]),
+                _ => None,
+            },
+            hyperlink: if has_hyperlink {
+                self.hyperlink_at(row, column)?
+            } else {
+                None
+            },
         })
     }
 
@@ -357,3 +438,6 @@ impl Engine {
         Ok(Some(rgb))
     }
 }
+
+#[cfg(test)]
+mod tests;
