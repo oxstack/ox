@@ -33,6 +33,7 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     };
     app.directory.support.projects = true;
     app.directory.support.scratch = true;
+    app.directory.routines = true;
     app.directory.host_name = Some("Studio".into());
     let projects = if populated {
         vec![Project {

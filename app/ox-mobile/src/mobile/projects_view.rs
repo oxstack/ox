@@ -1288,28 +1288,41 @@ impl Mobile {
                         app.open_new_project(window, cx)
                     })),
             );
-        // Choosing the harness and provider first never depends on a long press.
-        let choose = support.scratch.then(|| {
-            row().child(
-                button("new-thread-with", "New thread with…")
-                    .flex_1()
-                    .disabled(busy)
-                    .accessibility_label("Choose the harness and provider, then start a new thread")
-                    .on_click(window.listener_for(entity, |app, _, window, cx| {
-                        app.start_new_thread(true, window, cx)
-                    })),
-            )
+        // Keep the secondary actions together so the empty Home can show recent work.
+        let actions = (support.scratch || self.directory.routines).then(|| {
+            row()
+                .flex_wrap()
+                .when(support.scratch, |row| {
+                    row.child(
+                        button("new-thread-with", "New thread with…")
+                            .flex_1()
+                            .min_w(px(148.))
+                            .disabled(busy)
+                            .accessibility_label(
+                                "Choose the harness and provider, then start a new thread",
+                            )
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.start_new_thread(true, window, cx)
+                            })),
+                    )
+                })
+                .when(self.directory.routines, |row| {
+                    row.child(
+                        button("home-routines", "Routines")
+                            .flex_1()
+                            .min_w(px(120.))
+                            .disabled(busy)
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_routines(None, window, cx);
+                            })),
+                    )
+                })
         });
         let mut view = column()
             .pb_2()
             .child(self.host_bar(entity, window, cx))
             .child(start)
-            .children(choose)
-            .child(button("home-routines", "Routines").disabled(busy).on_click(
-                window.listener_for(entity, |app, _, window, cx| {
-                    app.open_routines(None, window, cx);
-                }),
-            ))
+            .children(actions)
             .children(self.needs_you_action(entity, window))
             .child(self.file_health(entity, window, cx));
         if self.directory.defined.is_none() {
