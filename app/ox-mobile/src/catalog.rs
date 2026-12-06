@@ -269,6 +269,30 @@ impl Catalog {
         matches!(self.state, State::Disconnected(_))
     }
 
+    /// The next lobby slot on this host. A thread waiting for approval
+    /// still occupies a slot, even when it also reports a running turn.
+    pub(crate) fn next_player(&self) -> Option<usize> {
+        if !matches!(self.state, State::Ready) {
+            return None;
+        }
+        let occupied: usize = self
+            .sessions
+            .iter()
+            .map(|(scope, sessions)| {
+                let waiting = self.waiting.get(scope);
+                sessions
+                    .iter()
+                    .filter(|(id, row)| {
+                        !self.archived_id(scope, id)
+                            && (Filter::Running.keeps(&row.status, false)
+                                || waiting.is_some_and(|ids| ids.contains(*id)))
+                    })
+                    .count()
+            })
+            .sum();
+        Some(occupied + 1)
+    }
+
     /// The live status of every scope the catalog lists, for a defined project
     /// to aggregate over the folders it owns.
     pub(crate) fn scope_statuses(&self) -> Vec<(&std::path::Path, ProjectStatus)> {
