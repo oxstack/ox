@@ -64,7 +64,6 @@ struct Request {
     protocols: Offers,
     #[serde(rename = "version")]
     _legacy_version: Option<u16>,
-    theme: Option<ClientTheme>,
     preset: Preset,
     project: Option<PathBuf>,
     scope: Option<ox_desk_core::host_protocol::Scope>,
@@ -498,14 +497,15 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         title: None,
         working_directory: None,
     });
-    let (hooks, effects) = effects::hooks();
+    let active_effects = effects::Effects::default();
+    let (hooks, effects) = effects::hooks(&active_effects);
     let started = Terminal::start_with_options(
         cwd,
         cmd,
         check,
         (24, 80),
         TerminalOptions {
-            theme: request.theme.map(theme).unwrap_or_default(),
+            theme: request.protocols.theme.map(theme).unwrap_or_default(),
             hooks,
             line_matcher: login_matcher,
             interactive_shell,
@@ -520,9 +520,12 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     if let Some(lease) = &mut lease {
         lease.process(screen.clone(), events.clone());
     }
-    let session = app
-        .terminals
-        .publish(Session::new(info, pty, screen), events, lease, activity);
+    let session = app.terminals.publish(
+        Session::new(info, pty, screen, active_effects),
+        events,
+        lease,
+        activity,
+    );
     let active_effects = session.effects.clone();
     let effects_app = app.clone();
     let _effects = tokio::spawn(async move {
@@ -640,8 +643,13 @@ async fn attach(
                         if input_guard.is_some() && !recover_paste(session, &pty).await {
                             continue;
                         }
-                        if !matches!(frame, Ok(Input::Theme { .. } | Input::Resync | Input::Focus { focused: false })) {
-                            attachment.activate();
+                        match &frame {
+                            Ok(Input::Focus { focused: false }) => attachment.deactivate(),
+                            Ok(Input::Focus { focused: true } | Input::Keys { .. } | Input::Key { .. } | Input::Paste { .. }
+                                | Input::PasteChunk { first: true, .. } | Input::Mouse {
+                                    pointer: Pointer { action: PointerAction::Press, .. },
+                                }) => attachment.activate(),
+                            _ => {}
                         }
                         let finishing_paste = matches!(frame, Ok(Input::PasteChunk { last: true, .. }));
                         let bytes = match frame {
@@ -733,14 +741,15 @@ async fn attach(
                                 viewport_changed = true;
                                 continue;
                             }
-                            Ok(Input::CopyCommandOutput { row, column }) => {
-                                let text = screen.lock().unwrap().command_output(row, column).ok().flatten();
-                                if let Some(text) = text
-                                    && text.len() <= MAX_OUTPUT_BYTES / 6
-                                    && !ws.send(Control::Notice { notice: TerminalNotice::ClipboardWrite { text } }).await
-                                {
-                                    break;
-                                }
+                            Ok(Input::CopyCommandOutput { sequence: displayed, row, column }) => {
+                                let text = if displayed == sequence {
+                                    session.command_output(last, row, column)
+                                } else {
+                                    None
+                                };
+                                let notice = text.filter(|text| text.len() <= (MAX_OUTPUT_BYTES - 1024) / 6)
+                                    .map_or(TerminalNotice::CopyUnavailable, |text| TerminalNotice::ClipboardWrite { text });
+                                if !ws.send(Control::Notice { notice }).await { break; }
                                 continue;
                             }
                             Ok(Input::ClipboardReply { id, text }) =>
@@ -932,7 +941,6 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let open = serde_json::to_string(&VersionedOpenTerminal {
             protocols: Offers::local(),
-            theme: None,
             request: request.clone(),
         })
         .unwrap();

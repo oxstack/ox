@@ -10,6 +10,7 @@ const DATA_SCROLLBAR: c_int = 9;
 const SCROLL_TO_ROW: c_int = 3;
 const SCROLL_BY_PROMPT: c_int = 4;
 const POINT_VIEWPORT: c_int = 1;
+const POINT_SCREEN: c_int = 2;
 const FORMAT_UNWRAP: c_int = 2;
 const FORMAT_SELECTION: c_int = 4;
 
@@ -29,6 +30,7 @@ struct Selection {
 }
 
 unsafe extern "C" {
+    fn ghostty_grid_ref_row(reference: *const GridRef, row: *mut u64) -> ResultCode;
     fn ghostty_terminal_select_output(
         terminal: Handle,
         cell: *const GridRef,
@@ -179,7 +181,58 @@ impl Engine {
         }
     }
 
-    /// Find the next physical row containing the query and move the viewport there.
+    fn row_wraps(&self, row: usize) -> bool {
+        let Ok(y) = u32::try_from(row) else {
+            return false;
+        };
+        let mut point = Point {
+            tag: POINT_SCREEN,
+            value: PointValue { padding: [0; 2] },
+        };
+        point.value.coordinate = PointCoordinate { x: 0, y };
+        let mut reference = GridRef {
+            node: null_mut(),
+            x: 0,
+            y: 0,
+        };
+        let mut raw = 0;
+        let mut wrapped = false;
+        // SAFETY: This reads one row from the active screen without mutating it.
+        unsafe {
+            ghostty_terminal_grid_ref(self.terminal, point, &mut reference) == SUCCESS
+                && ghostty_grid_ref_row(&reference, &mut raw) == SUCCESS
+                && ghostty_row_get(raw, ROW_WRAP, from_mut(&mut wrapped).cast()) == SUCCESS
+                && wrapped
+        }
+    }
+
+    fn matches_across_wraps(&self, row: usize, lines: &[&str], query: &str) -> bool {
+        for (split, _) in query
+            .char_indices()
+            .skip(1)
+            .take_while(|(split, _)| *split <= lines[row].len())
+        {
+            if !lines[row].ends_with(&query[..split]) || !self.row_wraps(row) {
+                continue;
+            }
+            let mut remaining = &query[split..];
+            for (offset, line) in lines[row + 1..].iter().enumerate() {
+                if line.starts_with(remaining) {
+                    return true;
+                }
+                let Some(rest) = remaining.strip_prefix(line) else {
+                    break;
+                };
+                if line.is_empty() || !self.row_wraps(row + 1 + offset) {
+                    break;
+                }
+                remaining = rest;
+            }
+        }
+        false
+    }
+
+    /// Find the next match, including across soft-wrapped rows, and move the viewport there.
     /// Repeating a search wraps around the active screen and its history.
     pub(crate) fn find_history(&mut self, query: &str, backwards: bool) -> io::Result<bool> {
         if query.is_empty() || query.contains(['\n', '\r']) {
@@ -217,11 +270,11 @@ impl Engine {
         let mut last = None;
         let mut next = None;
         let mut previous = None;
-        for (row, _) in text
-            .split('\n')
-            .enumerate()
-            .filter(|(_, line)| line.contains(query))
-        {
+        let lines: Vec<_> = text.split('\n').collect();
+        for (row, line) in lines.iter().enumerate() {
+            if !line.contains(query) && !self.matches_across_wraps(row, &lines, query) {
+                continue;
+            }
             first.get_or_insert(row);
             last = Some(row);
             if row < boundary {
@@ -278,6 +331,14 @@ mod tests {
             Some("first\nsecond")
         );
         assert_eq!(engine.command_output(0, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn history_joins_soft_wraps_but_keeps_hard_line_breaks() {
+        let mut engine = Engine::new((3, 8)).unwrap();
+        engine.process(b"12345678abcdef\r\n87654321\r\nabcdef\r\n\r\n\r\nend");
+        assert!(engine.find_history("678abc", false).unwrap());
+        assert!(!engine.find_history("321abc", false).unwrap());
     }
 
     #[test]

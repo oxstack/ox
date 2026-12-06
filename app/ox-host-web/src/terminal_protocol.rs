@@ -22,7 +22,7 @@ pub(crate) use viewport_wire::{MAX_OUTPUT_BYTES, WireViewport};
 /// Keep each supported version's required codec here as new versions are added.
 pub(crate) const TERMINAL_PROTOCOLS: &[ProtocolSelection] = &[ProtocolSelection {
     version: 2,
-    capability: "binary-viewport-delta",
+    capability: "binary-viewport-rich-delta",
 }];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,11 +35,19 @@ pub(crate) struct ProtocolSelection {
 pub(crate) struct Offers {
     pub versions: Vec<u16>,
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<ClientTheme>,
 }
 
 impl Offers {
+    #[cfg(test)]
     pub fn local() -> Self {
+        Self::with_theme(None)
+    }
+
+    pub fn with_theme(theme: Option<ClientTheme>) -> Self {
         Self {
+            theme,
             versions: TERMINAL_PROTOCOLS
                 .iter()
                 .map(|protocol| protocol.version)
@@ -53,7 +61,12 @@ impl Offers {
 
     #[cfg(any(feature = "server", test))]
     pub fn select(&self) -> Option<ProtocolSelection> {
-        TERMINAL_PROTOCOLS
+        self.select_from(TERMINAL_PROTOCOLS)
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn select_from(&self, local: &[ProtocolSelection]) -> Option<ProtocolSelection> {
+        local
             .iter()
             .copied()
             .filter(|protocol| {
@@ -75,6 +88,7 @@ pub fn scroll_allowed(rows: i16) -> bool {
 /// Materialized viewport delivered to the terminal view and sign-in consumers.
 #[derive(Debug)]
 pub struct Viewport {
+    pub sequence: u64,
     pub grid: Grid,
     pub echo: Option<bool>,
     /// A complete provider sign-in line captured before terminal wrapping.
@@ -315,8 +329,6 @@ impl OpenTerminal {
 #[derive(Serialize)]
 pub(crate) struct VersionedOpenTerminal {
     pub protocols: Offers,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theme: Option<ClientTheme>,
     #[serde(flatten)]
     pub request: OpenTerminal,
 }
@@ -368,6 +380,7 @@ pub enum Input {
         backwards: bool,
     },
     CopyCommandOutput {
+        sequence: u64,
         row: u16,
         column: u16,
     },
@@ -445,6 +458,7 @@ pub enum PointerButton {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TerminalNotice {
     Bell,
+    CopyUnavailable,
     Title { title: String },
     ClipboardWrite { text: String },
     ClipboardRead { id: u64 },
@@ -911,12 +925,11 @@ Paste code here if prompted > ";
     fn terminal_protocol_offers_are_part_of_the_signed_launch_payload() {
         let request = VersionedOpenTerminal {
             protocols: Offers::local(),
-            theme: None,
             request: OpenTerminal::HostShell,
         };
         assert_eq!(
             serde_json::to_value(request).unwrap(),
-            json!({"protocols": {"versions": [2], "capabilities": ["binary-viewport-delta"]}, "preset": "shell"})
+            json!({"protocols": {"versions": [2], "capabilities": ["binary-viewport-rich-delta"]}, "preset": "shell"})
         );
     }
 
@@ -931,6 +944,45 @@ Paste code here if prompted > ";
         peer.versions.push(2);
         peer.capabilities.swap_remove(0);
         assert_eq!(peer.select(), None);
+    }
+
+    #[test]
+    fn either_upgrade_order_selects_the_retained_codec() {
+        let stable = Offers::local();
+        let mut newer = Offers::local();
+        newer.versions.push(3);
+        newer.capabilities.push("next-viewport-codec".into());
+        let upgraded_host = [
+            TERMINAL_PROTOCOLS[0],
+            ProtocolSelection {
+                version: 3,
+                capability: "next-viewport-codec",
+            },
+        ];
+        assert_eq!(
+            stable.select_from(&upgraded_host),
+            Some(TERMINAL_PROTOCOLS[0])
+        );
+        assert_eq!(newer.select(), Some(TERMINAL_PROTOCOLS[0]));
+        assert_eq!(newer.select_from(&upgraded_host), Some(upgraded_host[1]));
+
+        // Opening parameters can grow within the signed offer without forcing
+        // an existing peer to accept new fields on the operation itself.
+        #[derive(Deserialize)]
+        struct EarlierOffer {
+            versions: Vec<u16>,
+            capabilities: Vec<String>,
+        }
+        let themed = Offers::with_theme(Some(ClientTheme {
+            foreground: [1, 2, 3],
+            background: [4, 5, 6],
+            cursor: [7, 8, 9],
+            ansi: [[0; 3]; 16],
+        }));
+        let decoded: EarlierOffer =
+            serde_json::from_value(serde_json::to_value(themed).unwrap()).unwrap();
+        assert_eq!(decoded.versions, stable.versions);
+        assert_eq!(decoded.capabilities, stable.capabilities);
     }
 
     #[test]

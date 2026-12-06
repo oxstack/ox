@@ -156,7 +156,7 @@ fn native_desktop() {
             json!({"preset": "shell", "version": 2}),
             json!({"preset": "shell", "protocols": {
                 "versions": [1],
-                "capabilities": ["binary-viewport-delta"],
+                "capabilities": ["binary-viewport-rich-delta"],
             }}),
         ] {
             let request = request.to_string();
@@ -185,7 +185,7 @@ fn native_desktop() {
             "preset": "shell",
             "protocols": {
                 "versions": [1, 2, 3],
-                "capabilities": ["binary-viewport-delta", "future-codec"]
+                "capabilities": ["binary-viewport-rich-delta", "future-codec"]
             }
         })
         .to_string();
@@ -206,7 +206,7 @@ fn native_desktop() {
         };
         assert!(matches!(
             serde_json::from_str::<Control>(&selection).unwrap(),
-            Control::Selected { version: 2, capability } if capability == "binary-viewport-delta"
+            Control::Selected { version: 2, capability } if capability == "binary-viewport-rich-delta"
         ));
         let Message::Text(running) = frame(&mut socket).await else {
             panic!("expected terminal startup");

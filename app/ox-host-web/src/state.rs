@@ -2511,7 +2511,7 @@ mod tests {
                 .is_none()
         );
         let nonce = state.challenge(&id, Purpose::Terminal, None).unwrap();
-        let offered = r#"{"preset":"shell","protocols":{"versions":[2,3],"capabilities":["binary-viewport-delta"]}}"#;
+        let offered = r#"{"preset":"shell","protocols":{"versions":[2,3],"capabilities":["binary-viewport-rich-delta"]}}"#;
         let sig = sign(&key, &format!("{nonce}.{}", digest(offered)));
         let modified = offered.replace("[2,3]", "[2]");
         assert!(state.prove_terminal(&id, &nonce, &sig, &modified).is_none());

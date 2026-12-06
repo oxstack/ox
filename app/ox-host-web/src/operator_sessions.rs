@@ -29,6 +29,7 @@ impl Session {
         info: Option<TerminalSession>,
         pty: Terminal,
         screen: Arc<Mutex<Screen>>,
+        effects: super::effects::Effects,
     ) -> Self {
         Self {
             info,
@@ -39,7 +40,7 @@ impl Session {
             screen,
             changed: watch::channel(()).0,
             viewport: Mutex::default(),
-            effects: Default::default(),
+            effects,
         }
     }
 
@@ -79,6 +80,21 @@ impl Session {
             })
         });
         (update, viewport.outcome.clone())
+    }
+
+    pub(super) fn command_output(
+        &self,
+        last: Option<u64>,
+        row: u16,
+        column: u16,
+    ) -> Option<String> {
+        let mut screen = self.screen.lock().unwrap();
+        let viewport = self.viewport.lock().unwrap();
+        let displayed = viewport.grid.as_ref()?;
+        if last != Some(viewport.revision) || screen.grid().ok()?.rows != displayed.rows {
+            return None;
+        }
+        screen.command_output(row, column).ok().flatten()
     }
 
     #[cfg(test)]

@@ -80,6 +80,7 @@ struct Panel {
     preview: Option<String>,
     running: bool,
     grid: Option<Grid>,
+    grid_sequence: u64,
     display: display::Display,
     scroll_remainder: f32,
     status: String,
@@ -141,6 +142,7 @@ impl Panel {
                                 s.status.clear();
                             }
                             Event::Viewport(viewport) => {
+                                s.grid_sequence = viewport.sequence;
                                 s.grid = Some(viewport.grid);
                             }
                             Event::Error { error } => s.status = error,
@@ -179,6 +181,9 @@ impl Panel {
     fn notice(&mut self, notice: TerminalNotice, cx: &mut Context<Self>) {
         match notice {
             TerminalNotice::Bell => self.status = "Terminal bell".into(),
+            TerminalNotice::CopyUnavailable => {
+                self.status = "The command output could not be copied from this selection.".into()
+            }
             TerminalNotice::Title { title } => self.title = (!title.is_empty()).then_some(title),
             TerminalNotice::ClipboardWrite { text } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
@@ -219,6 +224,7 @@ impl Panel {
                 self.display
                     .selection_origin()
                     .map(|position| Input::CopyCommandOutput {
+                        sequence: self.grid_sequence,
                         row: position.row as u16,
                         column: position.column as u16,
                     })

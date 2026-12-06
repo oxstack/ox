@@ -29,6 +29,7 @@ impl RemoteViewport {
         if let Some(grid) = self.state.apply(frame.sequence, frame.update) {
             self.awaiting_full = false;
             ViewportAction::Show(Viewport {
+                sequence: frame.sequence,
                 grid: grid.clone(),
                 echo: frame.echo,
                 login_url: frame.login_url,

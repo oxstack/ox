@@ -204,6 +204,8 @@ struct Gesture {
     selection: Option<Selection>,
     anchor: Option<Selection>,
     suppress_link: bool,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    reported_buttons: Vec<gpui::MouseButton>,
 }
 
 #[derive(Default)]
@@ -224,6 +226,9 @@ pub(crate) type PointerHandler = Rc<dyn Fn(ox_host_web::terminal_protocol::Point
 impl Display {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn set_pointer(&mut self, callback: Option<PointerHandler>) {
+        if callback.is_none() {
+            self.gesture.borrow_mut().reported_buttons.clear();
+        }
         self.pointer = callback;
     }
 
@@ -1042,6 +1047,12 @@ fn register_selection(
             }
             let target = position(event.position);
             if let Some(handle) = down.as_ref().filter(|_| !event.modifiers.shift) {
+                let mut gesture = start.borrow_mut();
+                if !gesture.reported_buttons.contains(&event.button) {
+                    gesture.reported_buttons.push(event.button);
+                }
+                gesture.suppress_link = true;
+                drop(gesture);
                 handle(
                     mouse_pointer(
                         target,
@@ -1094,14 +1105,21 @@ fn register_selection(
                 }
             }
         });
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
             if phase != DispatchPhase::Capture {
                 return;
             }
-            if hitbox.is_hovered(window)
-                && gesture.borrow().anchor.is_none()
-                && let Some(handle) = up.as_ref().filter(|_| !event.modifiers.shift)
-            {
+            let reported = {
+                let mut gesture = gesture.borrow_mut();
+                let buttons = &mut gesture.reported_buttons;
+                if let Some(index) = buttons.iter().position(|button| *button == event.button) {
+                    buttons.swap_remove(index);
+                    true
+                } else {
+                    false
+                }
+            };
+            if reported && let Some(handle) = &up {
                 handle(
                     mouse_pointer(
                         position(event.position),

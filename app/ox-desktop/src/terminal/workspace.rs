@@ -187,6 +187,7 @@ impl Workspace {
                 preview: None,
                 running: false,
                 grid: None,
+                grid_sequence: 0,
                 display: super::display::Display::default(),
                 scroll_remainder: 0.,
                 status: "Connecting…".into(),
@@ -210,6 +211,17 @@ impl Workspace {
     }
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active != index
+            && let Some(previous) = self.tabs.get(self.active)
+        {
+            previous.update(cx, |panel, cx| {
+                if panel.focused {
+                    panel.send(super::Input::Focus { focused: false });
+                    panel.focused = false;
+                    cx.notify();
+                }
+            });
+        }
         if self.split == Some(index) {
             self.split = Some(self.active);
         }

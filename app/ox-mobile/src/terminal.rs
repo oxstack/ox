@@ -121,6 +121,7 @@ pub(crate) struct Terminal {
     phase: Phase,
     review: Option<Review>,
     grid: Option<Grid>,
+    grid_sequence: u64,
     display: display::Display,
     show_display_controls: bool,
     copy_feedback: Option<Task<()>>,
@@ -228,6 +229,7 @@ impl Terminal {
             phase: Phase::Connecting,
             review: None,
             grid: None,
+            grid_sequence: 0,
             display: display::Display::default(),
             show_display_controls: false,
             copy_feedback: None,
@@ -296,6 +298,7 @@ impl Terminal {
         self.operator = None;
         self.review = None;
         self.grid = None;
+        self.grid_sequence = 0;
         self.show_extended_keys = false;
         self.sticky_control = false;
         self.sticky_alt = false;
@@ -425,6 +428,7 @@ impl Terminal {
             }
             Event::Running { running: false } => {}
             Event::Viewport(viewport) => {
+                self.grid_sequence = viewport.sequence;
                 self.grid = Some(viewport.grid);
             }
             Event::Error { error } => {
@@ -455,6 +459,10 @@ impl Terminal {
     fn notice(&mut self, notice: TerminalNotice, cx: &mut Context<Self>) {
         match notice {
             TerminalNotice::Bell => arcade::haptics::trigger(arcade::haptics::Haptic::Light),
+            TerminalNotice::CopyUnavailable => {
+                self.notice =
+                    Some("The command output could not be copied from this selection.".into())
+            }
             TerminalNotice::Title { title } => {
                 self.program_title = (!title.is_empty()).then_some(title)
             }
@@ -916,6 +924,7 @@ impl Terminal {
                                 .on_click(cx.listener(|terminal, _, _, cx| {
                                     if let Some(position) = terminal.display.selection_origin() {
                                         terminal.operate(Input::CopyCommandOutput {
+                                            sequence: terminal.grid_sequence,
                                             row: position.row as u16,
                                             column: position.column as u16,
                                         });

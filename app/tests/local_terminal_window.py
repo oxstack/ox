@@ -20,7 +20,7 @@ def run(gui, root):
     runtime = root / "runtime"
     runtime.mkdir(mode=0o700)
     env = {key: os.environ[key] for key in ("PATH", "DISPLAY", "XAUTHORITY", "LD_LIBRARY_PATH", "VK_DRIVER_FILES") if key in os.environ}
-    env.update(HOME=str(home), XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "config"),
+    env.update(OX_NO_BACKGROUND_UPDATE="1", HOME=str(home), XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "config"),
                XDG_RUNTIME_DIR=str(runtime), XDG_SESSION_TYPE="x11", CODEX_HOME=str(home / ".codex"),
                CLAUDE_CONFIG_DIR=str(home / ".claude"), SHELL="/bin/sh", OX_DESK_STATS_SOCKET=str(root / "stats"))
     with ExitStack() as resources:
@@ -32,14 +32,19 @@ def run(gui, root):
         probe.bind(str(root / "probe"))
         probe.settimeout(2)
         window = Window(root, app, env["OX_DESK_STATS_SOCKET"], probe)
-        terminal = lambda s: next((w["state"] for w in s.get("windows", []) if w["title"] == "OX Terminal"), None)
+        def terminal(snapshot):
+            if not any(item["id"] == "terminal-back" for item in snapshot.get("layout", [])):
+                return None
+            return next((w["state"] for w in snapshot.get("windows", []) if w["title"] == "OX Desktop"), None)
+
         window.key("ctrl+k")
         window.text("Open project terminal")
         window.word("terminal")  # The palette has filtered to the rendered command.
         window.key("Return")
         state = window.wait(lambda s: (t := terminal(s)) is not None and t["running"], "the shell to start on open")
         assert not terminal(state)["reviewing"], terminal(state)
-        window.command("xdotool", "windowfocus", window.window("OX Terminal"))
+        assert len(state["windows"]) == 1, state["windows"]
+        window.command("xdotool", "windowfocus", window.window("OX Desktop"))
         # A direct file operation proves that the PTY owns a real shell in the chosen project.
         window.text("test -t 0 && test -t 1 && pwd -P > ox-terminal-working-directory")
         window.key("Return")
@@ -52,10 +57,10 @@ def run(gui, root):
         window.key("Return")
         state = window.wait(lambda s: (t := terminal(s)) is not None and t["exited"], "the shell to exit")
         assert terminal(state)["status"] == "Exited with status 7", terminal(state)
-        window.press("Close", "OX Terminal")
-        window.wait(lambda s: terminal(s) is None, "the terminal window to close")
+        window.press("terminal-back", "OX Desktop")
+        window.wait(lambda s: terminal(s) is None, "the workbench to return")
         assert app.poll() is None
-        print("Local GPUI terminal: palette, immediate interactive PTY, project cwd, exit status and close passed.")
+        print("Local GPUI terminal: main-window palette, interactive PTY, project cwd, exit status and detach passed.")
 
 
 if __name__ == "__main__":

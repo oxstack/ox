@@ -29,7 +29,7 @@ pub(super) struct Effects(Arc<State>);
 struct State {
     notices: broadcast::Sender<Notice>,
     next_id: AtomicU64,
-    active: AtomicU64,
+    active: Mutex<Vec<u64>>,
     phones: Mutex<BTreeSet<String>>,
     metadata: Mutex<Metadata>,
     read: Mutex<Option<ReadRequest>>,
@@ -50,14 +50,16 @@ struct ReadRequest {
 
 pub(super) enum Effect {
     Terminal(TerminalEffect),
-    ClipboardWrite(String),
-    ClipboardRead(ClipboardLocation),
+    ClipboardWrite(u64, String),
+    ClipboardRead(u64, ClipboardLocation),
 }
 
-pub(super) fn hooks() -> (TerminalHooks, flume::Receiver<Effect>) {
+pub(super) fn hooks(effects: &Effects) -> (TerminalHooks, flume::Receiver<Effect>) {
     let (tx, queue) = flume::bounded(128);
     let events = tx.clone();
     let writes = tx.clone();
+    let write_owner = effects.clone();
+    let read_owner = effects.clone();
     (
         TerminalHooks {
             effect: Some(Box::new(move |event| {
@@ -80,7 +82,11 @@ pub(super) fn hooks() -> (TerminalHooks, flume::Receiver<Effect>) {
                     };
                     text
                 };
-                writes.try_send(Effect::ClipboardWrite(text)).is_ok()
+                write_owner.recipient().is_some_and(|recipient| {
+                    writes
+                        .try_send(Effect::ClipboardWrite(recipient, text))
+                        .is_ok()
+                })
             })),
             clipboard_read: Some(Box::new(move |request| {
                 // Ghostty's callback reply is synchronous. Notify the UI and
@@ -91,8 +97,9 @@ pub(super) fn hooks() -> (TerminalHooks, flume::Receiver<Effect>) {
                         .mimes
                         .iter()
                         .all(|mime| mime.starts_with("text/plain"))
+                    && let Some(recipient) = read_owner.recipient()
                 {
-                    let _ = tx.try_send(Effect::ClipboardRead(request.location));
+                    let _ = tx.try_send(Effect::ClipboardRead(recipient, request.location));
                 }
                 None
             })),
@@ -106,7 +113,7 @@ impl Default for Effects {
         Self(Arc::new(State {
             notices: broadcast::channel(32).0,
             next_id: AtomicU64::new(1),
-            active: AtomicU64::new(0),
+            active: Mutex::default(),
             phones: Mutex::default(),
             metadata: Mutex::default(),
             read: Mutex::default(),
@@ -121,7 +128,20 @@ pub(super) struct Attachment {
 
 impl Attachment {
     pub(super) fn activate(&self) {
-        self.effects.0.active.store(self.id, Ordering::Relaxed);
+        let mut active = self.effects.0.active.lock().unwrap();
+        if active.last() != Some(&self.id) {
+            active.retain(|id| *id != self.id);
+            active.push(self.id);
+        }
+    }
+
+    pub(super) fn deactivate(&self) {
+        self.effects
+            .0
+            .active
+            .lock()
+            .unwrap()
+            .retain(|id| *id != self.id);
     }
 
     pub(super) fn subscribe(&self) -> broadcast::Receiver<Notice> {
@@ -131,12 +151,7 @@ impl Attachment {
 
 impl Drop for Attachment {
     fn drop(&mut self) {
-        let _ = self.effects.0.active.compare_exchange(
-            self.id,
-            0,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        self.deactivate();
         let mut read = self.effects.0.read.lock().unwrap();
         if read.as_ref().is_some_and(|read| read.recipient == self.id) {
             *read = None;
@@ -149,12 +164,14 @@ impl Effects {
         if let Some(device) = device {
             self.0.phones.lock().unwrap().insert(device.to_owned());
         }
-        let attachment = Attachment {
+        Attachment {
             effects: self.clone(),
             id: self.0.next_id.fetch_add(1, Ordering::Relaxed),
-        };
-        attachment.activate();
-        attachment
+        }
+    }
+
+    fn recipient(&self) -> Option<u64> {
+        self.0.active.lock().unwrap().last().copied()
     }
 
     pub(super) fn location(&self) -> (Option<PathBuf>, Option<String>) {
@@ -210,24 +227,21 @@ impl Effects {
                     exit_code,
                     ..
                 })) => {
+                    let failed = exit_code.is_some_and(|code| code != 0);
                     if command
                         .take()
                         .is_some_and(|start| start.elapsed() >= LONG_COMMAND)
-                        && !noticed
+                        && (!noticed || failed)
                     {
-                        self.push(app, exit_code.is_some_and(|code| code != 0));
+                        self.push(app, failed);
                     }
                 }
                 Effect::Terminal(TerminalEffect::Prompt(_)) => {}
-                Effect::ClipboardWrite(text) => {
-                    let recipient = self.0.active.load(Ordering::Relaxed);
-                    if recipient != 0 {
-                        self.notify(Some(recipient), TerminalNotice::ClipboardWrite { text });
-                    }
+                Effect::ClipboardWrite(recipient, text) => {
+                    self.notify(Some(recipient), TerminalNotice::ClipboardWrite { text });
                 }
-                Effect::ClipboardRead(location) => {
-                    let recipient = self.0.active.load(Ordering::Relaxed);
-                    if recipient != 0 && self.0.notices.receiver_count() != 0 {
+                Effect::ClipboardRead(recipient, location) => {
+                    if self.0.active.lock().unwrap().contains(&recipient) {
                         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
                         *self.0.read.lock().unwrap() = Some(ReadRequest {
                             id,
@@ -285,4 +299,75 @@ fn directory(value: &str) -> Option<PathBuf> {
         uri.to_file_path().ok()?
     };
     path.canonicalize().ok().filter(|path| path.is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_pty::{ClipboardContent, ClipboardRead, ClipboardWrite};
+
+    #[test]
+    fn clipboard_effects_capture_the_operator_and_ignore_a_passive_attach() {
+        let effects = Effects::default();
+        let first = effects.attach(Some("first"));
+        first.activate();
+        let (mut hooks, queue) = hooks(&effects);
+        let other = effects.attach(Some("other"));
+        let accepted = hooks.clipboard_write.as_mut().unwrap()(ClipboardWrite {
+            location: ClipboardLocation::Standard,
+            program: String::new(),
+            contents: vec![ClipboardContent {
+                mime: "text/plain".into(),
+                data: b"terminal text".to_vec(),
+            }],
+        });
+        assert!(accepted);
+        other.activate();
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Effect::ClipboardWrite(recipient, text))
+                if recipient == first.id && text == "terminal text"
+        ));
+        drop(other);
+        assert_eq!(effects.recipient(), Some(first.id));
+        let response = hooks.clipboard_read.as_mut().unwrap()(ClipboardRead {
+            location: ClipboardLocation::Standard,
+            program: String::new(),
+            mimes: vec!["text/plain".into()],
+            list_available: false,
+        });
+        assert!(response.is_none());
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Effect::ClipboardRead(recipient, ClipboardLocation::Standard))
+                if recipient == first.id
+        ));
+    }
+
+    #[test]
+    fn approval_token_can_be_used_only_once_by_the_requested_attachment() {
+        let effects = Effects::default();
+        let client = effects.attach(None);
+        let another = effects.attach(None);
+        *effects.0.read.lock().unwrap() = Some(ReadRequest {
+            id: 42,
+            recipient: client.id,
+            location: ClipboardLocation::Standard,
+            when: Instant::now(),
+        });
+        assert!(
+            effects
+                .clipboard_reply(another.id, 42, Some("abc"))
+                .is_empty()
+        );
+        assert_eq!(
+            effects.clipboard_reply(client.id, 42, Some("abc")),
+            b"\x1b]52;c;YWJj\x1b\\"
+        );
+        assert!(
+            effects
+                .clipboard_reply(client.id, 42, Some("abc"))
+                .is_empty()
+        );
+    }
 }

@@ -960,8 +960,7 @@ impl PairedClient {
         theme: Option<ClientTheme>,
     ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
         let request = serde_json::to_string(&VersionedOpenTerminal {
-            protocols: Offers::local(),
-            theme,
+            protocols: Offers::with_theme(theme),
             request,
         })?;
         let proof = self.proof("terminal", Some(&request)).await?;
@@ -1265,8 +1264,7 @@ pub async fn local_terminal_with_theme(
     theme: Option<ClientTheme>,
 ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
     let request = serde_json::to_string(&VersionedOpenTerminal {
-        protocols: Offers::local(),
-        theme,
+        protocols: Offers::with_theme(theme),
         request,
     })?;
     let mut conn = tokio::net::UnixStream::connect(crate::admin::socket_path(state_dir)).await?;
