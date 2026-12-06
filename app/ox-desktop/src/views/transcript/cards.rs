@@ -1,4 +1,5 @@
 //! Presentation of stock transcript items. Collapsed rows and expanded previews do bounded work.
+use super::super::workbench::Workbench;
 use crate::appearance::{Palette, Step, mix};
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
@@ -7,7 +8,16 @@ use gpui_component::{
     text::{TextView, TextViewStyle},
 };
 use ox_desk_core::transcript::{Entry, item::Item};
-use std::fmt::{self, Write};
+use std::{
+    fmt::{self, Write},
+    path::PathBuf,
+};
+
+#[derive(Clone)]
+pub(super) struct LinkContext {
+    pub(super) workbench: WeakEntity<Workbench>,
+    pub(super) cwd: PathBuf,
+}
 
 pub(super) const PAGE: usize = 12;
 const PREVIEW_BYTES: usize = 6 * 1024;
@@ -127,6 +137,7 @@ pub(super) fn markdown(
     view: TextView,
     scope: SharedString,
     project: Option<std::path::PathBuf>,
+    links: LinkContext,
     p: Palette,
 ) -> TextView {
     let (_, _, top_pad) = code_block_metrics(p.text_base);
@@ -139,7 +150,32 @@ pub(super) fn markdown(
         .max_h(px(360.));
     card.overflow.y = Some(Overflow::Scroll);
     card.overflow.x = Some(Overflow::Scroll);
+    let link_workbench = links.workbench;
+    let link_cwd = links.cwd;
     view.style(TextViewStyle::default().code_block(card))
+        .on_link_click(move |url, event, window, cx| {
+            let (activate, preview_local) = match event {
+                ClickEvent::Mouse(click) => match click.up.button {
+                    MouseButton::Left => (true, click.up.modifiers.alt),
+                    MouseButton::Middle => (true, true),
+                    _ => (false, false),
+                },
+                ClickEvent::Keyboard(_) => (true, false),
+                ClickEvent::Touch(click) => (!click.long_press, false),
+            };
+            if !activate {
+                return;
+            }
+            let _ = link_workbench.update(cx, |workbench, cx| {
+                workbench.activate_markdown_link(
+                    url.as_ref(),
+                    &link_cwd,
+                    preview_local,
+                    window,
+                    cx,
+                );
+            });
+        })
         .code_block_actions(move |block, _, cx| {
             let code = block.code();
             let has_code = !code.is_empty();

@@ -23,6 +23,7 @@ use std::{
 mod browser_preview;
 pub(crate) mod drafts;
 pub(super) mod empty;
+mod file_preview;
 mod review;
 pub(super) mod thread_menu;
 mod usage;
@@ -292,6 +293,8 @@ pub struct Workbench {
     pub(super) enter_sends: bool,
     review: review::ReviewPane,
     browser_preview: Option<browser_preview::BrowserPreview>,
+    file_preview: Option<file_preview::FilePreview>,
+    file_preview_generation: u64,
     pub(super) review_width: u32,
     pub(super) pane_width: Pixels,
     pub(super) top_chrome: bool,
@@ -514,6 +517,8 @@ impl Workbench {
             thread_edit: None,
             review: Default::default(),
             browser_preview: None,
+            file_preview: None,
+            file_preview_generation: 0,
             review_width: 360,
             pane_width: window.viewport_size().width,
             top_chrome: false,
@@ -1200,6 +1205,7 @@ impl Workbench {
             self.pending_command = None;
             self.launch = None;
             self.launch_picker = None;
+            self.file_preview = None;
         }
         if matches!(action, DeskAction::Stop(_))
             && let Some(stats) = &mut self.stats
@@ -1589,6 +1595,7 @@ impl Workbench {
         let launch = (!source_reserved)
             .then(|| self.launch_sheet(window.viewport_size().height * 0.6, cx))
             .flatten();
+        let file_preview = self.file_preview_sheet(window.viewport_size().height * 0.6, cx);
         let usage = self.usage_bar(cx);
         let review = asks.is_none().then(|| self.review_panel(cx)).flatten();
         let review_width = px(self.review_width as f32 + 5.);
@@ -2117,6 +2124,7 @@ impl Workbench {
                                     ))
                                 })
                                 .children(launch)
+                                .children(file_preview)
                                 .children(move_panel)
                                 .children(inline_sheet)
                                 .when(!source_reserved, |dock| dock.child(composer))

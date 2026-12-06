@@ -686,6 +686,8 @@ impl Mobile {
             // in the store while either sheet covers the composer.
             self.conversation_tools_open = false;
             self.session_actions.close();
+            self.file_preview.close();
+            self.file_preview_task = None;
             self.access_picker.toggle(scope, owner, target);
         }
         cx.notify();

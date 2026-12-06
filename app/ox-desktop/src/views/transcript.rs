@@ -73,6 +73,7 @@ impl TranscriptView {
     pub(super) fn invalidate_messages(&mut self) {
         self.markdown.clear();
     }
+    #[allow(clippy::too_many_arguments)]
     fn message(
         &mut self,
         owner: &str,
@@ -80,6 +81,7 @@ impl TranscriptView {
         revision: u64,
         text: &str,
         project: Option<std::path::PathBuf>,
+        links: cards::LinkContext,
         cx: &mut App,
     ) -> TextView {
         // Visible rows can be measured more than once per frame. Reuse their parser,
@@ -117,6 +119,7 @@ impl TranscriptView {
             TextView::new(&cached.state),
             scope,
             project,
+            links,
             Palette::get(cx),
         )
         .selectable(true)
@@ -509,6 +512,14 @@ impl Workbench {
                                 .text_color(rgb(p.accent)),
                         );
                 }
+                let link_cwd = store
+                    .catalog_row(id)
+                    .map(|r| r.cwd.clone())
+                    .unwrap_or_else(|| self.project.clone());
+                let links = cards::LinkContext {
+                    workbench: cx.weak_entity(),
+                    cwd: link_cwd,
+                };
                 let element = match &entry.item {
                     Item::Reasoning { .. } if view.hide_thinking => div(),
                     Item::Reasoning { summary } => {
@@ -523,7 +534,7 @@ impl Workbench {
                                 frame.child(div().min_w_0().truncate().child(first.to_owned()))
                             })
                             .when(expanded || !long, |frame| {
-                                frame.child(markdown(id, key, body, p))
+                                frame.child(markdown(id, key, body, links.clone(), p))
                             })
                             .when(long, |frame| {
                                 frame.child(
@@ -601,7 +612,7 @@ impl Workbench {
                                         .text_color(rgb(p.fg)),
                                 )
                                 .children(carried)
-                                .child(markdown(id, key, text, p)),
+                                .child(markdown(id, key, text, links.clone(), p)),
                         )
                     }
                     Item::AgentMessage { text, is_update } => frame
@@ -620,13 +631,16 @@ impl Workbench {
                                         .clone()
                                 },
                             ),
+                            links.clone(),
                             cx,
                         )),
-                    Item::Plan { text } => {
-                        frame
-                            .child(small(p, "Plan"))
-                            .child(markdown(id, key, text.clone(), p))
-                    }
+                    Item::Plan { text } => frame.child(small(p, "Plan")).child(markdown(
+                        id,
+                        key,
+                        text.clone(),
+                        links,
+                        p,
+                    )),
                     _ => frame,
                 };
                 let target = key.clone();
@@ -997,9 +1011,21 @@ fn handoff_banner(
     (!lines.is_empty()).then(|| col().gap_2().px_3().py_2().children(lines))
 }
 
-fn markdown(owner: &str, key: &ItemKey, text: String, p: Palette) -> impl IntoElement {
+fn markdown(
+    owner: &str,
+    key: &ItemKey,
+    text: String,
+    links: cards::LinkContext,
+    p: Palette,
+) -> impl IntoElement {
     let scope = SharedString::from(format!("{owner}/{}/{}", key.turn, key.item));
-    cards::markdown(TextView::markdown(scope.clone(), text), scope, None, p)
+    cards::markdown(
+        TextView::markdown(scope.clone(), text),
+        scope,
+        None,
+        links,
+        p,
+    )
 }
 
 #[cfg(test)]
