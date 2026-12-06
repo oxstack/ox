@@ -1291,16 +1291,25 @@ async fn run_antigravity(
                     } else if method == "session/request_permission"
                         && let Some(req_id) = event.get("id")
                     {
-                        let reject = event["params"]["options"]
-                            .as_array()
-                            .and_then(|opts| {
-                                opts.iter().find_map(|o| {
-                                    matches!(o["kind"].as_str(), Some("reject_once" | "reject_always"))
-                                        .then(|| o["optionId"].as_str().map(str::to_owned))
-                                        .flatten()
-                                })
-                            });
-                        let outcome = match reject {
+                        let choice = event["params"]["options"].as_array().and_then(|opts| {
+                            if writes {
+                                opts.iter()
+                                    .find(|o| o["kind"].as_str() == Some("allow_once"))
+                                    .or_else(|| {
+                                        opts.iter()
+                                            .find(|o| o["kind"].as_str() == Some("allow_always"))
+                                    })
+                            } else {
+                                opts.iter()
+                                    .find(|o| o["kind"].as_str() == Some("reject_once"))
+                                    .or_else(|| {
+                                        opts.iter()
+                                            .find(|o| o["kind"].as_str() == Some("reject_always"))
+                                    })
+                            }
+                            .and_then(|o| o["optionId"].as_str().map(str::to_owned))
+                        });
+                        let outcome = match choice {
                             Some(option_id) => json!({"outcome":"selected","optionId":option_id}),
                             None => json!({"outcome":"cancelled"}),
                         };
@@ -1463,22 +1472,26 @@ fn acp_current_model(payload: &Value) -> Option<String> {
 }
 
 fn acp_matches_model(payload: &Value, requested: &str) -> bool {
-    if acp_current_model(payload).as_deref() == Some(requested)
-        || payload["models"]["currentModelId"].as_str() == Some(requested)
-    {
-        return true;
-    }
-    let effort = payload["configOptions"].as_array().and_then(|options| {
+    if let Some(config_model) = payload["configOptions"].as_array().and_then(|options| {
         options.iter().find_map(|opt| {
-            (opt["category"] == "thought_level" || opt["id"] == "thought_level")
+            (opt["category"] == "model" || opt["id"] == "model")
                 .then(|| opt["currentValue"].as_str())
                 .flatten()
         })
-    });
-    matches!(
-        (acp_current_model(payload), effort),
-        (Some(model), Some(effort)) if format!("{model}-{effort}") == requested
-    )
+    }) {
+        if config_model == requested {
+            return true;
+        }
+        let effort = payload["configOptions"].as_array().and_then(|options| {
+            options.iter().find_map(|opt| {
+                (opt["category"] == "thought_level" || opt["id"] == "thought_level")
+                    .then(|| opt["currentValue"].as_str())
+                    .flatten()
+            })
+        });
+        return effort.is_some_and(|effort| format!("{config_model}-{effort}") == requested);
+    }
+    payload["models"]["currentModelId"].as_str() == Some(requested)
 }
 
 async fn rpc(
@@ -1980,10 +1993,11 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn standalone_antigravity_acp_worker_pins_model_denies_permissions_and_completes() {
+    async fn standalone_antigravity_acp_worker_pins_model_honors_permissions_and_completes() {
         const SCRIPT: &str = r#"
 python3 -u -c '
-import json, sys
+import json, os, sys
+expected_option = os.environ["EXPECT_OPTION"]
 for line in sys.stdin:
     msg = json.loads(line)
     mid = msg.get("id")
@@ -2012,7 +2026,7 @@ for line in sys.stdin:
             "options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]
         }}), flush=True)
         perm_reply = json.loads(sys.stdin.readline())
-        assert perm_reply["result"]["outcome"] == {"outcome":"selected","optionId":"deny"}, perm_reply
+        assert perm_reply["result"]["outcome"] == {"outcome":"selected","optionId":expected_option}, perm_reply
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
             "sessionId":"agy-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Goal complete."}}
         }}), flush=True)
@@ -2020,46 +2034,50 @@ for line in sys.stdin:
         break
 '
 "#;
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", SCRIPT])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .process_group(0);
-        let request = start(json!({
-            "runtime": "antigravity", "mode": "goal", "task": "verify the build",
-            "subscription_model": "gemini-4-carbon-low"
-        }));
-        let state = Mutex::new(State {
-            checkout: ".".into(),
-            runtime: Runtime::Antigravity,
-            mode: Mode::Goal,
-            can_steer: false,
-            messages: VecDeque::new(),
-            status: "running",
-            native_session: None,
-            progress: String::new(),
-            result: None,
-            error: None,
-            model: "Google Antigravity".into(),
-            started: std::time::Instant::now(),
-            max_minutes: None,
-            warning: None,
-            models: Models::of(&request),
-        });
-        let (_tx, rx) = mpsc::channel::<Instruction>(1);
-        let status = run_antigravity(command, &request, &state, &[], rx)
-            .await
-            .expect("antigravity ACP worker completes");
-        assert_eq!(status, "completed");
-        let s = state.lock().unwrap();
-        assert_eq!(s.native_session.as_deref(), Some("agy-s1"));
-        assert_eq!(s.result.as_deref(), Some("Goal complete."));
-        let report = s.models.report(Runtime::Antigravity);
-        assert_eq!(report["pinned_model"], "gemini-4-carbon-low");
-        assert_eq!(report["actual_model"], "gemini-4-carbon-low");
-        assert_eq!(report["model_state"], "confirmed");
+        for (permission_mode, expected_option) in [("read", "deny"), ("write", "allow")] {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", SCRIPT])
+                .env("EXPECT_OPTION", expected_option)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .process_group(0);
+            let request = start(json!({
+                "runtime": "antigravity", "mode": "goal", "task": "verify the build",
+                "permission_mode": permission_mode,
+                "subscription_model": "gemini-4-carbon-low"
+            }));
+            let state = Mutex::new(State {
+                checkout: ".".into(),
+                runtime: Runtime::Antigravity,
+                mode: Mode::Goal,
+                can_steer: false,
+                messages: VecDeque::new(),
+                status: "running",
+                native_session: None,
+                progress: String::new(),
+                result: None,
+                error: None,
+                model: "Google Antigravity".into(),
+                started: std::time::Instant::now(),
+                max_minutes: None,
+                warning: None,
+                models: Models::of(&request),
+            });
+            let (_tx, rx) = mpsc::channel::<Instruction>(1);
+            let status = run_antigravity(command, &request, &state, &[], rx)
+                .await
+                .expect("antigravity ACP worker completes");
+            assert_eq!(status, "completed");
+            let s = state.lock().unwrap();
+            assert_eq!(s.native_session.as_deref(), Some("agy-s1"));
+            assert_eq!(s.result.as_deref(), Some("Goal complete."));
+            let report = s.models.report(Runtime::Antigravity);
+            assert_eq!(report["pinned_model"], "gemini-4-carbon-low");
+            assert_eq!(report["actual_model"], "gemini-4-carbon-low");
+            assert_eq!(report["model_state"], "confirmed");
+        }
     }
 }

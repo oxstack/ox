@@ -272,22 +272,17 @@ impl SessionOptions {
     }
 
     pub(super) fn matches_model(&self, requested: &str) -> bool {
-        if self
-            .models()
+        if let Some(models) = &self.models {
+            if models.current == requested {
+                return true;
+            }
+            return self
+                .effort()
+                .is_some_and(|effort| format!("{}-{effort}", models.current) == requested);
+        }
+        self.legacy_models
+            .as_ref()
             .is_some_and(|models| models.current == requested)
-            || self
-                .legacy_models
-                .as_ref()
-                .is_some_and(|models| models.current == requested)
-        {
-            return true;
-        }
-        if let (Some(models), Some(effort)) = (self.models(), self.effort())
-            && format!("{}-{effort}", models.current) == requested
-        {
-            return true;
-        }
-        false
     }
 
     pub(super) fn confirm_legacy_access(&mut self, access: Access) {
@@ -1026,5 +1021,32 @@ mod tests {
                 .map(String::as_str),
             Some("Summarize context")
         );
+        // A config-only update supersedes stale legacy_models.current.
+        options.apply(&json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-carbon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                        {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "low",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]
+        }));
+        assert!(!options.matches_model("gemini-4-neon-high"));
+        assert!(!options.matches_model("gemini-4-neon"));
+        assert!(options.matches_model("gemini-4-carbon"));
+        assert!(options.matches_model("gemini-4-carbon-low"));
     }
 }
