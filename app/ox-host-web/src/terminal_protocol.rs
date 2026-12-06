@@ -475,11 +475,26 @@ pub struct TerminalKey {
     pub control: bool,
     pub alt: bool,
     pub repeat: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub additional_presses: u8,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
 }
 
 impl TerminalKey {
     pub fn fits_frame(&self) -> bool {
-        self.name.len() <= 64 && self.text.as_ref().is_none_or(|text| text.len() <= 128)
+        self.name.len() <= 64
+            && self.text.as_ref().is_none_or(|text| text.len() <= 128)
+            && (self.additional_presses == 0
+                || (self.additional_presses < 128
+                    && matches!(self.name.as_str(), "backspace" | "delete")
+                    && self.text.is_none()
+                    && !self.shift
+                    && !self.control
+                    && !self.alt
+                    && !self.repeat))
     }
 }
 /// A running host-owned PTY. IDs are valid for the lifetime of this host process.

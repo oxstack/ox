@@ -664,7 +664,11 @@ async fn attach(
                                     platform: false,
                                     repeat: event.repeat,
                                 }) else { break };
-                                bytes
+                                if event.additional_presses == 0 {
+                                    bytes
+                                } else {
+                                    bytes.repeat(usize::from(event.additional_presses) + 1)
+                                }
                             }
                             Ok(Input::Paste { text }) if text.len() <= MAX_KEY_BYTES =>
                                 screen.lock().unwrap().input_modes().encode_paste(&text),

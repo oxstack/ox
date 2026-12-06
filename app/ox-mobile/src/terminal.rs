@@ -1263,13 +1263,26 @@ impl EntityInputHandler for Terminal {
                     .end
                     .saturating_sub(ANDROID_SURROUNDING_TEXT)
                     .min(ANDROID_SURROUNDING_TEXT);
-                for name in std::iter::repeat_n("backspace", backspaces)
-                    .chain(std::iter::repeat_n("delete", deletes))
-                {
-                    if !self.send_key(TerminalKey {
-                        name: name.into(),
-                        ..Default::default()
-                    }) {
+                for (name, mut presses) in [("backspace", backspaces), ("delete", deletes)] {
+                    if presses == 0 {
+                        continue;
+                    }
+                    if self.sticky_control || self.sticky_alt {
+                        if !self.send_key(TerminalKey {
+                            name: name.into(),
+                            ..Default::default()
+                        }) {
+                            break;
+                        }
+                        presses -= 1;
+                    }
+                    if presses != 0
+                        && !self.send_key(TerminalKey {
+                            name: name.into(),
+                            additional_presses: (presses - 1) as u8,
+                            ..Default::default()
+                        })
+                    {
                         break;
                     }
                 }

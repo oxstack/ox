@@ -62,6 +62,7 @@ fn terminal_key(
         control: m.control || control,
         alt: alt || (m.alt && (!apple || option_as_alt)),
         repeat,
+        additional_presses: 0,
     }
 }
 
