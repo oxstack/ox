@@ -135,7 +135,7 @@ if require_apns == "1":
     signing_entitlements["aps-environment"] = "production"
 
 # App Attest proves to the OX relay gate that this is the signed OX app.
-# TestFlight and App Store builds use Apple's production environment even
+# TestFlight and App Store builds use the production App Attest environment even
 # without the entitlement; the profile carries it once the App ID has the App
 # Attest capability, and then the app is signed with it.
 require_app_attest = os.environ.get("OX_IOS_REQUIRE_APP_ATTEST", "")
