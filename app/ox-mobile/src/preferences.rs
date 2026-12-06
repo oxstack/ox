@@ -321,8 +321,7 @@ pub(crate) fn save_arcade_best_scores(
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn confirm_multiline_terminal_paste() -> bool {
-    // The phone asks before a multiline paste in an unbracketed terminal by default.
-    store::load_confirm_multiline_terminal_paste().unwrap_or(true)
+    store::load_confirm_multiline_terminal_paste().unwrap_or(false)
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -423,7 +422,7 @@ mod store {
     }
 
     pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {
-        Ok(read("OXPhoneConfirmMultilineTerminalPaste")? != "false")
+        Ok(read("OXPhoneConfirmMultilineTerminalPaste")? == "true")
     }
 
     pub(super) fn save_confirm_multiline_terminal_paste(enabled: bool) -> io::Result<()> {
@@ -532,7 +531,7 @@ mod store {
     }
 
     pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {
-        Ok(read("phone-confirm-terminal-paste.json")? != "false")
+        Ok(read("phone-confirm-terminal-paste.json")? == "true")
     }
 
     pub(super) fn save_confirm_multiline_terminal_paste(enabled: bool) -> io::Result<()> {
