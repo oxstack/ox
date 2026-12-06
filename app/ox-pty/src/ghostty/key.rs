@@ -19,33 +19,39 @@ pub struct KeyEvent<'a> {
     pub repeat: bool,
 }
 
-pub(super) struct Encoder(Handle);
+pub(super) struct Encoder {
+    encoder: Handle,
+    event: Handle,
+}
 
 impl Encoder {
     pub(super) fn new() -> io::Result<Self> {
-        let mut encoder = Self(std::ptr::null_mut());
-        // SAFETY: The output pointer belongs to the encoder being constructed.
-        checked("key encoder creation", unsafe {
-            ghostty_key_encoder_new(null(), &mut encoder.0)
-        })?;
-        Ok(encoder)
+        let mut keys = Self {
+            encoder: std::ptr::null_mut(),
+            event: std::ptr::null_mut(),
+        };
+        // SAFETY: Each out pointer belongs to the input state being constructed.
+        unsafe {
+            checked(
+                "key encoder creation",
+                ghostty_key_encoder_new(null(), &mut keys.encoder),
+            )?;
+            checked(
+                "key event creation",
+                ghostty_key_event_new(null(), &mut keys.event),
+            )?;
+        }
+        Ok(keys)
     }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // SAFETY: This handle is owned here.
-        unsafe { ghostty_key_encoder_free(self.0) };
-    }
-}
-
-#[derive(Default)]
-struct Event(Handle);
-
-impl Drop for Event {
-    fn drop(&mut self) {
-        // SAFETY: This handle is owned here.
-        unsafe { ghostty_key_event_free(self.0) };
+        // SAFETY: These are owned handles or null during partial construction.
+        unsafe {
+            ghostty_key_event_free(self.event);
+            ghostty_key_encoder_free(self.encoder);
+        }
     }
 }
 
@@ -94,49 +100,47 @@ impl Engine {
             0
         };
 
-        let mut event = Event::default();
-        let encoder = self.encoder.0;
-        // SAFETY: The terminal and both native handles stay live throughout the call.
-        // The event borrows text until it is freed, before the input and stack buffer expire.
+        let Encoder { encoder, event } = self.encoder;
+        // SAFETY: The screen mutex serializes access to both native handles.
+        // The event borrows text only until the encoding below is complete.
         unsafe {
-            checked(
-                "key event creation",
-                ghostty_key_event_new(null(), &mut event.0),
-            )?;
             checked(
                 "key encoder modes",
                 ghostty_key_encoder_set_from_terminal(encoder, self.terminal),
             )?;
-            // Interpret the portable Alt field consistently on macOS as well.
-            checked(
-                "key encoder Alt",
-                ghostty_key_encoder_set(
-                    encoder,
-                    KEY_OPT_MACOS_OPTION_AS_ALT,
-                    (&OPTION_AS_ALT_TRUE as *const c_int).cast(),
-                ),
-            )?;
-            checked("key code", ghostty_key_event_set_key(event.0, special))?;
+            // The client already resolved macOS Option composition. Only
+            // a portable Alt modifier belongs in Ghostty's Meta path.
+            if key.alt {
+                checked(
+                    "key encoder Alt",
+                    ghostty_key_encoder_set(
+                        encoder,
+                        KEY_OPT_MACOS_OPTION_AS_ALT,
+                        (&OPTION_AS_ALT_TRUE as *const c_int).cast(),
+                    ),
+                )?;
+            }
+            checked("key code", ghostty_key_event_set_key(event, special))?;
             checked(
                 "key action",
                 ghostty_key_event_set_action(
-                    event.0,
+                    event,
                     if key.repeat { KEY_REPEAT } else { KEY_PRESS },
                 ),
             )?;
-            checked("key modifiers", ghostty_key_event_set_mods(event.0, mods))?;
+            checked("key modifiers", ghostty_key_event_set_mods(event, mods))?;
             checked(
                 "key consumed modifiers",
-                ghostty_key_event_set_consumed_mods(event.0, consumed),
+                ghostty_key_event_set_consumed_mods(event, consumed),
             )?;
             checked(
                 "key codepoint",
-                ghostty_key_event_set_unshifted_codepoint(event.0, unshifted.map_or(0, u32::from)),
+                ghostty_key_event_set_unshifted_codepoint(event, unshifted.map_or(0, u32::from)),
             )?;
             checked(
                 "key text",
                 ghostty_key_event_set_utf8(
-                    event.0,
+                    event,
                     Utf8 {
                         ptr: text.as_ptr(),
                         len: text.len(),
@@ -148,7 +152,7 @@ impl Engine {
             let mut written = 0;
             let mut result = ghostty_key_encoder_encode(
                 encoder,
-                event.0,
+                event,
                 bytes.as_mut_ptr(),
                 bytes.len(),
                 &mut written,
@@ -157,12 +161,22 @@ impl Engine {
                 bytes.resize(written, 0);
                 result = ghostty_key_encoder_encode(
                     encoder,
-                    event.0,
+                    event,
                     bytes.as_mut_ptr(),
                     bytes.len(),
                     &mut written,
                 );
             }
+            checked(
+                "clear borrowed key text",
+                ghostty_key_event_set_utf8(
+                    event,
+                    Utf8 {
+                        ptr: null(),
+                        len: 0,
+                    },
+                ),
+            )?;
             checked("key encoding", result)?;
             bytes.truncate(written);
             Ok(bytes)
