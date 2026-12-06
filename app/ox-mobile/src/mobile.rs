@@ -1225,6 +1225,13 @@ impl Mobile {
                 app.refresh_motion(cx);
                 app.sync_platform_appearance(cx);
                 app.recovery.activated();
+                if matches!(
+                    app.screen,
+                    Screen::Projects | Screen::Project | Screen::Catalog
+                ) && app.catalog.disconnected()
+                {
+                    app.retry_catalog(window, cx);
+                }
                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                 app.start_live_activity_refresh(window, cx, true);
                 cx.notify();
@@ -4125,6 +4132,23 @@ impl Mobile {
         )
     }
 
+    fn catalog_reconnect_action(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+    ) -> Option<AnyElement> {
+        self.catalog.disconnected().then(|| {
+            button("reconnect-live-sessions", "Reconnect live sessions")
+                .w_full()
+                .disabled(self.busy || self.catalog.pending().is_some())
+                .on_click(window.listener_for(entity, |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.retry_catalog(window, cx);
+                }))
+                .into_any_element()
+        })
+    }
+
     /// Retry reads the catalog again on a fresh link; nothing is polled.
     pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self
@@ -4148,6 +4172,7 @@ impl Mobile {
         }
     }
 
+    /// Open the exact scoped thread from Home, Activity, or a worker's lead link.
     pub(crate) fn open_catalog_row(
         &mut self,
         scope: Scope,
@@ -4155,121 +4180,65 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || self.catalog.pending().is_some() {
-            return;
-        }
-        // Confirm the row is still live in this catalog before subscribing.
-        if !self.catalog.row_exists(&scope, &id) {
-            self.failure(
-                io::Error::other("That session is no longer in the live list."),
-                cx,
-            );
-            return;
-        }
-        self.catalog.begin_open(
-            scope.clone(),
-            id,
-            self.origin.clone(),
-            Screen::Catalog,
-            true,
-        );
-        if let Some(opened) = self.catalog.pending().cloned() {
-            self.interrupt_tap();
-            self.connect(scope, SessionOpen::Catalog(opened), window, cx);
-        }
-    }
-
-    /// Open a session on the current paired host from any screen (e.g. jumping
-    /// back to a lead in another checkout/route, or opening a cross-scope worker).
-    fn open_host_session(
-        &mut self,
-        scope: Scope,
-        id: String,
-        from_screen: Screen,
-        live: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy || self.catalog.pending().is_some() {
+        if self.busy || self.catalog.pending().is_some() || self.client.is_none() {
             return;
         }
         let current = self.scope.as_ref() == Some(&scope)
             && self
                 .store()
-                .is_some_and(|s| s.state() == &Connection::Ready);
-        if current && self.store().is_some_and(|s| s.catalog_row(&id).is_some()) {
-            self.open_thread(id, window, cx);
-            return;
-        }
-        if live && !self.catalog.row_exists(&scope, &id) {
-            self.failure(
-                io::Error::other("That session is no longer in the live list."),
-                cx,
-            );
-            return;
-        }
-        self.catalog
-            .begin_open(scope.clone(), id, self.origin.clone(), from_screen, live);
-        if let Some(opened) = self.catalog.pending().cloned() {
-            self.interrupt_tap();
-            if current && from_screen == Screen::Conversation && !live {
-                self.discover_lead(opened, window, cx);
-            } else {
-                self.connect(scope, SessionOpen::Catalog(opened), window, cx);
-            }
+                .is_some_and(|store| store.state() == &Connection::Ready);
+        let opened = self
+            .catalog
+            .begin_open(scope.clone(), id, self.origin.clone(), self.screen);
+        self.interrupt_tap();
+        if current {
+            self.advance_catalog_open(window, cx);
+        } else {
+            self.connect(scope, SessionOpen::Catalog(opened), window, cx);
         }
     }
 
-    /// Select the opened thread once the shared subscription reports it, and
-    /// only while the screen that initiated the open is still in front.
+    /// The scoped store can verify the target even if the independent
+    /// Activity watch disconnected or the host dropped the thread from it.
     fn advance_catalog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = self.catalog.pending().cloned() else {
             return;
         };
-        let from = pending.from_screen;
-        if self.busy || self.screen != from || self.scope.as_ref() != Some(&pending.scope) {
+        if self.busy
+            || self.screen != pending.from_screen
+            || self.scope.as_ref() != Some(&pending.scope)
+        {
             return;
         }
         let Some(store) = self.store() else {
             return;
         };
-        let retry = "Could not open this session. Refresh the live list and try again.";
-        let opened = match store.state() {
-            Connection::Connecting => return,
-            Connection::SignInRequired => Err(SIGN_IN_TO_RUNTIME),
-            Connection::Closed(_) => Err(retry),
-            Connection::Ready => {
-                let listed = store
-                    .threads()
-                    .iter()
-                    .any(|thread| thread.id == pending.thread);
-                if pending.live {
-                    // Both subscriptions must still describe the same live thread.
-                    (listed && self.catalog.row_exists(&pending.scope, &pending.thread))
-                        .then_some(())
-                        .ok_or(retry)
-                } else if listed {
-                    Ok(())
-                } else if from == Screen::Conversation {
-                    // A worker can name a lead older than this subscription's first page.
-                    self.discover_lead(pending, window, cx);
-                    return;
+        match store.state() {
+            Connection::Connecting => {}
+            Connection::SignInRequired | Connection::Closed(_) => {
+                let message = if store.state() == &Connection::SignInRequired {
+                    SIGN_IN_TO_RUNTIME
                 } else {
-                    Err("")
-                }
+                    "Could not connect to this session. Try opening it again."
+                };
+                self.catalog.clear_pending();
+                self.failure(io::Error::other(message), cx);
             }
-        };
-        self.catalog.clear_pending();
-        match opened {
-            Ok(()) => self.open_thread(pending.thread, window, cx),
-            // A history thread the folder's first page does not list: show that
-            // folder's sessions, as opening the folder would.
-            Err("") => self.navigate(Screen::Sessions, window, cx),
-            Err(message) => self.failure(io::Error::other(message), cx),
+            Connection::Ready => match session_tree::thread_open(store, &pending.thread) {
+                session_tree::ThreadOpen::Listed => {
+                    self.catalog.clear_pending();
+                    self.open_thread(pending.thread, window, cx);
+                }
+                session_tree::ThreadOpen::Archived => {
+                    self.catalog.clear_pending();
+                    self.failure(io::Error::other("That session was archived."), cx);
+                }
+                session_tree::ThreadOpen::Discover => self.discover_thread(pending, window, cx),
+            },
         }
     }
 
-    fn discover_lead(
+    fn discover_thread(
         &mut self,
         pending: catalog::PendingOpen,
         window: &mut Window,
@@ -4285,8 +4254,8 @@ impl Mobile {
         let id = pending.thread.clone();
         let lookup = cx.background_spawn(async move {
             let rows = remote::session_history(client)?;
-            session_tree::discovered_lead(&scope, &id, rows).ok_or_else(|| {
-                io::Error::other("The lead is no longer available in this project and route.")
+            session_tree::discovered_thread(&scope, &id, rows).ok_or_else(|| {
+                io::Error::other("That session is no longer available in this project and route.")
             })
         });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -4305,19 +4274,27 @@ impl Mobile {
                 app.catalog.clear_pending();
                 app.busy = false;
                 let Some(store) = app.store() else { return };
-                if store.archived_threads().contains(&pending.thread) {
-                    app.failure(io::Error::other("The lead was archived."), cx);
-                } else if store.catalog_row(&pending.thread).is_some() {
-                    app.open_thread(pending.thread, window, cx);
-                } else {
-                    match result {
+                if store.state() != &Connection::Ready {
+                    return app.failure(
+                        io::Error::other(
+                            "Could not connect to this session. Try opening it again.",
+                        ),
+                        cx,
+                    );
+                }
+                match session_tree::thread_open(store, &pending.thread) {
+                    session_tree::ThreadOpen::Archived => {
+                        app.failure(io::Error::other("That session was archived."), cx);
+                    }
+                    session_tree::ThreadOpen::Listed => app.open_thread(pending.thread, window, cx),
+                    session_tree::ThreadOpen::Discover => match result {
                         Ok(row) => app.open_thread_action(
                             Action::OpenCatalogRow(Box::new(row)),
                             window,
                             cx,
                         ),
                         Err(error) => app.failure(error, cx),
-                    }
+                    },
                 }
             });
         }));
@@ -7453,6 +7430,7 @@ impl Mobile {
         column().pb_2()
             .child(host_bar)
             .children(self.needs_you_action(entity, window))
+            .children(self.catalog_reconnect_action(entity, window))
             .when(self.browsing_unavailable, |view| {
                 view.child(arcade::banner(
                     palette,
@@ -10954,14 +10932,7 @@ impl Mobile {
                             && app.worker_binding().as_ref() == Some(&binding)
                         {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.open_host_session(
-                                scope.clone(),
-                                id.clone(),
-                                Screen::LinkedWorkers,
-                                true,
-                                window,
-                                cx,
-                            );
+                            app.open_catalog_row(scope.clone(), id.clone(), window, cx);
                         }
                     }))
                     .child(arcade::eyebrow(palette, tone, eyebrow, cx))
@@ -11235,25 +11206,11 @@ impl Mobile {
                                 match &dest {
                                     ParentDestination::SameScope { id, .. } => {
                                         if let Some(scope) = app.scope.clone() {
-                                            app.open_host_session(
-                                                scope,
-                                                id.clone(),
-                                                Screen::Conversation,
-                                                false,
-                                                window,
-                                                cx,
-                                            );
+                                            app.open_catalog_row(scope, id.clone(), window, cx);
                                         }
                                     }
                                     ParentDestination::HostScope { scope, id, .. } => {
-                                        app.open_host_session(
-                                            scope.clone(),
-                                            id.clone(),
-                                            Screen::Conversation,
-                                            false,
-                                            window,
-                                            cx,
-                                        );
+                                        app.open_catalog_row(scope.clone(), id.clone(), window, cx);
                                     }
                                     ParentDestination::LinkedHost { .. } => {}
                                 }
