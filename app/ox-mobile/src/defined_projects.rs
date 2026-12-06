@@ -12,7 +12,7 @@ use ox_desk_core::{
     },
     modes::Level,
     projects,
-    runtime::{Route, Runtime},
+    runtime::Route,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -401,12 +401,11 @@ pub(crate) fn is_current(held: Option<u64>, incoming: Option<u64>) -> bool {
     }
 }
 
-/// The routes a worker can run on, from the host's advertised routes. Workers run
-/// Codex or Claude Code only.
+/// The distinct routes the host offers that can run workers.
 pub(crate) fn worker_routes(routes: &[Route]) -> Vec<Route> {
     let mut out: Vec<Route> = Vec::new();
     for route in routes {
-        if matches!(route.runtime, Runtime::Codex | Runtime::Claude) && !out.contains(route) {
+        if route.runtime.supports_workers() && !out.contains(route) {
             out.push(route.clone());
         }
     }
@@ -578,6 +577,7 @@ impl RulesDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::runtime::Runtime;
 
     fn project(id: &str, folders: &[&str]) -> Project {
         Project {
@@ -829,18 +829,23 @@ mod tests {
     }
 
     #[test]
-    fn worker_routes_are_codex_and_claude_routes_once() {
+    fn worker_routes_include_open_code_and_keep_each_route_once() {
+        let opencode = Runtime::OpenCode.route(Some("provider/model".into()));
         let routes = [
             Route::CODEX_SUBSCRIPTION,
             Route::CODEX_SUBSCRIPTION,
             Runtime::Antigravity.route(None),
             Runtime::Claude.route(Some("fast".into())),
+            opencode.clone(),
+            opencode,
         ];
         assert_eq!(
             worker_routes(&routes),
             [
-                Route::CODEX_SUBSCRIPTION,
-                Runtime::Claude.route(Some("fast".into()))
+                routes[0].clone(),
+                routes[2].clone(),
+                routes[3].clone(),
+                routes[4].clone()
             ]
         );
     }

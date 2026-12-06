@@ -105,27 +105,25 @@ fn capability(store: &Store, target: Target, thread: Option<&str>) -> Capability
             Target::Session => thread.is_some_and(|id| store.can_change_access(id)),
             Target::Next => store.can_change_next_access(),
         },
-        ready: store.state() == &Connection::Ready,
+        ready: store.state() == &Connection::Ready
+            || (target == Target::Session
+                && store.state() == &Connection::Connecting
+                && thread.is_some_and(|id| store.is_ended(id) && store.can_change_access(id))),
     }
 }
 
-/// The mode the host confirmed for this target.
-fn confirmed(store: &Store, target: Target, thread: Option<&str>) -> Option<Access> {
-    match target {
-        Target::Session => thread.and_then(|id| store.applied_access(Some(id))),
-        Target::Next => store.applied_access(None),
+fn conversation_target(store: &Store, owner: Option<&str>) -> Option<Target> {
+    match owner {
+        Some(_) => Some(Target::Session),
+        None => store.can_change_next_access().then_some(Target::Next),
     }
 }
 
-/// What the host says the target will use: a confirmed mode first, then the
-/// mode planned for a start or resume, exactly as the web picker shows it.
 fn current(store: &Store, target: Target, thread: Option<&str>) -> Option<Access> {
-    confirmed(store, target, thread).or_else(|| match target {
-        // A saved Claude session has no applied mode until it resumes. The host
-        // still publishes the mode it will resume in.
-        Target::Session => thread.and_then(|id| store.claude_resume_access(id)),
-        Target::Next => store.next_access(),
-    })
+    match target {
+        Target::Session => store.displayed_access(Some(thread?)),
+        Target::Next => store.displayed_access(None),
+    }
 }
 
 /// Apply any fixed host starting policy to a new conversation.
@@ -145,20 +143,9 @@ fn bounded(
 }
 
 fn choices(store: &Store, target: Target, thread: Option<&str>) -> Vec<Access> {
-    let runtime = store.profile().route.runtime;
-    let ceiling = match target {
-        Target::Next => store.starting_ceiling(),
-        Target::Session => None,
-    };
-    match (target, thread) {
-        // An open Antigravity session is limited to the modes the host
-        // negotiated for that session; new conversations use the runtime list.
-        (Target::Session, Some(id)) if runtime == Runtime::Antigravity => bounded(
-            runtime,
-            store.host_access_choices(id).unwrap_or(&[]).iter().copied(),
-            ceiling,
-        ),
-        _ => allowed(runtime, ceiling),
+    match target {
+        Target::Session => thread.map_or_else(Vec::new, |id| store.session_access_choices(id)),
+        Target::Next => allowed(store.profile().route.runtime, store.starting_ceiling()),
     }
 }
 
@@ -280,13 +267,17 @@ impl AccessPicker {
             Pending::Session { thread, .. } => store.claude_resume_access(thread),
             Pending::Next { .. } => None,
         };
+        let queued = matches!(
+            &pending,
+            Pending::Session { thread, mode } if store.queued_access(thread) == Some(*mode)
+        );
         let applied = wait_applied(
             &pending,
             applied_session,
             planned_session,
             store.next_access(),
         );
-        if applied {
+        if applied || queued {
             self.cancel_pending();
             if let Some(open) = self.open.as_mut() {
                 open.choice = None;
@@ -299,6 +290,12 @@ impl AccessPicker {
                 && applied_session.is_none()
                 && planned_session.is_some();
             self.feedback = Some(match pending {
+                Pending::Session { .. } if queued => {
+                    format!(
+                        "This session will use {} after the current turn.",
+                        mode.label()
+                    )
+                }
                 Pending::Session { .. } if planned => {
                     format!("The saved session will resume in {}.", mode.label())
                 }
@@ -342,17 +339,9 @@ impl Mobile {
         }
         let store = self.store()?;
         let owner = self.owner();
-        let session = owner.is_some_and(|id| store.can_change_access(id));
-        let next = store.can_change_next_access();
+        let target = conversation_target(store, owner)?;
         let open = self.access_picker.belongs_to(owner);
-        if !open && !session && !next {
-            return None;
-        }
-        let active_mode = if session {
-            current(store, Target::Session, owner)
-        } else {
-            current(store, Target::Next, None)
-        };
+        let active_mode = current(store, target, owner);
         let is_yolo = active_mode.is_some_and(Access::bypasses_permissions);
         let label = if open {
             "Close"
@@ -392,17 +381,28 @@ impl Mobile {
             Target::Next => next,
         };
         let current = current(store, target, thread.as_deref());
+        let session_target = thread.as_deref().filter(|_| target == Target::Session);
+        let queued = session_target.and_then(|id| store.queued_access(id));
+        let after_turn = session_target.is_some_and(|id| store.can_queue_access(id));
         let modes = choices(store, target, thread.as_deref());
-        let limited = modes.len() < Access::choices(store.profile().route.runtime).len();
+        let host_bound = target == Target::Next
+            && store.starting_ceiling().is_some()
+            && modes.len() < Access::choices(store.profile().route.runtime).len();
         let waiting = self.access_picker.has_pending();
+        let configured = queued.or(current);
         let selected = choice
             .filter(|mode| modes.contains(mode))
-            .or_else(|| current.filter(|mode| modes.contains(mode)));
-        let changed = selected.is_some_and(|mode| Some(mode) != current);
+            .or_else(|| configured.filter(|mode| modes.contains(mode)));
+        let changed = selected.is_some_and(|mode| Some(mode) != configured);
         let can_apply = capability.enabled()
             && !waiting
             && changed
             && selected.is_some_and(|m| modes.contains(&m));
+        let changes_antigravity_process = store.profile().route.runtime == Runtime::Antigravity
+            && session_target.is_some_and(|id| !store.is_ended(id))
+            && selected.is_some_and(|mode| {
+                current != Some(mode) && (mode == Access::Yolo || current == Some(Access::Yolo))
+            });
         let p = Palette::get(cx);
         let current_is_yolo = current.is_some_and(Access::bypasses_permissions);
         let mut card = arcade::card(p)
@@ -465,17 +465,41 @@ impl Mobile {
                             } else {
                                 Tone::Accent
                             },
-                            current.map_or("Host default", Access::label),
+                            current.map_or(
+                                match target {
+                                    Target::Session => "Mode unknown",
+                                    Target::Next => "Host default",
+                                },
+                                Access::label,
+                            ),
                             cx,
                         )),
                 ),
         );
+        if let Some(mode) = queued {
+            card = card.child(arcade::banner(
+                p,
+                Tone::Accent,
+                "NEXT TURN",
+                format!("{} will apply after the current turn.", mode.label()),
+                cx,
+            ));
+        }
         if !capability.enabled() && !waiting {
             card = card.child(arcade::banner(
                 p,
                 Tone::Warning,
                 "UNAVAILABLE",
-                capability.reason(target),
+                if target == Target::Session
+                    && capability.ready
+                    && thread
+                        .as_deref()
+                        .is_some_and(|id| store.thread_busy(id) || store.has_capability(id, "stop"))
+                {
+                    "Finish or stop this turn to change its permissions."
+                } else {
+                    capability.reason(target)
+                },
                 cx,
             ));
         }
@@ -566,20 +590,39 @@ impl Mobile {
             }
             row
         }));
-        if limited {
+        if changes_antigravity_process {
             card = card.child(arcade::banner(
                 p,
                 Tone::Muted,
-                "CEILING",
-                "Some modes are above this session's inherited ceiling.",
+                "REOPEN SESSION",
+                "Antigravity reopens this conversation to switch YOLO on or off.",
+                cx,
+            ));
+        }
+        if host_bound {
+            card = card.child(arcade::banner(
+                p,
+                Tone::Muted,
+                "HOST START MODE",
+                "The host’s starting mode limits the choices for new conversations.",
                 cx,
             ));
         }
         card = card.child(
-            arcade::primary_keycap(button("permission-apply", "Apply"), p)
-                .w_full()
-                .disabled(!can_apply)
-                .on_click(cx.listener(|app, _, window, cx| app.apply_access(window, cx))),
+            arcade::primary_keycap(
+                button(
+                    "permission-apply",
+                    if after_turn {
+                        "Apply after turn"
+                    } else {
+                        "Apply"
+                    },
+                ),
+                p,
+            )
+            .w_full()
+            .disabled(!can_apply)
+            .on_click(cx.listener(|app, _, window, cx| app.apply_access(window, cx))),
         );
         if waiting {
             card = card
@@ -630,17 +673,13 @@ impl Mobile {
             return;
         };
         let owner = self.owner().map(str::to_owned);
-        let (session, next) = match self.store() {
-            Some(store) => (
-                owner.as_ref().is_some_and(|id| store.can_change_access(id)),
-                store.can_change_next_access(),
-            ),
-            None => return,
-        };
         if self.access_picker.belongs_to(owner.as_deref()) {
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             self.access_picker.close();
-        } else if session || next {
+        } else if let Some(target) = self
+            .store()
+            .and_then(|store| conversation_target(store, owner.as_deref()))
+        {
             window.blur(cx);
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             // Only one inline sheet is open at a time. The message draft stays
@@ -649,15 +688,7 @@ impl Mobile {
             self.session_actions.close();
             self.file_preview.close();
             self.file_preview_task = None;
-            self.access_picker.toggle(
-                scope,
-                owner,
-                if session {
-                    Target::Session
-                } else {
-                    Target::Next
-                },
-            );
+            self.access_picker.toggle(scope, owner, target);
         }
         cx.notify();
     }
@@ -726,7 +757,11 @@ impl Mobile {
         let prepared = self.store().map(|store| {
             (
                 capability(store, target, thread.as_deref()),
-                current(store, target, thread.as_deref()),
+                thread
+                    .as_deref()
+                    .filter(|_| target == Target::Session)
+                    .and_then(|id| store.queued_access(id))
+                    .or_else(|| current(store, target, thread.as_deref())),
                 choices(store, target, thread.as_deref()),
             )
         });
@@ -910,6 +945,34 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_conversation_opens_its_own_permissions() {
+        let runtime = Runtime::Codex;
+        let mut store = remote(runtime);
+        let mut busy = session(
+            "busy",
+            json!({"row": {"id": "busy"}, "access": "read_only"}),
+        );
+        busy.status = "needs_input".into();
+        busy.capabilities = vec!["stop".into()];
+        apply_with_detail(
+            &mut store,
+            runtime,
+            json!({"next_access": "yolo"}),
+            vec![busy],
+        );
+
+        let target = conversation_target(&store, Some("busy")).unwrap();
+        assert!(target == Target::Session);
+        assert_eq!(
+            current(&store, target, Some("busy")),
+            Some(Access::ReadOnly)
+        );
+        assert!(!capability(&store, target, Some("busy")).offered);
+        assert_eq!(current(&store, Target::Next, None), Some(Access::Yolo));
+        assert!(conversation_target(&store, None) == Some(Target::Next));
+    }
+
+    #[test]
     fn a_saved_claude_session_shows_the_mode_it_will_resume_in() {
         let mut store = remote(Runtime::Claude);
         apply(
@@ -1019,12 +1082,7 @@ mod tests {
         let store = remote(Runtime::Antigravity);
         assert_eq!(
             choices(&store, Target::Next, None),
-            vec![
-                Access::Default,
-                Access::Plan,
-                Access::AcceptEdits,
-                Access::Yolo
-            ]
+            Access::choices(Runtime::Antigravity).to_vec()
         );
     }
 

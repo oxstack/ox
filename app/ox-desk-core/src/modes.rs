@@ -396,10 +396,19 @@ mod tests {
                 .access,
             Access::ReadOnly
         );
-        // Every preset of each runtime is at or below its own level and no other.
         for runtime in Runtime::ALL {
             for access in Access::choices(runtime) {
-                let level = Level::of(runtime, *access).expect("every choice is verified");
+                let level = Level::of(runtime, *access);
+                if (runtime, *access) == (Runtime::OpenCode, Access::Default) {
+                    assert_eq!(level, None);
+                    assert!(
+                        Level::ALL
+                            .iter()
+                            .all(|level| !level.allows(runtime, *access))
+                    );
+                    continue;
+                }
+                let level = level.expect("every explicit preset is verified");
                 for other in Level::ALL {
                     assert_eq!(other.allows(runtime, *access), level <= other, "{access:?}");
                 }
