@@ -272,7 +272,7 @@ impl Engine {
                 scope.check_routes(existing(&execution.run.routine)?)?;
             }
             RoutineRequest::Preview { .. } => {}
-            RoutineRequest::Emit { .. } => {
+            RoutineRequest::Emit { .. } | RoutineRequest::GithubWebhook { .. } => {
                 return Err(
                     "Publish events as an authorized producer using ox routine emit.".into(),
                 );
@@ -411,7 +411,7 @@ impl Engine {
             RoutineRequest::List { .. }
             | RoutineRequest::Get { .. }
             | RoutineRequest::Preview { .. } => return Ok(()),
-            RoutineRequest::Emit { .. } => {
+            RoutineRequest::Emit { .. } | RoutineRequest::GithubWebhook { .. } => {
                 return Err("Publish events with ox routine emit on their owning host.".into());
             }
             RoutineRequest::Cancel { .. } => None,

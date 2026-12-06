@@ -69,7 +69,7 @@ pub(super) fn composer_entries(store: &Store, owner: Option<&str>) -> Vec<model_
             entry
         })
         .collect();
-    for rt in Runtime::ALL {
+    for rt in Runtime::ACCOUNT_BACKED {
         let here = route.runtime == rt && subscription;
         let mut label = rt.name().to_owned();
         if here && !current.is_empty() {
@@ -89,7 +89,7 @@ pub(super) fn composer_entries(store: &Store, owner: Option<&str>) -> Vec<model_
 
 fn native_route(id: &str) -> Option<Route> {
     let executable = id.strip_prefix(model_picker::PLAN_PREFIX)?;
-    Runtime::ALL
+    Runtime::ACCOUNT_BACKED
         .into_iter()
         .find(|r| r.executable() == executable)
         .map(|runtime| runtime.route(None))
@@ -171,8 +171,7 @@ impl Workbench {
         let runtime =
             runtime.unwrap_or_else(|| current.as_ref().map_or(self.route.runtime, |r| r.runtime));
         if runtime == Runtime::OpenCode && !id.starts_with(model_picker::PLAN_PREFIX) {
-            if self.link.remote().is_none()
-                && let Some(alias) = id.strip_prefix(model_picker::API_PREFIX)
+            if let Some(alias) = id.strip_prefix(model_picker::API_PREFIX)
                 && self.store.as_ref().and_then(|store| store.selected()) == owner.as_deref()
             {
                 let route = runtime.route(Some(alias.to_owned()));

@@ -187,7 +187,7 @@ impl Workbench {
                 format!("Sign in to your {} account to use {name} in OX.", runtime.account()),
             ),
         };
-        let other = Runtime::ALL
+        let other = Runtime::ACCOUNT_BACKED
             .into_iter()
             .find(|&other| other != runtime && !platform::onboarding::missing(other));
         let extras = extras(&issue, other.is_some());

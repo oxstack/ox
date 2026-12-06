@@ -112,6 +112,54 @@ pub enum RoutineRequest {
     Recover { run: String },
     Preview { schedule: RoutineSchedule },
     Emit { event: RoutineEvent },
+    GithubWebhook { request: GithubWebhookRequest },
+}
+
+pub const GITHUB_WEBHOOK_CAPABILITY: &str = "routine_github_webhook";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum GithubWebhookRequest {
+    Configure {
+        project: String,
+        repository: String,
+        secret: GithubWebhookSecret,
+    },
+    Disable {
+        project: String,
+    },
+    Delivery {
+        project: String,
+        delivery: GithubDelivery,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct GithubWebhookSecret(pub String);
+
+impl std::fmt::Debug for GithubWebhookSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GithubDelivery {
+    pub signature: String,
+    pub name: String,
+    pub id: String,
+    pub body: String,
+}
+
+// Deliveries can contain private GitHub content. Avoid printing request bodies.
+impl std::fmt::Debug for GithubDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubDelivery").finish_non_exhaustive()
+    }
 }
 
 impl RoutineRequest {
