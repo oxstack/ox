@@ -324,7 +324,7 @@ pub(crate) fn remove(
     ))
 }
 
-/// Open the reviewed terminal for this paired host.
+/// Open a terminal for this paired host.
 ///
 /// The host still authorizes the terminal, shows its explicit command review and
 /// owns the PTY. Nothing starts until the returned [`Operator`] is asked to run.

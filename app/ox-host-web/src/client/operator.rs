@@ -1,17 +1,13 @@
 //! A typed session on the signed operator WebSocket.
 //!
-//! The host still owns the terminal grant, the signed review, expiration and
-//! revocation. This wrapper adds the client half of that protocol: it keeps the
-//! review before the first start, sends the single `run` answer the host waits
-//! for, and refuses input frames the host would answer by closing the socket.
+//! Interactive shells start on open. Supplied commands still require the
+//! host's preview and a single Run answer.
 use crate::terminal_protocol::{Event, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, size_allowed};
 use std::{io, sync::Mutex};
 
 /// One connection to `/api/operator`, opened with a signed terminal proof.
 ///
-/// Nothing starts on its own: the host sends its preview, and only
-/// [`Operator::run`] answers it. Dropping this value closes the terminal and
-/// lets the host reap the process, as with any other operator disconnect.
+/// Dropping this value closes the terminal and lets the host reap the process.
 pub struct Operator {
     input: flume::Sender<Input>,
     events: flume::Receiver<Event>,
@@ -21,6 +17,7 @@ pub struct Operator {
 /// How far the host's review/start exchange has come on this connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
+    OpeningShell,
     AwaitingReview,
     Reviewed,
     Starting,
@@ -33,12 +30,25 @@ struct Gate {
 }
 
 impl Operator {
+    #[cfg(test)]
     pub(crate) fn new(input: flume::Sender<Input>, events: flume::Receiver<Event>) -> Self {
+        Self::with_review(input, events, true)
+    }
+
+    pub(crate) fn with_review(
+        input: flume::Sender<Input>,
+        events: flume::Receiver<Event>,
+        review: bool,
+    ) -> Self {
         Self {
             input,
             events,
             gate: Mutex::new(Gate {
-                phase: Phase::AwaitingReview,
+                phase: if review {
+                    Phase::AwaitingReview
+                } else {
+                    Phase::OpeningShell
+                },
             }),
         }
     }
@@ -129,8 +139,10 @@ impl Gate {
         self.phase = match (self.phase, event) {
             (Phase::Closed, _) => Phase::Closed,
             (_, Event::Exit { .. } | Event::Error { .. }) => Phase::Closed,
-            (Phase::AwaitingReview, Event::Review { .. }) => Phase::Reviewed,
-            (Phase::Starting, Event::Running { running: true }) => Phase::Running,
+            (Phase::AwaitingReview | Phase::OpeningShell, Event::Review { .. }) => Phase::Reviewed,
+            (Phase::Starting | Phase::OpeningShell, Event::Running { running: true }) => {
+                Phase::Running
+            }
             _ => self.phase,
         };
     }
@@ -138,7 +150,7 @@ impl Gate {
     fn can_run(&self) -> io::Result<()> {
         match self.phase {
             Phase::Reviewed => Ok(()),
-            Phase::AwaitingReview => Err(refused(
+            Phase::AwaitingReview | Phase::OpeningShell => Err(refused(
                 "The host has not shown this terminal's review yet.",
             )),
             Phase::Starting | Phase::Running => Err(refused("This terminal was already started.")),
@@ -152,7 +164,9 @@ impl Gate {
             Phase::AwaitingReview | Phase::Reviewed => {
                 Err(refused("Run the reviewed terminal before typing into it."))
             }
-            Phase::Starting => Err(refused("The host is still starting this terminal.")),
+            Phase::Starting | Phase::OpeningShell => {
+                Err(refused("The host is still starting this terminal."))
+            }
             Phase::Closed => Err(refused("This terminal has ended.")),
         }
     }
@@ -189,6 +203,19 @@ mod tests {
     fn the_session_can_share_one_task_with_a_mobile_view() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Operator>();
+    }
+
+    #[test]
+    fn shell_keys_are_enabled_by_running_without_a_run_frame() {
+        let (input, frames) = flume::bounded(1);
+        let (events, updates) = flume::bounded(1);
+        let operator = Operator::with_review(input, updates, false);
+        assert!(operator.keys("é").is_err());
+        events.send(Event::Running { running: true }).unwrap();
+        operator.try_next().unwrap();
+        assert!(operator.run().is_err());
+        operator.keys("é").unwrap();
+        assert!(matches!(frames.try_recv(), Ok(Input::Keys { text }) if text == "é"));
     }
 
     fn review() -> Event {

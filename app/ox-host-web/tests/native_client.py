@@ -258,7 +258,7 @@ def run(host, cli, harness, stock=None):
         assert not admin(host_state, {"type": "status"})["devices"]
         assert "fixture-native-brave" in (Path(env["CODEX_HOME"]) / "ox-api-keys.json").read_text()
         print("PASS native manual pairing, signed key import, host identity on reconnect, "
-              "remote PTY review and exit, device revocation", flush=True)
+              "remote interactive shells, login review and exit, device revocation", flush=True)
 
 
 def check_pairing_restart(previous_host, host, cli, harness):

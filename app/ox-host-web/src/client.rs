@@ -982,11 +982,12 @@ impl PairedClient {
     ///
     /// It uses this client's TLS, cookie, origin and terminal proof, so the
     /// host's grant, review expiration and revocation are the ones
-    /// [`PairedClient::terminal`] already has. Nothing starts until the caller
-    /// answers the host's preview with [`Operator::run`].
+    /// [`PairedClient::terminal`] already has. Commands with a preview wait
+    /// for [`Operator::run`].
     pub async fn operator(&self, request: OpenTerminal) -> io::Result<Operator> {
+        let review = !request.is_shell();
         let (input, events) = self.terminal(request).await?;
-        Ok(Operator::new(input, events))
+        Ok(Operator::with_review(input, events, review))
     }
 
     /// Adapt the paired session socket for the shared host protocol reader.

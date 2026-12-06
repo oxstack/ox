@@ -931,12 +931,15 @@ environment either way. `AppAttest.m` and `src/relay_vouch.rs` are the client;
 
 ## Open a terminal
 
-Tap **Host terminal** in Host settings to start in the host's home folder.
-Tap **Project terminal** on the Sessions screen, or enter `/terminal` in a
-conversation, to start in that project. Review the command and working directory,
-then tap **Run**. Enter or
-**Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
-**Disconnect** closes the shell. **Reconnect** opens a new one.
+Tap **Host terminal** in Host settings to open the host's configured shell in
+its home folder. **Project terminal** opens it in the project. Tap **Keyboard**
+to type directly into the running terminal. Return, arrows, Tab and Ctrl+C
+go to the running program. Use **Close** or **Back** to end the terminal.
+**Reconnect** opens a new one.
+
+Enter `/terminal` in an idle conversation to continue it in the stock client.
+Review the command and working directory, then tap **Run** to hand off the
+session.
 
 The paired device needs terminal access. Enable it with
 `ox host terminal <device> on` or pair with `ox host pair --terminal`. The
@@ -947,7 +950,7 @@ or passcode for terminal** in OX.
 On Android, set a screen lock in Android Settings and enable **Require
 device lock for terminal** in OX. Phone protection verifies the device owner
 before each open or reconnect and before changing the setting. The host still
-checks the phone's terminal grant and shows its command review.
+checks the phone's terminal grant.
 
 ## Send selected keys to another host
 

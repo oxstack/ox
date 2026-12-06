@@ -121,12 +121,32 @@ impl Terminal {
         Self::start_with_line_capture(project, command, check, size, None)
     }
 
+    pub fn start_shell(
+        project: PathBuf,
+        command: TerminalCommand,
+        check: Check,
+        size: Size,
+    ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
+        Self::start_process(project, command, check, size, None, true)
+    }
+
     pub fn start_with_line_capture(
         project: PathBuf,
         command: TerminalCommand,
         check: Check,
         size: Size,
         matcher: Option<LineMatcher>,
+    ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
+        Self::start_process(project, command, check, size, matcher, false)
+    }
+
+    fn start_process(
+        project: PathBuf,
+        command: TerminalCommand,
+        check: Check,
+        size: Size,
+        matcher: Option<LineMatcher>,
+        interactive_shell: bool,
     ) -> io::Result<(Self, Arc<Mutex<Screen>>, flume::Receiver<()>)> {
         let (wake, mut listener) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
@@ -161,8 +181,8 @@ impl Terminal {
                     if events.is_disconnected() {
                         return Ok(None);
                     }
-                    let (mut master, mut child) =
-                        spawn(project, command, size).map_err(|e| e.to_string())?;
+                    let (mut master, mut child) = spawn(project, command, size, interactive_shell)
+                        .map_err(|e| e.to_string())?;
                     // The waiter signals the poll loop on exit without reaping the leader. Its
                     // PID remains reserved until we have closed the entire PTY session.
                     let result = supervise(
@@ -250,7 +270,12 @@ fn winsize(fd: RawFd, (rows, cols): Size) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn(project: PathBuf, command: TerminalCommand, size: Size) -> io::Result<(File, Child)> {
+fn spawn(
+    project: PathBuf,
+    command: TerminalCommand,
+    size: Size,
+    interactive_shell: bool,
+) -> io::Result<(File, Child)> {
     let (master, slave) = open_pair()?;
     let fd = master.as_raw_fd();
     winsize(fd, size)?;
@@ -261,7 +286,7 @@ fn spawn(project: PathBuf, command: TerminalCommand, size: Size) -> io::Result<(
             syscall(libc::fcntl(fd, libc::F_GETFL))? | libc::O_NONBLOCK,
         ))?;
     }
-    let mut process = Command::new(command.program);
+    let mut process = Command::new(&command.program);
     environment::configure(&mut process);
     // A native session resumes from the same stock configuration and history directories.
     for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
@@ -269,12 +294,15 @@ fn spawn(project: PathBuf, command: TerminalCommand, size: Size) -> io::Result<(
             process.env(key, directory);
         }
     }
+    if !interactive_shell {
+        process
+            .env("HISTFILE", "/dev/null")
+            .env("LESSHISTFILE", "-");
+    }
     process
         .args(command.args)
         .current_dir(project)
         .env("TERM", "xterm-256color")
-        .env("HISTFILE", "/dev/null")
-        .env("LESSHISTFILE", "-")
         .env("PATH", child_path())
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
@@ -532,6 +560,39 @@ use std::{
     env,
     ffi::{OsStr, OsString},
 };
+// Login services can start without SHELL in their environment.
+fn account_shell() -> Option<PathBuf> {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+    let mut user = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut entry = std::ptr::null_mut();
+    let size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut buffer = vec![
+        0;
+        usize::try_from(size)
+            .ok()
+            .filter(|size| *size > 0)
+            .unwrap_or(16_384)
+    ];
+    unsafe {
+        if libc::getpwuid_r(
+            libc::getuid(),
+            user.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut entry,
+        ) != 0
+            || entry.is_null()
+            || (*entry).pw_shell.is_null()
+        {
+            return None;
+        }
+        let path = PathBuf::from(OsStr::from_bytes(
+            CStr::from_ptr((*entry).pw_shell).to_bytes(),
+        ));
+        path.is_absolute().then_some(path)
+    }
+}
+
 #[derive(Clone)]
 pub struct TerminalCommand {
     pub program: PathBuf,
@@ -543,27 +604,12 @@ impl TerminalCommand {
         let program = std::env::var_os("SHELL")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
+            .or_else(account_shell)
             .unwrap_or_else(|| PathBuf::from("/bin/sh"));
         Self {
             program,
             args: vec!["-i".into()],
         }
-    }
-
-    /// The phone edits whole lines locally. Bash readline and Zsh ZLE otherwise keep ECHO
-    /// disabled at ordinary prompts, making them indistinguishable from password input.
-    pub fn line_input_shell() -> Self {
-        let mut shell = Self::shell();
-        let executable = shell
-            .program
-            .canonicalize()
-            .unwrap_or_else(|_| shell.program.clone());
-        match executable.file_name().and_then(OsStr::to_str) {
-            Some("bash") => shell.args.insert(0, "--noediting".into()),
-            Some("zsh") => shell.args = vec!["-o".into(), "nozle".into(), "-i".into()],
-            _ => (),
-        }
-        shell
     }
 
     pub fn resolve(&mut self) -> Result<(), String> {

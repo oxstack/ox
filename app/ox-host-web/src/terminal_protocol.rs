@@ -179,16 +179,96 @@ pub fn antigravity_login_url(line: &str) -> Option<&str> {
     .then_some(line)
 }
 
+/// Encode basic terminal keys for the current VT cursor mode.
+pub fn key_text(
+    key: &str,
+    text: Option<&str>,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    application_cursor: bool,
+) -> Option<String> {
+    if platform {
+        return None;
+    }
+    if control {
+        let ch = match key {
+            "space" => b' ',
+            s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase(),
+            _ => return None,
+        };
+        return Some(
+            char::from(match ch {
+                b' ' | b'@'..=b'_' => ch & 31,
+                b'?' => 127,
+                _ => return None,
+            })
+            .into(),
+        );
+    }
+    let seq = match key {
+        "up" | "down" | "right" | "left" | "home" | "end" => {
+            let c = match key {
+                "up" => "A",
+                "down" => "B",
+                "right" => "C",
+                "left" => "D",
+                "home" => "H",
+                _ => "F",
+            };
+            return Some(format!(
+                "\x1b{}{c}",
+                if application_cursor { "O" } else { "[" }
+            ));
+        }
+        "enter" | "return" => "\r",
+        "tab" if shift => "\x1b[Z",
+        "tab" => "\t",
+        "escape" => "\x1b",
+        "backspace" => "\x7f",
+        "delete" => "\x1b[3~",
+        "insert" => "\x1b[2~",
+        "pageup" => "\x1b[5~",
+        "pagedown" => "\x1b[6~",
+        "f1" => "\x1bOP",
+        "f2" => "\x1bOQ",
+        "f3" => "\x1bOR",
+        "f4" => "\x1bOS",
+        "f5" => "\x1b[15~",
+        "f6" => "\x1b[17~",
+        "f7" => "\x1b[18~",
+        "f8" => "\x1b[19~",
+        "f9" => "\x1b[20~",
+        "f10" => "\x1b[21~",
+        "f11" => "\x1b[23~",
+        "f12" => "\x1b[24~",
+        "space" => " ",
+        _ => text?,
+    };
+    if alt {
+        Some(format!("\x1b{seq}"))
+    } else {
+        Some(seq.into())
+    }
+}
+
+/// Convert native keyboard line breaks to terminal Return.
+pub fn normalize_keyboard_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\n') {
+        text.replace("\r\n", "\r").replace('\n', "\r").into()
+    } else {
+        text.into()
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {
         project: PathBuf,
     },
-    /// The reviewed host shell: the same `{"preset":"shell"}` request the
-    /// browser sends, with the project omitted so the host chooses its own
-    /// folder. Kept as its own variant so the typed project shell above cannot
-    /// be mistaken for it.
+    /// Start the configured shell in the host home directory.
     #[serde(rename = "shell")]
     HostShell,
     NativeSession {
@@ -201,6 +281,10 @@ pub enum OpenTerminal {
 }
 
 impl OpenTerminal {
+    pub fn is_shell(&self) -> bool {
+        matches!(self, Self::Shell { .. } | Self::HostShell)
+    }
+
     pub fn login(runtime: ox_desk_core::runtime::Runtime) -> Option<Self> {
         use ox_desk_core::runtime::Runtime;
         match runtime {
@@ -564,6 +648,26 @@ Paste code here if prompted > ";
             .unwrap(),
             json!({"preset":"antigravity-login"})
         );
+    }
+
+    #[test]
+    fn interactive_terminal_keys_keep_text_and_control_sequences_separate() {
+        let plain = |key, text| key_text(key, text, false, false, false, false, false);
+        assert_eq!(plain("é", Some("é")).as_deref(), Some("é"));
+        assert_eq!(plain("return", None).as_deref(), Some("\r"));
+        assert_eq!(plain("backspace", None).as_deref(), Some("\x7f"));
+        assert_eq!(plain("tab", None).as_deref(), Some("\t"));
+        assert_eq!(plain("left", None).as_deref(), Some("\x1b[D"));
+        assert_eq!(
+            key_text("left", None, false, false, false, false, true).as_deref(),
+            Some("\x1bOD")
+        );
+        assert_eq!(
+            key_text("c", None, true, false, false, false, false).as_deref(),
+            Some("\x03")
+        );
+        assert_eq!(normalize_keyboard_text("漢字"), "漢字");
+        assert_eq!(normalize_keyboard_text("é\r\n終\n"), "é\r終\r");
     }
 
     #[test]

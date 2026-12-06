@@ -64,11 +64,11 @@ On a headless host, run `ox host devices` to see the same details and
 `ox host rename <device> "<name>"` to rename a pairing by its ID, unique ID
 prefix or unique name.
 
-**Terminal access is per device.** On the laptop, open **Settings → Remote access**, find the paired phone and select **Allow terminal access**. In OX Mobile, choose **Host terminal** in Host settings or **Project terminal** on the project's Sessions screen. Review the program and folder, then tap **Run**. Commands are visible as you type. When the terminal switches off echo for a password prompt, OX masks the field. **Show** and **Hide** change the display on your phone for that prompt. Input goes directly to the terminal and stays out of agent transcripts. Closing the terminal, revoking the phone, or choosing **Disable terminal access** on the laptop closes that terminal session. Existing and newly paired devices start with terminal access off.
+**Terminal access is per device.** On the laptop, open **Settings → Remote access**, find the paired phone and select **Allow terminal access**. In OX Mobile, choose **Host terminal** in Host settings or **Project terminal** on the project's Sessions screen. The configured interactive shell starts when you open it. The keyboard sends input directly to the terminal, and the running program controls echo, including whether password input is visible. Input stays out of agent transcripts. Closing the terminal, revoking the phone, or choosing **Disable terminal access** on the laptop closes that terminal session. Existing and newly paired devices start with terminal access off.
 
 Terminal processes keep the stock client configuration directories (`CODEX_HOME` and `CLAUDE_CONFIG_DIR`). Store API keys for resumed sessions in OX Settings. The host keeps its shell credentials and control socket out of the terminal environment.
 
-To use the laptop terminal from the desktop, open the command palette and choose **Open project terminal**. A suggested shell command can also offer **Review in terminal**. Check the command and directory, then explicitly start it. A native approval handoff first declines the original tool action so it runs only once. Input and output belong to the terminal window.
+To use the laptop terminal from the desktop, open the command palette and choose **Open project terminal** to start the shell immediately. A suggested shell command can also offer **Review in terminal**. Check the command and directory, then explicitly start it. A native approval handoff first declines the original tool action so it runs only once. Input and output belong to the terminal window.
 
 ### Migrating from the browser app
 

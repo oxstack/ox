@@ -153,15 +153,29 @@ fn native_desktop() {
     let home_operator = rt
         .block_on(client.operator(OpenTerminal::HostShell))
         .unwrap();
+    let next_typed = |operator: &Operator| {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), operator.next())
+                .await
+                .expect("timed out waiting for the terminal")
+                .expect("terminal disconnected")
+        })
+    };
     assert!(matches!(
-        rt.block_on(home_operator.next()),
-        Some(Event::Review { cwd, .. }) if cwd == home
+        next_typed(&home_operator),
+        Event::Running { running: true }
     ));
+    assert!(home_operator.run().is_err());
+    home_operator
+        .keys("pwd -P > .ox-terminal-cwd; exit 0\r")
+        .unwrap();
+    while !matches!(next_typed(&home_operator), Event::Exit { exit: Some(0) }) {}
     assert_eq!(
-        home_operator.keys("exit 0\r").unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
+        fs::read_to_string(home.join(".ox-terminal-cwd"))
+            .unwrap()
+            .trim(),
+        home.canonicalize().unwrap().to_str().unwrap()
     );
-    drop(home_operator);
 
     let (input, events) = rt
         .block_on(client.terminal(OpenTerminal::Shell {
@@ -169,38 +183,54 @@ fn native_desktop() {
         }))
         .unwrap();
     let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(matches!(next(), Event::Review { cwd, .. } if cwd == project));
-    input.send(Input::Run).unwrap();
     assert!(matches!(next(), Event::Running { running: true }));
     input
         .send(Input::Keys {
-            text: "exit 7\r".into(),
+            text: "pwd -P > .ox-terminal-cwd; exit 7\r".into(),
         })
         .unwrap();
     while !matches!(next(), Event::Exit { exit: Some(7) }) {}
-    // The typed session used by the native mobile terminal has the same
-    // review/start boundary and refuses input the host would end the socket on.
+    assert_eq!(
+        fs::read_to_string(project.join(".ox-terminal-cwd"))
+            .unwrap()
+            .trim(),
+        project.canonicalize().unwrap().to_str().unwrap()
+    );
+
+    // A running program receives separate key frames before any Return.
     let operator = rt
-        .block_on(client.operator(OpenTerminal::Shell { project }))
+        .block_on(client.operator(OpenTerminal::Shell {
+            project: project.clone(),
+        }))
         .unwrap();
     assert!(matches!(
-        rt.block_on(operator.next()),
-        Some(Event::Review { .. })
+        next_typed(&operator),
+        Event::Running { running: true }
     ));
+    operator
+        .keys(concat!(
+            "stty -icanon -echo min 1 time 0; printf '\\nKEYS-%s\\n' READY; ",
+            "dd bs=1 count=5 of=.ox-terminal-keys 2>/dev/null; exit 0\r"
+        ))
+        .unwrap();
+    loop {
+        match next_typed(&operator) {
+            Event::Screen { screen, .. } if screen.lines().any(|line| line == "KEYS-READY") => {
+                break;
+            }
+            Event::Exit { .. } | Event::Error { .. } => {
+                panic!("terminal exited before the input reader was ready")
+            }
+            _ => {}
+        }
+    }
+    operator.keys("é").unwrap();
+    operator.keys("\x1b[A").unwrap();
+    while !matches!(next_typed(&operator), Event::Exit { exit: Some(0) }) {}
     assert_eq!(
-        operator.keys("exit 0\r").unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
+        fs::read(project.join(".ox-terminal-keys")).unwrap(),
+        "é\x1b[A".as_bytes()
     );
-    operator.run().unwrap();
-    assert!(matches!(
-        rt.block_on(operator.next()),
-        Some(Event::Running { running: true })
-    ));
-    operator.keys("exit 0\r").unwrap();
-    while !matches!(
-        rt.block_on(operator.next()),
-        Some(Event::Exit { exit: Some(0) })
-    ) {}
     // The Claude sign-in reaches the same signed operator and host review.
     // Dropping it after the preview starts no process and leaves the grant
     // untouched.

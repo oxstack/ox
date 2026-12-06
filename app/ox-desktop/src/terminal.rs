@@ -25,9 +25,9 @@ pub fn open(
     on_exit: impl FnOnce(Option<i32>, &mut App) + 'static,
     cx: &mut App,
 ) -> Result<(), String> {
-    open_review(project, command, Box::new(|| Ok(())), Box::new(on_exit), cx)
+    open_panel(project, command, Box::new(|| Ok(())), Box::new(on_exit), cx)
 }
-fn open_review(
+fn open_panel(
     project: PathBuf,
     command: Option<TerminalCommand>,
     prepare: pty::Check,
@@ -40,7 +40,11 @@ fn open_review(
     let shell = command.is_none();
     let mut command = command.unwrap_or_else(TerminalCommand::shell);
     command.resolve()?;
-    let preview = command.preview()?;
+    let preview = if shell {
+        String::new()
+    } else {
+        command.preview()?
+    };
     let bounds = Bounds::centered(None, size(px(800.), px(490.)), cx);
     cx.open_window(
         crate::chrome::window_options(
@@ -64,7 +68,7 @@ fn open_review(
                     }
                 })
                 .detach();
-                Panel {
+                let mut panel = Panel {
                     project,
                     command,
                     preview,
@@ -75,7 +79,11 @@ fn open_review(
                     screen: None,
                     terminal: None,
                     status: None,
+                };
+                if shell {
+                    panel.run(window, cx);
                 }
+                panel
             });
             cx.new(|cx| Root::new(view, window, cx))
         },
@@ -122,7 +130,12 @@ impl Panel {
         let Some(prepare) = self.prepare.take() else {
             return;
         };
-        match pty::Terminal::start(
+        let start = if self.shell {
+            pty::Terminal::start_shell
+        } else {
+            pty::Terminal::start
+        };
+        match start(
             self.project.clone(),
             self.command.clone(),
             prepare,
@@ -205,73 +218,26 @@ impl Panel {
 
 fn key_bytes(k: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let m = k.modifiers;
-    if m.platform {
-        return None;
-    }
-    if m.control {
-        let ch = match k.key.as_str() {
-            "space" => b' ',
-            s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase(),
-            _ => return None,
-        };
-        return Some(vec![match ch {
-            b' ' | b'@'..=b'_' => ch & 31,
-            b'?' => 127,
-            _ => return None,
-        }]);
-    }
-    let seq = match k.key.as_str() {
-        "up" | "down" | "right" | "left" | "home" | "end" => {
-            let c = match k.key.as_str() {
-                "up" => "A",
-                "down" => "B",
-                "right" => "C",
-                "left" => "D",
-                "home" => "H",
-                _ => "F",
-            };
-            return Some(format!("\x1b{}{c}", if app_cursor { "O" } else { "[" }).into_bytes());
-        }
-        "enter" | "return" => "\r",
-        "tab" if m.shift => "\x1b[Z",
-        "tab" => "\t",
-        "escape" => "\x1b",
-        "backspace" => "\x7f",
-        "delete" => "\x1b[3~",
-        "insert" => "\x1b[2~",
-        "pageup" => "\x1b[5~",
-        "pagedown" => "\x1b[6~",
-        "f1" => "\x1bOP",
-        "f2" => "\x1bOQ",
-        "f3" => "\x1bOR",
-        "f4" => "\x1bOS",
-        "f5" => "\x1b[15~",
-        "f6" => "\x1b[17~",
-        "f7" => "\x1b[18~",
-        "f8" => "\x1b[19~",
-        "f9" => "\x1b[20~",
-        "f10" => "\x1b[21~",
-        "f11" => "\x1b[23~",
-        "f12" => "\x1b[24~",
-        "space" => " ",
-        _ => k.key_char.as_deref()?,
-    };
-    let mut bytes = Vec::new();
-    if m.alt {
-        bytes.push(27);
-    }
-    bytes.extend_from_slice(seq.as_bytes());
-    Some(bytes)
+    ox_host_web::terminal_protocol::key_text(
+        &k.key,
+        k.key_char.as_deref(),
+        m.control,
+        m.alt,
+        m.shift,
+        m.platform,
+        app_cursor,
+    )
+    .map(String::into_bytes)
 }
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::platform::layout_probe::begin_frame(window, "OX Terminal", || {
             serde_json::json!({
-                "reviewing": self.screen.is_none(),
+                "reviewing": self.prepare.is_some(),
                 "running": self.terminal.is_some(),
                 // The command ran and ended (or failed to start) and Close is shown.
-                "exited": self.screen.is_some() && self.terminal.is_none(),
+                "exited": self.prepare.is_none() && self.terminal.is_none(),
                 "status": self.status,
                 "echo": self.screen.as_ref().and_then(|s| s.lock().unwrap().echo),
             })
@@ -339,7 +305,7 @@ impl Render for Panel {
                             .child(line)
                     })),
             );
-        } else {
+        } else if self.prepare.is_some() {
             let preview = self.preview.clone();
             body = body
                 .child(crate::chrome::secondary_titlebar(
@@ -359,11 +325,7 @@ impl Render for Panel {
                         .p_4()
                         .gap_3()
                         .track_focus(&self.focus)
-                        .child(div().text_size(p.text(Step::Title)).child(if self.shell {
-                            "Open a local shell"
-                        } else {
-                            "Review command"
-                        }))
+                        .child(div().text_size(p.text(Step::Title)).child("Review command"))
                         .child(small(p, self.project.display().to_string()))
                         .child(
                             div()
@@ -379,7 +341,7 @@ impl Render for Panel {
                                 .child(button(
                                     p,
                                     "terminal-run",
-                                    if self.shell { "Open shell" } else { "Run" },
+                                    "Run",
                                     true,
                                     self.prepare.is_some(),
                                     cx.listener(|s, _, w, cx| s.run(w, cx)),
@@ -406,6 +368,22 @@ impl Render for Panel {
                                 )),
                         ),
                 );
+        } else {
+            body = body.child(crate::chrome::secondary_titlebar(
+                p,
+                "terminal-error-titlebar",
+                self.status
+                    .clone()
+                    .unwrap_or_else(|| "Terminal closed".into()),
+                Some(
+                    button(p, "terminal-close", "Close", false, true, |_, w, _| {
+                        w.remove_window()
+                    })
+                    .into_any_element(),
+                ),
+                window,
+                cx,
+            ));
         }
         body
     }

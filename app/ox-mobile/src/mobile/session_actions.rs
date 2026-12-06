@@ -369,10 +369,10 @@ impl Mobile {
                         && let Some(client) = app.client.clone()
                     {
                         app.conversation_tools_open = false;
-                        app.show_terminal(
+                        app.show_session_terminal(
                             client,
                             scope.clone(),
-                            Some(thread.clone()),
+                            thread.clone(),
                             None,
                             window,
                             cx,
@@ -477,10 +477,10 @@ impl Mobile {
                                         && !app.session_actions.has_pending()
                                         && let Some(client) = app.client.clone()
                                     {
-                                        app.show_terminal(
+                                        app.show_session_terminal(
                                             client,
                                             scope.clone(),
-                                            Some(thread.clone()),
+                                            thread.clone(),
                                             None,
                                             window,
                                             cx,

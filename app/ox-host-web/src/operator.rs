@@ -90,9 +90,7 @@ fn claude_login_line(line: &str) -> bool {
 
 async fn project(app: &App, requested: Option<&Path>) -> Option<PathBuf> {
     let Some(path) = requested else {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_dir());
+        return std::env::home_dir().filter(|p| p.is_absolute() && p.is_dir());
     };
     if !path.is_absolute() {
         return None;
@@ -143,6 +141,7 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         send(&mut ws,json!({"error":"The host is restarting to update. Reopen the terminal after it reconnects."})).await;
         return;
     };
+    let interactive_shell = matches!(request.preset, Preset::Shell);
     let mut lease = None;
     let login_matcher = match request.preset {
         Preset::AntigravityLogin => {
@@ -191,13 +190,17 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
             else {
                 send(
                     &mut ws,
-                    json!({"error":"Choose an available project on the host."}),
+                    json!({"error": if request.project.is_some() {
+                        "Choose an available project on the host."
+                    } else {
+                        "The host home directory is unavailable."
+                    }}),
                 )
                 .await;
                 return;
             };
             let cmd = if shell {
-                TerminalCommand::line_input_shell()
+                TerminalCommand::shell()
             } else if matches!(mode, Preset::AntigravityLogin) {
                 TerminalCommand {
                     program: "agy".into(),
@@ -230,31 +233,34 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         .await;
         return;
     }
-    let Ok(preview) = cmd.preview() else {
-        send(
-            &mut ws,
-            json!({"error":"The host could not prepare a terminal preview."}),
-        )
-        .await;
-        return;
-    };
-    if !allowed(&app, &id, generation) || !send(&mut ws, json!({"review":preview,"cwd":cwd})).await
-    {
-        return;
-    }
-    let review_timeout = tokio::time::sleep(Duration::from_secs(120));
-    tokio::pin!(review_timeout);
-    loop {
-        if !allowed(&app, &id, generation) {
+    if !interactive_shell {
+        let Ok(preview) = cmd.preview() else {
+            send(
+                &mut ws,
+                json!({"error":"The host could not prepare a terminal preview."}),
+            )
+            .await;
+            return;
+        };
+        if !allowed(&app, &id, generation)
+            || !send(&mut ws, json!({"review":preview,"cwd":cwd})).await
+        {
             return;
         }
-        tokio::select! {biased;
-            _=revoked.changed()=>continue,
-            _=&mut review_timeout=>{send(&mut ws,json!({"error":"Terminal review expired. Open the terminal again."})).await;return;},
-            msg=ws.recv()=>match msg{
-                Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
-                Some(Ok(Message::Text(s))) if matches!(serde_json::from_str::<Input>(&s),Ok(Input::Run))=>break,
-                _=>return
+        let review_timeout = tokio::time::sleep(Duration::from_secs(120));
+        tokio::pin!(review_timeout);
+        loop {
+            if !allowed(&app, &id, generation) {
+                return;
+            }
+            tokio::select! {biased;
+                _=revoked.changed()=>continue,
+                _=&mut review_timeout=>{send(&mut ws,json!({"error":"Terminal review expired. Open the terminal again."})).await;return;},
+                msg=ws.recv()=>match msg{
+                    Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
+                    Some(Ok(Message::Text(s))) if matches!(serde_json::from_str::<Input>(&s),Ok(Input::Run))=>break,
+                    _=>return
+                }
             }
         }
     }
@@ -285,17 +291,17 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
     }
     let check = app.clone();
     let owner = id.clone();
-    let Ok((pty, screen, events)) = Terminal::start_with_line_capture(
-        cwd,
-        cmd,
-        Box::new(move || {
-            allowed(&check, &owner, generation)
-                .then_some(())
-                .ok_or_else(|| "Terminal access was disabled.".into())
-        }),
-        (24, 80),
-        login_matcher,
-    ) else {
+    let check: ox_pty::Check = Box::new(move || {
+        allowed(&check, &owner, generation)
+            .then_some(())
+            .ok_or_else(|| "Terminal access was disabled.".into())
+    });
+    let started = if interactive_shell {
+        Terminal::start_shell(cwd, cmd, check, (24, 80))
+    } else {
+        Terminal::start_with_line_capture(cwd, cmd, check, (24, 80), login_matcher)
+    };
+    let Ok((pty, screen, events)) = started else {
         send(
             &mut ws,
             json!({"error":"The host could not start the terminal process."}),

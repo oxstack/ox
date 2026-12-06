@@ -6,6 +6,8 @@ pub fn configure(command: &mut std::process::Command) {
         "USER",
         "LOGNAME",
         "SHELL",
+        "HISTFILE",
+        "LESSHISTFILE",
         "PATH",
         "TMPDIR",
         "LANG",
