@@ -104,10 +104,11 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                 .worker_hosts
                 .into_iter()
                 .collect::<Vec<_>>();
+            let mode_policy = state.mode_policy(None).ok();
             Ok(
                 json!({"hosts":rows.iter().map(describe).collect::<Vec<_>>(), "available":known, "incoming":incoming,
                     "supports_session_moves": app.moves.is_some(),
-                    "supports_routine_access": app.jobs.is_some()}),
+                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy}),
             )
         }
         Action::LinkPairedHost { host } => {

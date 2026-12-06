@@ -19,6 +19,7 @@ struct Inventory {
     supports_session_moves: bool,
     #[serde(default)]
     supports_routine_access: bool,
+    mode_policy: Option<ox_desk_core::host_policy::HostPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -292,7 +293,8 @@ mod tests {
                     "may_accept_moves": true
                 }
             }],
-            "supports_session_moves": true
+            "supports_session_moves": true,
+            "mode_policy": "yolo_asks_every_time"
         }))
         .unwrap();
 
@@ -310,6 +312,10 @@ mod tests {
         assert!(grant.may_sync_memory);
         assert!(grant.may_accept_moves);
         assert!(inventory.supports_session_moves);
+        assert_eq!(
+            inventory.mode_policy,
+            Some(ox_desk_core::host_policy::HostPolicy::YoloAsksEveryTime)
+        );
     }
 
     fn row() -> Value {

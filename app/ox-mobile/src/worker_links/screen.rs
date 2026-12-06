@@ -307,6 +307,23 @@ fn incoming(
                     ))
                 }),
         );
+    card = if grant.may_launch
+        && grant.ceiling == Level::Yolo
+        && let Some(policy) = inventory.mode_policy
+    {
+        card.child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(format!(
+                    "{} · {}",
+                    policy.label(),
+                    policy.linked_yolo_description()
+                )),
+        )
+    } else {
+        card
+    };
     for kind in [GrantKind::Memory, GrantKind::Routines] {
         if kind == GrantKind::Routines && !inventory.supports_routine_access {
             continue;

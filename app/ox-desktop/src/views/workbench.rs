@@ -13,7 +13,12 @@ use ox_desk_core::{
     runtime::Runtime,
     store::{Connection, Route, Store},
 };
-use std::{collections::HashMap, path::PathBuf, time::Instant};
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 mod browser_preview;
 pub(crate) mod drafts;
@@ -23,20 +28,69 @@ pub(super) mod thread_menu;
 mod usage;
 mod worker;
 
-/// Plain wording for the connection errors users meet most, each with its next step.
-/// Anything unrecognised is shown as is.
-fn plain_status(message: &str) -> String {
+const STABLE_CONNECTION: Duration = Duration::from_secs(10);
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+];
+
+#[derive(Default)]
+struct ConnectionRetries {
+    attempted: usize,
+    ready_since: Option<Instant>,
+}
+
+impl ConnectionRetries {
+    fn ready(&mut self, now: Instant) {
+        self.ready_since.get_or_insert(now);
+    }
+
+    fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        // A subscription that accepts a snapshot and immediately drops is
+        // still part of the same interruption.
+        if self
+            .ready_since
+            .take()
+            .is_some_and(|since| now.duration_since(since) >= STABLE_CONNECTION)
+        {
+            self.attempted = 0;
+        }
+        let delay = *RETRY_DELAYS.get(self.attempted)?;
+        self.attempted += 1;
+        Some(delay)
+    }
+}
+
+fn retryable_open_error(kind: ErrorKind) -> bool {
+    use ErrorKind::*;
+    matches!(
+        kind,
+        NotConnected
+            | ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | BrokenPipe
+            | UnexpectedEof
+            | TimedOut
+            | WouldBlock
+            | HostUnreachable
+            | NetworkUnreachable
+    )
+}
+
+fn reconnect_message(message: &str) -> String {
     match message {
-        "Session host disconnected" | "Connection closed" => {
-            "The session host stopped. Reconnect to start it.".into()
+        "" | "Session host disconnected" | "Connection closed" => {
+            "Lost the connection to the session host. Press Reconnect to try again.".into()
         }
         "Incomplete or oversized host frame" => {
-            "The session host sent an unreadable reply. Reconnect, or restart OX Desktop if it keeps happening.".into()
+            "The session host sent an unreadable reply. Press Reconnect to try again.".into()
         }
         "Claude Code closed its output" => {
-            "Claude Code stopped unexpectedly. Reconnect to start it again.".into()
+            "Claude Code stopped unexpectedly. Press Reconnect to start it again.".into()
         }
-        _ => message.to_owned(),
+        _ => format!("Press Reconnect to try again. {message}"),
     }
 }
 
@@ -283,7 +337,8 @@ pub struct Workbench {
     pub(super) pending_command: Option<(Option<String>, String)>,
     pub(super) connecting: bool,
     pub(super) awaiting_login: bool,
-    retry_available: bool,
+    retries: ConnectionRetries,
+    retry_timer: Option<Task<()>>,
     first_frame: Option<Instant>,
     pub(super) stats: Option<Stats>,
     pub(super) wake: flume::Sender<()>,
@@ -495,7 +550,8 @@ impl Workbench {
             pending_command: None,
             connecting: front,
             awaiting_login: false,
-            retry_available: true,
+            retries: ConnectionRetries::default(),
+            retry_timer: None,
             first_frame,
             stats: stats.then(Stats::default),
             wake,
@@ -538,6 +594,7 @@ impl Workbench {
             if view
                 .update_in(cx, |s, window, cx| {
                     s.connecting = false;
+                    s.retry_timer = None;
                     match result {
                         Ok(mut store) => {
                             if let Some(previous) = &mut s.store {
@@ -584,14 +641,13 @@ impl Workbench {
                             }
                         }
                         Err(error) => {
-                            s.pending_new = false;
-                            s.pending_error_report = None;
-                            let message = error.to_string();
-                            // Retrying cannot repair a folder's permissions.
-                            let fixable = ox_host_service::unsafe_folder(&message).is_some();
-                            s.launch_error = Some(message);
-                            if !fixable {
-                                s.retry_once(window, cx);
+                            if retryable_open_error(error.kind()) {
+                                s.schedule_retry(window, cx);
+                            }
+                            if !s.connecting {
+                                s.pending_new = false;
+                                s.pending_error_report = None;
+                                s.launch_error = Some(error.to_string());
                             }
                         }
                     }
@@ -720,7 +776,12 @@ impl Workbench {
             {
                 stats.drains += 1;
             }
-            let changed = store.drain(batch, Instant::now());
+            let was_closed = matches!(store.state(), Connection::Closed(_));
+            let now = Instant::now();
+            let changed = store.drain(batch, now);
+            if store.state() == &Connection::Ready && !self.connecting {
+                self.retries.ready(now);
+            }
             for id in changed.replaced_threads() {
                 if let Some(view) = self.transcript_views.get_mut(id) {
                     view.invalidate_messages();
@@ -738,13 +799,6 @@ impl Workbench {
                 && !store.usage.requested
             {
                 let _ = store.read_limits();
-            }
-            if matches!(
-                store.state(),
-                Connection::Closed(_) | Connection::SignInRequired
-            ) {
-                self.pending_new = false;
-                self.pending_error_report = None;
             }
             if store.state() == &Connection::Ready
                 && let Some(prompt) = self.pending_error_report.take()
@@ -778,7 +832,8 @@ impl Workbench {
                     .map(|e| e.to_string());
             }
             deadline.set(store.next_deadline());
-            let disconnected = matches!(store.state(), Connection::Closed(_));
+            let closed = matches!(store.state(), Connection::Closed(_));
+            let sign_in = store.state() == &Connection::SignInRequired;
             if window.is_visible() && changed.affects_catalog() {
                 cx.emit(CatalogChanged);
             }
@@ -794,8 +849,12 @@ impl Workbench {
             self.finish_pending_row_action(window, cx);
             self.launch_handoff(cx);
             self.open_continued(cx);
-            if disconnected {
-                self.retry_once(window, cx);
+            if closed && !was_closed {
+                self.schedule_retry(window, cx);
+            }
+            if (closed || sign_in) && !self.connecting {
+                self.pending_new = false;
+                self.pending_error_report = None;
             }
         }
     }
@@ -816,6 +875,11 @@ impl Workbench {
         {
             return;
         }
+        self.retries = ConnectionRetries::default();
+        self.open_connection(window, cx);
+    }
+
+    fn open_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_local_command = None;
         // Returning before terminal login finishes must leave the next activation armed.
         if !self.waiting_for_subscription() {
@@ -832,13 +896,27 @@ impl Workbench {
         );
         cx.notify();
     }
-    fn retry_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.retry_available) {
-            self.reconnect(window, cx);
+    fn schedule_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connecting {
+            return;
         }
+        let Some(delay) = self.retries.next_delay(Instant::now()) else {
+            return;
+        };
+        self.connecting = true;
+        self.launch_error = None;
+        let timer = cx.background_executor().timer(delay);
+        self.retry_timer = Some(cx.spawn_in(window, async move |view, cx| {
+            timer.await;
+            let _ = view.update_in(cx, |s, window, cx| s.open_connection(window, cx));
+        }));
+        cx.notify();
     }
     /// The error this pane shows in its own header, if any.
     pub(super) fn visible_error(&self) -> Option<&str> {
+        if self.connecting {
+            return None;
+        }
         self.launch_error
             .as_deref()
             .or_else(|| match self.store.as_ref()?.state() {
@@ -1396,23 +1474,9 @@ impl Workbench {
                     Connection::Closed(_) | Connection::SignInRequired
                 )
             });
-        let connecting = format!("Connecting to {}…", self.route.runtime.name());
-        let sign_in = format!("Sign in to {}", self.route.runtime.account());
-        let status = self
-            .launch_error
-            .as_deref()
-            .or(self.handoff_pending.as_deref())
-            .unwrap_or_else(|| {
-                if self.connecting {
-                    return &connecting;
-                }
-                match self.store.as_ref().map(Store::state) {
-                    None | Some(Connection::Connecting) => &connecting,
-                    Some(Connection::Ready) => "Connected",
-                    Some(Connection::SignInRequired) => &sign_in,
-                    Some(Connection::Closed(message)) => message,
-                }
-            });
+        let unsafe_folder = self
+            .visible_error()
+            .and_then(ox_host_service::unsafe_folder);
         let title = self
             .store
             .as_ref()
@@ -1423,8 +1487,6 @@ impl Workbench {
             })
             .and_then(|store| store.catalog_row(store.selected()?))
             .map(|row| row.title().to_owned());
-        let status = plain_status(status);
-        let unsafe_folder = ox_host_service::unsafe_folder(&status);
         let live = self.activity_scene();
         let seen = self.front && window.is_visible();
         let animate = p.motion && seen && window.is_window_active();
@@ -1569,22 +1631,30 @@ impl Workbench {
                 restore_probe::mark(Milestone::ThreadLive);
             }
         }
-        let terminal = (status == "Connected" && !source_reserved).then(|| {
-            let project = self.project.clone();
-            crate::kit::icon(
-                p,
-                "open-terminal",
-                gpui_component::IconName::SquareTerminal,
-                "Open a terminal in this project",
-                true,
-                cx.listener(move |s, _, _, cx| {
-                    if let Err(error) = s.link.open_shell(project.clone(), cx) {
-                        s.launch_error = Some(error);
-                        cx.notify();
-                    }
-                }),
-            )
-        });
+        let terminal = (!self.connecting
+            && self.launch_error.is_none()
+            && self.handoff_pending.is_none()
+            && self
+                .store
+                .as_ref()
+                .is_some_and(|store| store.state() == &Connection::Ready)
+            && !source_reserved)
+            .then(|| {
+                let project = self.project.clone();
+                crate::kit::icon(
+                    p,
+                    "open-terminal",
+                    gpui_component::IconName::SquareTerminal,
+                    "Open a terminal in this project",
+                    true,
+                    cx.listener(move |s, _, _, cx| {
+                        if let Err(error) = s.link.open_shell(project.clone(), cx) {
+                            s.launch_error = Some(error);
+                            cx.notify();
+                        }
+                    }),
+                )
+            });
         let (inline_sheet, side_sheet) = if inline_request {
             (asks, None)
         } else {
@@ -1758,7 +1828,12 @@ impl Workbench {
                 )
             });
         let mut notices: Vec<AnyElement> = Vec::new();
-        if let Some(error) = self.launch_error.clone() {
+        if let Some(error) = self.launch_error.as_deref().filter(|_| !self.connecting) {
+            let error = if unavailable && unsafe_folder.is_none() {
+                reconnect_message(error)
+            } else {
+                error.to_owned()
+            };
             notices.push(
                 crate::kit::error_banner(
                     p,
@@ -1805,18 +1880,24 @@ impl Workbench {
         }
         if let Some(store) = &self.store {
             match store.state() {
-                Connection::Closed(message) => notices.push(
-                    crate::kit::error_banner(
-                        p,
-                        ("workbench-connection-error", "Copy"),
-                        &plain_status(message),
-                        ("Desktop → Session connection", None),
-                        |_, report, _, cx| cx.emit(report),
-                        cx,
+                Connection::Closed(message) if !self.connecting && self.launch_error.is_none() => {
+                    notices.push(
+                        crate::kit::error_banner(
+                            p,
+                            ("workbench-connection-error", "Copy"),
+                            &if unsafe_folder.is_some() {
+                                message.clone()
+                            } else {
+                                reconnect_message(message)
+                            },
+                            ("Desktop → Session connection", None),
+                            |_, report, _, cx| cx.emit(report),
+                            cx,
+                        )
+                        .into_any_element(),
                     )
-                    .into_any_element(),
-                ),
-                Connection::SignInRequired => notices.push(
+                }
+                Connection::SignInRequired if !self.connecting => notices.push(
                     crate::kit::banner_tone(
                         p,
                         "workbench-sign-in",
@@ -1825,7 +1906,7 @@ impl Workbench {
                     )
                     .into_any_element(),
                 ),
-                Connection::Connecting | Connection::Ready => {}
+                _ => {}
             }
             if let Some(error) = store
                 .selected()
@@ -1916,6 +1997,17 @@ impl Workbench {
                                     cx.listener(move |s, _, _, cx| {
                                         s.action(cx, DeskAction::ResumeHere(id.clone()))
                                     }),
+                                ))
+                            },
+                        )
+                        .when(
+                            self.retries.attempted > 0 && header_state == HeaderState::Connecting,
+                            |view| {
+                                view.child(crate::kit::banner_tone(
+                                    p,
+                                    "workbench-reconnecting",
+                                    p.accent,
+                                    "Connecting to the session host…",
                                 ))
                             },
                         )

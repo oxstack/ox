@@ -462,6 +462,9 @@ pub struct ProjectWorkers {
     /// replaces the same key of the repository's `[workers.placement]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<ProjectPlacement>,
+    /// Named placement advice for long, portable workers. "off" clears inherited advice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_placement: Option<String>,
     /// Where a remote worker's results are kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results: Option<ProjectResults>,

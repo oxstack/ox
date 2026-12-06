@@ -1022,14 +1022,21 @@ impl Service {
         request.validate()?;
 
         let host = crate::host_lifetime::HostLink::find(&self.cwd, self.host_policy)?;
-        let rule = if request.host.is_none() && request.needs.is_none() {
+        let host_resolves_placement = host.is_some()
+            && request.host.is_none()
+            && request.needs.is_none()
+            && request.placement.is_some();
+        let rule = if request.host.is_none() && request.needs.is_none() && !host_resolves_placement
+        {
             crate::worker_placement::rule(&self.cwd, request.placement.as_deref())?
         } else {
             Default::default()
         };
         let target = request.host.as_deref().or(rule.host.as_deref());
-        let mut remote =
-            target.is_some_and(|h| h != "parent") || request.needs.is_some() || rule.os.is_some();
+        let mut remote = host_resolves_placement
+            || target.is_some_and(|h| h != "parent")
+            || request.needs.is_some()
+            || rule.os.is_some();
         if host.is_none()
             && request.needs.is_none()
             && matches!(target, None | Some("auto" | "parent"))
@@ -1448,7 +1455,7 @@ fn initialize(params: &Value, tools: Tools) -> Value {
             "For an Antigravity design consultation, find the requested model using list_ox_models, pass its exact ID and relevant excerpts to ask_ox_antigravity, and summarize its advice here. Report unavailable models before choosing another. {guidance}"
         ),
         Tools::All | Tools::Hosted => format!(
-            "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Use list_ox_hosts to discover the parent host and paired worker hosts before choosing a target. Pass host for a named host, needs for capability requirements, or placement for a named project rule. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. {guidance}"
+            "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Use list_ox_hosts to discover the parent host and paired worker hosts before choosing a target. Pass host for a named host, needs for capability requirements, or placement for a named project rule. If the project reports background_placement, use that named rule for long-running workers that can run from the checkout without the parent machine's desktop, services, hardware, or frequent interaction. Follow the user's explicit destination and keep work needing the parent machine on that host. If the background rule cannot run, report the reason before changing destinations. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. {guidance}"
         ),
     };
     json!({
@@ -1556,7 +1563,7 @@ fn tools() -> Value {
             },
             {
                 "name":"list_ox_hosts",
-                "description":"List the parent and its paired worker hosts with live resources, labels, installed runtimes, configured billing routes, link permissions and whether each host has this repository. Unreachable hosts remain listed. project_placement and project_rules report this project's worker rules: routes outside its allowed_routes are not listed, and default_route is advice.",
+                "description":"List the parent and its paired worker hosts with live resources, labels, installed runtimes, configured billing routes, link permissions and whether each host has this repository. Unreachable hosts remain listed. named_placements lists the available rule names, and background_placement is the project's opt-in recommendation for long, portable workers. project_placement and project_rules report this project's worker rules: routes outside its allowed_routes are not listed, and default_route is advice.",
                 "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
             },

@@ -90,6 +90,8 @@ mod providers;
 #[cfg(target_os = "android")]
 mod qr_decode;
 mod reconnect;
+#[cfg(any(target_os = "ios", test))]
+mod relay_vouch;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 mod rotation;
@@ -200,20 +202,24 @@ const MINIMUM_STACK: usize = 2 << 20;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 const STACK_SEGMENT: usize = 4 << 20;
 
+/// The endpoint key a relay admits, kept in the app's private storage
+/// (excluded from backups on iOS) across launches. On iOS the phone also
+/// vouches for it at the relay gate.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn endpoint_key() -> std::io::Result<[u8; 32]> {
+    let path = storage::path("iroh-endpoint-key.json")?;
+    let key = ox_host_web::iroh_link::load_or_create_key(&path)?;
+    storage::protect(&path)?;
+    Ok(key)
+}
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn launch(cx: &mut App) {
     // Before the first frame, so every protected call sees these sizes.
     stacksafe::set_minimum_stack_size(MINIMUM_STACK);
     stacksafe::set_stack_allocation_size(STACK_SEGMENT);
     gpui_component::init(cx);
-    // The endpoint key a relay admits, kept in the app's private storage
-    // (excluded from backups on iOS) across launches.
-    ox_host_web::iroh_link::set_key_source(|| {
-        let path = storage::path("iroh-endpoint-key.json")?;
-        let key = ox_host_web::iroh_link::load_or_create_key(&path)?;
-        storage::protect(&path)?;
-        Ok(key)
-    });
+    ox_host_web::iroh_link::set_key_source(endpoint_key);
     cx.open_window(WindowOptions::default(), |window, cx| {
         let app = cx.new(|cx| mobile::Mobile::new(window, cx));
         cx.new(|cx| Root::new(app, window, cx))

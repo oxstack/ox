@@ -914,6 +914,16 @@ requires `aps-environment=production` in both the profile and the signed app
 before uploading. With the variable unset or set to `0`, the beta signs without
 the APNs entitlement. [Apple's APS environment documentation](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
 
+For App Attest vouching at the OX relay gate, enable App Attest for
+`dev.ox.mobile` in Apple Developer and regenerate its App Store Connect
+provisioning profile, then replace `APPLE_IOS_APP_STORE_PROFILE_BASE64`.
+Signing adds `com.apple.developer.devicecheck.appattest-environment=production`
+when the profile allows it, and logs the profile's and the signed app's state.
+Set the `apple-release` environment variable `OX_IOS_REQUIRE_APP_ATTEST` to `1`
+to make signing fail without it. TestFlight builds use Apple's production
+environment either way. `AppAttest.m` and `src/relay_vouch.rs` are the client;
+[App Attest vouching](../../docs/configuration.md#the-iphone-vouches-with-app-attest).
+
 - [Register an App ID](https://developer.apple.com/help/account/identifiers/register-an-app-id/)
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)

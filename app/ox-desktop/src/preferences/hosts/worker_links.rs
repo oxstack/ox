@@ -21,6 +21,7 @@ pub(super) struct Directory {
     supports_session_moves: bool,
     #[serde(default)]
     supports_routine_access: bool,
+    mode_policy: Option<HostPolicy>,
 }
 
 fn local(request: admin::Request) -> io::Result<admin::Reply> {
@@ -176,9 +177,7 @@ impl Hosts {
             .selected
             .as_ref()
             .map_or("this computer", |host| host.name.as_str());
-        section = section.child(format!("Send workers from {source}")).child(
-            "New links allow launches up to YOLO, subject to the receiving host’s mode policy.",
-        );
+        section = section.child(format!("Send workers from {source}"));
         for (i, host) in links.available.iter().enumerate() {
             let id = host.id.clone();
             section = section.child(
@@ -402,17 +401,25 @@ impl Hosts {
                 ));
             }
             let id = incoming.id.clone();
-            section = section
-                .child("Maximum worker mode")
-                .child(limits)
-                .child(button(
-                    p,
-                    ("revoke-worker", i),
-                    "Revoke incoming link",
-                    false,
-                    !self.busy,
-                    cx.listener(move |s, _, _, cx| s.revoke_incoming(id.clone(), cx)),
+            section = section.child("Maximum worker mode").child(limits);
+            if before.may_launch
+                && before.ceiling == Level::Yolo
+                && let Some(policy) = links.mode_policy
+            {
+                section = section.child(format!(
+                    "{} · {}",
+                    policy.label(),
+                    policy.linked_yolo_description()
                 ));
+            }
+            section = section.child(button(
+                p,
+                ("revoke-worker", i),
+                "Revoke incoming link",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| s.revoke_incoming(id.clone(), cx)),
+            ));
         }
         section.child(button(
             p,

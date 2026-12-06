@@ -187,6 +187,14 @@ pub fn validate_workers(workers: &ProjectWorkers) -> Result<(), String> {
             selector(&format!("rule {name}"), host)?;
         }
     }
+    if workers.background_placement.as_ref().is_some_and(|name| {
+        name.trim().is_empty()
+            || name.len() > 128
+            || name.chars().any(char::is_control)
+            || matches!(name.as_str(), "default" | "os")
+    }) {
+        return Err("Use a named placement rule or off for the background preference.".into());
+    }
     if workers.result_max_age_days == Some(0) {
         return Err("Keep results for at least one day.".into());
     }
@@ -229,9 +237,10 @@ pub fn validate_workers(workers: &ProjectWorkers) -> Result<(), String> {
 
 /// The setting names `ox host project workers` and clients use for each `ProjectWorkers`
 /// field, in display order. `placement.NAME` sets a named rule.
-pub const WORKER_SETTINGS: [&str; 12] = [
+pub const WORKER_SETTINGS: [&str; 13] = [
     "placement.default",
     "placement.os",
+    "background_placement",
     "results",
     "result_max_age_days",
     "default_route",

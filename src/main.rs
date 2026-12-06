@@ -44,6 +44,7 @@ mod upstream;
 mod version;
 mod weather;
 mod worker_checkout;
+mod worker_cli;
 mod worker_placement;
 mod workers;
 
@@ -187,6 +188,9 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     }
     if args.first().is_some_and(|arg| arg == "browser") {
         return browser::run(&args[1..]).await;
+    }
+    if args.first().is_some_and(|arg| arg == "worker") {
+        return worker_cli::run(&args[1..]).await;
     }
     if args.first().is_some_and(|arg| arg == "ps") {
         return ps::run_ps(&args[1..]);

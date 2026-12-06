@@ -9,6 +9,7 @@ use gpui::{
 };
 use gpui_component::{Disableable as _, Selectable as _, input::Textarea};
 use ox_desk_core::{
+    modes::Level,
     origin::{WorkerMode, WorkerNeeds},
     runtime::Route,
 };
@@ -22,8 +23,9 @@ mod hardware;
 
 pub(super) struct LinkedForm {
     pub review: worker_launch::Review,
-    host: Option<Uuid>,
+    target: Option<worker_launch::Target>,
     route: Option<Route>,
+    permission: Level,
     mode: WorkerMode,
     hardware_open: bool,
     _load: Option<Task<()>>,
@@ -33,8 +35,9 @@ impl Default for LinkedForm {
     fn default() -> Self {
         Self {
             review: worker_launch::Review::default(),
-            host: None,
+            target: None,
             route: None,
+            permission: Level::Read,
             mode: WorkerMode::Session,
             hardware_open: false,
             _load: None,
@@ -44,7 +47,7 @@ impl Default for LinkedForm {
 
 impl LinkedForm {
     fn clear_selection(&mut self) {
-        self.host = None;
+        self.target = None;
         self.route = None;
         self.mode = WorkerMode::Session;
     }
@@ -70,16 +73,16 @@ impl LinkedForm {
 
     pub(super) fn choice(&self) -> Option<worker_launch::Choice> {
         let (snapshot, inventory) = self.review.snapshot()?;
-        let host = self.host?;
+        let target = self.target.as_ref()?;
         let route = self.route.as_ref()?;
         inventory
-            .matching_destination(host, self.review.needs())?
-            .routes
+            .choices(target, self.review.needs())
             .contains(route)
             .then(|| worker_launch::Choice {
                 snapshot,
-                host,
+                target: target.clone(),
                 route: route.clone(),
+                permission: self.permission,
                 mode: self.mode,
                 needs: self.review.needs().cloned(),
             })
@@ -206,6 +209,33 @@ impl Mobile {
         }
     }
 
+    fn select_worker_target(
+        &mut self,
+        snapshot: Uuid,
+        target: worker_launch::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked) = self
+            .editable_worker_form()
+            .and_then(|form| form.linked.as_mut())
+            && linked.target.as_ref() != Some(&target)
+            && linked
+                .review
+                .snapshot()
+                .is_some_and(|(current, inventory)| {
+                    current == snapshot
+                        && !inventory.choices(&target, linked.review.needs()).is_empty()
+                })
+        {
+            linked.target = Some(target);
+            linked.route = None;
+            linked.mode = WorkerMode::Session;
+            self.route_picker.seed(None, window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn linked_placement_screen(
         &self,
         form: &WorkerForm,
@@ -216,22 +246,7 @@ impl Mobile {
         let mut view = column()
             .child(
                 arcade::card(p)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(arcade::eyebrow(p, Tone::Accent, "LINKED WORKER", cx))
-                            .child(arcade::status_pill(p, Tone::Accent, "LINKED HOST", cx)),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(p.muted))
-                            .child("Run on a linked host"),
-                    )
+                    .child(arcade::eyebrow(p, Tone::Accent, "WORKER DESTINATION", cx))
                     .when(
                         worker_launch::routes(&self.directory.routes)
                             .next()
@@ -289,7 +304,10 @@ impl Mobile {
         if self.supports_worker_hardware() {
             view = view.child(self.worker_hardware_controls(linked, snapshot, inventory, cx));
         }
-        if inventory.destinations.is_empty() && !inventory.incomplete {
+        if inventory.destinations.is_empty()
+            && inventory.named_placements.is_empty()
+            && !inventory.incomplete
+        {
             return view.child(arcade::banner(
                 p,
                 Tone::Muted,
@@ -313,79 +331,86 @@ impl Mobile {
                 cx,
             ));
         }
-        view = view
-            .child(arcade::section_rule(p, "DESTINATION HOST", cx))
-            .child(
-                arcade::card(p).children(
-                    inventory
-                        .destinations
-                        .iter()
-                        .filter(|row| row.matches_hardware(needs))
-                        .enumerate()
-                        .map(|(index, row)| {
-                            let id = row.id;
-                            let name = match row.unavailable {
-                                Some(reason) => format!("{} · {reason}", row.name),
-                                None => row.name.clone(),
-                            };
-                            button(("linked-worker-host", index), name)
-                                .w_full()
-                                .disabled(row.unavailable.is_some())
-                                .selected(linked.host == Some(id))
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    let switched = if let Some(linked) = app
-                                        .editable_worker_form()
-                                        .and_then(|form| form.linked.as_mut())
-                                        && linked.review.snapshot().is_some_and(
-                                            |(current, inventory)| {
-                                                current == snapshot
-                                                    && inventory
-                                                        .matching_destination(
-                                                            id,
-                                                            linked.review.needs(),
-                                                        )
-                                                        .is_some()
-                                            },
-                                        )
-                                        && linked.host != Some(id)
-                                    {
-                                        linked.host = Some(id);
-                                        linked.route = None;
-                                        linked.mode = WorkerMode::Session;
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    if switched {
-                                        app.route_picker.seed(None, window, cx);
-                                        cx.notify();
-                                    }
-                                }))
-                        }),
-                ),
+        view = view.child(arcade::section_rule(p, "RUN ON", cx));
+        if needs.is_none() && !inventory.named_placements.is_empty() {
+            view = view.child(
+                arcade::card(p).children(inventory.named_placements.iter().enumerate().map(
+                    |(index, (rule, selector))| {
+                        let target = worker_launch::Target::Placement(rule.clone());
+                        let available = !inventory.placement_routes(rule).is_empty();
+                        let description = if !available {
+                            format!("{rule} · {selector} · No available host")
+                        } else if inventory.background_placement.as_ref() == Some(rule) {
+                            format!("{rule} · {selector} · Background preference")
+                        } else {
+                            format!("{rule} · {selector}")
+                        };
+                        button(("worker-placement-rule", index), description)
+                            .w_full()
+                            .disabled(!available)
+                            .selected(linked.target.as_ref() == Some(&target))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.select_worker_target(snapshot, target.clone(), window, cx);
+                            }))
+                    },
+                )),
             );
+        }
+        view = view.child(
+            arcade::card(p).children(
+                inventory
+                    .destinations
+                    .iter()
+                    .filter(|row| row.matches_hardware(needs))
+                    .enumerate()
+                    .map(|(index, row)| {
+                        let target = worker_launch::Target::Host(row.id);
+                        let name = match row.unavailable {
+                            Some(reason) => format!("{} · {reason}", row.name),
+                            None => row.name.clone(),
+                        };
+                        button(("linked-worker-host", index), name)
+                            .w_full()
+                            .disabled(row.unavailable.is_some())
+                            .selected(linked.target.as_ref() == Some(&target))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.select_worker_target(snapshot, target.clone(), window, cx);
+                            }))
+                    }),
+            ),
+        );
 
-        let Some(host) = linked
-            .host
-            .and_then(|id| inventory.matching_destination(id, needs))
-        else {
+        let Some(target) = linked.target.clone() else {
             return view;
         };
-        let id = host.id;
+        let name = match &target {
+            worker_launch::Target::Host(id) => {
+                inventory.destination(*id).map(|host| host.name.clone())
+            }
+            worker_launch::Target::Placement(rule) => inventory
+                .named_placements
+                .get(rule)
+                .map(|selector| format!("{rule} · {selector}")),
+        };
+        let Some(name) = name else {
+            return view;
+        };
+        let routes = inventory.choices(&target, needs);
+        let accessibility_label = format!("Start worker on {name}");
         let selected: Vec<Route> = linked.route.clone().into_iter().collect();
         let on_pick: super::RouteCallback = std::rc::Rc::new(move |app, route, _, cx| {
             if let Some(linked) = app
                 .editable_worker_form()
                 .and_then(|form| form.linked.as_mut())
-                && linked.host == Some(id)
+                && linked.target.as_ref() == Some(&target)
                 && linked
                     .review
                     .snapshot()
                     .is_some_and(|(current, inventory)| {
                         current == snapshot
                             && inventory
-                                .matching_destination(id, linked.review.needs())
-                                .is_some_and(|host| host.routes.contains(&route))
+                                .choices(&target, linked.review.needs())
+                                .contains(&route)
                     })
             {
                 linked.route = Some(route);
@@ -395,7 +420,7 @@ impl Mobile {
         });
         view = view.child(self.route_selector(
             "worker-linked",
-            &host.routes,
+            &routes,
             linked.route.as_ref(),
             &selected,
             super::ActionMode::SelectSingle,
@@ -406,6 +431,10 @@ impl Mobile {
         ));
         let Some(choice) = linked.choice() else {
             return view;
+        };
+        let permission = match choice.permission {
+            Level::Write => "Write",
+            _ => "Read",
         };
         view.child(arcade::section_rule(p, "RUN AS", cx))
             .child(
@@ -429,6 +458,24 @@ impl Mobile {
                         }),
                 )),
             )
+            .child(arcade::section_rule(p, "PERMISSIONS", cx))
+            .child(arcade::card(p).child(div().flex().flex_wrap().gap_2().children(
+                [(Level::Read, "Read only"), (Level::Write, "Allow edits")].into_iter().enumerate().map(
+                    |(index, (level, label))| {
+                        let rendered = choice.clone();
+                        button(("linked-worker-permission", index), label)
+                            .selected(level == rendered.permission)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(linked) = app.editable_worker_form().and_then(|form| form.linked.as_mut())
+                                    && linked.choice().as_ref() == Some(&rendered)
+                                {
+                                    linked.permission = level;
+                                    cx.notify();
+                                }
+                            }))
+                    },
+                ),
+            )))
             .child(
                 arcade::card(p)
                     .border_color(rgb(p.accent))
@@ -437,7 +484,7 @@ impl Mobile {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.fg))
-                            .child(format!("{} · {} · Read", host.name, choice.route.label())),
+                            .child(format!("{name} · {} · {permission}", choice.route.label())),
                     )
                     .when_some(choice.needs.as_ref(), |card, needs| {
                         card.child(arcade::status_pill(
@@ -457,8 +504,8 @@ impl Mobile {
                     ),
             )
             .child(
-                arcade::primary_keycap(button("submit-linked-worker", "Start on linked host"), p)
-                    .accessibility_label(format!("Start worker on {}", host.name))
+                arcade::primary_keycap(button("submit-linked-worker", "Start worker"), p)
+                    .accessibility_label(accessibility_label)
                     .disabled(
                         !self.supports_linked_placement()
                             || self.ready_worker_parent().is_none()

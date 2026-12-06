@@ -9,7 +9,7 @@ use ox_desk_core::{
     runtime::{Billing, Route, Runtime},
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 pub(crate) fn routes(configured: &[Route]) -> impl Iterator<Item = &Route> {
@@ -102,6 +102,8 @@ pub(crate) struct Destination {
     pub unavailable: Option<&'static str>,
     pub routes: Vec<Route>,
     pub resources: Option<HostResources>,
+    live_name: String,
+    labels: Vec<String>,
 }
 
 impl Destination {
@@ -127,6 +129,14 @@ impl Destination {
 pub(crate) struct Inventory {
     pub destinations: Vec<Destination>,
     pub incomplete: bool,
+    pub named_placements: BTreeMap<String, String>,
+    pub background_placement: Option<String>,
+    parent_routes: Vec<Route>,
+    parent_os: Option<String>,
+    parent_id: Option<Uuid>,
+    parent_name: Option<String>,
+    parent_labels: Vec<String>,
+    placement_os: Option<String>,
 }
 
 impl Inventory {
@@ -204,6 +214,8 @@ impl Inventory {
             destinations.push(Destination {
                 id,
                 name: display_name(name),
+                live_name: row["host"]["name"].as_str().unwrap_or_default().to_owned(),
+                labels: serde_json::from_value(row["host"]["labels"].clone()).unwrap_or_default(),
                 unavailable,
                 routes: eligible,
                 resources: serde_json::from_value(row["host"]["resources"].clone()).ok(),
@@ -213,7 +225,99 @@ impl Inventory {
         Ok(Self {
             destinations,
             incomplete: value["warning"].is_string() || !duplicates.is_empty(),
+            named_placements: serde_json::from_value(value["named_placements"].clone())
+                .unwrap_or_default(),
+            background_placement: value["background_placement"].as_str().map(str::to_owned),
+            parent_routes: parent
+                .and_then(|row| row["routes"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|route| serde_json::from_value(route.clone()).ok())
+                .collect(),
+            parent_os: parent
+                .and_then(|row| row["host"]["resources"]["os"].as_str())
+                .map(str::to_owned),
+            parent_id: parent
+                .and_then(|row| row["host"]["id"].as_str())
+                .and_then(|id| Uuid::parse_str(id).ok()),
+            parent_name: parent
+                .and_then(|row| row["host"]["name"].as_str())
+                .map(str::to_owned),
+            parent_labels: parent
+                .and_then(|row| serde_json::from_value(row["host"]["labels"].clone()).ok())
+                .unwrap_or_default(),
+            placement_os: value["project_placement"]["os"].as_str().map(str::to_owned),
         })
+    }
+
+    pub(crate) fn placement_routes(&self, rule: &str) -> Vec<Route> {
+        let Some(selector) = self.named_placements.get(rule) else {
+            return Vec::new();
+        };
+        let matches_os = |os: Option<&str>| {
+            self.placement_os
+                .as_ref()
+                .is_none_or(|required| os.is_some_and(|os| os.eq_ignore_ascii_case(required)))
+        };
+        let matches = |parent: bool, id: Option<Uuid>, names: &[&str], labels: &[String]| {
+            if let Some(label) = selector.strip_prefix("label:") {
+                return labels.iter().any(|item| item.eq_ignore_ascii_case(label));
+            }
+            if let Ok(selected) = Uuid::parse_str(selector) {
+                return id == Some(selected);
+            }
+            match selector.as_str() {
+                "auto" => true,
+                "parent" => parent,
+                _ => names.iter().any(|name| name.eq_ignore_ascii_case(selector)),
+            }
+        };
+        let mut routes = Vec::new();
+        if matches(
+            true,
+            self.parent_id,
+            &[self.parent_name.as_deref().unwrap_or_default()],
+            &self.parent_labels,
+        ) && matches_os(self.parent_os.as_deref())
+        {
+            routes.extend(
+                self.parent_routes
+                    .iter()
+                    .filter(|route| route.runtime.supports_workers())
+                    .cloned(),
+            );
+        }
+        for row in self.destinations.iter().filter(|row| {
+            row.unavailable.is_none()
+                && matches(
+                    false,
+                    Some(row.id),
+                    &[&row.name, &row.live_name],
+                    &row.labels,
+                )
+                && matches_os(
+                    row.resources
+                        .as_ref()
+                        .map(|resources| resources.os.as_str()),
+                )
+        }) {
+            for route in &row.routes {
+                if !routes.contains(route) {
+                    routes.push(route.clone());
+                }
+            }
+        }
+        routes
+    }
+
+    pub(crate) fn choices(&self, target: &Target, needs: Option<&WorkerNeeds>) -> Vec<Route> {
+        match target {
+            Target::Host(id) => self
+                .matching_destination(*id, needs)
+                .map_or_else(Vec::new, |host| host.routes.clone()),
+            Target::Placement(rule) if needs.is_none() => self.placement_routes(rule),
+            Target::Placement(_) => Vec::new(),
+        }
     }
 
     pub(crate) fn destination(&self, id: Uuid) -> Option<&Destination> {
@@ -240,10 +344,17 @@ pub(crate) struct Review {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    Host(Uuid),
+    Placement(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Choice {
     pub snapshot: Uuid,
-    pub host: Uuid,
+    pub target: Target,
     pub route: Route,
+    pub permission: Level,
     pub mode: WorkerMode,
     pub needs: Option<WorkerNeeds>,
 }
@@ -309,6 +420,9 @@ impl Review {
         task: &str,
         hardware_supported: bool,
     ) -> Result<WorkerStart, String> {
+        if !matches!(choice.permission, Level::Read | Level::Write) {
+            return Err("Choose read or write access for this worker.".into());
+        }
         if self.needs.is_some() && !hardware_supported {
             return Err("Update the source host to launch with hardware requirements.".into());
         }
@@ -316,22 +430,32 @@ impl Review {
             || !self
                 .snapshot()
                 .filter(|(id, _)| *id == choice.snapshot)
-                .and_then(|(_, inventory)| {
-                    inventory.matching_destination(choice.host, self.needs())
+                .is_some_and(|(_, inventory)| {
+                    inventory
+                        .choices(&choice.target, self.needs())
+                        .contains(&choice.route)
                 })
-                .is_some_and(|row| row.routes.contains(&choice.route))
         {
             return Err("Check the linked host and choose an available model route.".into());
         }
-        build(
-            choice.host.to_string(),
+        let mut start = build(
+            match &choice.target {
+                Target::Host(host) => host.to_string(),
+                Target::Placement(_) => "parent".into(),
+            },
             choice.needs.clone(),
             parent,
             &choice.route,
             task,
             choice.mode,
-            ModeRequest::Level(Level::Read),
-        )
+            ModeRequest::Level(choice.permission),
+        )?;
+        if let Target::Placement(rule) = &choice.target {
+            start.host = None;
+            start.placement = Some(rule.clone());
+            start.validate()?;
+        }
+        Ok(start)
     }
 }
 
@@ -344,12 +468,12 @@ pub(crate) enum Reply {
     Unknown,
 }
 
-pub(crate) fn reply(request: &str, destination: Option<Uuid>, event: &LinkEvent) -> Option<Reply> {
+pub(crate) fn reply(request: &str, target: Option<&Target>, event: &LinkEvent) -> Option<Reply> {
     match event {
         LinkEvent::Host(frame) => match frame.as_ref() {
             Server::WorkerReply { id, result, error } if id == request => {
                 if let Some(error) = error {
-                    return Some(if destination.is_some() && result.is_some() {
+                    return Some(if target.is_some() && result.is_some() {
                         Reply::Unknown
                     } else {
                         Reply::Refused(error.clone())
@@ -361,16 +485,20 @@ pub(crate) fn reply(request: &str, destination: Option<Uuid>, event: &LinkEvent)
                 }) else {
                     return Some(Reply::Unknown);
                 };
-                if let Some(host) = destination {
-                    return Some(
-                        if result["status"] == "preparing"
-                            && result["worker_host"]["id"] == host.to_string()
-                        {
-                            Reply::PreparingLinked
-                        } else {
-                            Reply::Unknown
-                        },
-                    );
+                if let Some(target) = target {
+                    let host = result["worker_host"]["id"]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok());
+                    let matches = match target {
+                        Target::Host(expected) => host == Some(*expected),
+                        Target::Placement(_) => host.is_some(),
+                    };
+                    if result["status"] == "preparing" && matches {
+                        return Some(Reply::PreparingLinked);
+                    }
+                    if matches!(target, Target::Host(_)) || host.is_some() {
+                        return Some(Reply::Unknown);
+                    }
                 }
                 Some(match result["status"].as_str() {
                     Some("waiting_for_operator") => Reply::NeedsApproval,
@@ -499,7 +627,8 @@ mod tests {
         assert!(review.finish(request, Ok(inventory(row.clone()))));
         let unfiltered = Choice {
             snapshot: request,
-            host: Uuid::parse_str(LINK).unwrap(),
+            target: Target::Host(Uuid::parse_str(LINK).unwrap()),
+            permission: Level::Read,
             route: Runtime::Claude.route(Some("build/only".into())),
             mode: WorkerMode::Session,
             needs: None,
@@ -572,7 +701,8 @@ mod tests {
         let mut review = Review::default();
         let choice = Choice {
             snapshot: review.begin(),
-            host: Uuid::parse_str(LINK).unwrap(),
+            target: Target::Host(Uuid::parse_str(LINK).unwrap()),
+            permission: Level::Read,
             route: Runtime::Claude.route(Some("build/only".into())),
             mode: WorkerMode::Session,
             needs: None,
@@ -755,7 +885,8 @@ mod tests {
         assert!(review.finish(current, Ok(inventory(destination))));
         let mut choice = Choice {
             snapshot: discarded,
-            host: Uuid::parse_str(LINK).unwrap(),
+            target: Target::Host(Uuid::parse_str(LINK).unwrap()),
+            permission: Level::Read,
             route: Runtime::Claude.route(Some("build/only".into())),
             mode: WorkerMode::Session,
             needs: None,
@@ -794,13 +925,13 @@ mod tests {
                 Level::Read,
             );
         }
-        choice.host = Uuid::parse_str(OTHER).unwrap();
+        choice.target = Target::Host(Uuid::parse_str(OTHER).unwrap());
         assert!(
             review
                 .start(&choice, "current-parent", "Check the build", false)
                 .is_err()
         );
-        choice.host = Uuid::parse_str(LINK).unwrap();
+        choice.target = Target::Host(Uuid::parse_str(LINK).unwrap());
         choice.route = Runtime::Claude.route(Some("parent/only".into()));
         assert!(
             review
@@ -810,8 +941,51 @@ mod tests {
     }
 
     #[test]
+    fn a_background_selection_keeps_the_named_rule_and_write_choice() {
+        let snapshot = Uuid::new_v4();
+        let mut server = destination();
+        server["host"]["labels"] = json!(["background"]);
+        let list = Inventory::read(json!({
+            "hosts": [server],
+            "named_placements": {"background": "label:background"},
+            "background_placement": "background"
+        }))
+        .unwrap();
+        assert_eq!(list.background_placement.as_deref(), Some("background"));
+        let route = Runtime::Claude.route(Some("build/only".into()));
+        let choice = Choice {
+            snapshot,
+            target: Target::Placement("background".into()),
+            route,
+            permission: Level::Write,
+            mode: WorkerMode::Session,
+            needs: None,
+        };
+        let review = Review {
+            request: Some(snapshot),
+            result: Some(Ok(list)),
+            needs: None,
+        };
+        let start = review
+            .start(&choice, "parent", "Run the tests", false)
+            .unwrap();
+        assert_eq!(start.placement.as_deref(), Some("background"));
+        assert!(start.host.is_none());
+        assert_eq!(start.mode_request(), ModeRequest::Level(Level::Write));
+        let prepared = event(
+            "request",
+            json!({"status":"preparing","job_id":4,"worker_host":{"id":LINK}}),
+        );
+        assert_eq!(
+            reply("request", Some(&choice.target), &prepared),
+            Some(Reply::PreparingLinked)
+        );
+    }
+
+    #[test]
     fn preparing_requires_the_correlated_reply_for_the_reviewed_host() {
-        let host = Some(Uuid::parse_str(LINK).unwrap());
+        let target = Target::Host(Uuid::parse_str(LINK).unwrap());
+        let host = Some(&target);
         let prepared = |id, job, host| {
             event(
                 id,

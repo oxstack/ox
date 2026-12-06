@@ -215,6 +215,7 @@ enum SessionOpen {
     ErrorReport(ox_desk_core::error_report::ErrorReport),
     Recover,
     Catalog(catalog::PendingOpen),
+    CatalogDraftApproval,
     Invitation {
         origin: String,
         thread: String,
@@ -3902,7 +3903,9 @@ impl Mobile {
                     }
                     app.navigate(Screen::Conversation, window, cx);
                     app.refresh_conversation(window, cx);
-                } else if !reconnecting && !from_tap {
+                } else if matches!(intent, SessionOpen::CatalogDraftApproval)
+                    || (!reconnecting && !from_tap)
+                {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
                 }
@@ -4147,6 +4150,17 @@ impl Mobile {
             return;
         };
         self.catalog.start(client, window, cx);
+    }
+
+    pub(crate) fn open_catalog_draft_approval(
+        &mut self,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.busy && self.catalog.has_draft_approval(&scope) {
+            self.connect(scope, SessionOpen::CatalogDraftApproval, window, cx);
+        }
     }
 
     pub(crate) fn open_catalog_row(
@@ -4421,7 +4435,7 @@ impl Mobile {
             self.tap.warn(tap::Notice::NoLongerWaiting);
         }
         let current = self
-            .ask()
+            .visible_approval()
             .filter(|ask| !ask.questions.is_empty())
             .and_then(|ask| {
                 self.reviewed_ask(&ask.id)
@@ -4471,8 +4485,9 @@ impl Mobile {
     }
 
     fn review_is_current(&mut self, review: &ReviewedAsk, cx: &mut Context<Self>) -> bool {
-        if self.screen == Screen::Conversation
-            && self.ask().is_some_and(|ask| ask.id == review.id)
+        if self
+            .visible_approval()
+            .is_some_and(|ask| ask.id == review.id)
             && self
                 .store()
                 .and_then(|store| store.command_review_token(&review.id))
@@ -4485,6 +4500,14 @@ impl Mobile {
             cx,
         );
         false
+    }
+
+    fn visible_approval(&self) -> Option<&ox_desk_core::asks::Ask> {
+        match self.screen {
+            Screen::Conversation => self.ask(),
+            Screen::Sessions => self.store()?.asks().iter().find(|ask| ask.thread.is_none()),
+            _ => None,
+        }
     }
 
     fn ask(&self) -> Option<&ox_desk_core::asks::Ask> {
@@ -6242,7 +6265,16 @@ impl Render for Mobile {
                 .catalog
                 .screen(self.directory.defined.as_deref(), cx)
                 .into_any_element(),
-            Screen::Sessions => self.sessions_screen(cx).into_any_element(),
+            Screen::Sessions => {
+                let approval = self
+                    .visible_approval()
+                    .map(|ask| self.approval(ask, window, cx).into_any_element());
+                column()
+                    .size_full()
+                    .children(approval)
+                    .child(self.sessions_screen(cx))
+                    .into_any_element()
+            }
             Screen::Conversation => self.conversation(window, cx).into_any_element(),
             Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
             Screen::StarredModels => self

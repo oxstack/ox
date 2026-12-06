@@ -426,6 +426,7 @@ pub(crate) fn worker_routes(routes: &[Route]) -> Vec<Route> {
 pub(crate) struct RulesDraft {
     pub placement_default: String,
     pub placement_os: String,
+    pub background_placement: String,
     /// Named placement rules as (name, selector), in the order shown.
     pub named: Vec<(String, String)>,
     pub results: Option<ProjectResults>,
@@ -480,6 +481,7 @@ impl RulesDraft {
         Self {
             placement_default: placement.default.unwrap_or_default(),
             placement_os: placement.os.unwrap_or_default(),
+            background_placement: w.background_placement.clone().unwrap_or_default(),
             named: placement.named.into_iter().collect(),
             results: w.results,
             result_max_age_days: number(w.result_max_age_days),
@@ -524,6 +526,7 @@ impl RulesDraft {
         text!(
             placement_default,
             placement_os,
+            background_placement,
             result_max_age_days,
             default_max_minutes,
             max_per_parent
@@ -559,6 +562,7 @@ impl RulesDraft {
         let os = repository(&self.placement_os);
         workers.placement = (default.is_some() || os.is_some() || !named.is_empty())
             .then_some(ProjectPlacement { default, os, named });
+        workers.background_placement = repository(&self.background_placement);
         workers.results = self.results;
         workers.result_max_age_days =
             parse_number(&self.result_max_age_days, "Days to keep results")?;

@@ -946,6 +946,10 @@ Open **Start worker** on desktop or in the web UI. **Same as parent** is the def
 
 A new worker link starts with launches, memory sync and session moves on. The receiving host turns any of them off per link under **Worker host links**, or with `ox host memory-sync <device> off` and `ox host moves <device> off`. `ox host memory-sync` exchanges non-`local_only` memories with links that allow it. Links paired before these grants defaulted to on keep their saved setting, and a re-paired link keeps what the receiver turned off.
 
+**Maximum worker mode** on the incoming link caps the parent’s permission. With **Follow interface**, a link that allows YOLO lets a YOLO parent start a remote YOLO worker directly. **YOLO asks every time** requires approval on the receiving host. The other host starting modes set the worker’s starting mode within its allowed permission. A lower request from the parent still applies.
+
+A hosted parent can answer eligible remote worker requests with `answer_ox_worker`. Its current permission, the receiving link’s ceiling and the worker’s permission govern approvals. Either host can leave requests to the operator, and the sending project’s worker approval rules still apply.
+
 Agents can use `list_ox_hosts` to inspect the links available to their parent. Pass `host: "build"`, a stable host ID or `host: "label:big"` to `start_ox_worker`. For automatic selection, pass `host: "auto"` or a requirement such as `needs: {"memory_gb":64,"cpus":8,"os":"linux","gpu":true}`. On desktop, `/worker @build claude --mode read review the parser` also selects a destination.
 
 Auto filters by repository, runtime, billing route, permissions and requested hardware. It ranks eligible hosts by CPU load and available memory, measured against each machine’s capacity. A busy host can still win. Memory requirements use the host’s reported total RAM in decimal GB.
@@ -959,7 +963,22 @@ heavy = "label:big"
 os = "linux"
 ```
 
-A worker with `placement: "heavy"` uses the named rule. A launch without an explicit host or hardware request uses the default rule, then falls back to the parent when the project has no rule. An OS-only rule prefers the parent if eligible. The sheet shows **Project rule** alongside the explicit choices when the project sets a default host or OS. A rule naming a remote host authorizes sending the tracked snapshot and non-ignored, untracked inputs to that paired host. An unmet choice reports why it failed. A writable remote job needs a target that supports write results. Its existing link grant and host policy determine the effective permission.
+Select **heavy** under **Run on** in the Desktop worker sheet or on mobile under **Start worker → Choose host or rule**. In the terminal run `ox worker hosts` to see the choices, `ox worker start --placement heavy codex 'Run the tests'` to start, and `ox worker status JOB` or `ox worker cancel JOB` from the same checkout to manage the job. Desktop also accepts `/worker codex --placement heavy run the tests`. An agent can pass `placement: "heavy"` to `start_ox_worker`. A launch without an explicit host or hardware request uses the default rule, then falls back to the parent when the project has no rule. An OS-only rule prefers the parent if eligible. The sheet shows **Project rule** alongside the explicit choices when the project sets a default host or OS. A rule naming a remote host authorizes sending the tracked snapshot and non-ignored, untracked inputs to that paired host. An unmet choice reports why it failed. A writable remote job needs a target that supports write results. Its existing link grant and host policy determine the effective permission.
+
+To keep portable jobs off the session host, label the home server with
+`ox host labels set background` (include any other labels you want to keep).
+Add `background = "label:background"` under `[workers.placement]` on the
+parent project and leave `default = "parent"`. Select **background** to run
+the job on a matching host. If no matching host is online and eligible, OX
+reports the reason. The parent remains available as a separate choice.
+
+To have the agent choose this rule for long, portable worker tasks, enter its
+name under **Worker rules → Background preference** on Desktop or mobile.
+In the CLI, use `ox host project workers OX set background_placement background`
+or set `background_placement = "background"` under `[workers]` in `codeox.toml`.
+Set the preference to `off` to disable inherited advice. This is advice
+for agent-initiated workers and keeps the regular default available for
+interactive or host-dependent work. Explicit placement still takes precedence.
 
 Set the result destination in the project’s `codeox.toml`. Values you omit inherit your `$CODEX_HOME/codeox.toml` settings.
 
@@ -1003,6 +1022,7 @@ ox host project workers OX --json
 | Key | Value | Effect |
 | --- | --- | --- |
 | `placement.default`, `placement.os`, `placement.NAME` | host name, stable ID or `label:...`; OS | Same as `[workers.placement]`, key by key. |
+| `background_placement` | a named rule or `off` | Suggested placement for long, portable worker jobs. |
 | `results` | `branch`, `ref` or `direct` | Where a remote worker's result is kept. |
 | `result_max_age_days` | 1 or more | When OX retires a result ref. |
 | `default_route` | `codex`, `claude`, `codex:ALIAS`, `claude:ALIAS` | Advice for the agent, reported by `list_ox_hosts`. Never enforced. |
@@ -1179,3 +1199,15 @@ Without `--token-stdin` the command asks for the operator token without echo. A 
 - **What a device does.** Desktop, the phone and the host keep their iroh endpoint key between starts. Desktop keeps it in `iroh-endpoint-key.json` in its state directory, the phone in its app-private storage (excluded from backups on iOS), and the host in `iroh-client-key.json` in its state directory, each private to the user. Before it pairs, or after a failed connection, a device reads the host's address record; when it names a gate, the device admits its own key there for 15 minutes with a request signed by that key (`/v1/pairing`). Once it is paired and connected, the host vouches for it.
 - **What is stored.** The relay URL, the gate and the operator token are in `relay.json` in the host state directory, mode 0600. The token is never printed and is sent only to the gate.
 - **Mixed versions.** A host of the previous release refuses `ox host relay`; update it first. Devices of the previous release start with a new endpoint key each time, so the host cannot vouch for them; they reach a host on your relay only directly or while it falls back to the public relays. A device paired before this release is vouched for after its first connection on this release; connect each device once before you switch the relay on, or pair it again.
+
+### The iPhone vouches with App Attest
+
+OX Mobile on iOS admits itself and its hosts to the OX relay without the operator token. It proves with [Apple App Attest](https://developer.apple.com/documentation/devicecheck/establishing-your-app-s-integrity) that it is the signed OX app, so the OX relay can carry its traffic and its hosts' even when no host has the token.
+
+- **When.** After the phone loads its pairings at start, at least once a day while the app is open, and right after it pairs with a new host. It runs in the background: a failure is logged and tried again after 5 minutes, doubling up to 6 hours. Nothing waits for it and nothing is shown.
+- **What it sends.** Once, the phone makes an App Attest key and registers it at `https://gate.oxstack.eu` (`/v1/attest/register`, with `clientDataHash` the SHA-256 of the gate's challenge bytes). It then vouches (`/v1/vouch`) for its own endpoint key and the key of each paired host, the 64 hex characters of the host's `iroh://` address, at most eight per request, with an assertion over `ox-relay-gate/vouch/1\n<challenge>\n<ids joined with ",">`. Each id is admitted for 30 days. The exact routes and checks are in the [relay gate's README](../relay-gate/README.md#v1vouch-a-registered-phone-admits-endpoint-ids).
+- **Which gate.** Always the OX gate, for every paired host, whatever gate a host names in its address record. Only the OX gate accepts this app's App Attest key, and an id admitted at a relay its host does not use costs nothing and is ready if the host switches to the OX relay.
+- **What is stored.** The App Attest key id, whether it is registered, and the ids and time of the last vouch, in `relay-vouch.json` in the app's private storage. The key itself stays in the iPhone's Secure Enclave.
+- **When the gate refuses.** An unknown key (`409 unknown_key`), or a key App Attest no longer has, is replaced and registered again at once. A refused attestation (`403 attestation_rejected`) waits a week before a new key is tried. A device without App Attest, such as the simulator, does nothing.
+- **Not on Android.** Android has no App Attest; Play Integrity comes later. Android devices are admitted by the host's operator vouch or their own pairing admission.
+- **Signing.** TestFlight and App Store builds use Apple's production App Attest environment. The signing step adds `com.apple.developer.devicecheck.appattest-environment = production` when the App Store Connect profile allows it, which needs the App Attest capability on the App ID; `OX_IOS_REQUIRE_APP_ATTEST=1` makes signing fail without it. The gate's `APPLE_APP_IDS` must list `<team id>.dev.ox.mobile`.

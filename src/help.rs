@@ -19,6 +19,7 @@ If something is off
   ox doctor --fix    Repair what ox can repair itself (files are backed up first)
   ox setup           Add a provider, paste a key, sign in, or enable web search
   ox help settings   Find providers, accounts and remote access in the apps
+  ox worker hosts    Find worker destinations and placement rules
   ox ps              List the live sessions and workers the OX host runs
   ox send <id> \"msg\"  Send information to a live session on this OX host
   ox end <id>        End a session (or --idle, --all); ox ps shows the ids
@@ -367,6 +368,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<Result<u8, RelayError>> {
             Some("setup") => return Some(crate::setup::print_setup_help()),
             Some("login") => println!("{SUBSCRIPTIONS}"),
             Some("ps") => println!("{PS_USAGE}"),
+            Some("worker") => println!("{}", crate::worker_cli::USAGE),
             Some("send") => println!("Usage: ox send <thread-id-or-prefix> \"message\""),
             Some("end") => println!("{END_USAGE}"),
             Some("opencode") => println!("{OPENCODE}"),
