@@ -12,7 +12,6 @@ use axum::{
 use ox_desk_core::host_protocol::{Client, Server, VERSION};
 use ox_pty::{Terminal, TerminalCommand};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -50,7 +49,12 @@ struct Open {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    version: Option<u16>,
+    // Pre-negotiation clients can still receive an update error after proof
+    // verification. Codec selection uses the advertised offers.
+    #[serde(rename = "version")]
+    _version: Option<u16>,
+    #[serde(default)]
+    protocols: Offers,
     preset: Preset,
     project: Option<PathBuf>,
     scope: Option<ox_desk_core::host_protocol::Scope>,
@@ -66,16 +70,29 @@ enum Preset {
     NativeSession,
 }
 use crate::terminal_protocol::{
-    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, TERMINAL_PROTOCOL_VERSION, Viewport,
+    Control, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, Offers, WireViewport,
     antigravity_login_url, claude_login_url, scroll_allowed, size_allowed,
 };
-async fn send(ws: &mut WebSocket, v: Value) -> bool {
-    send_text(ws, v.to_string()).await
+async fn send(ws: &mut WebSocket, control: Control) -> bool {
+    let Ok(text) = serde_json::to_string(&control) else {
+        return false;
+    };
+    send_message(ws, Message::Text(text.into())).await
 }
 
-async fn send_text(ws: &mut WebSocket, text: String) -> bool {
+async fn send_error(ws: &mut WebSocket, error: &str) -> bool {
+    send(
+        ws,
+        Control::Error {
+            error: error.into(),
+        },
+    )
+    .await
+}
+
+async fn send_message(ws: &mut WebSocket, message: Message) -> bool {
     matches!(
-        timeout(Duration::from_secs(3), ws.send(Message::Text(text.into()))).await,
+        timeout(Duration::from_secs(3), ws.send(message)).await,
         Ok(Ok(()))
     )
 }
@@ -139,16 +156,32 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         };
         (g, state.changed.subscribe())
     };
-    if request.version != Some(TERMINAL_PROTOCOL_VERSION) {
-        send(
+    let Some(selection) = request.protocols.select() else {
+        send_error(
             &mut ws,
-            json!({"error":"This device and host use different terminal protocol versions. Update OX on both."}),
+            "This device and host have no common terminal protocol versions and capabilities. Update OX on both.",
         )
         .await;
         return;
+    };
+    if !allowed(&app, &id, generation)
+        || !send(
+            &mut ws,
+            Control::Selected {
+                version: selection.version,
+                capability: selection.capability.into(),
+            },
+        )
+        .await
+    {
+        return;
     }
     let Ok(_activity) = crate::host_updates::TERMINALS.try_read() else {
-        send(&mut ws,json!({"error":"The host is restarting to update. Reopen the terminal after it reconnects."})).await;
+        send_error(
+            &mut ws,
+            "The host is restarting to update. Reopen the terminal after it reconnects.",
+        )
+        .await;
         return;
     };
     let interactive_shell = matches!(request.preset, Preset::Shell);
@@ -179,7 +212,11 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
                     (cwd, cmd)
                 }
                 _ => {
-                    send(&mut ws,json!({"error":"Open an idle parent session before handing it to the terminal."})).await;
+                    send_error(
+                        &mut ws,
+                        "Open an idle parent session before handing it to the terminal.",
+                    )
+                    .await;
                     return;
                 }
             }
@@ -198,13 +235,13 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
             )
             .await
             else {
-                send(
+                send_error(
                     &mut ws,
-                    json!({"error": if request.project.is_some() {
+                    if request.project.is_some() {
                         "Choose an available project on the host."
                     } else {
                         "The host home directory is unavailable."
-                    }}),
+                    },
                 )
                 .await;
                 return;
@@ -236,24 +273,27 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         }
     };
     if cmd.resolve().is_err() {
-        send(
+        send_error(
             &mut ws,
-            json!({"error":"The terminal program could not be found on this host."}),
+            "The terminal program could not be found on this host.",
         )
         .await;
         return;
     }
     if !interactive_shell {
         let Ok(preview) = cmd.preview() else {
-            send(
-                &mut ws,
-                json!({"error":"The host could not prepare a terminal preview."}),
-            )
-            .await;
+            send_error(&mut ws, "The host could not prepare a terminal preview.").await;
             return;
         };
         if !allowed(&app, &id, generation)
-            || !send(&mut ws, json!({"review":preview,"cwd":cwd})).await
+            || !send(
+                &mut ws,
+                Control::Review {
+                    review: preview,
+                    cwd: cwd.clone(),
+                },
+            )
+            .await
         {
             return;
         }
@@ -265,7 +305,7 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
             }
             tokio::select! {biased;
                 _=revoked.changed()=>continue,
-                _=&mut review_timeout=>{send(&mut ws,json!({"error":"Terminal review expired. Open the terminal again."})).await;return;},
+                _=&mut review_timeout=>{send_error(&mut ws,"Terminal review expired. Open the terminal again.").await;return;},
                 msg=ws.recv()=>match msg{
                     Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
                     Some(Ok(Message::Text(s))) if matches!(serde_json::from_str::<Input>(&s),Ok(Input::Run))=>break,
@@ -293,7 +333,7 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
                     _=>return,
                 },
                 result=&mut acquire=>{
-                    if !matches!(result,Ok(Ok(()))){send(&mut ws,json!({"error":"Native session handoff was refused."})).await;return;}
+                    if !matches!(result,Ok(Ok(()))){send_error(&mut ws,"Native session handoff was refused.").await;return;}
                     break;
                 }
             }
@@ -312,11 +352,7 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         Terminal::start_with_line_capture(cwd, cmd, check, (24, 80), login_matcher)
     };
     let Ok((pty, screen, events)) = started else {
-        send(
-            &mut ws,
-            json!({"error":"The host could not start the terminal process."}),
-        )
-        .await;
+        send_error(&mut ws, "The host could not start the terminal process.").await;
         return;
     };
     pty.observe_echo();
@@ -324,7 +360,10 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         session.process(screen.clone(), events.clone());
     }
     let mut announced_running = false;
-    let mut viewport_changed = false;
+    let mut viewport_changed = true;
+    let mut full = true;
+    let mut sequence = 0u64;
+    let mut login_url = None;
     let mut scrolled = false;
     loop {
         if !allowed(&app, &id, generation) {
@@ -357,6 +396,11 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
                                 pty.resize((rows, cols));
                                 continue;
                             }
+                            Ok(Input::Resync) => {
+                                full = true;
+                                viewport_changed = true;
+                                continue;
+                            }
                             Ok(Input::Scroll { rows }) if scroll_allowed(rows) => {
                                 if screen.lock().unwrap().scroll_viewport(isize::from(rows)).is_err() { break; }
                                 scrolled = true;
@@ -380,24 +424,40 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
             update=async { viewport_changed || events.recv_async().await.is_ok() }=>{
                 if !update || !allowed(&app,&id,generation){break;}
                 viewport_changed = false;
-                let (frame, outcome, started) = {
+                let (frame, outcome) = {
                     let mut view = screen.lock().unwrap();
-                    let Ok(grid) = view.grid() else { break; };
-                    let frame = Viewport::new(grid, view.echo, view.take_captured_line());
-                    (frame, view.outcome.clone(), view.started())
+                    let frame = if view.started() {
+                        let Ok(update) = view.viewport_update(full) else { break; };
+                        let Some(next) = sequence.checked_add(1) else { break; };
+                        sequence = next;
+                        full = false;
+                        let new_line = view.take_captured_line();
+                        if let Some(line) = &new_line {
+                            login_url = Some(line.clone());
+                        }
+                        let line = if matches!(update, ox_terminal_grid::ViewportUpdate::Full(_)) {
+                            login_url.clone()
+                        } else {
+                            new_line
+                        };
+                        Some(WireViewport { sequence, update, echo: view.echo, login_url: line })
+                    } else {
+                        None
+                    };
+                    (frame, view.outcome.clone())
                 };
-                if !started {
+                let Some(frame) = frame else {
                     if outcome.is_some() {
-                        send(&mut ws, json!({"error":"The host could not start the terminal process."})).await;
+                        send_error(&mut ws, "The host could not start the terminal process.").await;
                         break;
                     }
                     continue;
-                }
+                };
                 if !announced_running {
-                    if !send(&mut ws, json!({"running":true})).await { break; }
+                    if !send(&mut ws, Control::Running { running: true }).await { break; }
                     announced_running = true;
                 }
-                let Ok(frame) = serde_json::to_string(&frame) else { break; };
+                let frame = frame.encode();
                 if frame.len() > MAX_OUTPUT_BYTES || !allowed(&app, &id, generation) {
                     break;
                 }
@@ -407,13 +467,13 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
                 };
                 tokio::select! {biased;
                     _ = revoked_access => break,
-                    sent = send_text(&mut ws, frame) => if !sent { break; }
+                    sent = send_message(&mut ws, Message::Binary(frame.into())) => if !sent { break; }
                 }
                 if let Some(result)=outcome{
                     if !allowed(&app, &id, generation) { break; }
                     match result{
-                        Ok(code)=>{send(&mut ws,json!({"exit":code})).await;}
-                        Err(_)=>{send(&mut ws,json!({"error":"The host could not start or continue this terminal."})).await;}
+                        Ok(code)=>{send(&mut ws, Control::Exit { exit: code }).await;}
+                        Err(_)=>{send_error(&mut ws,"The host could not start or continue this terminal.").await;}
                     }
                     break;
                 }

@@ -3,9 +3,44 @@
 //! Interactive shells start on open. Supplied commands still require the
 //! host's preview and a single Run answer.
 use crate::terminal_protocol::{
-    Event, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, TerminalKey, scroll_allowed, size_allowed,
+    Event, Input, MAX_COLS, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_ROWS, MIN_COLS, MIN_ROWS,
+    TerminalKey, Viewport, WireViewport, scroll_allowed, size_allowed,
 };
+use ox_terminal_grid::{ViewportState, ViewportUpdate};
 use std::{io, sync::Mutex};
+
+#[derive(Default)]
+pub(super) struct RemoteViewport {
+    state: ViewportState,
+    awaiting_full: bool,
+}
+
+pub(super) enum ViewportAction {
+    Show(Viewport),
+    Resync,
+    Wait,
+}
+
+impl RemoteViewport {
+    pub fn apply(&mut self, frame: WireViewport) -> ViewportAction {
+        if self.awaiting_full && matches!(frame.update, ViewportUpdate::Delta(_)) {
+            return ViewportAction::Wait;
+        }
+        if let Some(grid) = self.state.apply(frame.sequence, frame.update) {
+            self.awaiting_full = false;
+            ViewportAction::Show(Viewport {
+                grid: grid.clone(),
+                echo: frame.echo,
+                login_url: frame.login_url,
+            })
+        } else if self.awaiting_full {
+            ViewportAction::Wait
+        } else {
+            self.awaiting_full = true;
+            ViewportAction::Resync
+        }
+    }
+}
 
 /// One connection to `/api/operator`, opened with a signed terminal proof.
 ///
@@ -143,12 +178,12 @@ impl Operator {
     }
 
     /// Give the running process its viewport. The host closes the socket on a
-    /// size outside 8–60 rows by 20–180 columns, so it is refused here.
+    /// size outside the remote bounds, so it is refused here.
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
         self.gate.lock().unwrap().started()?;
         if !size_allowed(rows, cols) {
             return Err(refused(format!(
-                "Terminal size must be 8–60 rows by 20–180 columns, not {rows} by {cols}."
+                "Terminal size must be {MIN_ROWS}–{MAX_ROWS} rows by {MIN_COLS}–{MAX_COLS} columns, not {rows} by {cols}."
             )));
         }
         self.input
@@ -229,7 +264,54 @@ fn queue_error(error: flume::TrySendError<Input>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal_protocol::{MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS};
+
+    #[test]
+    fn viewport_gap_requests_resync_once_and_recovers_from_a_full_grid() {
+        use ox_terminal_grid::{Cell, Grid, Row, RowDelta};
+
+        let mut viewport = RemoteViewport::default();
+        let size = (MIN_ROWS, MIN_COLS);
+        let full = |sequence| WireViewport {
+            sequence,
+            update: ViewportUpdate::Full(Grid {
+                size,
+                cursor: None,
+                rows: vec![
+                    Row {
+                        cells: vec![Cell::default(); usize::from(MIN_COLS)],
+                        ..Row::default()
+                    };
+                    usize::from(MIN_ROWS)
+                ],
+                ..Grid::default()
+            }),
+            echo: None,
+            login_url: None,
+        };
+        let delta = |sequence| WireViewport {
+            sequence,
+            update: ViewportUpdate::Delta(RowDelta {
+                size,
+                cursor: Some((1, 2)),
+                rows: vec![],
+                presentation: Default::default(),
+            }),
+            echo: Some(false),
+            login_url: None,
+        };
+        assert!(matches!(viewport.apply(delta(1)), ViewportAction::Resync));
+        assert!(matches!(viewport.apply(full(2)), ViewportAction::Show(_)));
+        assert!(matches!(viewport.apply(delta(4)), ViewportAction::Resync));
+        assert!(matches!(viewport.apply(delta(3)), ViewportAction::Wait));
+        assert!(matches!(viewport.apply(full(2)), ViewportAction::Wait));
+        assert!(matches!(viewport.apply(delta(5)), ViewportAction::Wait));
+        assert!(matches!(viewport.apply(full(6)), ViewportAction::Show(_)));
+        let ViewportAction::Show(viewport) = viewport.apply(delta(7)) else {
+            panic!("expected updates to resume after the full viewport");
+        };
+        assert_eq!(viewport.grid.cursor, Some((1, 2)));
+        assert_eq!(viewport.echo, Some(false));
+    }
 
     fn fixture() -> (Operator, flume::Sender<Event>, flume::Receiver<Input>) {
         let (input, frames) = flume::bounded(64);

@@ -1,7 +1,8 @@
 //! Native paired client of a host's remote API, reached by the host's key.
 use crate::devices::{ClientIdentity, platform};
 use crate::terminal_protocol::{
-    Event, Input, MAX_OUTPUT_BYTES, OpenTerminal, TERMINAL_PROTOCOL_VERSION, VersionedOpenTerminal,
+    Control, Event, Input, MAX_OUTPUT_BYTES, Offers, OpenTerminal, TERMINAL_PROTOCOLS,
+    VersionedOpenTerminal, WireViewport,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
@@ -951,7 +952,7 @@ impl PairedClient {
         request: OpenTerminal,
     ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
         let request = serde_json::to_string(&VersionedOpenTerminal {
-            version: TERMINAL_PROTOCOL_VERSION,
+            protocols: Offers::local(),
             request,
         })?;
         let proof = self.proof("terminal", Some(&request)).await?;
@@ -960,10 +961,23 @@ impl PairedClient {
             .await?;
         let (keys, input) = flume::bounded::<Input>(64);
         let (updates, events) = flume::bounded(8);
+        // Recovery does not enqueue behind user input or keep its owner alive.
+        let (resync, recovery) = flume::bounded(1);
         let (mut out, mut incoming) = socket.split();
         tokio::spawn(async move {
             let send = async {
-                while let Ok(frame) = input.recv_async().await {
+                loop {
+                    let frame = tokio::select! {
+                        biased;
+                        request = recovery.recv_async() => {
+                            if request.is_err() { break; }
+                            Input::Resync
+                        }
+                        frame = input.recv_async() => {
+                            let Ok(frame) = frame else { break; };
+                            frame
+                        }
+                    };
                     out.send(Message::text(serde_json::to_string(&frame)?))
                         .await
                         .map_err(io::Error::other)?;
@@ -972,30 +986,67 @@ impl PairedClient {
             };
             let receive = async {
                 let mut started = false;
+                let mut selected = false;
+                let mut viewport = operator::RemoteViewport::default();
                 while let Some(frame) = incoming.next().await {
                     let frame = match frame {
                         Ok(frame) => frame,
                         Err(_) if !started => break,
                         Err(error) => return Err(io::Error::other(error)),
                     };
-                    match frame {
+                    let event = match frame {
                         Message::Text(text) => {
-                            let event = serde_json::from_str(&text)?;
-                            if matches!(&event, Event::Viewport(frame) if !frame.valid()) {
+                            let Ok(control) = serde_json::from_str::<Control>(&text) else {
+                                break;
+                            };
+                            match control {
+                                Control::Selected {
+                                    version,
+                                    capability,
+                                } if !selected
+                                    && TERMINAL_PROTOCOLS.iter().any(|protocol| {
+                                        protocol.version == version
+                                            && protocol.capability == capability
+                                    }) =>
+                                {
+                                    selected = true;
+                                    continue;
+                                }
+                                Control::Error { error } => Event::Error { error },
+                                _ if !selected => break,
+                                Control::Review { review, cwd } => Event::Review { review, cwd },
+                                Control::Running { running } => Event::Running { running },
+                                Control::Exit { exit } => Event::Exit { exit },
+                                Control::Unknown => Event::Unknown(serde::de::IgnoredAny),
+                                Control::Selected { .. } => break,
+                            }
+                        }
+                        Message::Binary(bytes) if selected && started => {
+                            let Some(frame) = WireViewport::decode(&bytes) else {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "Invalid terminal viewport",
                                 ));
+                            };
+                            match viewport.apply(frame) {
+                                operator::ViewportAction::Show(viewport) => {
+                                    Event::Viewport(viewport)
+                                }
+                                operator::ViewportAction::Resync => {
+                                    resync.send_async(()).await.map_err(io::Error::other)?;
+                                    continue;
+                                }
+                                operator::ViewportAction::Wait => continue,
                             }
-                            started |= matches!(
-                                event,
-                                Event::Review { .. } | Event::Running { .. } | Event::Error { .. }
-                            );
-                            updates.send_async(event).await.map_err(io::Error::other)?;
                         }
-                        Message::Ping(_) | Message::Pong(_) => (),
+                        Message::Ping(_) | Message::Pong(_) => continue,
                         _ => break,
-                    }
+                    };
+                    started |= matches!(
+                        event,
+                        Event::Review { .. } | Event::Running { .. } | Event::Error { .. }
+                    );
+                    updates.send_async(event).await.map_err(io::Error::other)?;
                 }
                 if !started {
                     let _ = updates

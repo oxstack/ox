@@ -151,24 +151,117 @@ fn native_desktop() {
     }
     let home = PathBuf::from(env::var_os("HOME").unwrap());
     rt.block_on(async {
-        let request = serde_json::to_string(&OpenTerminal::HostShell).unwrap();
+        for request in [
+            json!({"preset": "shell"}),
+            json!({"preset": "shell", "version": 2}),
+            json!({"preset": "shell", "protocols": {
+                "versions": [1],
+                "capabilities": ["binary-viewport-delta"],
+            }}),
+        ] {
+            let request = request.to_string();
+            let proof = client.proof("terminal", Some(&request)).await.unwrap();
+            let mut socket = client
+                .websocket("operator", json!({ "proof": proof, "request": request }))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(text) = frame else {
+                panic!("expected an error for an unsupported terminal protocol");
+            };
+            assert!(matches!(
+                serde_json::from_str::<Control>(&text).unwrap(),
+                Control::Error { error } if error.contains("terminal protocol versions")
+            ));
+        }
+    });
+    rt.block_on(async {
+        use ox_terminal_grid::ViewportUpdate;
+        let request = json!({
+            "preset": "shell",
+            "protocols": {
+                "versions": [1, 2, 3],
+                "capabilities": ["binary-viewport-delta", "future-codec"]
+            }
+        })
+        .to_string();
         let proof = client.proof("terminal", Some(&request)).await.unwrap();
         let mut socket = client
             .websocket("operator", json!({ "proof": proof, "request": request }))
             .await
             .unwrap();
-        let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let Message::Text(text) = frame else {
-            panic!("expected an error for the old terminal protocol");
+        async fn frame(socket: &mut Socket) -> Message {
+            tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        }
+        let Message::Text(selection) = frame(&mut socket).await else {
+            panic!("expected terminal protocol selection");
         };
         assert!(matches!(
-            serde_json::from_str::<Event>(&text).unwrap(),
-            Event::Error { error } if error.contains("terminal protocol versions")
+            serde_json::from_str::<Control>(&selection).unwrap(),
+            Control::Selected { version: 2, capability } if capability == "binary-viewport-delta"
         ));
+        let Message::Text(running) = frame(&mut socket).await else {
+            panic!("expected terminal startup");
+        };
+        assert!(matches!(
+            serde_json::from_str::<Control>(&running).unwrap(),
+            Control::Running { running: true }
+        ));
+        let Message::Binary(initial) = frame(&mut socket).await else {
+            panic!("expected initial terminal viewport");
+        };
+        let initial = WireViewport::decode(&initial).unwrap();
+        assert_eq!(initial.sequence, 1);
+        assert!(matches!(initial.update, ViewportUpdate::Full(_)));
+
+        let (rows, cols) = (
+            crate::terminal_protocol::MAX_ROWS,
+            crate::terminal_protocol::MAX_COLS,
+        );
+        socket
+            .send(Message::text(
+                serde_json::to_string(&Input::Resize { rows, cols }).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let mut sequence = initial.sequence;
+        loop {
+            let Message::Binary(bytes) = frame(&mut socket).await else {
+                panic!("expected resized terminal viewport");
+            };
+            let viewport = WireViewport::decode(&bytes).unwrap();
+            sequence += 1;
+            assert_eq!(viewport.sequence, sequence);
+            if matches!(viewport.update, ViewportUpdate::Full(grid) if grid.size == (rows, cols)) {
+                break;
+            }
+        }
+
+        socket
+            .send(Message::text(
+                serde_json::to_string(&Input::Resync).unwrap(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let Message::Binary(bytes) = frame(&mut socket).await else {
+                panic!("expected resynced terminal viewport");
+            };
+            let viewport = WireViewport::decode(&bytes).unwrap();
+            sequence += 1;
+            assert_eq!(viewport.sequence, sequence);
+            if matches!(viewport.update, ViewportUpdate::Full(grid) if grid.size == (rows, cols)) {
+                break;
+            }
+        }
     });
     let home_operator = rt
         .block_on(client.operator(OpenTerminal::HostShell))

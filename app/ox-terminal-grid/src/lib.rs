@@ -32,6 +32,12 @@ pub struct Grid {
     pub size: (u16, u16),
     pub cursor: Option<(u16, u16)>,
     pub rows: Vec<Row>,
+    #[serde(flatten)]
+    pub presentation: GridPresentation,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridPresentation {
     #[serde(default, skip_serializing_if = "CursorShape::is_block")]
     pub cursor_shape: CursorShape,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -42,6 +48,10 @@ pub struct Grid {
     pub background: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bracketed_paste: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mouse_tracking: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +158,77 @@ pub struct Cell {
     pub underline_color: Option<[u8; 3]>,
     #[serde(default, rename = "l", skip_serializing_if = "Option::is_none")]
     pub hyperlink: Option<String>,
+}
+
+/// Owned changes to an existing viewport. Row indexes are zero-based and sorted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RowDelta {
+    pub size: (u16, u16),
+    pub cursor: Option<(u16, u16)>,
+    pub rows: Vec<(u16, Row)>,
+    pub presentation: GridPresentation,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ViewportUpdate {
+    Full(Grid),
+    Delta(RowDelta),
+}
+
+/// Applies ordered updates without touching the last usable grid on a gap.
+#[derive(Default)]
+pub struct ViewportState {
+    current: Option<(u64, Grid)>,
+}
+
+impl ViewportState {
+    pub fn apply(&mut self, sequence: u64, update: ViewportUpdate) -> Option<&Grid> {
+        if sequence == 0
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|(last, _)| sequence <= *last)
+        {
+            return None;
+        }
+        match update {
+            ViewportUpdate::Full(grid) => {
+                let (height, width) = grid.size;
+                if grid.rows.len() != usize::from(height)
+                    || grid
+                        .rows
+                        .iter()
+                        .any(|row| row.cells.len() != usize::from(width))
+                    || grid.cursor.is_some_and(|(y, x)| y >= height || x >= width)
+                {
+                    return None;
+                }
+                self.current = Some((sequence, grid));
+            }
+            ViewportUpdate::Delta(delta) => {
+                let (last, grid) = self.current.as_mut()?;
+                if last.checked_add(1) != Some(sequence)
+                    || grid.size != delta.size
+                    || delta.rows.iter().any(|(y, row)| {
+                        *y >= grid.size.0 || row.cells.len() != usize::from(grid.size.1)
+                    })
+                    || delta.rows.windows(2).any(|rows| rows[0].0 >= rows[1].0)
+                    || delta
+                        .cursor
+                        .is_some_and(|(y, x)| y >= grid.size.0 || x >= grid.size.1)
+                {
+                    return None;
+                }
+                for (y, row) in delta.rows {
+                    grid.rows[usize::from(y)] = row;
+                }
+                grid.cursor = delta.cursor;
+                grid.presentation = delta.presentation;
+                *last = sequence;
+            }
+        }
+        self.current.as_ref().map(|(_, grid)| grid)
+    }
 }
 
 impl Grid {

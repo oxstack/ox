@@ -14,6 +14,7 @@ pub use presentation::{Rgb, TerminalTheme};
 
 use crate::{Cell, CellWidth, CursorShape, Grid, PromptMark, Row, Size, Underline};
 use ffi::*;
+use ox_terminal_grid::{RowDelta, ViewportUpdate};
 use std::{
     ffi::{c_int, c_void},
     io,
@@ -46,6 +47,7 @@ pub(crate) struct Engine {
     effects: NonNull<Effects>,
     history_match: Option<history::SearchCursor>,
     mouse: Option<mouse::MouseInput>,
+    viewport_reset: bool,
 }
 
 struct Effects {
@@ -127,6 +129,7 @@ impl Engine {
     pub(crate) fn new(size: Size) -> io::Result<Self> {
         let (rows, cols) = size;
         let mut engine = Self {
+            viewport_reset: true,
             terminal: null_mut(),
             render: null_mut(),
             rows: null_mut(),
@@ -203,6 +206,7 @@ impl Engine {
         if result.is_err() {
             unsafe { self.effects.as_mut().size = old_size };
         }
+        self.viewport_reset |= result.is_ok() && old_size != (rows, cols);
         result
     }
 
@@ -243,6 +247,24 @@ impl Engine {
     }
 
     pub(crate) fn grid(&mut self) -> io::Result<Grid> {
+        // A snapshot reader (for example session handoff) must leave dirty rows
+        // available to the owner of the incremental stream.
+        let ViewportUpdate::Full(grid) = self.read_viewport(true)? else {
+            unreachable!()
+        };
+        Ok(grid)
+    }
+
+    pub(crate) fn viewport_update(&mut self, full: bool) -> io::Result<ViewportUpdate> {
+        let update = self.read_viewport(full || self.viewport_reset)?;
+        checked("render clean", unsafe {
+            ghostty_render_state_clean(self.render)
+        })?;
+        self.viewport_reset = false;
+        Ok(update)
+    }
+
+    fn read_viewport(&mut self, full: bool) -> io::Result<ViewportUpdate> {
         // SAFETY: Ghostty owns the iterator views until the next render update.
         // All row and cell data is copied within this call, without modifying the terminal.
         unsafe {
@@ -275,9 +297,15 @@ impl Engine {
             let height = read(ghostty_render_state_get, self.render, RENDER_ROWS)?;
             let width = read(ghostty_render_state_get, self.render, RENDER_COLS)?;
             let palette = self.palette()?;
-            let mut rows = Vec::with_capacity(usize::from(height));
+            let mut rows = Vec::new();
+            let mut dirty = Vec::new();
             let mut scratch = vec![0; 32];
-            while ghostty_render_state_row_iterator_next(self.rows) {
+            let mut y = 0;
+            while if full {
+                ghostty_render_state_row_iterator_next(self.rows)
+            } else {
+                ghostty_render_state_row_iterator_next_dirty(self.rows, &mut y)
+            } {
                 let raw = read(ghostty_render_state_row_get, self.rows, ROW_RAW)?;
                 let mut wrapped = false;
                 checked(
@@ -307,19 +335,23 @@ impl Engine {
                     cells.push(self.cell(
                         &mut scratch,
                         &palette,
-                        rows.len() as u16,
+                        if full { rows.len() as u16 } else { y },
                         cells.len() as u16,
                     )?);
                 }
-                rows.push(Row {
+                let row = Row {
                     cells,
                     wrapped,
                     prompt,
-                });
+                };
+                if full {
+                    rows.push(row);
+                } else {
+                    dirty.push((y, row));
+                }
             }
-            Ok(Grid {
-                size: (height, width),
-                cursor,
+            let size = (height, width);
+            let presentation = ox_terminal_grid::GridPresentation {
                 cursor_shape: match read::<c_int>(
                     ghostty_render_state_get,
                     self.render,
@@ -334,7 +366,23 @@ impl Engine {
                 foreground: self.terminal_color(DATA_FG)?,
                 background: self.terminal_color(DATA_BG)?,
                 cursor_color: self.terminal_color(DATA_CURSOR_COLOR)?,
-                rows,
+                bracketed_paste: self.mode(MODE_BRACKETED_PASTE),
+                mouse_tracking: read(ghostty_terminal_get, self.terminal, DATA_MOUSE_TRACKING)?,
+            };
+            Ok(if full {
+                ViewportUpdate::Full(Grid {
+                    size,
+                    cursor,
+                    rows,
+                    presentation,
+                })
+            } else {
+                ViewportUpdate::Delta(RowDelta {
+                    size,
+                    cursor,
+                    rows: dirty,
+                    presentation,
+                })
             })
         }
     }

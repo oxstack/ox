@@ -96,6 +96,11 @@ impl Screen {
         self.engine.grid()
     }
 
+    /// Take the dirty rows for the incremental viewport consumer.
+    pub fn viewport_update(&mut self, full: bool) -> io::Result<ox_terminal_grid::ViewportUpdate> {
+        self.engine.viewport_update(full)
+    }
+
     pub fn size(&self) -> Size {
         self.engine.size()
     }

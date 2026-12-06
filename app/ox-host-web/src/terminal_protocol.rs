@@ -6,72 +6,78 @@ use std::path::PathBuf;
 /// The host ends the operator connection on an input frame outside these
 /// bounds, so a typed client refuses one before it costs the terminal.
 pub const MAX_KEY_BYTES: usize = 8192;
-pub(crate) const TERMINAL_PROTOCOL_VERSION: u16 = 2;
-/// The WebSocket frame ceiling the host upgrades the operator socket with.
+/// The WebSocket frame ceiling for client-to-host traffic.
 pub const MAX_FRAME_BYTES: usize = 32768;
-/// Only host-to-client snapshots need this ceiling. A fully styled 60×180
-/// grid with maximally escaped cell text fits in one message at this limit.
-#[cfg(any(feature = "client", test))]
-pub(crate) const MAX_OUTPUT_BYTES: usize = 3 * 1024 * 1024;
-#[cfg(any(feature = "client", test))]
-const MAX_CELL_BYTES: usize = 32;
-#[cfg(any(feature = "client", test))]
-const MAX_LOGIN_LINE_BYTES: usize = 8192;
+pub const MIN_ROWS: u16 = 8;
+pub const MAX_ROWS: u16 = 100;
+pub const MIN_COLS: u16 = 20;
+pub const MAX_COLS: u16 = 240;
+
+mod viewport_wire;
+pub(crate) use viewport_wire::{MAX_OUTPUT_BYTES, WireViewport};
+
+/// Negotiation is part of the request covered by the terminal proof.
+/// Keep each supported version's required codec here as new versions are added.
+pub(crate) const TERMINAL_PROTOCOLS: &[Selection] = &[Selection {
+    version: 2,
+    capability: "binary-viewport-delta",
+}];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub version: u16,
+    pub capability: &'static str,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Offers {
+    pub versions: Vec<u16>,
+    pub capabilities: Vec<String>,
+}
+
+impl Offers {
+    pub fn local() -> Self {
+        Self {
+            versions: TERMINAL_PROTOCOLS
+                .iter()
+                .map(|protocol| protocol.version)
+                .collect(),
+            capabilities: TERMINAL_PROTOCOLS
+                .iter()
+                .map(|protocol| protocol.capability.to_owned())
+                .collect(),
+        }
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub fn select(&self) -> Option<Selection> {
+        TERMINAL_PROTOCOLS
+            .iter()
+            .copied()
+            .filter(|protocol| {
+                self.versions.contains(&protocol.version)
+                    && self
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == protocol.capability)
+            })
+            .max_by_key(|protocol| protocol.version)
+    }
+}
 
 /// One scroll request moves at most a viewport. Positive deltas move down.
 pub fn scroll_allowed(rows: i16) -> bool {
     rows != 0 && rows.unsigned_abs() <= MAX_ROWS
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Materialized viewport delivered to the terminal view and sign-in consumers.
+#[derive(Debug)]
 pub struct Viewport {
     pub grid: Grid,
     pub echo: Option<bool>,
     /// A complete provider sign-in line captured before terminal wrapping.
     pub login_url: Option<String>,
 }
-
-impl Viewport {
-    #[cfg(any(feature = "server", test))]
-    pub(crate) fn new(mut grid: Grid, echo: Option<bool>, login_url: Option<String>) -> Self {
-        for cell in grid.rows.iter_mut().flat_map(|row| &mut row.cells) {
-            // Keep unusually long combining sequences within the wire budget.
-            if cell.text.len() > MAX_CELL_BYTES {
-                cell.text
-                    .truncate(cell.text.floor_char_boundary(MAX_CELL_BYTES));
-            }
-        }
-        Self {
-            grid,
-            echo,
-            login_url,
-        }
-    }
-
-    #[cfg(any(feature = "client", test))]
-    pub(crate) fn valid(&self) -> bool {
-        let (rows, cols) = self.grid.size;
-        size_allowed(rows, cols)
-            && self.grid.cursor.is_none_or(|(y, x)| y < rows && x < cols)
-            && self.grid.rows.len() == usize::from(rows)
-            && self.grid.rows.iter().all(|row| {
-                row.cells.len() == usize::from(cols)
-                    && row
-                        .cells
-                        .iter()
-                        .all(|cell| cell.text.len() <= MAX_CELL_BYTES)
-            })
-            && self
-                .login_url
-                .as_ref()
-                .is_none_or(|line| line.len() <= MAX_LOGIN_LINE_BYTES)
-    }
-}
-
-pub const MIN_ROWS: u16 = 8;
-pub const MAX_ROWS: u16 = 60;
-pub const MIN_COLS: u16 = 20;
-pub const MAX_COLS: u16 = 180;
 
 pub fn size_allowed(rows: u16, cols: u16) -> bool {
     (MIN_ROWS..=MAX_ROWS).contains(&rows) && (MIN_COLS..=MAX_COLS).contains(&cols)
@@ -285,7 +291,7 @@ impl OpenTerminal {
 
 #[derive(Serialize)]
 pub(crate) struct VersionedOpenTerminal {
-    pub version: u16,
+    pub protocols: Offers,
     #[serde(flatten)]
     pub request: OpenTerminal,
 }
@@ -299,6 +305,7 @@ pub enum Input {
     Paste { text: String },
     Resize { rows: u16, cols: u16 },
     Scroll { rows: i16 },
+    Resync,
     Cancel,
 }
 
@@ -329,9 +336,14 @@ impl TerminalKey {
         self.name.len() <= 64 && self.text.as_ref().is_none_or(|text| text.len() <= 128)
     }
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub enum Event {
+/// Text frames have an explicit tag. Binary frames carry only viewport updates.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Control {
+    Selected {
+        version: u16,
+        capability: String,
+    },
     Review {
         review: String,
         cwd: PathBuf,
@@ -339,19 +351,28 @@ pub enum Event {
     Running {
         running: bool,
     },
-    Viewport(Viewport),
     Error {
         error: String,
     },
     Exit {
-        #[serde(deserialize_with = "exit_code")]
+        #[serde(deserialize_with = "required_exit")]
         exit: Option<i32>,
     },
-    Unknown(serde::de::IgnoredAny),
+    #[serde(other)]
+    Unknown,
 }
 
-fn exit_code<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+fn required_exit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
     Option::deserialize(d)
+}
+
+pub enum Event {
+    Review { review: String, cwd: PathBuf },
+    Running { running: bool },
+    Viewport(Viewport),
+    Error { error: String },
+    Exit { exit: Option<i32> },
+    Unknown(serde::de::IgnoredAny),
 }
 
 #[cfg(test)]
@@ -360,118 +381,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn terminal_events_accept_new_metadata_without_treating_unknown_events_as_exit() {
+    fn terminal_events_require_tags_and_ignore_unknown_tags() {
+        assert!(serde_json::from_str::<Control>(r#"{"exit":null}"#).is_err());
+        assert!(serde_json::from_str::<Control>(r#"{"type":"exit"}"#).is_err());
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"screen":"legacy","echo":true}"#).unwrap(),
-            Event::Unknown(_)
+            serde_json::from_str::<Control>(r#"{"type":"heartbeat","exit":null}"#).unwrap(),
+            Control::Unknown
         ));
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"heartbeat":42}"#).unwrap(),
-            Event::Unknown(_)
+            serde_json::from_str::<Control>(r#"{"type":"exit","exit":null}"#).unwrap(),
+            Control::Exit { exit: None }
         ));
-        assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"exit":null}"#).unwrap(),
-            Event::Exit { exit: None }
-        ));
-    }
-
-    fn grid(rows: u16, cols: u16, mut cell: impl FnMut() -> ox_terminal_grid::Cell) -> Grid {
-        Grid {
-            size: (rows, cols),
-            cursor: Some((rows - 1, cols - 1)),
-            rows: (0..rows)
-                .map(|_| ox_terminal_grid::Row {
-                    cells: (0..cols).map(|_| cell()).collect(),
-                    wrapped: false,
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn viewport_round_trips_styles_widths_cursor_and_login_line() {
-        use ox_terminal_grid::Cell;
-        let mut grid = grid(MIN_ROWS, MIN_COLS, Cell::default);
-        grid.rows[0].cells[0] = Cell {
-            text: "界".into(),
-            width: CellWidth::Double,
-            foreground: Some([12, 34, 56]),
-            background: Some([78, 90, 12]),
-            bold: true,
-            italic: true,
-            inverse: true,
-            ..Cell::default()
-        };
-        grid.rows[0].cells[1].width = CellWidth::Continuation;
-        grid.rows[0].cells[2].text = "e\u{301}".into();
-        grid.rows[0].cells[3].text = format!("b{}", "\u{301}".repeat(MAX_CELL_BYTES));
-        grid.rows[0].cells[usize::from(MIN_COLS) - 1].width = CellWidth::WrapSpacer;
-        grid.rows[0].wrapped = true;
-        let line = "https://accounts.google.com/o/oauth2/auth?client_id=x";
-        let frame = Viewport::new(grid, Some(false), Some(line.into()));
-        let mut wire = serde_json::to_value(&frame).unwrap();
-        wire["revision"] = 1.into();
-        let Event::Viewport(mut decoded) = serde_json::from_value(wire).unwrap() else {
-            panic!("expected a viewport");
-        };
-        assert!(decoded.valid());
-        assert_eq!(decoded.grid, frame.grid);
-        assert_eq!(
-            decoded.grid.rows[0].cells[3].text,
-            format!("b{}", "\u{301}".repeat(15))
-        );
-        assert!(decoded.grid.contents().starts_with("界e\u{301}b"));
-        assert_eq!(decoded.echo, Some(false));
-        assert_eq!(
-            decoded.login_url.as_deref().and_then(antigravity_login_url),
-            Some(line)
-        );
-
-        decoded.grid.cursor = Some((MIN_ROWS, 0));
-        assert!(!decoded.valid());
-        decoded.grid.cursor = None;
-        decoded.grid.rows[0].cells.pop();
-        assert!(!decoded.valid());
-    }
-
-    #[test]
-    fn viewport_size_fits_a_single_output_message() {
-        use ox_terminal_grid::Cell;
-        let idle = Viewport::new(grid(24, 80, Cell::default), None, None);
-        let idle_bytes = serde_json::to_vec(&idle).unwrap().len();
-        assert!(idle_bytes < 7 * 1024, "{idle_bytes} idle bytes");
-        // Control bytes expand to six bytes each in JSON. Include all optional
-        // style fields and a maximal captured line to exercise the ceiling.
-        let mut maximal = Viewport::new(
-            grid(MAX_ROWS, MAX_COLS, || Cell {
-                text: "\0".repeat(MAX_CELL_BYTES),
-                width: CellWidth::Double,
-                foreground: Some([255; 3]),
-                background: Some([255; 3]),
-                bold: true,
-                italic: true,
-                inverse: true,
-                ..Cell::default()
-            }),
-            Some(false),
-            Some("\0".repeat(MAX_LOGIN_LINE_BYTES)),
-        );
-        for row in &mut maximal.grid.rows {
-            row.wrapped = true;
-        }
-        let wire = serde_json::to_vec(&maximal).unwrap();
-        assert!(wire.len() > MAX_FRAME_BYTES);
-        assert!(
-            wire.len() <= MAX_OUTPUT_BYTES,
-            "{} maximal bytes",
-            wire.len()
-        );
-        let Event::Viewport(decoded) = serde_json::from_slice(&wire).unwrap() else {
-            panic!("expected the maximal viewport");
-        };
-        assert!(decoded.valid());
     }
 
     #[test]
@@ -501,26 +421,30 @@ mod tests {
     // paired client. A change to either side has to keep them true.
     #[test]
     fn operator_events_from_the_host_reach_a_typed_client() {
-        let Event::Review { review, cwd } =
-            serde_json::from_str(r#"{"review":"ox login claude","cwd":"/work/ox"}"#).unwrap()
-        else {
+        let Control::Review { review, cwd } = serde_json::from_str(
+            r#"{"type":"review","review":"ox login claude","cwd":"/work/ox"}"#,
+        )
+        .unwrap() else {
             panic!("expected the review frame");
         };
         assert_eq!(review, "ox login claude");
         assert_eq!(cwd, PathBuf::from("/work/ox"));
 
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"running":true}"#).unwrap(),
-            Event::Running { running: true }
+            serde_json::from_str::<Control>(r#"{"type":"running","running":true}"#).unwrap(),
+            Control::Running { running: true }
         ));
 
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"error":"Terminal review expired."}"#).unwrap(),
-            Event::Error { .. }
+            serde_json::from_str::<Control>(
+                r#"{"type":"error","error":"Terminal review expired."}"#
+            )
+            .unwrap(),
+            Control::Error { .. }
         ));
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"exit":0}"#).unwrap(),
-            Event::Exit { exit: Some(0) }
+            serde_json::from_str::<Control>(r#"{"type":"exit","exit":0}"#).unwrap(),
+            Control::Exit { exit: Some(0) }
         ));
     }
 
@@ -546,6 +470,7 @@ mod tests {
             r#"{"type":"run"}"#,
             r#"{"type":"keys","text":"ls\r"}"#,
             r#"{"type":"resize","rows":8,"cols":20}"#,
+            r#"{"type":"resync"}"#,
             r#"{"type":"cancel"}"#,
         ] {
             serde_json::from_str::<Input>(frame).unwrap();
@@ -775,15 +700,28 @@ Paste code here if prompted > ";
     }
 
     #[test]
-    fn terminal_version_is_part_of_the_signed_launch_payload() {
+    fn terminal_protocol_offers_are_part_of_the_signed_launch_payload() {
         let request = VersionedOpenTerminal {
-            version: TERMINAL_PROTOCOL_VERSION,
+            protocols: Offers::local(),
             request: OpenTerminal::HostShell,
         };
         assert_eq!(
             serde_json::to_value(request).unwrap(),
-            json!({"version": TERMINAL_PROTOCOL_VERSION, "preset": "shell"})
+            json!({"protocols": {"versions": [2], "capabilities": ["binary-viewport-delta"]}, "preset": "shell"})
         );
+    }
+
+    #[test]
+    fn negotiation_uses_a_common_version_and_capability() {
+        let mut peer = Offers::local();
+        peer.versions.extend([1, 3, u16::MAX]);
+        peer.capabilities.push("future-codec".into());
+        assert_eq!(peer.select(), Some(TERMINAL_PROTOCOLS[0]));
+        peer.versions.retain(|&version| version != 2);
+        assert_eq!(peer.select(), None);
+        peer.versions.push(2);
+        peer.capabilities.swap_remove(0);
+        assert_eq!(peer.select(), None);
     }
 
     #[test]

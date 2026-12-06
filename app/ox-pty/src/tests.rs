@@ -503,3 +503,47 @@ fn ghostty_encodes_kitty_presses_and_repeats() {
     engine.process(b"\x1b[<u");
     assert_eq!(engine.encode_key(shifted).unwrap(), b"A");
 }
+
+#[test]
+fn ghostty_viewport_updates_use_dirty_rows_and_reset_after_resize_or_resync() {
+    use ox_terminal_grid::{ViewportState, ViewportUpdate};
+
+    let mut engine = super::ghostty::Engine::new((8, 20)).unwrap();
+    let mut client = ViewportState::default();
+    let initial = engine.viewport_update(false).unwrap();
+    assert!(matches!(initial, ViewportUpdate::Full(_)));
+    client.apply(1, initial).unwrap();
+
+    engine.process(b"\x1b[3;2Hnew");
+    // A concurrent handoff snapshot reader leaves dirty rows available.
+    let expected = engine.grid().unwrap();
+    let update = engine.viewport_update(false).unwrap();
+    let ViewportUpdate::Delta(delta) = &update else {
+        panic!("expected dirty rows");
+    };
+    assert!(delta.rows.len() < usize::from(delta.size.0));
+    assert!(delta.rows.iter().any(|(index, _)| *index == 2));
+    assert_eq!(client.apply(2, update), Some(&expected));
+
+    engine.process(b"\x1b[1;1H");
+    let update = engine.viewport_update(false).unwrap();
+    let ViewportUpdate::Delta(delta) = &update else {
+        panic!("expected an incremental update after moving the cursor");
+    };
+    assert!(delta.rows.len() < usize::from(delta.size.0));
+    assert_eq!(client.apply(3, update).unwrap().cursor, Some((0, 0)));
+
+    let ViewportUpdate::Delta(idle) = engine.viewport_update(false).unwrap() else {
+        panic!("expected an incremental idle update");
+    };
+    assert!(idle.rows.is_empty());
+
+    engine.resize((9, 21)).unwrap();
+    let update = engine.viewport_update(false).unwrap();
+    assert!(matches!(update, ViewportUpdate::Full(_)));
+    assert_eq!(client.apply(4, update).unwrap().size, (9, 21));
+
+    let update = engine.viewport_update(true).unwrap();
+    assert!(matches!(update, ViewportUpdate::Full(_)));
+    assert_eq!(client.apply(7, update), Some(&engine.grid().unwrap()));
+}

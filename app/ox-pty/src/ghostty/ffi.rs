@@ -116,6 +116,7 @@ unsafe extern "C" {
     ) -> ResultCode;
     pub(super) fn ghostty_render_state_free(state: Handle);
     pub(super) fn ghostty_render_state_update(state: Handle, terminal: Handle) -> ResultCode;
+    pub(super) fn ghostty_render_state_clean(state: Handle) -> ResultCode;
     pub(super) fn ghostty_render_state_get(
         state: Handle,
         kind: c_int,
@@ -127,6 +128,7 @@ unsafe extern "C" {
     ) -> ResultCode;
     pub(super) fn ghostty_render_state_row_iterator_free(rows: Handle);
     pub(super) fn ghostty_render_state_row_iterator_next(rows: Handle) -> bool;
+    pub(super) fn ghostty_render_state_row_iterator_next_dirty(rows: Handle, y: *mut u16) -> bool;
     pub(super) fn ghostty_render_state_row_get(
         rows: Handle,
         kind: c_int,

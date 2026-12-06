@@ -101,11 +101,11 @@ fn theme_queries_and_grid_use_effective_colors() {
     engine
         .process(b"\x1b]10;#112233\x07\x1b]4;1;#778899\x07\x1b[31;58;5;1;4:3;2;5;8;9;53mX\x1b[5 q");
     let grid = engine.grid().unwrap();
-    assert_eq!(grid.foreground, Some([0x11, 0x22, 0x33]));
-    assert_eq!(grid.background, Some([4, 5, 6]));
-    assert_eq!(grid.cursor_color, Some([7, 8, 9]));
-    assert_eq!(grid.cursor_shape, CursorShape::Bar);
-    assert!(grid.cursor_blink);
+    assert_eq!(grid.presentation.foreground, Some([0x11, 0x22, 0x33]));
+    assert_eq!(grid.presentation.background, Some([4, 5, 6]));
+    assert_eq!(grid.presentation.cursor_color, Some([7, 8, 9]));
+    assert_eq!(grid.presentation.cursor_shape, CursorShape::Bar);
+    assert!(grid.presentation.cursor_blink);
     let cell = &grid.rows[0].cells[0];
     assert_eq!(cell.foreground, Some([0x77, 0x88, 0x99]));
     assert_eq!(cell.underline_color, cell.foreground);
@@ -114,10 +114,10 @@ fn theme_queries_and_grid_use_effective_colors() {
 
     engine.process(b"\x1b]110\x07\x1b]104;1\x07\x1b[4 q");
     let grid = engine.grid().unwrap();
-    assert_eq!(grid.foreground, Some([1, 2, 3]));
+    assert_eq!(grid.presentation.foreground, Some([1, 2, 3]));
     assert_eq!(grid.rows[0].cells[0].foreground, Some([30, 40, 50]));
-    assert_eq!(grid.cursor_shape, CursorShape::Underline);
-    assert!(!grid.cursor_blink);
+    assert_eq!(grid.presentation.cursor_shape, CursorShape::Underline);
+    assert!(!grid.presentation.cursor_blink);
 }
 
 #[test]

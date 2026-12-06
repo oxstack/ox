@@ -7,7 +7,9 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::Root;
-use ox_host_web::terminal_protocol::{Event, Grid, Input, MAX_ROWS, OpenTerminal, TerminalKey};
+use ox_host_web::terminal_protocol::{
+    Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal, TerminalKey,
+};
 
 pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Result<(), String> {
     let title = format!("OX Terminal · {}", host.name);
@@ -208,7 +210,10 @@ impl Render for Panel {
         let width = display::cell_advance(cx, &font, font_size);
         if self.running {
             let (rows, cols) = dimensions(w, width);
-            let sz = (rows.clamp(8, 60), cols.clamp(20, 180));
+            let sz = (
+                rows.clamp(MIN_ROWS, MAX_ROWS),
+                cols.clamp(MIN_COLS, MAX_COLS),
+            );
             if self.size != Some(sz)
                 && self.send(Input::Resize {
                     rows: sz.0,
