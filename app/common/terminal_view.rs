@@ -419,6 +419,7 @@ impl Display {
         font: &Font,
         font_size: Pixels,
         cell_size: Size<Pixels>,
+        cursor_visible: bool,
     ) {
         if self
             .gesture
@@ -437,10 +438,7 @@ impl Display {
         for (y, source) in grid.rows.iter().enumerate() {
             let cursor = grid
                 .cursor
-                .filter(|_| {
-                    grid.presentation.cursor_shape == CursorShape::Block
-                        && (!grid.presentation.cursor_blink || flash_on())
-                })
+                .filter(|_| grid.presentation.cursor_shape == CursorShape::Block && cursor_visible)
                 .filter(|(row, _)| usize::from(*row) == y)
                 .map(|(_, col)| col);
             match self.rows.get_mut(y) {
@@ -451,6 +449,7 @@ impl Display {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn view<V: 'static>(
         &mut self,
         grid: &Grid,
@@ -458,6 +457,7 @@ impl Display {
         font: Font,
         font_size: Pixels,
         cell_size: Size<Pixels>,
+        motion: bool,
         cx: &mut Context<V>,
     ) -> impl IntoElement + use<V> {
         load_terminal_symbols(cx);
@@ -469,13 +469,19 @@ impl Display {
         ];
         let mut cursor_colors = colors;
         cursor_colors[2] = color(grid.presentation.cursor_color, accent);
-        self.prepare(grid, cursor_colors, &font, font_size, cell_size);
+        let flash = !motion || flash_on();
+        let cursor_visible = !grid.presentation.cursor_blink || flash;
+        self.prepare(
+            grid,
+            cursor_colors,
+            &font,
+            font_size,
+            cell_size,
+            cursor_visible,
+        );
         let cursor = grid
             .cursor
-            .filter(|_| {
-                grid.presentation.cursor_shape != CursorShape::Block
-                    && (!grid.presentation.cursor_blink || flash_on())
-            })
+            .filter(|_| grid.presentation.cursor_shape != CursorShape::Block && cursor_visible)
             .map(|(row, col)| (row, col, grid.presentation.cursor_shape, cursor_colors[2]));
         let blinking = grid.presentation.cursor_blink && grid.cursor.is_some()
             || grid
@@ -501,7 +507,8 @@ impl Display {
             usize::from(grid.size.1),
             gesture,
             cursor,
-            blinking.then(|| self.blink_timer.clone()),
+            flash,
+            (motion && blinking).then(|| self.blink_timer.clone()),
             self.pointer.clone(),
             move |cx| cx.notify(entity.entity_id()),
         )
@@ -746,6 +753,7 @@ fn render_grid(
     cols: usize,
     gesture: Rc<RefCell<Gesture>>,
     cursor: Option<(u16, u16, CursorShape, u32)>,
+    flash: bool,
     blink_timer: Option<Rc<std::cell::Cell<bool>>>,
     pointer: Option<PointerHandler>,
     notify: impl Fn(&mut App) + 'static,
@@ -863,7 +871,7 @@ fn render_grid(
                     }
 
                     for cell in &row.cells {
-                        if cell.invisible || cell.blink && !flash_on() {
+                        if cell.invisible || cell.blink && !flash {
                             continue;
                         }
                         let glyph = &row.text[cell.bytes.clone()];
@@ -1188,6 +1196,7 @@ mod tests {
             &gpui::font("monospace"),
             px(13.),
             size(px(8.25), px(18.)),
+            true,
         );
         display
     }
@@ -1327,18 +1336,18 @@ mod tests {
         let font = gpui::font("monospace");
         let metrics = size(px(8.25), px(18.));
         grid.cursor = Some((1, 0));
-        display.prepare(&grid, COLORS, &font, px(13.), metrics);
+        display.prepare(&grid, COLORS, &font, px(13.), metrics, true);
         assert!(!Rc::ptr_eq(&display.rows[0], &previous[0]));
         assert!(!Rc::ptr_eq(&display.rows[1], &previous[1]));
         assert!(Rc::ptr_eq(&display.rows[2], &previous[2]));
         let point = Position { row: 2, column: 0 };
         display.gesture.borrow_mut().selection = Some(Selection(point, point));
-        display.prepare(&grid, COLORS, &font, px(14.), size(px(9.), px(19.)));
+        display.prepare(&grid, COLORS, &font, px(14.), size(px(9.), px(19.)), true);
         assert!(!Rc::ptr_eq(&display.rows[2], &previous[2]));
         assert_eq!(display.selected_text(&grid).as_deref(), Some("C"));
         grid.rows[2].cells[0].text = "D".into();
         assert_eq!(display.selected_text(&grid), None);
-        display.prepare(&grid, COLORS, &font, px(14.), size(px(9.), px(19.)));
+        display.prepare(&grid, COLORS, &font, px(14.), size(px(9.), px(19.)), true);
         assert_eq!(display.gesture.borrow().selection, None);
     }
 

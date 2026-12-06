@@ -321,6 +321,7 @@ pub(crate) fn save_arcade_best_scores(
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn confirm_multiline_terminal_paste() -> bool {
+    // The phone asks before a multiline paste in an unbracketed terminal by default.
     store::load_confirm_multiline_terminal_paste().unwrap_or(true)
 }
 

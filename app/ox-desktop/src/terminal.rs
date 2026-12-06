@@ -667,6 +667,7 @@ impl Render for Panel {
                                 font,
                                 font_size,
                                 cells,
+                                p.motion,
                                 cx,
                             )
                         })),

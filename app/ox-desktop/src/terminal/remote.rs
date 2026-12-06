@@ -514,8 +514,15 @@ impl Render for Panel {
                         }
                     }))
                     .children(self.grid.as_ref().map(|grid| {
-                        self.display
-                            .view(grid, [p.fg, p.bg, p.accent], font, font_size, cells, cx)
+                        self.display.view(
+                            grid,
+                            [p.fg, p.bg, p.accent],
+                            font,
+                            font_size,
+                            cells,
+                            p.motion,
+                            cx,
+                        )
                     })),
             ),
         )

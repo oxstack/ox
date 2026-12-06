@@ -778,6 +778,7 @@ impl Terminal {
                     font,
                     font_size,
                     size(width, line),
+                    palette.motion,
                     cx,
                 )
             }))
