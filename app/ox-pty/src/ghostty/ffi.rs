@@ -10,7 +10,8 @@ pub(super) const NO_VALUE: ResultCode = -4;
 
 pub(super) const OPT_USERDATA: c_int = 1;
 pub(super) const OPT_WRITE_PTY: c_int = 2;
-pub(super) const OPT_SCROLLBACK_MAX_LINES: c_int = 29;
+pub(super) const OPT_SIZE: c_int = 7;
+pub(super) const OPT_SCROLLBACK_MAX_BYTES: c_int = 28;
 pub(super) const DATA_MODE: c_int = 37;
 pub(super) const MODE_CURSOR_KEYS: u16 = 1;
 pub(super) const MODE_BRACKETED_PASTE: u16 = 2004;
@@ -37,6 +38,14 @@ pub(super) const CELL_WIDE: c_int = 3;
 pub(super) const WIDE_LEAD: c_int = 1;
 pub(super) const WIDE_TAIL: c_int = 2;
 pub(super) const WIDE_HEAD: c_int = 3;
+
+#[repr(C)]
+pub(super) struct SizeReport {
+    pub rows: u16,
+    pub cols: u16,
+    pub cell_width: u32,
+    pub cell_height: u32,
+}
 
 #[repr(C)]
 pub(super) struct Mode {
@@ -136,4 +145,70 @@ unsafe extern "C" {
     ) -> ResultCode;
     pub(super) fn ghostty_cell_get(cell: u64, kind: c_int, out: *mut c_void) -> ResultCode;
     pub(super) fn ghostty_row_get(row: u64, kind: c_int, out: *mut c_void) -> ResultCode;
+}
+
+// key/event.h and key/encoder.h.
+pub(super) const KEY_UNIDENTIFIED: c_int = 0;
+pub(super) const KEY_BACKSPACE: c_int = 53;
+pub(super) const KEY_ENTER: c_int = 58;
+pub(super) const KEY_SPACE: c_int = 63;
+pub(super) const KEY_TAB: c_int = 64;
+pub(super) const KEY_DELETE: c_int = 68;
+pub(super) const KEY_END: c_int = 69;
+pub(super) const KEY_HOME: c_int = 71;
+pub(super) const KEY_INSERT: c_int = 72;
+pub(super) const KEY_PAGE_DOWN: c_int = 73;
+pub(super) const KEY_PAGE_UP: c_int = 74;
+pub(super) const KEY_ARROW_DOWN: c_int = 75;
+pub(super) const KEY_ARROW_LEFT: c_int = 76;
+pub(super) const KEY_ARROW_RIGHT: c_int = 77;
+pub(super) const KEY_ARROW_UP: c_int = 78;
+pub(super) const KEY_ESCAPE: c_int = 120;
+pub(super) const KEY_F1: c_int = 121;
+pub(super) const KEY_PRESS: c_int = 1;
+pub(super) const KEY_REPEAT: c_int = 2;
+pub(super) const MOD_SHIFT: u16 = 1 << 0;
+pub(super) const MOD_CTRL: u16 = 1 << 1;
+pub(super) const MOD_ALT: u16 = 1 << 2;
+pub(super) const MOD_SUPER: u16 = 1 << 3;
+pub(super) const KEY_OPT_MACOS_OPTION_AS_ALT: c_int = 7;
+pub(super) const OPTION_AS_ALT_TRUE: c_int = 1;
+
+#[repr(C)]
+pub(super) struct Utf8 {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+unsafe extern "C" {
+    pub(super) fn ghostty_key_encoder_new(allocator: *const c_void, out: *mut Handle)
+    -> ResultCode;
+    pub(super) fn ghostty_key_encoder_free(encoder: Handle);
+    pub(super) fn ghostty_key_encoder_set_from_terminal(
+        encoder: Handle,
+        terminal: Handle,
+    ) -> ResultCode;
+    pub(super) fn ghostty_key_encoder_set(
+        encoder: Handle,
+        option: c_int,
+        value: *const c_void,
+    ) -> ResultCode;
+    pub(super) fn ghostty_key_encoder_encode(
+        encoder: Handle,
+        event: Handle,
+        buf: *mut u8,
+        len: usize,
+        written: *mut usize,
+    ) -> ResultCode;
+    pub(super) fn ghostty_key_event_new(allocator: *const c_void, out: *mut Handle) -> ResultCode;
+    pub(super) fn ghostty_key_event_free(event: Handle);
+    pub(super) fn ghostty_key_event_set_key(event: Handle, key: c_int) -> ResultCode;
+    pub(super) fn ghostty_key_event_set_action(event: Handle, action: c_int) -> ResultCode;
+    pub(super) fn ghostty_key_event_set_mods(event: Handle, mods: u16) -> ResultCode;
+    pub(super) fn ghostty_key_event_set_consumed_mods(event: Handle, mods: u16) -> ResultCode;
+    pub(super) fn ghostty_key_event_set_unshifted_codepoint(
+        event: Handle,
+        codepoint: u32,
+    ) -> ResultCode;
+    pub(super) fn ghostty_key_event_set_utf8(event: Handle, utf8: Utf8) -> ResultCode;
 }

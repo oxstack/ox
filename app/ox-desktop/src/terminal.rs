@@ -1,5 +1,6 @@
 //! A user-operated local PTY. No host protocol, conversation or telemetry uses its input/output.
 use crate::appearance::Step;
+#[path = "../../common/terminal_view.rs"]
 mod display;
 mod remote;
 use ox_pty as pty;
@@ -116,7 +117,11 @@ const FONT: &str = if cfg!(target_os = "macos") {
 fn dimensions(window: &Window, cx: &App) -> pty::Size {
     let width = cx
         .text_system()
-        .advance(cx.text_system().resolve_font(&font(FONT)), px(13.), 'M')
+        .advance(
+            cx.text_system().resolve_font(&font(FONT)),
+            Palette::get(cx).text(Step::Ui),
+            'M',
+        )
         .map_or(8., |s| f32::from(s.width).max(1.));
     let viewport = window.viewport_size();
     (
@@ -200,8 +205,21 @@ impl Panel {
             cx.read_from_clipboard()
                 .and_then(|c| c.text())
                 .map(|text| modes.encode_paste(&text))
+        } else if m.platform {
+            None
         } else {
-            key_bytes(key, modes.application_cursor)
+            locked
+                .encode_key(pty::KeyEvent {
+                    key: &key.key,
+                    utf8: key.key_char.as_deref(),
+                    shift: m.shift,
+                    control: m.control,
+                    alt: m.alt,
+                    platform: m.platform,
+                    repeat: event.is_held,
+                })
+                .ok()
+                .filter(|bytes| !bytes.is_empty())
         };
         let Some(bytes) = bytes else {
             return;
@@ -214,20 +232,6 @@ impl Panel {
         }
         cx.stop_propagation();
     }
-}
-
-fn key_bytes(k: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
-    let m = k.modifiers;
-    ox_host_web::terminal_protocol::key_text(
-        &k.key,
-        k.key_char.as_deref(),
-        m.control,
-        m.alt,
-        m.shift,
-        m.platform,
-        app_cursor,
-    )
-    .map(String::into_bytes)
 }
 
 impl Render for Panel {
@@ -254,7 +258,10 @@ impl Render for Panel {
                 tty.resize(dimensions(window, cx));
             }
             let grid = screen.lock().unwrap().grid();
-            let lines = grid.map_or_else(|_| Vec::new(), |grid| display::rows(&grid, p));
+            let lines = grid.map_or_else(
+                |_| Vec::new(),
+                |grid| display::rows(&grid, p.fg, p.bg, p.accent),
+            );
             let status = self
                 .status
                 .clone()

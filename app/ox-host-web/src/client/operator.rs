@@ -2,7 +2,9 @@
 //!
 //! Interactive shells start on open. Supplied commands still require the
 //! host's preview and a single Run answer.
-use crate::terminal_protocol::{Event, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, size_allowed};
+use crate::terminal_protocol::{
+    Event, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, TerminalKey, scroll_allowed, size_allowed,
+};
 use std::{io, sync::Mutex};
 
 /// One connection to `/api/operator`, opened with a signed terminal proof.
@@ -94,13 +96,38 @@ impl Operator {
     /// over 8 KiB of text or over the socket's 32 KiB frame, so an oversized
     /// paste is refused here instead.
     pub fn keys(&self, text: &str) -> io::Result<()> {
+        self.send_text(text, false)
+    }
+
+    pub fn paste(&self, text: &str) -> io::Result<()> {
+        self.send_text(text, true)
+    }
+
+    pub fn key(&self, event: TerminalKey) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if !event.fits_frame() {
+            return Err(refused(
+                "Terminal keystroke exceeds the operator frame size.",
+            ));
+        }
+        self.input
+            .try_send(Input::Key { event })
+            .map_err(queue_error)
+    }
+
+    fn send_text(&self, text: &str, paste: bool) -> io::Result<()> {
         self.gate.lock().unwrap().started()?;
         if text.len() > MAX_KEY_BYTES {
             return Err(refused(format!(
                 "Terminal input is limited to {MAX_KEY_BYTES} bytes per frame."
             )));
         }
-        let frame = Input::Keys { text: text.into() };
+        let text = text.into();
+        let frame = if paste {
+            Input::Paste { text }
+        } else {
+            Input::Keys { text }
+        };
         // Escaped control bytes can make the JSON larger than the text; the
         // host's WebSocket would drop such a frame and the terminal with it.
         if serde_json::to_string(&frame)
@@ -126,6 +153,17 @@ impl Operator {
         }
         self.input
             .try_send(Input::Resize { rows, cols })
+            .map_err(queue_error)
+    }
+
+    /// Move the host's viewport through its scrollback, in terminal rows.
+    pub fn scroll(&self, rows: i16) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if !scroll_allowed(rows) {
+            return Err(refused("Invalid terminal scroll distance."));
+        }
+        self.input
+            .try_send(Input::Scroll { rows })
             .map_err(queue_error)
     }
 }
@@ -279,6 +317,21 @@ mod tests {
         operator.try_next().unwrap();
         operator.keys("x").unwrap();
         assert!(matches!(frames.try_recv().unwrap(), Input::Keys { .. }));
+    }
+
+    #[test]
+    fn scroll_is_only_sent_for_a_running_terminal() {
+        let (operator, host, frames) = fixture();
+        assert!(operator.scroll(-1).is_err());
+        running(&operator, &host, &frames);
+        assert!(operator.scroll(0).is_err());
+        assert!(operator.scroll(MAX_ROWS as i16 + 1).is_err());
+        operator.scroll(-12).unwrap();
+        assert!(matches!(frames.try_recv(), Ok(Input::Scroll { rows: -12 })));
+        host.send(Event::Exit { exit: None }).unwrap();
+        operator.try_next().unwrap();
+        assert!(operator.scroll(1).is_err());
+        assert!(frames.try_recv().is_err());
     }
 
     #[test]

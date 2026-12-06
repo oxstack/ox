@@ -1,6 +1,8 @@
 mod ffi;
+mod key;
+pub use key::KeyEvent;
 
-use crate::Size;
+use crate::{Cell, CellWidth, Grid, Row, Size};
 use ffi::*;
 use std::{
     ffi::{c_int, c_void},
@@ -8,69 +10,6 @@ use std::{
     ptr::{NonNull, from_mut, from_ref, null, null_mut},
     slice,
 };
-
-/// An owned viewport. It remains valid as the terminal writes, resizes or scrolls.
-#[derive(Debug)]
-pub struct Grid {
-    pub size: Size,
-    pub cursor: Option<(u16, u16)>,
-    pub rows: Vec<Row>,
-}
-
-#[derive(Debug)]
-pub struct Row {
-    pub cells: Vec<Cell>,
-    pub wrapped: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CellWidth {
-    Single,
-    Double,
-    Continuation,
-    WrapSpacer,
-}
-
-#[derive(Debug)]
-pub struct Cell {
-    pub text: String,
-    pub width: CellWidth,
-    pub foreground: Option<[u8; 3]>,
-    pub background: Option<[u8; 3]>,
-    pub bold: bool,
-    pub italic: bool,
-    pub inverse: bool,
-}
-
-impl Grid {
-    /// Plain viewport text for the current remote terminal frame.
-    pub fn contents(&self) -> String {
-        let mut text = String::new();
-        for row in &self.rows {
-            let occupied = row.cells.iter().rposition(|cell| !cell.text.is_empty());
-            let end = if row.wrapped {
-                row.cells.len()
-            } else {
-                occupied.map_or(0, |column| column + 1)
-            };
-            for cell in &row.cells[..end] {
-                if matches!(cell.width, CellWidth::Continuation | CellWidth::WrapSpacer) {
-                    continue;
-                }
-                if cell.text.is_empty() {
-                    text.push(' ');
-                } else {
-                    text.push_str(&cell.text);
-                }
-            }
-            if !row.wrapped {
-                text.push('\n');
-            }
-        }
-        text.truncate(text.trim_end_matches('\n').len());
-        text
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct InputModes {
@@ -94,7 +33,11 @@ pub(crate) struct Engine {
     render: Handle,
     rows: Handle,
     cells: Handle,
-    replies: NonNull<Vec<u8>>,
+    effects: NonNull<Effects>,
+}
+
+struct Effects {
+    replies: Vec<u8>,
     size: Size,
 }
 
@@ -111,7 +54,7 @@ impl Drop for Engine {
             ghostty_render_state_row_iterator_free(self.rows);
             ghostty_render_state_free(self.render);
             ghostty_terminal_free(self.terminal);
-            drop(Box::from_raw(self.replies.as_ptr()));
+            drop(Box::from_raw(self.effects.as_ptr()));
         }
     }
 }
@@ -141,10 +84,30 @@ unsafe fn read<T: Default>(
 
 unsafe extern "C" fn write_pty(_: Handle, userdata: *mut c_void, data: *const u8, len: usize) {
     if len != 0 {
-        // SAFETY: Ghostty calls with the registered Vec and a readable reply buffer.
-        unsafe { &mut *userdata.cast::<Vec<u8>>() }
+        // SAFETY: Ghostty calls with the registered state and a readable reply buffer.
+        let effects = unsafe { &mut *userdata.cast::<Effects>() };
+        effects
+            .replies
             .extend_from_slice(unsafe { slice::from_raw_parts(data, len) });
     }
+}
+
+unsafe extern "C" fn report_size(
+    _: Handle,
+    userdata: *mut c_void,
+    output: *mut SizeReport,
+) -> bool {
+    // SAFETY: Ghostty calls with the registered state and storage for the report.
+    let (rows, cols) = unsafe { (*userdata.cast::<Effects>()).size };
+    unsafe {
+        output.write(SizeReport {
+            rows,
+            cols,
+            cell_width: 0,
+            cell_height: 0,
+        });
+    }
+    true
 }
 
 impl Engine {
@@ -155,8 +118,10 @@ impl Engine {
             render: null_mut(),
             rows: null_mut(),
             cells: null_mut(),
-            replies: NonNull::new(Box::into_raw(Box::new(Vec::new()))).unwrap(),
-            size,
+            effects: NonNull::from(Box::leak(Box::new(Effects {
+                replies: Vec::new(),
+                size,
+            }))),
         };
         // SAFETY: Out pointers are initialized to null for cleanup on failure.
         // Options take a direct pointer for callbacks/userdata and copy scalar settings.
@@ -170,7 +135,7 @@ impl Engine {
                 ghostty_terminal_set(
                     engine.terminal,
                     OPT_USERDATA,
-                    engine.replies.as_ptr().cast(),
+                    engine.effects.as_ptr().cast(),
                 ),
             )?;
             checked(
@@ -178,11 +143,16 @@ impl Engine {
                 ghostty_terminal_set(engine.terminal, OPT_WRITE_PTY, write_pty as *const c_void),
             )?;
             checked(
+                "size callback",
+                ghostty_terminal_set(engine.terminal, OPT_SIZE, report_size as *const c_void),
+            )?;
+            checked(
                 "scrollback limit",
                 ghostty_terminal_set(
                     engine.terminal,
-                    OPT_SCROLLBACK_MAX_LINES,
-                    from_ref(&300_usize).cast(),
+                    OPT_SCROLLBACK_MAX_BYTES,
+                    // Match Ghostty's default scrollback allocation.
+                    from_ref(&50_000_000_usize).cast(),
                 ),
             )?;
             checked(
@@ -202,16 +172,21 @@ impl Engine {
     }
 
     pub(crate) fn size(&self) -> Size {
-        self.size
+        // SAFETY: Callbacks run synchronously while Engine is exclusively borrowed.
+        unsafe { self.effects.as_ref().size }
     }
 
     pub(crate) fn resize(&mut self, (rows, cols): Size) -> io::Result<()> {
         // OX measures sizes in cells. Pixel dimensions are unavailable.
-        checked("resize", unsafe {
+        let old_size = self.size();
+        unsafe { self.effects.as_mut().size = (rows, cols) };
+        let result = checked("resize", unsafe {
             ghostty_terminal_resize(self.terminal, cols, rows, 0, 0)
-        })?;
-        self.size = (rows, cols);
-        Ok(())
+        });
+        if result.is_err() {
+            unsafe { self.effects.as_mut().size = old_size };
+        }
+        result
     }
 
     pub(crate) fn process(&mut self, bytes: &[u8]) {
@@ -220,7 +195,7 @@ impl Engine {
 
     pub(crate) fn drain_replies(&mut self) -> std::vec::Drain<'_, u8> {
         // SAFETY: No Ghostty call runs while this mutable borrow is alive.
-        unsafe { self.replies.as_mut() }.drain(..)
+        unsafe { self.effects.as_mut() }.replies.drain(..)
     }
 
     pub(crate) fn input_modes(&self) -> InputModes {

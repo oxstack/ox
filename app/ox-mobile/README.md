@@ -942,8 +942,10 @@ Review the command and working directory, then tap **Run** to hand off the
 session.
 
 The paired device needs terminal access. Enable it with
-`ox host terminal <device> on` or pair with `ox host pair --terminal`. The
-terminal shows the host's 24×80 screen and wraps long lines on the phone.
+`ox host terminal <device> on` or pair with `ox host pair --terminal`.
+The Ghostty terminal adjusts to the phone's available space, including when
+the keyboard opens. Swipe to view scrollback. Typing returns to the live
+screen. Update the host and phone together for the new terminal protocol.
 
 On iPhone, set a device passcode in iOS Settings and enable **Require Face ID
 or passcode for terminal** in OX.

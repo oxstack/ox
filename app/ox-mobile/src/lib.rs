@@ -115,6 +115,14 @@ mod starred_models;
 mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod terminal;
+#[cfg(any(
+    all(target_os = "ios", target_abi = "sim"),
+    all(target_os = "android", debug_assertions)
+))]
+mod terminal_grid_smoke;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[path = "../../common/terminal_view.rs"]
+mod terminal_grid_view;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod transcript_find;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -226,6 +234,14 @@ fn launch(cx: &mut App) {
         ox_host_web::iroh_link::set_address_cache(path);
     }
     cx.open_window(WindowOptions::default(), |window, cx| {
+        #[cfg(any(
+            all(target_os = "ios", target_abi = "sim"),
+            all(target_os = "android", debug_assertions)
+        ))]
+        if terminal_grid_smoke::requested() {
+            let app = cx.new(|_| terminal_grid_smoke::TerminalGridSmoke::new());
+            return cx.new(|cx| Root::new(app, window, cx));
+        }
         let app = cx.new(|cx| mobile::Mobile::new(window, cx));
         cx.new(|cx| Root::new(app, window, cx))
     })

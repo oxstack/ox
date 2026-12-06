@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+ox-terminal-grid = { path = "../ox-terminal-grid" }
 libc = "0.2"
 flume = { version = "0.12", default-features = false, features = ["async"] }
 

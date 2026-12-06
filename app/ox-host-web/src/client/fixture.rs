@@ -207,15 +207,36 @@ fn native_desktop() {
         next_typed(&operator),
         Event::Running { running: true }
     ));
+    let scrollback = "older line\\n".repeat(34);
     operator
-        .keys(concat!(
-            "stty -icanon -echo min 1 time 0; printf '\\nKEYS-%s\\n' READY; ",
-            "dd bs=1 count=5 of=.ox-terminal-keys 2>/dev/null; exit 0\r"
+        .keys(&format!(
+            "stty -icanon -echo min 1 time 0; \
+             printf '\\033[?1h\\033[?2004h\\nSCROLL-ORIGIN\\n{scrollback}\\033[31;44m界\\033[0m\\nKEYS-%s\\n' READY; \
+             dd bs=1 count=20 of=.ox-terminal-keys 2>/dev/null; exit 0\r"
         ))
         .unwrap();
     loop {
         match next_typed(&operator) {
-            Event::Screen { screen, .. } if screen.lines().any(|line| line == "KEYS-READY") => {
+            Event::Viewport(viewport)
+                if viewport
+                    .grid
+                    .contents()
+                    .lines()
+                    .any(|line| line == "KEYS-READY") =>
+            {
+                let cell = viewport
+                    .grid
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .find(|cell| cell.text == "界")
+                    .expect("colored wide glyph");
+                assert!(cell.foreground.is_some());
+                assert!(cell.background.is_some());
+                assert_ne!(cell.foreground, cell.background);
+                assert_eq!(cell.width, crate::terminal_protocol::CellWidth::Double);
+                assert!(!viewport.grid.contents().contains("SCROLL-ORIGIN"));
+                assert!(viewport.grid.cursor.is_some());
                 break;
             }
             Event::Exit { .. } | Event::Error { .. } => {
@@ -224,12 +245,39 @@ fn native_desktop() {
             _ => {}
         }
     }
+    operator.scroll(-36).unwrap();
+    loop {
+        match next_typed(&operator) {
+            Event::Viewport(viewport) if viewport.grid.contents().contains("SCROLL-ORIGIN") => {
+                assert!(!viewport.grid.contents().contains("KEYS-READY"));
+                break;
+            }
+            Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during scrollback"),
+            _ => {}
+        }
+    }
     operator.keys("é").unwrap();
-    operator.keys("\x1b[A").unwrap();
+    loop {
+        match next_typed(&operator) {
+            Event::Viewport(viewport) if viewport.grid.contents().contains("KEYS-READY") => {
+                assert!(!viewport.grid.contents().contains("SCROLL-ORIGIN"));
+                break;
+            }
+            Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during input"),
+            _ => {}
+        }
+    }
+    operator
+        .key(crate::terminal_protocol::TerminalKey {
+            name: "up".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    operator.paste("a\nb").unwrap();
     while !matches!(next_typed(&operator), Event::Exit { exit: Some(0) }) {}
     assert_eq!(
         fs::read(project.join(".ox-terminal-keys")).unwrap(),
-        "é\x1b[A".as_bytes()
+        "é\x1bOA\x1b[200~a\nb\x1b[201~".as_bytes()
     );
     // The Claude sign-in reaches the same signed operator and host review.
     // Dropping it after the preview starts no process and leaves the grant
@@ -1182,7 +1230,7 @@ fn native_continuity_terminal() {
     let mut screen = String::new();
     while screen.trim().is_empty() {
         match rt.block_on(operator.next()) {
-            Some(Event::Screen { screen: text, .. }) => screen = text,
+            Some(Event::Viewport(viewport)) => screen = viewport.grid.contents(),
             Some(Event::Error { error }) => panic!("the terminal failed: {error}"),
             Some(Event::Exit { .. }) => panic!("the terminal exited before drawing its screen"),
             Some(_) => {}

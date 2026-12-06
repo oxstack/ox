@@ -1,4 +1,5 @@
 //! Reviewed actions and screen updates exchanged on the operator WebSocket.
+pub use ox_terminal_grid::{CellWidth, Grid};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -8,6 +9,65 @@ pub const MAX_KEY_BYTES: usize = 8192;
 pub(crate) const TERMINAL_PROTOCOL_VERSION: u16 = 2;
 /// The WebSocket frame ceiling the host upgrades the operator socket with.
 pub const MAX_FRAME_BYTES: usize = 32768;
+/// Only host-to-client snapshots need this ceiling. A fully styled 60×180
+/// grid with maximally escaped cell text fits in one message at this limit.
+#[cfg(any(feature = "client", test))]
+pub(crate) const MAX_OUTPUT_BYTES: usize = 3 * 1024 * 1024;
+#[cfg(any(feature = "client", test))]
+const MAX_CELL_BYTES: usize = 32;
+#[cfg(any(feature = "client", test))]
+const MAX_LOGIN_LINE_BYTES: usize = 8192;
+
+/// One scroll request moves at most a viewport. Positive deltas move down.
+pub fn scroll_allowed(rows: i16) -> bool {
+    rows != 0 && rows.unsigned_abs() <= MAX_ROWS
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Viewport {
+    pub grid: Grid,
+    pub echo: Option<bool>,
+    /// A complete provider sign-in line captured before terminal wrapping.
+    pub login_url: Option<String>,
+}
+
+impl Viewport {
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn new(mut grid: Grid, echo: Option<bool>, login_url: Option<String>) -> Self {
+        for cell in grid.rows.iter_mut().flat_map(|row| &mut row.cells) {
+            // Keep unusually long combining sequences within the wire budget.
+            if cell.text.len() > MAX_CELL_BYTES {
+                cell.text
+                    .truncate(cell.text.floor_char_boundary(MAX_CELL_BYTES));
+            }
+        }
+        Self {
+            grid,
+            echo,
+            login_url,
+        }
+    }
+
+    #[cfg(any(feature = "client", test))]
+    pub(crate) fn valid(&self) -> bool {
+        let (rows, cols) = self.grid.size;
+        size_allowed(rows, cols)
+            && self.grid.cursor.is_none_or(|(y, x)| y < rows && x < cols)
+            && self.grid.rows.len() == usize::from(rows)
+            && self.grid.rows.iter().all(|row| {
+                row.cells.len() == usize::from(cols)
+                    && row
+                        .cells
+                        .iter()
+                        .all(|cell| cell.text.len() <= MAX_CELL_BYTES)
+            })
+            && self
+                .login_url
+                .as_ref()
+                .is_none_or(|line| line.len() <= MAX_LOGIN_LINE_BYTES)
+    }
+}
+
 pub const MIN_ROWS: u16 = 8;
 pub const MAX_ROWS: u16 = 60;
 pub const MIN_COLS: u16 = 20;
@@ -180,80 +240,6 @@ pub fn antigravity_login_url(line: &str) -> Option<&str> {
     .then_some(line)
 }
 
-/// Encode basic terminal keys for the current VT cursor mode.
-pub fn key_text(
-    key: &str,
-    text: Option<&str>,
-    control: bool,
-    alt: bool,
-    shift: bool,
-    platform: bool,
-    application_cursor: bool,
-) -> Option<String> {
-    if platform {
-        return None;
-    }
-    if control {
-        let ch = match key {
-            "space" => b' ',
-            s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase(),
-            _ => return None,
-        };
-        return Some(
-            char::from(match ch {
-                b' ' | b'@'..=b'_' => ch & 31,
-                b'?' => 127,
-                _ => return None,
-            })
-            .into(),
-        );
-    }
-    let seq = match key {
-        "up" | "down" | "right" | "left" | "home" | "end" => {
-            let c = match key {
-                "up" => "A",
-                "down" => "B",
-                "right" => "C",
-                "left" => "D",
-                "home" => "H",
-                _ => "F",
-            };
-            return Some(format!(
-                "\x1b{}{c}",
-                if application_cursor { "O" } else { "[" }
-            ));
-        }
-        "enter" | "return" => "\r",
-        "tab" if shift => "\x1b[Z",
-        "tab" => "\t",
-        "escape" => "\x1b",
-        "backspace" => "\x7f",
-        "delete" => "\x1b[3~",
-        "insert" => "\x1b[2~",
-        "pageup" => "\x1b[5~",
-        "pagedown" => "\x1b[6~",
-        "f1" => "\x1bOP",
-        "f2" => "\x1bOQ",
-        "f3" => "\x1bOR",
-        "f4" => "\x1bOS",
-        "f5" => "\x1b[15~",
-        "f6" => "\x1b[17~",
-        "f7" => "\x1b[18~",
-        "f8" => "\x1b[19~",
-        "f9" => "\x1b[20~",
-        "f10" => "\x1b[21~",
-        "f11" => "\x1b[23~",
-        "f12" => "\x1b[24~",
-        "space" => " ",
-        _ => text?,
-    };
-    if alt {
-        Some(format!("\x1b{seq}"))
-    } else {
-        Some(seq.into())
-    }
-}
-
 /// Convert native keyboard line breaks to terminal Return.
 pub fn normalize_keyboard_text(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\n') {
@@ -309,8 +295,39 @@ pub(crate) struct VersionedOpenTerminal {
 pub enum Input {
     Run,
     Keys { text: String },
+    Key { event: TerminalKey },
+    Paste { text: String },
     Resize { rows: u16, cols: u16 },
+    Scroll { rows: i16 },
     Cancel,
+}
+
+impl Input {
+    pub fn fits_frame(&self) -> bool {
+        if let Self::Paste { text } | Self::Keys { text } = self
+            && text.len() > MAX_KEY_BYTES
+        {
+            return false;
+        }
+        serde_json::to_vec(self).is_ok_and(|encoded| encoded.len() <= MAX_FRAME_BYTES)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalKey {
+    pub name: String,
+    pub text: Option<String>,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub repeat: bool,
+}
+
+impl TerminalKey {
+    pub fn fits_frame(&self) -> bool {
+        self.name.len() <= 64 && self.text.as_ref().is_none_or(|text| text.len() <= 128)
+    }
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -322,15 +339,7 @@ pub enum Event {
     Running {
         running: bool,
     },
-    Screen {
-        screen: String,
-        echo: Option<bool>,
-        #[serde(default)]
-        application_cursor: bool,
-        /// A complete sign-in URL the host captured from the terminal's last
-        /// line, when the program wrapped it across the screen.
-        login_url: Option<String>,
-    },
+    Viewport(Viewport),
     Error {
         error: String,
     },
@@ -353,8 +362,8 @@ mod tests {
     #[test]
     fn terminal_events_accept_new_metadata_without_treating_unknown_events_as_exit() {
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"screen":"ok","echo":true,"revision":1}"#).unwrap(),
-            Event::Screen { .. }
+            serde_json::from_str::<Event>(r#"{"screen":"legacy","echo":true}"#).unwrap(),
+            Event::Unknown(_)
         ));
         assert!(matches!(
             serde_json::from_str::<Event>(r#"{"heartbeat":42}"#).unwrap(),
@@ -364,6 +373,114 @@ mod tests {
             serde_json::from_str::<Event>(r#"{"exit":null}"#).unwrap(),
             Event::Exit { exit: None }
         ));
+    }
+
+    fn grid(rows: u16, cols: u16, mut cell: impl FnMut() -> ox_terminal_grid::Cell) -> Grid {
+        Grid {
+            size: (rows, cols),
+            cursor: Some((rows - 1, cols - 1)),
+            rows: (0..rows)
+                .map(|_| ox_terminal_grid::Row {
+                    cells: (0..cols).map(|_| cell()).collect(),
+                    wrapped: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn viewport_round_trips_styles_widths_cursor_and_login_line() {
+        use ox_terminal_grid::Cell;
+        let mut grid = grid(MIN_ROWS, MIN_COLS, Cell::default);
+        grid.rows[0].cells[0] = Cell {
+            text: "界".into(),
+            width: CellWidth::Double,
+            foreground: Some([12, 34, 56]),
+            background: Some([78, 90, 12]),
+            bold: true,
+            italic: true,
+            inverse: true,
+        };
+        grid.rows[0].cells[1].width = CellWidth::Continuation;
+        grid.rows[0].cells[2].text = "e\u{301}".into();
+        grid.rows[0].cells[3].text = format!("b{}", "\u{301}".repeat(MAX_CELL_BYTES));
+        grid.rows[0].cells[usize::from(MIN_COLS) - 1].width = CellWidth::WrapSpacer;
+        grid.rows[0].wrapped = true;
+        let line = "https://accounts.google.com/o/oauth2/auth?client_id=x";
+        let frame = Viewport::new(grid, Some(false), Some(line.into()));
+        let mut wire = serde_json::to_value(&frame).unwrap();
+        wire["revision"] = 1.into();
+        let Event::Viewport(mut decoded) = serde_json::from_value(wire).unwrap() else {
+            panic!("expected a viewport");
+        };
+        assert!(decoded.valid());
+        assert_eq!(decoded.grid, frame.grid);
+        assert_eq!(
+            decoded.grid.rows[0].cells[3].text,
+            format!("b{}", "\u{301}".repeat(15))
+        );
+        assert!(decoded.grid.contents().starts_with("界e\u{301}b"));
+        assert_eq!(decoded.echo, Some(false));
+        assert_eq!(
+            decoded.login_url.as_deref().and_then(antigravity_login_url),
+            Some(line)
+        );
+
+        decoded.grid.cursor = Some((MIN_ROWS, 0));
+        assert!(!decoded.valid());
+        decoded.grid.cursor = None;
+        decoded.grid.rows[0].cells.pop();
+        assert!(!decoded.valid());
+    }
+
+    #[test]
+    fn viewport_size_fits_a_single_output_message() {
+        use ox_terminal_grid::Cell;
+        let idle = Viewport::new(grid(24, 80, Cell::default), None, None);
+        let idle_bytes = serde_json::to_vec(&idle).unwrap().len();
+        assert!(idle_bytes < 7 * 1024, "{idle_bytes} idle bytes");
+        // Control bytes expand to six bytes each in JSON. Include all optional
+        // style fields and a maximal captured line to exercise the ceiling.
+        let mut maximal = Viewport::new(
+            grid(MAX_ROWS, MAX_COLS, || Cell {
+                text: "\0".repeat(MAX_CELL_BYTES),
+                width: CellWidth::Double,
+                foreground: Some([255; 3]),
+                background: Some([255; 3]),
+                bold: true,
+                italic: true,
+                inverse: true,
+            }),
+            Some(false),
+            Some("\0".repeat(MAX_LOGIN_LINE_BYTES)),
+        );
+        for row in &mut maximal.grid.rows {
+            row.wrapped = true;
+        }
+        let wire = serde_json::to_vec(&maximal).unwrap();
+        assert!(wire.len() > MAX_FRAME_BYTES);
+        assert!(
+            wire.len() <= MAX_OUTPUT_BYTES,
+            "{} maximal bytes",
+            wire.len()
+        );
+        let Event::Viewport(decoded) = serde_json::from_slice(&wire).unwrap() else {
+            panic!("expected the maximal viewport");
+        };
+        assert!(decoded.valid());
+    }
+
+    #[test]
+    fn terminal_scroll_uses_bounded_signed_row_deltas() {
+        assert_eq!(
+            serde_json::to_value(Input::Scroll { rows: -12 }).unwrap(),
+            json!({"type": "scroll", "rows": -12})
+        );
+        assert!(scroll_allowed(-(MAX_ROWS as i16)));
+        assert!(scroll_allowed(MAX_ROWS as i16));
+        assert!(!scroll_allowed(0));
+        assert!(!scroll_allowed(MAX_ROWS as i16 + 1));
+        assert!(!scroll_allowed(i16::MIN));
     }
 
     #[test]
@@ -392,35 +509,6 @@ mod tests {
             serde_json::from_str::<Event>(r#"{"running":true}"#).unwrap(),
             Event::Running { running: true }
         ));
-
-        let Event::Screen {
-            screen,
-            echo,
-            login_url,
-            application_cursor,
-        } = serde_json::from_str(
-            r#"{"screen":"Open this URL","echo":false,"application_cursor":true,"login_url":"https://accounts.google.com/o/oauth2/auth?client_id=x"}"#,
-        )
-        .unwrap()
-        else {
-            panic!("expected a screen frame");
-        };
-        assert_eq!(screen, "Open this URL");
-        assert_eq!(echo, Some(false));
-        assert!(application_cursor);
-        assert_eq!(
-            login_url.as_deref(),
-            Some("https://accounts.google.com/o/oauth2/auth?client_id=x")
-        );
-
-        let Event::Screen {
-            echo, login_url, ..
-        } = serde_json::from_str(r#"{"screen":"$ "}"#).unwrap()
-        else {
-            panic!("expected a screen frame");
-        };
-        assert_eq!(echo, None);
-        assert_eq!(login_url, None);
 
         assert!(matches!(
             serde_json::from_str::<Event>(r#"{"error":"Terminal review expired."}"#).unwrap(),
@@ -660,21 +748,7 @@ Paste code here if prompted > ";
     }
 
     #[test]
-    fn interactive_terminal_keys_keep_text_and_control_sequences_separate() {
-        let plain = |key, text| key_text(key, text, false, false, false, false, false);
-        assert_eq!(plain("é", Some("é")).as_deref(), Some("é"));
-        assert_eq!(plain("return", None).as_deref(), Some("\r"));
-        assert_eq!(plain("backspace", None).as_deref(), Some("\x7f"));
-        assert_eq!(plain("tab", None).as_deref(), Some("\t"));
-        assert_eq!(plain("left", None).as_deref(), Some("\x1b[D"));
-        assert_eq!(
-            key_text("left", None, false, false, false, false, true).as_deref(),
-            Some("\x1bOD")
-        );
-        assert_eq!(
-            key_text("c", None, true, false, false, false, false).as_deref(),
-            Some("\x03")
-        );
+    fn native_keyboard_commits_normalize_line_breaks_without_changing_unicode() {
         assert_eq!(normalize_keyboard_text("漢字"), "漢字");
         assert_eq!(normalize_keyboard_text("é\r\n終\n"), "é\r終\r");
     }

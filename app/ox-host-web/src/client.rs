@@ -1,7 +1,7 @@
 //! Native paired client of a host's remote API, reached by the host's key.
 use crate::devices::{ClientIdentity, platform};
 use crate::terminal_protocol::{
-    Event, Input, OpenTerminal, TERMINAL_PROTOCOL_VERSION, VersionedOpenTerminal,
+    Event, Input, MAX_OUTPUT_BYTES, OpenTerminal, TERMINAL_PROTOCOL_VERSION, VersionedOpenTerminal,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
@@ -895,11 +895,16 @@ impl PairedClient {
         }
         // The bridge sends each host frame as one text message. A project snapshot
         // can exceed tungstenite's default 16 MiB single-frame limit.
-        let config = (path == "socket").then(|| {
+        let limit = if path == "socket" {
+            LIMIT
+        } else {
+            MAX_OUTPUT_BYTES
+        };
+        let config = Some(
             WebSocketConfig::default()
-                .max_frame_size(Some(LIMIT))
-                .max_message_size(Some(LIMIT))
-        });
+                .max_frame_size(Some(limit))
+                .max_message_size(Some(limit)),
+        );
         #[cfg(any(test, feature = "fixture-transport"))]
         fixture_transport::register(&self.origin);
         let used = std::sync::atomic::AtomicUsize::new(0);
@@ -968,10 +973,16 @@ impl PairedClient {
             let receive = async {
                 while let Some(frame) = incoming.next().await {
                     match frame.map_err(io::Error::other)? {
-                        Message::Text(text) => updates
-                            .send_async(serde_json::from_str(&text)?)
-                            .await
-                            .map_err(io::Error::other)?,
+                        Message::Text(text) => {
+                            let event = serde_json::from_str(&text)?;
+                            if matches!(&event, Event::Viewport(frame) if !frame.valid()) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Invalid terminal viewport",
+                                ));
+                            }
+                            updates.send_async(event).await.map_err(io::Error::other)?;
+                        }
                         Message::Ping(_) | Message::Pong(_) => (),
                         _ => break,
                     }

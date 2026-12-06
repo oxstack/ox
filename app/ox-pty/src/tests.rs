@@ -287,6 +287,8 @@ fn ghostty_modes_and_scrollback_follow_terminal_state() {
     let resized = engine.grid().unwrap();
     assert_eq!(resized.size, (3, 10));
     assert_eq!(resized.contents(), "first\nsecond\nthird");
+    engine.process(b"\x1b[18t");
+    assert_eq!(engine.drain_replies().collect::<Vec<_>>(), b"\x1b[8;3;10t");
 }
 
 #[test]
@@ -302,6 +304,26 @@ fn ghostty_writes_device_status_reply_to_the_child() {
     );
     wait(&screen, &updates, |s| s.outcome.is_some());
     assert_eq!(code(&screen.lock().unwrap()), Some(0));
+}
+
+#[test]
+fn ghostty_reply_backpressure_drops_a_whole_batch_and_recovers() {
+    let mut screen = Screen {
+        engine: super::ghostty::Engine::new((24, 80)).unwrap(),
+        started: false,
+        outcome: None,
+        echo: None,
+        line_capture: None,
+        captured_line: None,
+    };
+    let mut pending = std::collections::VecDeque::from(vec![b'x'; 64 * 1024 - 1]);
+    screen.process(b"\x1b[5n");
+    screen.queue_replies(&mut pending);
+    assert_eq!(pending.len(), 64 * 1024 - 1);
+    pending.clear();
+    screen.process(b"\x1b[5n");
+    screen.queue_replies(&mut pending);
+    assert_eq!(pending.make_contiguous(), b"\x1b[0n");
 }
 
 #[test]
@@ -327,4 +349,157 @@ fn login_line_capture_survives_viewport_wrapping_and_scrolling() {
     assert!(!output(&mut screen).contains(url));
     assert_eq!(screen.take_captured_line().as_deref(), Some(url));
     assert_eq!(screen.take_captured_line(), None);
+}
+
+#[test]
+fn ghostty_encodes_terminal_keys_with_current_modes() {
+    use super::{KeyEvent, ghostty::Engine};
+
+    let mut engine = Engine::new((24, 80)).unwrap();
+    let up = KeyEvent {
+        key: "up",
+        utf8: Some("\u{f700}"),
+        ..Default::default()
+    };
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1b[A");
+    engine.process(b"\x1b[?1h");
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1bOA");
+    assert_eq!(
+        engine
+            .encode_key(KeyEvent {
+                control: true,
+                ..up
+            })
+            .unwrap(),
+        b"\x1b[1;5A"
+    );
+    engine.process(b"\x1b[?1l");
+    assert_eq!(engine.encode_key(up).unwrap(), b"\x1b[A");
+
+    for (key, shift, expected) in [
+        ("return", false, &b"\r"[..]),
+        ("delete", false, b"\x1b[3~"),
+        ("pageup", false, b"\x1b[5~"),
+        ("f12", false, b"\x1b[24~"),
+        ("tab", true, b"\x1b[Z"),
+        ("backspace", false, b"\x7f"),
+    ] {
+        let event = KeyEvent {
+            key,
+            utf8: Some("\x7f"),
+            shift,
+            ..Default::default()
+        };
+        assert_eq!(engine.encode_key(event).unwrap(), expected, "{key}");
+    }
+}
+
+#[test]
+fn ghostty_encodes_logical_text_and_modifiers() {
+    use super::{KeyEvent, ghostty::Engine};
+
+    let engine = Engine::new((24, 80)).unwrap();
+    let encode = |event| engine.encode_key(event).unwrap();
+    let ctrl_c = KeyEvent {
+        key: "c",
+        utf8: Some("\x03"),
+        control: true,
+        ..Default::default()
+    };
+    assert_eq!(encode(ctrl_c), b"\x03");
+    assert_eq!(
+        encode(KeyEvent {
+            alt: true,
+            ..ctrl_c
+        }),
+        b"\x1b\x03"
+    );
+    assert_eq!(
+        encode(KeyEvent {
+            shift: true,
+            ..ctrl_c
+        }),
+        b"\x1b[99;6u"
+    );
+    assert_eq!(
+        encode(KeyEvent {
+            key: "x",
+            alt: true,
+            ..Default::default()
+        }),
+        b"\x1bx"
+    );
+    assert_eq!(
+        encode(KeyEvent {
+            key: "space",
+            control: true,
+            ..Default::default()
+        }),
+        b"\0"
+    );
+    let text = "e\u{301} 한글 ".repeat(10);
+    assert_eq!(
+        encode(KeyEvent {
+            key: "unknown",
+            utf8: Some(&text),
+            ..Default::default()
+        }),
+        text.as_bytes()
+    );
+    assert!(
+        encode(KeyEvent {
+            key: "dead_acute",
+            ..Default::default()
+        })
+        .is_empty()
+    );
+}
+
+#[test]
+fn ghostty_encodes_kitty_presses_and_repeats() {
+    use super::{KeyEvent, ghostty::Engine};
+
+    let mut engine = Engine::new((24, 80)).unwrap();
+    let key = KeyEvent {
+        key: "a",
+        utf8: Some("a"),
+        ..Default::default()
+    };
+    engine.process(b"\x1b[>31u");
+    assert_eq!(engine.encode_key(key).unwrap(), b"\x1b[97;;97u");
+    let non_ascii_layout = KeyEvent {
+        key: "a",
+        utf8: Some("ф"),
+        ..key
+    };
+    assert_eq!(
+        engine.encode_key(non_ascii_layout).unwrap(),
+        b"\x1b[1092;;1092u"
+    );
+    assert_eq!(
+        engine
+            .encode_key(KeyEvent {
+                repeat: true,
+                ..key
+            })
+            .unwrap(),
+        b"\x1b[97;1:2;97u"
+    );
+    let shifted = KeyEvent {
+        utf8: Some("A"),
+        shift: true,
+        ..key
+    };
+    assert_eq!(engine.encode_key(shifted).unwrap(), b"\x1b[97:65;2;65u");
+    assert_eq!(
+        engine
+            .encode_key(KeyEvent {
+                control: true,
+                ..key
+            })
+            .unwrap(),
+        b"\x1b[97;5u"
+    );
+    engine.process(b"\x1b[<u");
+    assert_eq!(engine.encode_key(shifted).unwrap(), b"A");
 }

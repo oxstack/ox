@@ -50,7 +50,7 @@ def lanes(paths, full_ci):
     )
     # ox-desktop and the browser's real server share these local build inputs.
     shared = (*build_inputs, "app/ox-desk-core/src/*", "app/ox-pty/src/*", "app/ox-memory/src/*",
-              "app/ox-terminal-grid/src/*",
+              "app/ox-terminal-grid/src/*", "app/common/terminal_view.rs",
               "src/claude_models.rs", "src/claude_worker_contract.rs", "src/settings_protocol*",
               "src/worker_checkout.rs", "src/managed_install.rs", "src/desktop_state.rs", "src/update_preferences.rs",
               "app/ox-host-service/src/*",

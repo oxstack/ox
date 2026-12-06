@@ -15,7 +15,8 @@ use std::{
 
 mod ghostty;
 
-pub use ghostty::{Cell, CellWidth, Grid, InputModes, Row};
+pub use ghostty::{InputModes, KeyEvent};
+pub use ox_terminal_grid::{Cell, CellWidth, Grid, Row};
 
 pub type Size = (u16, u16);
 pub type Check = Box<dyn FnOnce() -> Result<(), String> + Send>;
@@ -23,6 +24,7 @@ pub type Outcome = Result<Option<i32>, String>;
 pub type LineMatcher = Box<dyn Fn(&str) -> bool + Send>;
 pub struct Screen {
     engine: ghostty::Engine,
+    started: bool,
     pub outcome: Option<Outcome>,
     /// Reported only to an operator viewing this PTY. Unknown modes are treated as private.
     pub echo: Option<bool>,
@@ -64,6 +66,10 @@ impl LineCapture {
 }
 
 impl Screen {
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
     /// Read the first complete matching line as the process wrote it, before terminal wrapping.
     pub fn take_captured_line(&mut self) -> Option<String> {
         self.captured_line.take()
@@ -81,6 +87,10 @@ impl Screen {
         self.engine.input_modes()
     }
 
+    pub fn encode_key(&self, key: KeyEvent<'_>) -> io::Result<Vec<u8>> {
+        self.engine.encode_key(key)
+    }
+
     pub fn scroll_viewport(&mut self, delta: isize) -> io::Result<()> {
         self.engine.scroll(Some(delta))
     }
@@ -96,6 +106,16 @@ impl Screen {
         {
             self.captured_line = Some(line);
             self.line_capture = None;
+        }
+    }
+
+    fn queue_replies(&mut self, pending: &mut VecDeque<u8>) {
+        const MAX_PENDING_INPUT: usize = 64 * 1024;
+        let replies = self.engine.drain_replies();
+        // A child can keep printing queries after it stops reading stdin.
+        // Drop complete reply batches under pressure so output still drains.
+        if replies.len() <= MAX_PENDING_INPUT.saturating_sub(pending.len()) {
+            pending.extend(replies);
         }
     }
 }
@@ -155,6 +175,7 @@ impl Terminal {
         let (changed, updates) = flume::bounded(1);
         let screen = Arc::new(Mutex::new(Screen {
             engine: ghostty::Engine::new(size)?,
+            started: false,
             outcome: None,
             echo: None,
             line_capture: matcher.map(|matches| LineCapture {
@@ -183,6 +204,8 @@ impl Terminal {
                     }
                     let (mut master, mut child) = spawn(project, command, size, interactive_shell)
                         .map_err(|e| e.to_string())?;
+                    worker_screen.lock().unwrap().started = true;
+                    let _ = changed.try_send(());
                     // The waiter signals the poll loop on exit without reaping the leader. Its
                     // PID remains reserved until we have closed the entire PTY session.
                     let result = supervise(
@@ -457,7 +480,7 @@ fn pump(
             winsize(master.as_raw_fd(), new_size)?;
             let mut view = screen.lock().unwrap();
             view.engine.resize(new_size)?;
-            pending.extend(view.engine.drain_replies());
+            view.queue_replies(&mut pending);
             size = new_size;
             let _ = changed.try_send(());
         }
@@ -524,19 +547,11 @@ fn pump(
                     {
                         let mut view = screen.lock().unwrap();
                         view.process(&buffer[..n]);
-                        pending.extend(view.engine.drain_replies());
+                        view.queue_replies(&mut pending);
                     }
                     let _ = changed.try_send(());
                     if fds[2].revents == 0 {
                         continue;
-                    }
-                    // Drain the child's last writes even when exit and output are reported together.
-                    // Cap the tail in case a surviving background writer is still flooding the PTY.
-                    for _ in 0..4 {
-                        match master.read(&mut buffer) {
-                            Ok(n) if n > 0 => screen.lock().unwrap().process(&buffer[..n]),
-                            _ => break,
-                        }
                     }
                 }
                 Ok(0) => slave_open = false,
@@ -551,6 +566,17 @@ fn pump(
             }
         }
         if fds[2].revents != 0 {
+            // The exit signal can arrive independently of master readability.
+            // Cap the tail so a surviving writer cannot hold the session open.
+            if slave_open {
+                for _ in 0..4 {
+                    match master.read(&mut buffer) {
+                        Ok(n) if n > 0 => screen.lock().unwrap().process(&buffer[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        _ => break,
+                    }
+                }
+            }
             return Ok(true);
         }
     }

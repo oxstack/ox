@@ -66,16 +66,16 @@ enum Preset {
     NativeSession,
 }
 use crate::terminal_protocol::{
-    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, TERMINAL_PROTOCOL_VERSION, antigravity_login_url,
-    claude_login_url, size_allowed,
+    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, TERMINAL_PROTOCOL_VERSION, Viewport,
+    antigravity_login_url, claude_login_url, scroll_allowed, size_allowed,
 };
 async fn send(ws: &mut WebSocket, v: Value) -> bool {
+    send_text(ws, v.to_string()).await
+}
+
+async fn send_text(ws: &mut WebSocket, text: String) -> bool {
     matches!(
-        timeout(
-            Duration::from_secs(3),
-            ws.send(Message::Text(v.to_string().into()))
-        )
-        .await,
+        timeout(Duration::from_secs(3), ws.send(Message::Text(text.into()))).await,
         Ok(Ok(()))
     )
 }
@@ -323,9 +323,9 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
     if let Some(session) = &mut lease {
         session.process(screen.clone(), events.clone());
     }
-    if !send(&mut ws, json!({"running":true})).await {
-        return;
-    }
+    let mut announced_running = false;
+    let mut viewport_changed = false;
+    let mut scrolled = false;
     loop {
         if !allowed(&app, &id, generation) {
             break;
@@ -336,32 +336,81 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
                 let Some(Ok(msg))=msg else{break};
                 if !allowed(&app,&id,generation){break;}
                 match msg {
-                    Message::Text(s)=>match serde_json::from_str::<Input>(&s){
-                        Ok(Input::Keys{text}) if text.len()<=MAX_KEY_BYTES=>{if !pty.send(text.into_bytes()){break;}},
-                        Ok(Input::Resize{rows,cols}) if size_allowed(rows,cols)=>pty.resize((rows,cols)),
-                        _=>break
-                    },
+                    Message::Text(s) => {
+                        let bytes = match serde_json::from_str::<Input>(&s) {
+                            Ok(Input::Keys { text }) if text.len() <= MAX_KEY_BYTES => text.into_bytes(),
+                            Ok(Input::Key { event }) if event.fits_frame() => {
+                                let Ok(bytes) = screen.lock().unwrap().encode_key(ox_pty::KeyEvent {
+                                    key: &event.name,
+                                    utf8: event.text.as_deref(),
+                                    shift: event.shift,
+                                    control: event.control,
+                                    alt: event.alt,
+                                    platform: false,
+                                    repeat: event.repeat,
+                                }) else { break };
+                                bytes
+                            }
+                            Ok(Input::Paste { text }) if text.len() <= MAX_KEY_BYTES =>
+                                screen.lock().unwrap().input_modes().encode_paste(&text),
+                            Ok(Input::Resize { rows, cols }) if size_allowed(rows, cols) => {
+                                pty.resize((rows, cols));
+                                continue;
+                            }
+                            Ok(Input::Scroll { rows }) if scroll_allowed(rows) => {
+                                if screen.lock().unwrap().scroll_viewport(isize::from(rows)).is_err() { break; }
+                                scrolled = true;
+                                viewport_changed = true;
+                                continue;
+                            }
+                            _ => break,
+                        };
+                        if bytes.is_empty() { continue; }
+                        if scrolled {
+                            if screen.lock().unwrap().scroll_to_bottom().is_err() { break; }
+                            scrolled = false;
+                            viewport_changed = true;
+                        }
+                        if !allowed(&app, &id, generation) || !pty.send(bytes) { break; }
+                    }
                     Message::Ping(_) | Message::Pong(_)=>(),
                     _=>break
                 }
             },
-            update=events.recv_async()=>{
-                if update.is_err() || !allowed(&app,&id,generation){break;}
-                let (frame, outcome) = {
+            update=async { viewport_changed || events.recv_async().await.is_ok() }=>{
+                if !update || !allowed(&app,&id,generation){break;}
+                viewport_changed = false;
+                let (frame, outcome, started) = {
                     let mut view = screen.lock().unwrap();
-                    let grid = view.grid();
-                    let mut frame = json!({
-                        "screen": grid.map_or_else(|_| String::new(), |grid| grid.contents()),
-                        "echo": view.echo,
-                        "application_cursor": view.input_modes().application_cursor,
-                    });
-                    if let Some(url) = view.take_captured_line() {
-                        frame["login_url"] = url.into();
-                    }
-                    (frame, view.outcome.clone())
+                    let Ok(grid) = view.grid() else { break; };
+                    let frame = Viewport::new(grid, view.echo, view.take_captured_line());
+                    (frame, view.outcome.clone(), view.started())
                 };
-                if !send(&mut ws, frame).await { break; }
+                if !started {
+                    if outcome.is_some() {
+                        send(&mut ws, json!({"error":"The host could not start the terminal process."})).await;
+                        break;
+                    }
+                    continue;
+                }
+                if !announced_running {
+                    if !send(&mut ws, json!({"running":true})).await { break; }
+                    announced_running = true;
+                }
+                let Ok(frame) = serde_json::to_string(&frame) else { break; };
+                if frame.len() > MAX_OUTPUT_BYTES || !allowed(&app, &id, generation) {
+                    break;
+                }
+                // A client stalled on a large viewport must not delay revocation.
+                let revoked_access = async {
+                    while allowed(&app, &id, generation) && revoked.changed().await.is_ok() {}
+                };
+                tokio::select! {biased;
+                    _ = revoked_access => break,
+                    sent = send_text(&mut ws, frame) => if !sent { break; }
+                }
                 if let Some(result)=outcome{
+                    if !allowed(&app, &id, generation) { break; }
                     match result{
                         Ok(code)=>{send(&mut ws,json!({"exit":code})).await;}
                         Err(_)=>{send(&mut ws,json!({"error":"The host could not start or continue this terminal."})).await;}

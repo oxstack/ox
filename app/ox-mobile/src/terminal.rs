@@ -4,11 +4,11 @@ use crate::{
     remote,
 };
 use gpui::{
-    AppContext as _, Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TextInputAction, TextInputConfiguration, UTF16Selection, Window, canvas, div,
-    prelude::FluentBuilder, px, relative, rgb,
+    Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextInputAction,
+    TextInputConfiguration, UTF16Selection, Window, canvas, div, font, prelude::FluentBuilder, px,
+    relative, rgb,
 };
 use gpui_component::{
     ActiveTheme as _,
@@ -17,9 +17,14 @@ use gpui_component::{
 use ox_desk_core::host_protocol::Scope;
 use ox_host_web::{
     client::{Operator, PairedClient},
-    terminal_protocol::{Event, OpenTerminal, key_text, normalize_keyboard_text},
+    terminal_protocol::{
+        Event, Grid, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal, TerminalKey,
+        normalize_keyboard_text,
+    },
 };
 use std::{io, ops::Range, path::PathBuf, sync::Arc};
+
+use crate::terminal_grid_view as display;
 
 const TERMINAL_KEYS: [(&str, &str, &str, &str); 6] = [
     ("terminal-tab", "Tab", "Tab", "tab"),
@@ -61,11 +66,10 @@ pub(crate) struct Terminal {
     operator: Option<Arc<Operator>>,
     phase: Phase,
     review: Option<Review>,
-    screen: String,
-    application_cursor: bool,
+    grid: Option<Grid>,
     error: Option<String>,
-    follow: bool,
-    scroll: ScrollHandle,
+    size: Option<(u16, u16)>,
+    scroll_remainder: f32,
     opening: Option<Task<()>>,
     pump: Option<Task<()>>,
     _blur: Subscription,
@@ -138,11 +142,10 @@ impl Terminal {
             operator: None,
             phase: Phase::Connecting,
             review: None,
-            screen: String::new(),
-            application_cursor: false,
+            grid: None,
             error: None,
-            follow: true,
-            scroll: ScrollHandle::new(),
+            size: None,
+            scroll_remainder: 0.,
             opening: None,
             pump: None,
             _blur: blur,
@@ -165,12 +168,12 @@ impl Terminal {
         self.pump = None;
         self.operator = None;
         self.review = None;
-        self.screen.clear();
-        self.application_cursor = false;
+        self.grid = None;
         self.show_control_keys = false;
         self.error = None;
         self.phase = Phase::Connecting;
-        self.follow = true;
+        self.size = None;
+        self.scroll_remainder = 0.;
         let client = self.client.clone();
         let request = self.request.clone();
         let executor = cx.background_executor().clone();
@@ -252,14 +255,8 @@ impl Terminal {
                 self.focus.focus(window, cx);
             }
             Event::Running { running: false } => {}
-            Event::Screen {
-                screen,
-                application_cursor,
-                ..
-            } => {
-                self.screen = screen;
-                self.application_cursor = application_cursor;
-                self.follow |= self.scroll.max_offset().y + self.scroll.offset().y <= px(8.);
+            Event::Viewport(viewport) => {
+                self.grid = Some(viewport.grid);
             }
             Event::Error { error } => {
                 self.error = Some(error);
@@ -316,27 +313,29 @@ impl Terminal {
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        let modifiers = key.modifiers;
-        let text = if key.key == "v" && (modifiers.platform || modifiers.control && modifiers.shift)
+        let m = key.modifiers;
+        if key.key == "v" && (m.platform || m.control && m.shift) {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.send_input(|operator| operator.paste(&text));
+            }
+        } else if m.platform
+            || (event.prefer_character_input && key.key_char.is_some() && !m.control && !m.alt)
         {
-            cx.read_from_clipboard()
-                .and_then(|item| item.text())
-                .map(|text| text.replace('\x1b', ""))
+            return;
         } else {
-            key_text(
-                &key.key,
-                key.key_char.as_deref(),
-                modifiers.control,
-                modifiers.alt,
-                modifiers.shift,
-                modifiers.platform,
-                self.application_cursor,
-            )
-        };
-        if let Some(text) = text {
-            self.commit_text(&text, cx);
-            cx.stop_propagation();
+            self.send_input(|operator| {
+                operator.key(TerminalKey {
+                    name: key.key.clone(),
+                    text: key.key_char.clone(),
+                    shift: m.shift,
+                    control: m.control,
+                    alt: m.alt,
+                    repeat: event.is_held,
+                })
+            });
         }
+        cx.notify();
+        cx.stop_propagation();
     }
 
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -346,44 +345,113 @@ impl Terminal {
         }
     }
 
-    fn screen_text(&self, palette: Palette) -> gpui::AnyElement {
-        let (ranges, urls): (Vec<_>, Vec<_>) =
-            ox_host_web::terminal_protocol::web_links(&self.screen)
-                .into_iter()
-                .unzip();
-        let text = gpui::StyledText::new(self.screen.clone()).with_highlights(
-            ranges.iter().cloned().map(|range| {
-                (
-                    range,
-                    gpui::HighlightStyle {
-                        color: Some(rgb(palette.accent).into()),
-                        underline: Some(gpui::UnderlineStyle {
-                            thickness: px(1.),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
+    fn screen(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let font_size = theme.mono_font_size;
+        let family = theme.mono_font_family.clone();
+        let line = font_size * 1.35;
+        let width = cx
+            .text_system()
+            .advance(cx.text_system().resolve_font(&font(family)), font_size, 'M')
+            .map_or(font_size * 0.6, |value| value.width);
+        let this = cx.entity().downgrade();
+        let size = self.size;
+        let running = self.phase == Phase::Running;
+
+        arcade::mono_well(palette, cx)
+            .id("terminal-screen")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .gap_0()
+            .line_height(line)
+            .overflow_hidden()
+            .overflow_x_scroll()
+            .role(gpui::Role::Terminal)
+            .aria_label("Terminal screen")
+            .on_scroll(
+                cx.listener(move |terminal, event: &gpui::ScrollEvent, _, cx| {
+                    let Some(operator) = terminal
+                        .operator
+                        .as_ref()
+                        .filter(|_| terminal.phase == Phase::Running)
+                    else {
+                        return;
+                    };
+                    let delta = f32::from(event.delta.pixel_delta(line).y);
+                    if delta == 0. {
+                        return;
+                    }
+                    terminal.scroll_remainder -= delta / f32::from(line);
+                    let rows = (terminal.scroll_remainder as i16)
+                        .clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
+                    if rows != 0 && operator.scroll(rows).is_ok() {
+                        terminal.scroll_remainder = terminal.scroll_remainder.fract();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        if !running {
+                            return;
+                        }
+                        // The well has 12pt horizontal, 8pt vertical padding and a 1pt border.
+                        let rows =
+                            (f32::from(bounds.size.height - px(18.)) / f32::from(line)) as u16;
+                        let cols =
+                            (f32::from(bounds.size.width - px(26.)) / f32::from(width)) as u16;
+                        let desired = (
+                            rows.clamp(MIN_ROWS, MAX_ROWS),
+                            cols.clamp(MIN_COLS, MAX_COLS),
+                        );
+                        if size == Some(desired) {
+                            return;
+                        }
+                        let this = this.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = this.update(cx, |terminal, _| {
+                                if terminal.size != Some(desired)
+                                    && terminal.phase == Phase::Running
+                                    && terminal.operator.as_ref().is_some_and(|operator| {
+                                        operator.resize(desired.0, desired.1).is_ok()
+                                    })
+                                {
+                                    terminal.size = Some(desired);
+                                }
+                            });
+                        });
                     },
+                    |_, _, _, _| {},
                 )
-            }),
-        );
-        if urls.is_empty() {
-            return text.into_any_element();
-        }
-        gpui::InteractiveText::new("terminal-links", text)
-            .on_click(ranges, move |index, _, cx| {
-                cx.open_url(urls[index].as_str())
-            })
-            .into_any_element()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .children(self.grid.as_ref().into_iter().flat_map(|grid| {
+                display::rows(grid, palette.fg, palette.nav, palette.accent)
+                    .into_iter()
+                    .map(|row| div().flex_shrink_0().h(line).whitespace_nowrap().child(row))
+            }))
     }
 
     fn send_keys(&mut self, keys: &str) -> bool {
+        self.send_input(|operator| operator.keys(keys))
+    }
+
+    fn send_input(&mut self, send: impl FnOnce(&Operator) -> io::Result<()>) -> bool {
         if self.phase != Phase::Running {
             return false;
         }
         let Some(operator) = &self.operator else {
             return false;
         };
-        self.error = operator.keys(keys).err().map(|error| error.to_string());
+        self.error = send(operator).err().map(|error| error.to_string());
+        if self.error.is_none() {
+            self.scroll_remainder = 0.;
+        }
         self.error.is_none()
     }
 
@@ -441,8 +509,8 @@ impl Terminal {
                             palette,
                         )
                         .on_click(cx.listener(|terminal, _, _, cx| {
-                            if let Some(review) = &terminal.copied_command
-                                && terminal.send_keys(&review.command)
+                            if let Some(review) = terminal.copied_command.clone()
+                                && terminal.send_input(|operator| operator.paste(&review.command))
                             {
                                 terminal.copied_command = None;
                             }
@@ -633,7 +701,7 @@ impl EntityInputHandler for Terminal {
     }
 
     fn text_input_configuration(
-        &self,
+        &mut self,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> TextInputConfiguration {
@@ -648,10 +716,6 @@ impl EntityInputHandler for Terminal {
 
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.follow {
-            self.follow = false;
-            self.scroll.scroll_to_bottom();
-        }
         let palette = Palette::get(cx);
         let (status, danger) = self.status();
         let running = self.phase == Phase::Running;
@@ -702,25 +766,16 @@ impl Render for Terminal {
                 )
             })
             .when(!reviewing, |view| {
-                view.child(
-                    arcade::mono_well(palette, cx)
-                        .id("terminal-screen")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .text_color(rgb(palette.fg))
-                        .role(gpui::Role::Terminal)
-                        .aria_label("Terminal screen")
-                        .child(self.screen_text(palette)),
-                )
-                .when_some(
-                    self.copied_command.clone().filter(|_| running),
-                    |view, command| view.child(self.copied_command_review(command, palette, cx)),
-                )
-                .when(running, |view| {
-                    view.child(self.keyboard_controls(window, cx))
-                })
+                view.child(self.screen(palette, cx))
+                    .when_some(
+                        self.copied_command.clone().filter(|_| running),
+                        |view, command| {
+                            view.child(self.copied_command_review(command, palette, cx))
+                        },
+                    )
+                    .when(running, |view| {
+                        view.child(self.keyboard_controls(window, cx))
+                    })
             })
             .child(
                 div()
@@ -741,17 +796,13 @@ impl Render for Terminal {
                                             arcade::haptics::trigger(
                                                 arcade::haptics::Haptic::Light,
                                             );
-                                            if let Some(text) = key_text(
-                                                keys,
-                                                None,
-                                                false,
-                                                false,
-                                                false,
-                                                false,
-                                                terminal.application_cursor,
-                                            ) {
-                                                terminal.shortcut(&text, cx);
-                                            }
+                                            terminal.send_input(|operator| {
+                                                operator.key(TerminalKey {
+                                                    name: keys.into(),
+                                                    ..Default::default()
+                                                })
+                                            });
+                                            cx.notify();
                                         }))
                                 }))
                                 .child(

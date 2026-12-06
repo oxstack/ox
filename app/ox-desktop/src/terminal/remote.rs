@@ -1,13 +1,13 @@
 //! The same signed PTY review and screen stream used by paired phones.
-use super::{FONT, dimensions, key_bytes};
+use super::{FONT, LINE, dimensions, display};
 use crate::{
-    appearance::Palette,
+    appearance::{Palette, Step},
     kit::{button, col, small},
     platform::hosts::SavedHost,
 };
 use gpui::{prelude::*, *};
 use gpui_component::Root;
-use ox_host_web::terminal_protocol::{Event, Input, OpenTerminal};
+use ox_host_web::terminal_protocol::{Event, Grid, Input, MAX_ROWS, OpenTerminal, TerminalKey};
 
 pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Result<(), String> {
     let title = format!("OX Terminal · {}", host.name);
@@ -33,8 +33,8 @@ pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Resu
                     input: None,
                     preview: None,
                     running: false,
-                    screen: String::new(),
-                    application_cursor: false,
+                    grid: None,
+                    scroll_remainder: 0.,
                     status: format!("Connecting to {}", host.name),
                     size: None,
                 };
@@ -53,8 +53,8 @@ struct Panel {
     input: Option<flume::Sender<Input>>,
     preview: Option<String>,
     running: bool,
-    screen: String,
-    application_cursor: bool,
+    grid: Option<Grid>,
+    scroll_remainder: f32,
     status: String,
     size: Option<(u16, u16)>,
 }
@@ -92,13 +92,8 @@ impl Panel {
                                 s.running = running;
                                 s.status.clear();
                             }
-                            Event::Screen {
-                                screen,
-                                application_cursor,
-                                ..
-                            } => {
-                                s.screen = screen;
-                                s.application_cursor = application_cursor;
+                            Event::Viewport(viewport) => {
+                                s.grid = Some(viewport.grid);
                             }
                             Event::Error { error } => s.status = error,
                             Event::Exit { exit } => {
@@ -141,31 +136,41 @@ impl Panel {
             return;
         }
         let k = &e.keystroke;
-        let text =
-            if k.key == "v" && (k.modifiers.platform || k.modifiers.control && k.modifiers.shift) {
-                cx.read_from_clipboard().and_then(|c| c.text()).map(|s| {
-                    s.replace('\x1b', "")
-                        .replace("\r\n", "\r")
-                        .replace('\n', "\r")
-                })
-            } else {
-                key_bytes(k, self.application_cursor).and_then(|v| String::from_utf8(v).ok())
+        let m = k.modifiers;
+        let frame = if k.key == "v" && (m.platform || m.control && m.shift) {
+            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                return;
             };
-        if let Some(text) = text {
-            let mut tail = text.as_str();
-            while !tail.is_empty() {
-                let end = tail.floor_char_boundary(8192.min(tail.len()));
-                if !self.send(Input::Keys {
-                    text: tail[..end].into(),
-                }) {
-                    self.status = "Terminal input is full.".into();
-                    cx.notify();
-                    break;
-                }
-                tail = &tail[end..];
+            let frame = Input::Paste { text };
+            if !frame.fits_frame() {
+                self.status =
+                    "The clipboard text is too large for this terminal connection.".into();
+                cx.notify();
+                return;
             }
-            cx.stop_propagation()
+            frame
+        } else if m.platform {
+            return;
+        } else {
+            let event = TerminalKey {
+                name: k.key.clone(),
+                text: k.key_char.clone(),
+                shift: m.shift,
+                control: m.control,
+                alt: m.alt,
+                repeat: e.is_held,
+            };
+            if !event.fits_frame() {
+                return;
+            }
+            Input::Key { event }
+        };
+        if !self.send(frame) {
+            self.status = "Terminal input is full.".into();
+            cx.notify();
         }
+        self.scroll_remainder = 0.;
+        cx.stop_propagation();
     }
 }
 impl Render for Panel {
@@ -224,16 +229,40 @@ impl Render for Panel {
             ))
             .child(
                 content.child(
-                    div()
+                    col()
+                        .id("remote-terminal-grid")
                         .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
                         .font_family(FONT)
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .child(super::display::linked_text(
-                            "remote-terminal-screen",
-                            self.screen.clone(),
-                            p,
-                        )),
+                        .text_size(p.text(Step::Ui))
+                        .line_height(px(LINE))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
+                        )
+                        .on_scroll(cx.listener(|s, e: &ScrollEvent, _, _| {
+                            if !s.running {
+                                return;
+                            }
+                            s.scroll_remainder -= f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE;
+                            let rows = (s.scroll_remainder as i16)
+                                .clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
+                            if rows != 0 && s.send(Input::Scroll { rows }) {
+                                s.scroll_remainder = s.scroll_remainder.fract();
+                            }
+                        }))
+                        .children(self.grid.as_ref().into_iter().flat_map(|grid| {
+                            display::rows(grid, p.fg, p.bg, p.accent)
+                                .into_iter()
+                                .map(|line| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .h(px(LINE))
+                                        .whitespace_nowrap()
+                                        .child(line)
+                                })
+                        })),
                 ),
             )
     }

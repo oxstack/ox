@@ -5929,6 +5929,7 @@ dependencies = [
  "ox-host-service",
  "ox-memory",
  "ox-pty",
+ "ox-terminal-grid",
  "p256",
  "qrcode",
  "reqwest 0.12.28",
@@ -5997,7 +5998,15 @@ version = "0.1.0"
 dependencies = [
  "flume",
  "libc",
+ "ox-terminal-grid",
  "tempfile",
+]
+
+[[package]]
+name = "ox-terminal-grid"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
