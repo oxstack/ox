@@ -41,7 +41,7 @@ impl Workbench {
             .remote()
             .map_or("This computer", |host| host.name.as_str());
         let roomy = self.pane_width >= px(575.) && height >= px(565.);
-        let tiny = height < px(430.);
+        let short = height < px(430. * p.text_base as f32 / 16.);
         let frame = self.mascot_frame;
         let choose_project =
             self.link.remote().is_none() && crate::platform::onboarding::is_home(&self.project);
@@ -70,7 +70,7 @@ impl Workbench {
             )
             .child(
                 div()
-                    .text_size(if tiny {
+                    .text_size(if short {
                         p.text(Step::Title)
                     } else {
                         p.text(Step::Display) * 1.22
@@ -79,7 +79,7 @@ impl Workbench {
                     .text_color(rgb(p.fg))
                     .child("Start a thread"),
             )
-            .when(!tiny, |v| {
+            .when(!short, |v| {
                 v.child(
                     row()
                         .min_w_0()
@@ -102,7 +102,7 @@ impl Workbench {
                         ),
                 )
             });
-        let art_width = if roomy { 220. } else { 57. };
+        let art_width = if roomy { 220. } else { 80. };
         let hero = row().w_full().gap(px(12.)).child(heading).child(
             div()
                 .id("empty-mascot")
@@ -118,13 +118,13 @@ impl Workbench {
                     s.mascot_frame = (s.mascot_frame + 1) % 8;
                     cx.notify();
                 }))
-                .when(roomy, |v| v.child(img(WORKSTATION.clone()).size_full()))
-                .when(!roomy || frame != 0, |v| {
+                .child(img(WORKSTATION.clone()).size_full())
+                .when(frame != 0, |v| {
                     v.child(
                         div()
                             .absolute()
                             .bottom_0()
-                            .left(px(if roomy { f32::from(frame) * 6. } else { 0. }))
+                            .left(px(f32::from(frame) * art_width / 36.))
                             .child(crate::activity::ox(p, frame, 2.)),
                     )
                 }),
@@ -155,7 +155,7 @@ impl Workbench {
                 ))
             })
             .child(div().flex_1())
-            .when(!tiny, |v| v.child(div().text_size(p.text(Step::Meta)).text_color(rgb(p.quiet()))
+            .when(!short, |v| v.child(div().text_size(p.text(Step::Meta)).text_color(rgb(p.quiet()))
                 .child(if self.route.runtime == Runtime::OpenCode {
                     "Type /model to choose a model"
                 } else {
@@ -171,7 +171,7 @@ impl Workbench {
                     col()
                         .flex_shrink_0()
                         .w_full()
-                        .gap(px(if tiny { 4. } else { 12. }))
+                        .gap(px(if short { 4. } else { 12. }))
                         .child(hero)
                         .child(dock)
                         .child(actions),
