@@ -24,7 +24,7 @@ const USAGE: &str = "Usage: ox routine [--host HOST] [--json] COMMAND
   emit                        Publish a structured event from JSON on stdin
   github-webhook configure PROJECT OWNER/REPO
                               Bind a repository and read its secret from stdin
-  github-webhook serve PROJECT PORT
+  github-webhook serve PROJECT PORT [--no-sandbox]
                               Receive workspace webhook events in an OS sandbox
   github-webhook disable PROJECT
                               Revoke the workspace's GitHub webhook

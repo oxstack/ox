@@ -26,11 +26,13 @@ pub(super) async fn run(command: &[&str]) -> Result<u8, RelayError> {
             host(json!({"action": "disable", "project": project}))?;
             println!("Disabled the workspace's GitHub webhook.");
         }
-        ["serve", project, port] => return serve(project, port.parse()?).await,
+        ["serve", project, port] | ["serve", project, port, "--no-sandbox"] => {
+            return serve(project, port.parse()?, command.len() == 3).await;
+        }
         // The private child has no workspace, host address or signing key.
         ["__listener", port] => return listener::run(port.parse()?).await,
         _ => return Err(
-            "Usage: ox routine github-webhook configure PROJECT OWNER/REPO | disable PROJECT | serve PROJECT PORT".into(),
+            "Usage: ox routine github-webhook configure PROJECT OWNER/REPO | disable PROJECT | serve PROJECT PORT [--no-sandbox]".into(),
         ),
     }
     Ok(0)
@@ -49,12 +51,12 @@ fn host(request: Value) -> Result<(), RelayError> {
     Ok(())
 }
 
-async fn serve(project: &str, port: u16) -> Result<u8, RelayError> {
+async fn serve(project: &str, port: u16, isolated: bool) -> Result<u8, RelayError> {
     if crate::ps::Host::connect_for_routines()?.is_none_or(|host| !host.supports_github_webhooks())
     {
         return Err("Update and start the OX host before starting the webhook receiver.".into());
     }
-    let mut child = sandbox::command(port)?
+    let mut child = sandbox::command(port, isolated)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)

@@ -4,16 +4,20 @@ use crate::provider::RelayError;
 use std::path::Path;
 use tokio::process::Command;
 
-pub(super) fn command(port: u16) -> Result<Command, RelayError> {
+pub(super) fn command(port: u16, isolated: bool) -> Result<Command, RelayError> {
     let executable = std::env::current_exe()?.canonicalize()?;
-    let (mut command, executable) = platform(&executable)?;
+    let (mut command, executable) = if isolated {
+        platform(&executable)?
+    } else {
+        let mut command = Command::new(&executable);
+        command.env_clear();
+        (command, executable)
+    };
+    if isolated {
+        command.arg(executable);
+    }
     command
-        .args([
-            executable.as_os_str(),
-            "routine".as_ref(),
-            "github-webhook".as_ref(),
-            "__listener".as_ref(),
-        ])
+        .args(["routine", "github-webhook", "__listener"])
         .arg(port.to_string())
         .current_dir("/");
     Ok(command)

@@ -131,6 +131,11 @@ and repository, and publishes the delivery through the routine ledger. The
 HTTP listener has neither the secret nor the OX management socket. OX deduplicates
 redeliveries by GitHub delivery ID.
 
+Use `serve PROJECT_ID PORT --no-sandbox` when you provide your own process
+isolation. Without isolation, a compromised listener process could read
+credentials accessible to its OS account. OX still verifies the signature
+and workspace binding.
+
 Keep `serve` running while GitHub needs to reach it. An unsigned POST to
 `/github` should return HTTP 401. Check GitHub's recent webhook deliveries
 for a successful ping before enabling a routine that acts on the events.
