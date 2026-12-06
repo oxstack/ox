@@ -111,17 +111,19 @@ impl Workspace {
     }
 
     fn new_target(&self, cx: &App) -> OpenTerminal {
-        if let Some(id) = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| tab.read(cx).session.as_ref())
-        {
-            OpenTerminal::ShellFrom {
-                session: id.clone(),
+        let session = self.tabs.get(self.active).and_then(|tab| {
+            let panel = tab.read(cx);
+            if panel.finished || !panel.running {
+                return None;
             }
-        } else {
-            self.request.clone()
-        }
+            panel.session.as_ref()
+        });
+        session.map_or_else(
+            || self.request.clone(),
+            |id| OpenTerminal::ShellFrom {
+                session: id.clone(),
+            },
+        )
     }
 
     fn persisted(&self) -> bool {

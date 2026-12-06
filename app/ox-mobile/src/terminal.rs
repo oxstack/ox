@@ -283,7 +283,6 @@ impl Terminal {
         }
     }
 
-    /// Open (or re-open) the operator socket for the exact reviewed target.
     fn open(
         &mut self,
         session: Option<String>,
@@ -291,9 +290,27 @@ impl Terminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let request = session.map_or_else(
+            || self.request.clone(),
+            |session| OpenTerminal::Attach { session },
+        );
+        self.open_target(request, choose, window, cx);
+    }
+
+    /// Open the requested terminal without changing this screen's default target.
+    fn open_target(
+        &mut self,
+        request: OpenTerminal,
+        choose: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.opening = None;
         self.pump = None;
-        self.session = session.clone();
+        self.session = match &request {
+            OpenTerminal::Attach { session } => Some(session.clone()),
+            _ => None,
+        };
         self.available.clear();
         self.operator = None;
         self.review = None;
@@ -315,7 +332,6 @@ impl Terminal {
         self.size = None;
         self.scroll_remainder = 0.;
         let client = self.client.clone();
-        let request = self.request.clone();
         let executor = cx.background_executor().clone();
         let authentication = crate::device_auth::Protection::Terminal
             .required()
@@ -365,7 +381,6 @@ impl Terminal {
                     return;
                 }
             }
-            let request = session.map_or(request, |session| OpenTerminal::Attach { session });
             let result = executor
                 .spawn(async move { remote::operator(client, request, theme) })
                 .await;
@@ -874,8 +889,12 @@ impl Terminal {
                             controls.child(button("terminal-new-here", "New shell here").on_click(
                                 cx.listener(|terminal, _, window, cx| {
                                     if let Some(session) = terminal.session.clone() {
-                                        terminal.request = OpenTerminal::ShellFrom { session };
-                                        terminal.open(None, false, window, cx);
+                                        terminal.open_target(
+                                            OpenTerminal::ShellFrom { session },
+                                            false,
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 }),
                             ))
