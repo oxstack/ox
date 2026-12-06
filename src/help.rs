@@ -256,9 +256,12 @@ Checks and next steps
   ox host pending          List devices waiting to pair through a window; approve <id> or deny <id>.
   ox host name [NAME]     Show or change the name shown on paired devices.
   ox host push [on|off]   Show or change push alerts to paired phones. Use service ORIGIN for another service.
+  ox host relay           Show the iroh relay, its admission and the last vouch. use ox (default)
+                          for the OX relay in Helsinki once a phone vouches for this host, use public
+                          for iroh's relays only.
   ox host relay set URL   Use your own iroh relay; reads the operator token, vouches for this host
                           and its paired devices at the relay's gate. --gate ORIGIN for a relay
-                          other than relay-hel1.oxstack.eu. ox host relay off returns to iroh's relays.
+                          other than relay-hel1.oxstack.eu.
   ox host policy          Show the host mode policy. Use set POLICY to change it.
   ox host project add DIR  Define a project for a checkout on this host. See ox host project --help.
   ox host labels set big  Set placement labels used to identify this host.

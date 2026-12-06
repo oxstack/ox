@@ -193,8 +193,8 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
                             launch workers here with the same invitation
   pair --window             wait five minutes for a device with this host's address to ask to pair
   iroh [on|off]             show, start or stop remote access by this host's own key
-  relay [set URL [--gate ORIGIN] [--token-stdin] | off]
-                            show or set this host's own iroh relay and its operator token
+  relay [use ox|public | set URL [--gate ORIGIN] [--token-stdin] | off]
+                            show or choose the iroh relay: OX (Helsinki), public, or your own
   update [setting]          install when idle or set automatic, download, manual, stable or dev
   name [NAME]               show or set the name shown to clients
   policy [set POLICY]       show or set the starting mode for this host

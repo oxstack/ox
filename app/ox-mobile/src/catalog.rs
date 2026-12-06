@@ -57,8 +57,6 @@ pub(crate) struct PendingOpen {
     pub(crate) token: u64,
     /// Screen that initiated the open, so navigating away cancels it cleanly.
     pub(crate) from_screen: Screen,
-    /// The live list had the row when it was opened, so it must still have it.
-    pub(crate) live: bool,
 }
 
 pub(crate) struct Catalog {
@@ -142,16 +140,16 @@ impl Catalog {
         thread: String,
         origin: String,
         from_screen: Screen,
-        live: bool,
-    ) {
-        self.pending = Some(PendingOpen {
+    ) -> PendingOpen {
+        let open = PendingOpen {
             scope,
             thread,
             origin,
             token: self.token,
             from_screen,
-            live,
-        });
+        };
+        self.pending = Some(open.clone());
+        open
     }
 
     pub(crate) fn title_for(&self, scope: &Scope, id: &str) -> Option<String> {
@@ -222,15 +220,6 @@ impl Catalog {
         self.pending = None;
     }
 
-    pub(crate) fn row_exists(&self, scope: &Scope, id: &str) -> bool {
-        matches!(self.state, State::Ready)
-            && !self.archived_id(scope, id)
-            && self
-                .sessions
-                .get(scope)
-                .is_some_and(|sessions| sessions.contains_key(id))
-    }
-
     /// Number of non-archived live sessions currently waiting for operator approval.
     pub(crate) fn approval_count(&self) -> usize {
         self.approval_count
@@ -276,10 +265,17 @@ impl Catalog {
         self.watch.is_some() || self.startup.is_some()
     }
 
+    pub(crate) fn disconnected(&self) -> bool {
+        matches!(self.state, State::Disconnected(_))
+    }
+
     /// The live status of every scope the catalog lists, for a defined project
     /// to aggregate over the folders it owns.
     pub(crate) fn scope_statuses(&self) -> Vec<(&std::path::Path, ProjectStatus)> {
         let mut out = Vec::new();
+        if !matches!(self.state, State::Ready) {
+            return out;
+        }
         for (scope, ids) in &self.waiting {
             if ids.iter().any(|id| !self.archived_id(scope, id)) {
                 out.push((scope.project.as_path(), ProjectStatus::NeedsApproval));
@@ -357,6 +353,9 @@ impl Catalog {
 
     pub(crate) fn recent(&self) -> Vec<crate::defined_projects::Recent> {
         let mut out = Vec::new();
+        if !matches!(self.state, State::Ready) {
+            return out;
+        }
         for (scope, sessions) in &self.sessions {
             for row in sessions.values() {
                 if !self.archived_id(scope, &row.id) {
@@ -540,10 +539,16 @@ impl Catalog {
         self.receive(self.token, vec![CatalogEvent::Live(Box::new(event))], cx);
     }
 
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(crate) fn disconnect_fixture_watch(&mut self, cx: &mut Context<Mobile>) {
+        self.ended(self.token, cx);
+    }
+
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {
         if token == self.token && matches!(self.state, State::Loading | State::Ready) {
             let _ = self.watch.take();
             self.state = State::Disconnected("The host stopped sending active sessions.".into());
+            self.data_revision = self.data_revision.wrapping_add(1);
             self.invalidate_rows();
         }
         cx.notify();

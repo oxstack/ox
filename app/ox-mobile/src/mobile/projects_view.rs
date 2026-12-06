@@ -628,31 +628,6 @@ impl Mobile {
         }
     }
 
-    /// Open a recent thread the way the Activity tab opens a row: subscribe to
-    /// its folder and route, then select the thread.
-    fn open_recent(&mut self, recent: Recent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.catalog.pending().is_some() {
-            return;
-        }
-        if recent.live && !self.catalog.row_exists(&recent.scope, &recent.id) {
-            return self.failure(
-                io::Error::other("That session is no longer in the live list."),
-                cx,
-            );
-        }
-        self.catalog.begin_open(
-            recent.scope.clone(),
-            recent.id,
-            self.origin.clone(),
-            self.screen,
-            recent.live,
-        );
-        if let Some(opened) = self.catalog.pending().cloned() {
-            self.interrupt_tap();
-            self.connect(recent.scope, SessionOpen::Catalog(opened), window, cx);
-        }
-    }
-
     /// The route "New thread" starts on: the host's default for new threads,
     /// else the last one this phone used, else the newest live session's, while
     /// the host still offers it (`new_thread_route::choose`).
@@ -1324,6 +1299,7 @@ impl Mobile {
             .child(start)
             .children(actions)
             .children(self.needs_you_action(entity, window))
+            .children(self.catalog_reconnect_action(entity, window))
             .child(self.file_health(entity, window, cx));
         if self.directory.defined.is_none() {
             return view.child(arcade::card(palette).child(note("Loading projects…", palette)));
@@ -1448,7 +1424,12 @@ impl Mobile {
                     .on_click(window.listener_for(entity, move |app, _, window, cx| {
                         if !disabled {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.open_recent(opened.clone(), window, cx);
+                            app.open_catalog_row(
+                                opened.scope.clone(),
+                                opened.id.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     }))
                     .when_some(recent.role_caption(), |card, text| {
@@ -1845,7 +1826,7 @@ impl Mobile {
             .on_click(cx.listener(move |app, _, window, cx| {
                 if !disabled {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    app.open_recent(opened.clone(), window, cx);
+                    app.open_catalog_row(opened.scope.clone(), opened.id.clone(), window, cx);
                 }
             }))
             .child(

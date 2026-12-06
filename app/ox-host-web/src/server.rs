@@ -270,12 +270,9 @@ async fn administer(
             if let Some(edit) = edit {
                 let dir = app.state.lock().unwrap().dir().to_owned();
                 crate::relay::apply(&dir, edit)?;
+                // The listener's relays and address record follow the
+                // setting without a restart, so paired devices stay connected.
                 crate::relay::wake();
-                // The listener's relays and address record follow the setting.
-                if let Some(active) = iroh.take() {
-                    active.stop().await;
-                    *iroh = Some(start_iroh(app).await?);
-                }
             }
         }
         Request::Status => {}

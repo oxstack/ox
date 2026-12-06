@@ -31,6 +31,9 @@ pub enum Operation {
     RenameDevice(String, String),
     DismissLegacyPairing(String),
     TerminalGrant(String, bool),
+    /// Use the OX relay or the public ones. An own relay is set with
+    /// `ox host relay set`, which reads its operator token.
+    Relay(crate::relay::Choice),
 }
 
 pub struct Report {
@@ -90,6 +93,9 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
         Operation::DismissLegacyPairing(id) => request(Request::DismissLegacyPairing { id })?,
         Operation::Revoke(id) => request(Request::Revoke { id })?,
         Operation::TerminalGrant(id, enabled) => request(Request::TerminalGrant { id, enabled })?,
+        Operation::Relay(choice) => request(Request::Relay {
+            edit: Some(crate::relay::Edit::Use { choice }),
+        })?,
     };
     host.devices.append(&mut host.worker_hosts);
     crate::devices::sort_by_last_used(&mut host.devices);

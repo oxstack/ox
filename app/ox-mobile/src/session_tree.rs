@@ -9,7 +9,7 @@ use crate::catalog_rows::Sort;
 use ox_desk_core::{
     host_protocol::{Scope, SessionView},
     origin::{Origin, Relation},
-    store::ThreadRow,
+    store::{Store, ThreadRow},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -214,8 +214,26 @@ pub(crate) fn parent_destination(
     })
 }
 
-/// Resolve the recorded lead using the paired host's paginated session history.
-pub(crate) fn discovered_lead(
+/// Decide how to open a thread after the scoped subscription is ready.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ThreadOpen {
+    Listed,
+    Archived,
+    Discover,
+}
+
+pub(crate) fn thread_open(store: &Store, id: &str) -> ThreadOpen {
+    if store.archived_threads().contains(id) {
+        ThreadOpen::Archived
+    } else if store.catalog_row(id).is_some() {
+        ThreadOpen::Listed
+    } else {
+        ThreadOpen::Discover
+    }
+}
+
+/// Resolve the exact thread using the paired host's session history.
+pub(crate) fn discovered_thread(
     scope: &Scope,
     id: &str,
     history: Vec<(Scope, SessionView)>,
@@ -900,13 +918,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_outside_the_loaded_page_opens_from_its_exact_discovered_scope() {
-        use ox_desk_core::{
-            actions::Action,
-            store::{Profile, Store},
-        };
+    fn a_recent_thread_outside_the_loaded_page_opens_from_its_exact_discovered_scope() {
+        use ox_desk_core::{actions::Action, store::Profile};
         let lead = scope("/work/lead", Route::CODEX_SUBSCRIPTION);
         let other = scope("/work/other", Route::CODEX_SUBSCRIPTION);
+        let other_route = scope("/work/lead", Runtime::Claude.route(None));
         let saved = |project: &Scope| SessionView {
             id: "lead".into(),
             title: "older lead".into(),
@@ -920,13 +936,14 @@ mod tests {
         unavailable.capabilities.clear();
         let wrong = vec![
             (other.clone(), saved(&other)),
+            (other_route, saved(&lead)),
             (lead.clone(), saved(&other)),
             (lead.clone(), unavailable),
         ];
-        assert!(discovered_lead(&lead, "lead", wrong.clone()).is_none());
+        assert!(discovered_thread(&lead, "lead", wrong.clone()).is_none());
         let mut history = wrong;
         history.push((lead.clone(), saved(&lead)));
-        let row = discovered_lead(&lead, "lead", history).unwrap();
+        let row = discovered_thread(&lead, "lead", history).unwrap();
         let mut store = Store::remote_client(
             Profile {
                 project: lead.project,
@@ -938,11 +955,56 @@ mod tests {
                 Ok("request".into())
             },
         );
+        assert_eq!(thread_open(&store, "lead"), ThreadOpen::Discover);
         assert!(store.dispatch(Action::SelectThread("lead".into())).is_err());
         store
             .dispatch(Action::OpenCatalogRow(Box::new(row)))
             .unwrap();
         assert_eq!(store.selected(), Some("lead"));
+    }
+
+    #[test]
+    fn scoped_snapshot_distinguishes_listed_and_archived_targets() {
+        use ox_desk_core::{
+            host_protocol::{Cursor, ScopeState, Server},
+            links::LinkEvent,
+            store::Profile,
+        };
+        let scope = scope("/work/project", Route::CODEX_SUBSCRIPTION);
+        let mut store = Store::remote_client(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: String::new(),
+            },
+            |_, _| Ok("request".into()),
+        );
+        store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: Cursor {
+                epoch: "scope".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope,
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![SessionView {
+                    id: "recent".into(),
+                    title: "Recent thread".into(),
+                    parent: None,
+                    status: "idle".into(),
+                    updated_at: 1,
+                    capabilities: vec!["open".into()],
+                    detail: serde_json::json!({"row": {"id": "recent", "cwd": "/work/project", "modelProvider": ""}}),
+                }],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: serde_json::json!({"archived": ["archived"]}),
+            }],
+        })));
+        assert_eq!(thread_open(&store, "recent"), ThreadOpen::Listed);
+        assert_eq!(thread_open(&store, "archived"), ThreadOpen::Archived);
+        assert_eq!(thread_open(&store, "older"), ThreadOpen::Discover);
     }
 
     #[test]

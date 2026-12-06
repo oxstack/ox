@@ -12,6 +12,11 @@
 // - The relay's operator vouches with a secret token for the endpoint ids of
 //   their own hosts and devices. Those last 30 days. An OX host given the
 //   token does this for itself and everything paired with it.
+// - An endpoint that a phone, the operator or another such endpoint vouched
+//   for vouches with its own key for the endpoints it works with: an OX host
+//   for its devices and the hosts it links to. Those last until the signer's
+//   own admission ends, so every chain ends when the phone's or operator's
+//   vouch at its root does.
 //
 // The code is public, so nothing here depends on a secret shipped in a client.
 // All state lives in one SQLite-backed Durable Object, because an admission
@@ -32,6 +37,8 @@ const MAX_OPEN_PAIRINGS = 200;
 const VOUCHES_PER_DAY = 30;
 const MAX_ENDPOINT_IDS = 8;
 const MAX_OPERATOR_IDS = 64;
+const MAX_ENDPOINT_VOUCH_IDS = 64;
+const ENDPOINT_VOUCHES_PER_DAY = 50;
 /** An attested key nobody has used for this long is forgotten. */
 const KEY_IDLE_MS = 180 * DAY_MS;
 const SWEEP_INTERVAL_MS = 15 * 60_000;
@@ -44,11 +51,21 @@ const MAX_APP_IDS = 8;
 
 const PAIRING_CONTEXT = 'ox-relay-gate/pairing/1';
 const VOUCH_CONTEXT = 'ox-relay-gate/vouch/1';
+const ENDPOINT_VOUCH_CONTEXT = 'ox-relay-gate/endpoint-vouch/1';
+const STATUS_CONTEXT = 'ox-relay-gate/status/1';
+
+/**
+ * Where an admission came from. `pairing` alone never lets an endpoint vouch;
+ * the others do, until they end.
+ */
+const SOURCES = ['phone', 'operator', 'endpoint', 'pairing'];
+const VOUCHING_SOURCES = ['phone', 'operator', 'endpoint'];
 
 const PAIRING_FIELDS = new Set(['endpointId', 'issuedAt', 'signature']);
 const REGISTER_FIELDS = new Set(['platform', 'keyId', 'attestation', 'challenge']);
 const VOUCH_FIELDS = new Set(['platform', 'keyId', 'assertion', 'challenge', 'endpointIds']);
 const OPERATOR_FIELDS = new Set(['endpointIds']);
+const ENDPOINT_VOUCH_FIELDS = new Set(['endpointId', 'issuedAt', 'endpointIds', 'signature']);
 const ENDPOINT_ID = /^[0-9a-f]{64}$/;
 const BASE64URL_32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const BASE64URL_64 = /^[A-Za-z0-9_-]{85}[AQgw]$/;
@@ -100,6 +117,8 @@ const ROUTES = new Map([
   ['/v1/attest/register', register],
   ['/v1/vouch', vouch],
   ['/v1/operator/vouch', operatorVouch],
+  ['/v1/endpoint/vouch', endpointVouch],
+  ['/v1/endpoint/status', endpointStatus],
 ]);
 
 /** An empty request body, as opposed to one that is not JSON. */
@@ -160,16 +179,9 @@ async function pairing(request, env, { now, gate }) {
   if (!Number.isSafeInteger(issuedAt)) return reply(400, 'invalid_request');
   if (typeof signature !== 'string' || !BASE64URL_64.test(signature)) return reply(400, 'invalid_request');
   if (Math.abs(now() - issuedAt) > PAIRING_SKEW_MS) return reply(422, 'expired');
-
-  const message = new TextEncoder().encode(`${PAIRING_CONTEXT}\n${endpointId}\n${issuedAt}`);
-  let signed = false;
-  try {
-    const key = await crypto.subtle.importKey('raw', fromHex(endpointId), { name: 'Ed25519' }, false, ['verify']);
-    signed = await crypto.subtle.verify({ name: 'Ed25519' }, key, fromBase64url(signature), message);
-  } catch {
-    // Not every 32 bytes are a public key.
+  if (!(await signedBy(endpointId, signature, `${PAIRING_CONTEXT}\n${endpointId}\n${issuedAt}`))) {
+    return reply(401, 'unauthorized');
   }
-  if (!signed) return reply(401, 'unauthorized');
 
   // The count is per endpoint id and only a signed request reaches it, so
   // nobody else can use up a host's pairings.
@@ -281,6 +293,73 @@ async function operatorVouch(request, env, { gate }) {
   if (!validEndpointIds(endpointIds, MAX_OPERATOR_IDS)) return reply(400, 'invalid_request');
   const result = await gate('operator', { endpointIds });
   return reply(200, 'admitted', { admittedUntil: result.admittedUntil });
+}
+
+/**
+ * An endpoint that a phone, the operator or another such endpoint admitted
+ * vouches for other endpoint ids with its own key. Each is admitted until the
+ * signer's own admission ends, never longer.
+ */
+async function endpointVouch(request, env, { now, gate }) {
+  if (!(await withinRateLimit(request, env))) return reply(429, 'rate_limited');
+  const input = await readBody(request);
+  if (!hasOnly(input, ENDPOINT_VOUCH_FIELDS)) return reply(400, 'invalid_request');
+  const { endpointId, issuedAt, endpointIds, signature } = input;
+  if (!validSigned(endpointId, issuedAt, signature)) return reply(400, 'invalid_request');
+  if (!validEndpointIds(endpointIds, MAX_ENDPOINT_VOUCH_IDS)) return reply(400, 'invalid_request');
+  if (Math.abs(now() - issuedAt) > PAIRING_SKEW_MS) return reply(422, 'expired');
+  const message = `${ENDPOINT_VOUCH_CONTEXT}\n${endpointId}\n${issuedAt}\n${endpointIds.join(',')}`;
+  if (!(await signedBy(endpointId, signature, message))) return reply(401, 'unauthorized');
+
+  const result = await gate('endpointVouch', { endpointId, endpointIds });
+  if (result.status === 'not_admitted') return reply(403, 'not_admitted');
+  if (result.status === 'rate_limited') return reply(429, 'rate_limited');
+  return reply(200, 'admitted', { admittedUntil: result.admittedUntil });
+}
+
+/**
+ * An endpoint asks how long it is admitted and by what, signed with its own
+ * key so nobody learns another endpoint's admission.
+ */
+async function endpointStatus(request, env, { now, gate }) {
+  if (!(await withinRateLimit(request, env))) return reply(429, 'rate_limited');
+  const input = await readBody(request);
+  if (!hasOnly(input, PAIRING_FIELDS)) return reply(400, 'invalid_request');
+  const { endpointId, issuedAt, signature } = input;
+  if (!validSigned(endpointId, issuedAt, signature)) return reply(400, 'invalid_request');
+  if (Math.abs(now() - issuedAt) > PAIRING_SKEW_MS) return reply(422, 'expired');
+  if (!(await signedBy(endpointId, signature, `${STATUS_CONTEXT}\n${endpointId}\n${issuedAt}`))) {
+    return reply(401, 'unauthorized');
+  }
+  const result = await gate('status', { endpointId });
+  if (result.admittedUntil === null) return reply(200, 'not_admitted', { admittedUntil: null });
+  return reply(200, 'admitted', { admittedUntil: result.admittedUntil, source: result.source });
+}
+
+function validSigned(endpointId, issuedAt, signature) {
+  return (
+    typeof endpointId === 'string' &&
+    ENDPOINT_ID.test(endpointId) &&
+    Number.isSafeInteger(issuedAt) &&
+    typeof signature === 'string' &&
+    BASE64URL_64.test(signature)
+  );
+}
+
+/** Whether `signature` is the endpoint key's Ed25519 signature over `text`. */
+async function signedBy(endpointId, signature, text) {
+  try {
+    const key = await crypto.subtle.importKey('raw', fromHex(endpointId), { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify(
+      { name: 'Ed25519' },
+      key,
+      fromBase64url(signature),
+      new TextEncoder().encode(text),
+    );
+  } catch {
+    // Not every 32 bytes are a public key.
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -727,13 +806,21 @@ function cborItem(bytes, state, depth) {
 // ---------------------------------------------------------------------------
 // The Durable Object. One instance, named `gate`, holds everything:
 //
-//   admit:<endpoint id>  -> time the admission ends
+//   admit:<endpoint id>  -> { until, grants: { <source>: end } }
 //   pair:<endpoint id>   -> times of the pairing admissions in the last day
+//   evouch:<endpoint id> -> times of its endpoint vouches in the last day
 //   chal:<challenge>     -> time the challenge expires
 //   key:<key id>         -> { publicKey, counter, vouches, usedAt }
 //
 // A request runs to its end before the next one starts, so each operation
 // below is one step. An expired entry never counts; the alarm deletes it.
+//
+// `until` is the latest end of any grant. Each grant is the end of the
+// admission from one source (see SOURCES); a grant only ever grows. Before
+// endpoint vouches, `admit:` held the end alone, as a number. Such an entry is
+// read as a pairing grant when the id holds a pairing place that lasts as
+// long, and as a phone's vouch otherwise: those were the only two ways in that
+// a host could not tell apart, and an operator vouch counts the same.
 
 function gateClient(namespace) {
   const stub = namespace.get(namespace.idFromName('gate'));
@@ -761,6 +848,8 @@ export class RelayGate {
       ['register', (input) => this.register(input)],
       ['vouch', (input) => this.vouch(input)],
       ['operator', (input) => this.operator(input)],
+      ['endpointVouch', (input) => this.endpointVouch(input)],
+      ['status', (input) => this.status(input)],
     ]);
   }
 
@@ -778,8 +867,16 @@ export class RelayGate {
   }
 
   async admitted({ endpointId }) {
-    const until = await this.storage.get(`admit:${endpointId}`);
-    return { admitted: typeof until === 'number' && until > this.now() };
+    const record = await this.admission(endpointId);
+    return { admitted: record !== undefined && record.until > this.now() };
+  }
+
+  async status({ endpointId }) {
+    const now = this.now();
+    const record = await this.admission(endpointId);
+    const best = record && strongest(record.grants, now, SOURCES);
+    if (!best) return { admittedUntil: null };
+    return { admittedUntil: best.until, source: best.source };
   }
 
   async pair({ endpointId }) {
@@ -788,7 +885,7 @@ export class RelayGate {
     if (recent.length >= PAIRINGS_PER_DAY) return { status: 'rate_limited' };
     // A host a phone vouched for is admitted beyond any pairing and takes no
     // place among the hosts admitted by a pairing alone.
-    const current = await this.storage.get(`admit:${endpointId}`);
+    const current = (await this.admission(endpointId))?.until;
     if (!(typeof current === 'number' && current >= now + ADMIT_PAIRING_MS)) {
       // `open` maps each host admitted by a pairing alone to the end of that pairing.
       const open = await this.openPairings(now);
@@ -797,7 +894,7 @@ export class RelayGate {
       await this.storage.put('open', open);
     }
     await this.storage.put(`pair:${endpointId}`, [...recent, now]);
-    const admittedUntil = await this.extend(endpointId, now + ADMIT_PAIRING_MS);
+    const admittedUntil = await this.extend(endpointId, 'pairing', now + ADMIT_PAIRING_MS, now);
     await this.scheduleSweep(now);
     return { status: 'admitted', admittedUntil };
   }
@@ -843,16 +940,31 @@ export class RelayGate {
       vouches: [...recent, now],
       usedAt: now,
     });
-    return this.admitVouched(endpointIds, now);
+    return this.admitVouched(endpointIds, 'phone', now + ADMIT_VOUCH_MS, now);
   }
 
   async operator({ endpointIds }) {
-    return this.admitVouched(endpointIds, this.now());
+    const now = this.now();
+    return this.admitVouched(endpointIds, 'operator', now + ADMIT_VOUCH_MS, now);
   }
 
-  async admitVouched(endpointIds, now) {
-    const admittedUntil = now + ADMIT_VOUCH_MS;
-    for (const endpointId of endpointIds) await this.extend(endpointId, admittedUntil);
+  /**
+   * The signer must hold a live admission from a phone, the operator or an
+   * endpoint vouch. Each id is admitted until that admission ends.
+   */
+  async endpointVouch({ endpointId, endpointIds }) {
+    const now = this.now();
+    const record = await this.admission(endpointId);
+    const root = record && strongest(record.grants, now, VOUCHING_SOURCES);
+    if (!root) return { status: 'not_admitted' };
+    const recent = ((await this.storage.get(`evouch:${endpointId}`)) ?? []).filter((at) => at > now - DAY_MS);
+    if (recent.length >= ENDPOINT_VOUCHES_PER_DAY) return { status: 'rate_limited' };
+    await this.storage.put(`evouch:${endpointId}`, [...recent, now]);
+    return this.admitVouched(endpointIds, 'endpoint', root.until, now);
+  }
+
+  async admitVouched(endpointIds, source, admittedUntil, now) {
+    for (const endpointId of endpointIds) await this.extend(endpointId, source, admittedUntil, now);
     // Vouched hosts free their place among those admitted by a pairing alone.
     const open = await this.openPairings(now);
     if (endpointIds.some((endpointId) => endpointId in open)) {
@@ -884,12 +996,29 @@ export class RelayGate {
     if (anythingLeft) await this.storage.setAlarm(now + SWEEP_INTERVAL_MS);
   }
 
-  /** Admits until `until`, or keeps a longer admission. Returns the end. */
-  async extend(endpointId, until) {
-    const current = await this.storage.get(`admit:${endpointId}`);
-    if (typeof current === 'number' && current >= until) return current;
-    await this.storage.put(`admit:${endpointId}`, until);
-    return until;
+  /**
+   * Grants `source` admission until `until`, or keeps a longer one from the
+   * same source. Returns the end of the whole admission.
+   */
+  async extend(endpointId, source, until, now) {
+    const record = (await this.admission(endpointId)) ?? { until: 0, grants: {} };
+    const grants = Object.fromEntries(Object.entries(record.grants).filter(([, end]) => end > now));
+    if (!(grants[source] >= until)) grants[source] = until;
+    const end = Math.max(record.until, until);
+    await this.storage.put(`admit:${endpointId}`, { until: end, grants });
+    return end;
+  }
+
+  /** The admission of an id as `{ until, grants }`, from either format. */
+  async admission(endpointId) {
+    const stored = await this.storage.get(`admit:${endpointId}`);
+    if (typeof stored === 'number') {
+      const open = (await this.storage.get('open')) ?? {};
+      const source = typeof open[endpointId] === 'number' && open[endpointId] >= stored ? 'pairing' : 'phone';
+      return { until: stored, grants: { [source]: stored } };
+    }
+    if (isRecord(stored) && typeof stored.until === 'number' && isRecord(stored.grants)) return stored;
+    return undefined;
   }
 
   async openPairings(now) {
@@ -913,9 +1042,26 @@ export class RelayGate {
   }
 }
 
+/**
+ * The live grant from `sources` that lasts longest, as `{ source, until }`.
+ * A tie goes to the source listed first.
+ */
+function strongest(grants, now, sources) {
+  let best;
+  for (const source of sources) {
+    const until = grants[source];
+    if (typeof until === 'number' && until > now && !(best && best.until >= until)) best = { source, until };
+  }
+  return best;
+}
+
 function hasExpired(key, value, now) {
-  if (key.startsWith('admit:') || key.startsWith('chal:')) return !(typeof value === 'number' && value > now);
-  if (key.startsWith('pair:')) return !(Array.isArray(value) && value.some((at) => at > now - DAY_MS));
+  if (key.startsWith('admit:')) {
+    const until = typeof value === 'number' ? value : value?.until;
+    return !(typeof until === 'number' && until > now);
+  }
+  if (key.startsWith('chal:')) return !(typeof value === 'number' && value > now);
+  if (key.startsWith('pair:') || key.startsWith('evouch:')) return !(Array.isArray(value) && value.some((at) => at > now - DAY_MS));
   if (key.startsWith('key:')) return !(typeof value?.usedAt === 'number' && value.usedAt + KEY_IDLE_MS > now);
   if (key === 'open') return !Object.values(value ?? {}).some((until) => until > now);
   return true;

@@ -947,14 +947,7 @@ impl Mobile {
             .disabled(self.busy)
             .on_click(cx.listener(move |app, _, window, cx| {
                 light_tap();
-                app.open_host_session(
-                    scope.clone(),
-                    id.clone(),
-                    Screen::Routines,
-                    false,
-                    window,
-                    cx,
-                );
+                app.open_catalog_row(scope.clone(), id.clone(), window, cx);
             }))
     }
 }

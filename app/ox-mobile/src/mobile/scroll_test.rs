@@ -313,6 +313,50 @@ impl Mobile {
                     eprintln!("Sessions midpoint layout built {count} rows");
                     view.upgrade().unwrap().update(cx, |app, cx| {
                         let scope = app.scope.clone().unwrap();
+                        app.navigate(Screen::Projects, window, cx);
+                        app.store_mut()
+                            .unwrap()
+                            .dispatch(Action::SelectThread("fixture-1".into()))
+                            .unwrap();
+                        app.catalog.receive_fixture_event(
+                            ox_desk_core::live_catalog::LiveCatalogEvent::Replace(
+                                scope.clone(),
+                                vec![SessionView {
+                                    id: THREAD.into(),
+                                    title: "Recent thread".into(),
+                                    parent: None,
+                                    status: "running".into(),
+                                    updated_at: 1,
+                                    capabilities: vec!["open".into()],
+                                    detail: json!({}),
+                                }],
+                            ),
+                            cx,
+                        );
+                        app.catalog.begin_open(
+                            scope.clone(),
+                            THREAD.into(),
+                            app.origin.clone(),
+                            Screen::Projects,
+                        );
+                        let revision = app.catalog.data_revision();
+                        assert_eq!(app.catalog.recent().len(), 1);
+                        app.catalog.disconnect_fixture_watch(cx);
+                        assert_ne!(app.catalog.data_revision(), revision);
+                        assert!(
+                            app.catalog.recent().is_empty(),
+                            "Home kept a stale live row"
+                        );
+                        app.advance_catalog_open(window, cx);
+                        assert!(
+                            app.screen == Screen::Conversation,
+                            "Home open needed the watch"
+                        );
+                        assert_eq!(app.owner(), Some(THREAD));
+                        assert!(app.conversation_back == Screen::Projects);
+                        assert!(app.catalog.pending().is_none());
+                        app.catalog.stop();
+
                         let child = SessionView {
                             id: "catalog-child".into(),
                             title: "Catalog-only worker".into(),
@@ -329,7 +373,6 @@ impl Mobile {
                             ),
                             cx,
                         );
-                        app.navigate(Screen::Conversation, window, cx);
                         app.refresh_conversation(window, cx);
                         assert_eq!(app.worker_count(), 1, "conversation lost its host catalog");
                         app.catalog.receive_fixture_event(
