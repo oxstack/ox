@@ -6,7 +6,8 @@ use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
         Change, Client, ProcessView, Project, ProjectEdit, ProjectQuery, Scope, ScopeState, Server,
-        SessionView, VERSION, WORKSPACE_FILES, WorkspaceFile, read_frame, write_frame,
+        SessionView, VERSION, WORKSPACE_FILE_LITERALS, WORKSPACE_FILES, WorkspaceFile, read_frame,
+        write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -606,6 +607,7 @@ pub(crate) fn read_workspace_file(
     client: PairedClient,
     project: PathBuf,
     path: PathBuf,
+    literal_path: Option<PathBuf>,
 ) -> io::Result<WorkspaceFile> {
     let mut link = Link::open(&client)?;
     if !link.caps.iter().any(|cap| cap == WORKSPACE_FILES) {
@@ -614,6 +616,7 @@ pub(crate) fn read_workspace_file(
             "This host does not support workspace file previews yet. Update OX on the host, or copy the path.",
         ));
     }
+    let supports_literals = link.caps.iter().any(|cap| cap == WORKSPACE_FILE_LITERALS);
     let id = request_id("mobile-file")?;
     write_frame(
         &mut link.socket,
@@ -621,6 +624,7 @@ pub(crate) fn read_workspace_file(
             id: id.clone(),
             project,
             path,
+            literal_path: supports_literals.then_some(literal_path).flatten(),
         },
     )?;
     loop {

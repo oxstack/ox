@@ -103,6 +103,10 @@ impl FilePreviewState {
         };
         match result {
             Ok(file) => {
+                if file.matched_literal {
+                    open.link.line = None;
+                    open.link.path = file.path.clone();
+                }
                 let total_lines = file
                     .content
                     .as_deref()
@@ -215,6 +219,7 @@ mod tests {
                 total_bytes: 3,
                 is_directory: false,
                 is_binary: false,
+                matched_literal: false,
             }),
         ));
         assert!(matches!(state.current().unwrap().state, LoadState::Loading));
@@ -232,6 +237,7 @@ mod tests {
                 total_bytes: 1600,
                 is_directory: false,
                 is_binary: false,
+                matched_literal: false,
             }),
         ));
         let open = state.current().unwrap();
@@ -255,6 +261,7 @@ mod tests {
                 total_bytes: 15,
                 is_directory: false,
                 is_binary: false,
+                matched_literal: false,
             }),
         ));
         let md = state.current().unwrap();
@@ -262,6 +269,24 @@ mod tests {
         assert_eq!(md.view_mode, ViewMode::Rendered);
         assert!(state.set_mode(ViewMode::Source));
         assert_eq!(state.current().unwrap().view_mode, ViewMode::Source);
+
+        // When the host matched a literal `:digits` filename, clear the parsed line reference.
+        let gen4 = state.begin(sample_link("/repo/report:2026"));
+        assert!(state.finish(
+            gen4,
+            Ok(WorkspaceFile {
+                path: PathBuf::from("/repo/report:2026"),
+                content: Some("2026 report".into()),
+                truncated: false,
+                total_bytes: 11,
+                is_directory: false,
+                is_binary: false,
+                matched_literal: true,
+            }),
+        ));
+        let lit = state.current().unwrap();
+        assert_eq!(lit.link.file_name(), "report:2026");
+        assert_eq!(lit.link.line, None);
     }
 
     #[test]

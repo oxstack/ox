@@ -54,6 +54,10 @@ pub(super) struct FilePreview {
 
 impl FilePreview {
     fn apply_loaded(&mut self, file: WorkspaceFile) {
+        if file.matched_literal {
+            self.link.line = None;
+            self.link.path = file.path.clone();
+        }
         let total_lines = file
             .content
             .as_deref()
@@ -87,13 +91,27 @@ fn local_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn resolve_local_existing(file: &FileLink, home: Option<&Path>) -> Option<PathBuf> {
+fn resolve_local_existing(file: &FileLink, home: Option<&Path>) -> Option<(PathBuf, bool)> {
+    let literal = file.literal_path.as_ref().map(|p| {
+        if file.tilde
+            && let Some(home) = home
+            && let Ok(rest) = p.strip_prefix("~")
+        {
+            ox_desk_core::file_links::normalize_lexical(&home.join(rest))
+        } else {
+            p.clone()
+        }
+    });
     file.local_candidates(home)
         .into_iter()
         .find(|candidate| fs::metadata(candidate).is_ok())
+        .map(|found| {
+            let matched_literal = literal.as_ref().is_some_and(|lit| lit == &found);
+            (found, matched_literal)
+        })
 }
 
-fn read_local_preview(path: &Path) -> Result<WorkspaceFile, String> {
+fn read_local_preview(path: &Path, matched_literal: bool) -> Result<WorkspaceFile, String> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let meta = fs::metadata(&canonical).map_err(|_| "File not found on this host.".to_owned())?;
     if meta.is_dir() {
@@ -118,6 +136,7 @@ fn read_local_preview(path: &Path) -> Result<WorkspaceFile, String> {
             total_bytes: total,
             is_directory: true,
             is_binary: false,
+            matched_literal,
         });
     }
     if !meta.is_file() {
@@ -147,6 +166,7 @@ fn read_local_preview(path: &Path) -> Result<WorkspaceFile, String> {
             total_bytes,
             is_directory: false,
             is_binary: true,
+            matched_literal,
         });
     }
     let text = match String::from_utf8(buf) {
@@ -166,6 +186,7 @@ fn read_local_preview(path: &Path) -> Result<WorkspaceFile, String> {
                     total_bytes,
                     is_directory: false,
                     is_binary: true,
+                    matched_literal,
                 });
             }
         }
@@ -177,6 +198,7 @@ fn read_local_preview(path: &Path) -> Result<WorkspaceFile, String> {
                 total_bytes,
                 is_directory: false,
                 is_binary: true,
+                matched_literal,
             });
         }
     };
@@ -187,6 +209,7 @@ fn read_local_preview(path: &Path) -> Result<WorkspaceFile, String> {
         total_bytes,
         is_directory: false,
         is_binary: false,
+        matched_literal,
     })
 }
 
@@ -236,7 +259,9 @@ impl Workbench {
         let is_local = self.link.remote().is_none();
         if is_local {
             let home = local_home();
-            if let Some(existing) = resolve_local_existing(&file, home.as_deref()) {
+            if let Some((existing, matched_literal)) =
+                resolve_local_existing(&file, home.as_deref())
+            {
                 if !preview_local {
                     cx.open_with_system(&existing);
                     return;
@@ -246,7 +271,7 @@ impl Workbench {
                 let path = existing.clone();
                 let task = cx.spawn_in(window, async move |view, cx| {
                     let result = cx
-                        .background_spawn(async move { read_local_preview(&path) })
+                        .background_spawn(async move { read_local_preview(&path, matched_literal) })
                         .await;
                     let _ = view.update(cx, |s, cx| {
                         let Some(preview) = s
@@ -311,11 +336,12 @@ impl Workbench {
         let host_link = self.link.clone();
         let project = self.project.clone();
         let request_path = file.path.clone();
+        let literal_path = file.literal_path.clone();
         let task = cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_spawn(async move {
                     host_link
-                        .read_workspace_file(project, request_path)
+                        .read_workspace_file(project, request_path, literal_path)
                         .map_err(|e| e.to_string())
                 })
                 .await;
@@ -866,26 +892,49 @@ mod tests {
         let LinkTarget::File(abs_link) = classify(abs, dir.path()) else {
             panic!("expected file link");
         };
-        assert_eq!(resolve_local_existing(&abs_link, None), Some(plan.clone()));
+        assert_eq!(
+            resolve_local_existing(&abs_link, None),
+            Some((plan.clone(), false))
+        );
 
         // Antigravity file:// URI with line range.
         let file_uri = format!("file://{abs}#L1-L2");
         let LinkTarget::File(uri_link) = classify(&file_uri, dir.path()) else {
             panic!("expected file link");
         };
-        assert_eq!(resolve_local_existing(&uri_link, None), Some(plan.clone()));
+        assert_eq!(
+            resolve_local_existing(&uri_link, None),
+            Some((plan.clone(), false))
+        );
 
         // Codex/Claude/OpenCode :line:col suffix and relative path.
         let LinkTarget::File(rel_link) = classify("docs/design/routines.md:2:1", dir.path()) else {
             panic!("expected file link");
         };
-        assert_eq!(resolve_local_existing(&rel_link, None), Some(plan.clone()));
+        assert_eq!(
+            resolve_local_existing(&rel_link, None),
+            Some((plan.clone(), false))
+        );
+
+        // Literal filename ending in :digits is preferred when present.
+        let literal = docs.join("report:2026");
+        fs::write(&literal, "2026\n").unwrap();
+        let LinkTarget::File(lit_link) = classify("docs/design/report:2026", dir.path()) else {
+            panic!("expected file link");
+        };
+        assert_eq!(
+            resolve_local_existing(&lit_link, None),
+            Some((literal, true))
+        );
 
         // Bare percent-encoded spaces fallback.
         let LinkTarget::File(spaced_link) = classify("docs/design/my%20plan.md", dir.path()) else {
             panic!("expected file link");
         };
-        assert_eq!(resolve_local_existing(&spaced_link, None), Some(spaced));
+        assert_eq!(
+            resolve_local_existing(&spaced_link, None),
+            Some((spaced, false))
+        );
 
         // Missing file does not resolve as existing.
         let LinkTarget::File(missing_link) = classify("docs/design/missing.md", dir.path()) else {
@@ -894,7 +943,7 @@ mod tests {
         assert_eq!(resolve_local_existing(&missing_link, None), None);
 
         // Local preview reads UTF-8 content cleanly.
-        let preview = read_local_preview(&plan).unwrap();
+        let preview = read_local_preview(&plan, false).unwrap();
         assert_eq!(preview.content.as_deref(), Some("# Routines\nline 2\n"));
         assert!(!preview.is_binary && !preview.is_directory && !preview.truncated);
     }

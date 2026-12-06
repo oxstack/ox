@@ -80,11 +80,12 @@ impl Mobile {
         };
 
         let request_path = file.path.clone();
+        let literal_path = file.literal_path.clone();
         let generation = self.file_preview.begin(file);
         self.file_preview_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    remote::read_workspace_file(client, project, request_path)
+                    remote::read_workspace_file(client, project, request_path, literal_path)
                         .map_err(|error| error.to_string())
                 })
                 .await;

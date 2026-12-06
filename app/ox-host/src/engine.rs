@@ -949,6 +949,7 @@ impl Engine {
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
                     wire::WORKSPACE_FILES,
+                    wire::WORKSPACE_FILE_LITERALS,
                     wire::NEW_THREAD_ROUTE,
                     wire::LIVE_ACTIVITY_STATUS,
                     "host_status",
@@ -1529,6 +1530,7 @@ impl Engine {
                 id: key,
                 project,
                 path,
+                literal_path,
             } => {
                 if key.is_empty() || key.len() > 256 {
                     return Err(io::Error::other("Invalid workspace file request ID"));
@@ -1550,6 +1552,7 @@ impl Engine {
                     match crate::workspace_files::read(
                         &project,
                         &path,
+                        literal_path.as_deref(),
                         &self.state_dir,
                         codex_home.as_deref(),
                         home.as_deref(),
@@ -12991,6 +12994,11 @@ mod tests {
             panic!("hello");
         };
         assert!(capabilities.iter().any(|c| c == wire::WORKSPACE_FILES));
+        assert!(
+            capabilities
+                .iter()
+                .any(|c| c == wire::WORKSPACE_FILE_LITERALS)
+        );
 
         let Server::Scratch { path: project, .. } = ask(Client::NewScratch { id: "s1".into() })
         else {
@@ -13004,6 +13012,7 @@ mod tests {
             id: "r1".into(),
             project: project.clone(),
             path: plan.clone(),
+            literal_path: None,
         });
         match reply {
             Server::WorkspaceFile { id, file } => {
@@ -13019,6 +13028,7 @@ mod tests {
             id: "r2".into(),
             project: project.clone(),
             path: outside,
+            literal_path: None,
         });
         assert!(
             matches!(&refused_outside, Server::Error { id: Some(id), .. } if id == "r2"),
@@ -13029,6 +13039,7 @@ mod tests {
             id: "r3".into(),
             project: root.clone(),
             path: plan,
+            literal_path: None,
         });
         assert!(
             matches!(&refused_project, Server::Error { id: Some(id), .. } if id == "r3"),

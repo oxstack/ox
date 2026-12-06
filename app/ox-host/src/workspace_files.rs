@@ -46,10 +46,13 @@ fn allow_outside_in_config(codex_home: Option<&Path>) -> bool {
 
 /// Read a bounded preview of `path` within `project` (or one of its linked Git
 /// worktrees, or anywhere on the host when `allow_outside` is true), excluding
-/// `state_dir` and OX secret files.
+/// `state_dir` and OX secret files. When `literal_path` is supplied (for links
+/// ending in `:digits`), the literal path is preferred whenever it exists on
+/// the host.
 pub(crate) fn read(
     project: &Path,
     path: &Path,
+    literal_path: Option<&Path>,
     state_dir: &Path,
     codex_home: Option<&Path>,
     home: Option<&Path>,
@@ -60,9 +63,18 @@ pub(crate) fn read(
     }
     let canonical_project = fs::canonicalize(project)
         .map_err(|_| "This project folder is no longer available on the host.".to_owned())?;
-    let candidate = resolve_candidate(&canonical_project, path, home)?;
-    let canonical = fs::canonicalize(&candidate)
-        .map_err(|_| "File not found in this workspace on the host.".to_owned())?;
+
+    let (canonical, matched_literal) = if let Some(literal) = literal_path
+        && let Ok(literal_candidate) = resolve_candidate(&canonical_project, literal, home)
+        && let Ok(literal_canonical) = fs::canonicalize(&literal_candidate)
+    {
+        (literal_canonical, true)
+    } else {
+        let candidate = resolve_candidate(&canonical_project, path, home)?;
+        let canonical = fs::canonicalize(&candidate)
+            .map_err(|_| "File not found in this workspace on the host.".to_owned())?;
+        (canonical, false)
+    };
 
     if !allow_outside && !within_workspace(&canonical_project, &canonical) {
         return Err(
@@ -77,7 +89,7 @@ pub(crate) fn read(
     let meta = fs::metadata(&canonical)
         .map_err(|e| format!("Could not inspect this workspace path: {e}"))?;
     if meta.is_dir() {
-        return read_directory(&canonical);
+        return read_directory(&canonical, matched_literal);
     }
     if !meta.is_file() {
         return Err("Only regular files and folders can be previewed.".into());
@@ -112,6 +124,7 @@ pub(crate) fn read(
             total_bytes,
             is_directory: false,
             is_binary: true,
+            matched_literal,
         });
     }
 
@@ -133,6 +146,7 @@ pub(crate) fn read(
                     total_bytes,
                     is_directory: false,
                     is_binary: true,
+                    matched_literal,
                 });
             }
         }
@@ -144,6 +158,7 @@ pub(crate) fn read(
                 total_bytes,
                 is_directory: false,
                 is_binary: true,
+                matched_literal,
             });
         }
     };
@@ -155,6 +170,7 @@ pub(crate) fn read(
         total_bytes,
         is_directory: false,
         is_binary: false,
+        matched_literal,
     })
 }
 
@@ -200,7 +216,7 @@ fn resolve_candidate(
     Ok(primary)
 }
 
-fn read_directory(dir: &Path) -> Result<WorkspaceFile, String> {
+fn read_directory(dir: &Path, matched_literal: bool) -> Result<WorkspaceFile, String> {
     let entries =
         fs::read_dir(dir).map_err(|e| format!("Could not read this workspace folder: {e}"))?;
     let mut names = Vec::new();
@@ -222,6 +238,7 @@ fn read_directory(dir: &Path) -> Result<WorkspaceFile, String> {
         total_bytes: total,
         is_directory: true,
         is_binary: false,
+        matched_literal,
     })
 }
 
@@ -352,15 +369,17 @@ mod tests {
         let plan = docs.join("routines.md");
         fs::write(&plan, "# Routines\nHello\n").unwrap();
 
-        let file = read(root.path(), &plan, state.path(), None, None, false).unwrap();
+        let file = read(root.path(), &plan, None, state.path(), None, None, false).unwrap();
         assert_eq!(file.content.as_deref(), Some("# Routines\nHello\n"));
         assert!(!file.truncated);
         assert!(!file.is_binary);
         assert!(!file.is_directory);
+        assert!(!file.matched_literal);
 
         let rel = read(
             root.path(),
             Path::new("docs/routines.md"),
+            None,
             state.path(),
             None,
             None,
@@ -369,9 +388,83 @@ mod tests {
         .unwrap();
         assert_eq!(rel.path, file.path);
 
-        let dir = read(root.path(), &docs, state.path(), None, None, false).unwrap();
+        let dir = read(root.path(), &docs, None, state.path(), None, None, false).unwrap();
         assert!(dir.is_directory);
         assert_eq!(dir.content.as_deref(), Some("routines.md"));
+    }
+
+    #[test]
+    fn prefers_literal_colon_digits_filename_when_present() {
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+
+        let base = root.path().join("report");
+        let literal = root.path().join("report:2026");
+        fs::write(&base, "base report\n").unwrap();
+        fs::write(&literal, "2026 report\n").unwrap();
+
+        let ox_desk_core::file_links::LinkTarget::File(link) =
+            ox_desk_core::file_links::classify("report:2026", root.path())
+        else {
+            panic!("expected file link");
+        };
+        let got = read(
+            root.path(),
+            &link.path,
+            link.literal_path.as_deref(),
+            state.path(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(got.matched_literal);
+        assert_eq!(got.path, literal.canonicalize().unwrap());
+        assert_eq!(got.content.as_deref(), Some("2026 report\n"));
+
+        // When the literal `:digits` file does not exist, fall back to the line-stripped path.
+        let ox_desk_core::file_links::LinkTarget::File(line_link) =
+            ox_desk_core::file_links::classify("report:42", root.path())
+        else {
+            panic!("expected file link");
+        };
+        let fallback = read(
+            root.path(),
+            &line_link.path,
+            line_link.literal_path.as_deref(),
+            state.path(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!fallback.matched_literal);
+        assert_eq!(fallback.path, base.canonicalize().unwrap());
+        assert_eq!(fallback.content.as_deref(), Some("base report\n"));
+
+        // An escaping symlink at the literal path is refused rather than silently reading `base`.
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "secret").unwrap();
+        let escaping = root.path().join("report:999");
+        symlink(&outside_file, &escaping).unwrap();
+        let ox_desk_core::file_links::LinkTarget::File(escape_link) =
+            ox_desk_core::file_links::classify("report:999", root.path())
+        else {
+            panic!("expected file link");
+        };
+        assert!(
+            read(
+                root.path(),
+                &escape_link.path,
+                escape_link.literal_path.as_deref(),
+                state.path(),
+                None,
+                None,
+                false,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -386,6 +479,7 @@ mod tests {
         let got = read(
             &project,
             Path::new("~/repo/notes.md"),
+            None,
             state.path(),
             None,
             Some(home.path()),
@@ -413,7 +507,16 @@ mod tests {
         else {
             panic!("expected file link");
         };
-        let got = read(root.path(), &link.path, state.path(), None, None, false).unwrap();
+        let got = read(
+            root.path(),
+            &link.path,
+            link.literal_path.as_deref(),
+            state.path(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(got.path, target.canonicalize().unwrap());
         assert_eq!(got.content.as_deref(), Some("releases readme\n"));
     }
@@ -436,6 +539,7 @@ mod tests {
             read(
                 root.path(),
                 &outside_file,
+                None,
                 &state,
                 Some(&codex),
                 None,
@@ -443,7 +547,18 @@ mod tests {
             )
             .is_err()
         );
-        assert!(read(root.path(), &escape_link, &state, Some(&codex), None, false).is_err());
+        assert!(
+            read(
+                root.path(),
+                &escape_link,
+                None,
+                &state,
+                Some(&codex),
+                None,
+                false
+            )
+            .is_err()
+        );
 
         fs::write(
             codex.join("codeox.toml"),
@@ -454,6 +569,7 @@ mod tests {
         let allowed = read(
             root.path(),
             &outside_file,
+            None,
             &state,
             Some(&codex),
             None,
@@ -464,11 +580,33 @@ mod tests {
 
         let host_key = state.join("iroh-key.json");
         fs::write(&host_key, "{}").unwrap();
-        assert!(read(root.path(), &host_key, &state, Some(&codex), None, true).is_err());
+        assert!(
+            read(
+                root.path(),
+                &host_key,
+                None,
+                &state,
+                Some(&codex),
+                None,
+                true
+            )
+            .is_err()
+        );
 
         let api_keys = codex.join("ox-api-keys.json");
         fs::write(&api_keys, "{}").unwrap();
-        assert!(read(root.path(), &api_keys, &state, Some(&codex), None, true).is_err());
+        assert!(
+            read(
+                root.path(),
+                &api_keys,
+                None,
+                &state,
+                Some(&codex),
+                None,
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -495,13 +633,22 @@ mod tests {
         fs::write(&target, "Worktree plan\n").unwrap();
 
         // Reading a file in the linked worktree from the main repo project succeeds.
-        let from_main = read(&main_repo, &target, state.path(), None, None, false).unwrap();
+        let from_main = read(&main_repo, &target, None, state.path(), None, None, false).unwrap();
         assert_eq!(from_main.content.as_deref(), Some("Worktree plan\n"));
 
         // And reading a file in the main repo from the linked worktree succeeds.
         let main_file = main_repo.join("README.md");
         fs::write(&main_file, "Main readme\n").unwrap();
-        let from_wt = read(&linked_wt, &main_file, state.path(), None, None, false).unwrap();
+        let from_wt = read(
+            &linked_wt,
+            &main_file,
+            None,
+            state.path(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(from_wt.content.as_deref(), Some("Main readme\n"));
 
         // An ancestor .git directory must never widen containment to sibling folders.
@@ -509,7 +656,7 @@ mod tests {
         let sibling = main_repo.join("sibling.txt");
         fs::create_dir_all(&nested).unwrap();
         fs::write(&sibling, "sibling\n").unwrap();
-        assert!(read(&nested, &sibling, state.path(), None, None, false).is_err());
+        assert!(read(&nested, &sibling, None, state.path(), None, None, false).is_err());
     }
 
     #[test]
@@ -518,7 +665,7 @@ mod tests {
         let state = TempDir::new().unwrap();
         let bin = root.path().join("image.bin");
         fs::write(&bin, b"\x89PNG\r\n\x1a\n\0\0\0").unwrap();
-        let got = read(root.path(), &bin, state.path(), None, None, false).unwrap();
+        let got = read(root.path(), &bin, None, state.path(), None, None, false).unwrap();
         assert!(got.is_binary);
         assert!(got.content.is_none());
 
@@ -527,7 +674,7 @@ mod tests {
         let mut data = vec![b'a'; MAX_PREVIEW_BYTES - 1];
         data.extend_from_slice("étail".as_bytes());
         fs::write(&big, &data).unwrap();
-        let got = read(root.path(), &big, state.path(), None, None, false).unwrap();
+        let got = read(root.path(), &big, None, state.path(), None, None, false).unwrap();
         assert!(!got.is_binary);
         assert!(got.truncated);
         assert_eq!(got.content.as_ref().unwrap().len(), MAX_PREVIEW_BYTES - 1);

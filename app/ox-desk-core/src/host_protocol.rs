@@ -229,6 +229,10 @@ pub enum Client {
         id: String,
         project: PathBuf,
         path: PathBuf,
+        /// Literal path before stripping a `:line` suffix, when a suffix was stripped.
+        /// Hosts check this path first before falling back to `path`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        literal_path: Option<PathBuf>,
     },
     /// The parent-agent tools of such a gateway.
     WorkerCall {
@@ -422,6 +426,10 @@ pub const SCRATCH: &str = "scratch_threads";
 
 /// Hosts that accept `Client::ReadWorkspaceFile`.
 pub const WORKSPACE_FILES: &str = "workspace_files";
+
+/// Hosts that accept `Client::ReadWorkspaceFile::literal_path` and report
+/// `WorkspaceFile::matched_literal`.
+pub const WORKSPACE_FILE_LITERALS: &str = "workspace_file_literals";
 
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";
@@ -765,6 +773,10 @@ pub struct WorkspaceFile {
     pub is_directory: bool,
     #[serde(default)]
     pub is_binary: bool,
+    /// True when the host matched `Client::ReadWorkspaceFile::literal_path`
+    /// rather than falling back to the line-stripped `path`.
+    #[serde(default)]
+    pub matched_literal: bool,
 }
 
 /// One live process the host runs for a project and billing route.

@@ -232,12 +232,22 @@ impl Access {
         {
             return Some((Some(id.clone()), EDIT_PROJECT_SIGNED.into()));
         }
-        if let Client::ReadWorkspaceFile { id, project, path } = req
+        if let Client::ReadWorkspaceFile {
+            id,
+            project,
+            path,
+            literal_path,
+        } = req
             && self.ready
             && !id.is_empty()
             && id.len() <= 96
         {
-            if path.as_os_str().is_empty() || path.as_os_str().len() > 4096 {
+            if path.as_os_str().is_empty()
+                || path.as_os_str().len() > 4096
+                || literal_path
+                    .as_ref()
+                    .is_some_and(|p| p.as_os_str().is_empty() || p.as_os_str().len() > 4096)
+            {
                 return Some((Some(id.clone()), "This file path is not valid.".into()));
             }
             let known = self.projects.contains(project)
@@ -380,12 +390,19 @@ impl Access {
             // Project edits are, so they travel as signed settings requests
             // (`project_edits.rs`) and `invalid` answers this frame with where to send it.
             Client::NewScratch { id } if self.ready && id.len() <= 96 && !id.is_empty() => true,
-            Client::ReadWorkspaceFile { id, project, path }
-                if self.ready
-                    && !id.is_empty()
-                    && id.len() <= 96
-                    && !path.as_os_str().is_empty()
-                    && path.as_os_str().len() <= 4096 =>
+            Client::ReadWorkspaceFile {
+                id,
+                project,
+                path,
+                literal_path,
+            } if self.ready
+                && !id.is_empty()
+                && id.len() <= 96
+                && !path.as_os_str().is_empty()
+                && path.as_os_str().len() <= 4096
+                && literal_path
+                    .as_ref()
+                    .is_none_or(|p| !p.as_os_str().is_empty() && p.as_os_str().len() <= 4096) =>
             {
                 self.projects.contains(project)
                     || app
@@ -1341,14 +1358,25 @@ mod tests {
             id: "f1".into(),
             project: "/approved".into(),
             path: "/approved/docs/routines.md".into(),
+            literal_path: Some("/approved/docs/routines.md:42".into()),
         };
         assert!(a.invalid(&app, &ok).is_none());
         assert!(a.permit(&app, &ok));
+
+        let bad_literal = Client::ReadWorkspaceFile {
+            id: "f1b".into(),
+            project: "/approved".into(),
+            path: "/approved/docs/routines.md".into(),
+            literal_path: Some("".into()),
+        };
+        assert!(a.invalid(&app, &bad_literal).is_some());
+        assert!(!a.permit(&app, &bad_literal));
 
         let unknown_project = Client::ReadWorkspaceFile {
             id: "f2".into(),
             project: "/elsewhere".into(),
             path: "/elsewhere/secret.txt".into(),
+            literal_path: None,
         };
         assert!(a.invalid(&app, &unknown_project).is_some());
         assert!(!a.permit(&app, &unknown_project));
@@ -1357,6 +1385,7 @@ mod tests {
             id: "f3".into(),
             project: "/approved".into(),
             path: "".into(),
+            literal_path: None,
         };
         assert!(a.invalid(&app, &empty_path).is_some());
         assert!(!a.permit(&app, &empty_path));
