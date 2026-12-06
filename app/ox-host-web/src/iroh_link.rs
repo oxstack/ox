@@ -493,6 +493,47 @@ fn live(id: EndpointId) -> Option<Connection> {
         .filter(|c| c.close_reason().is_none())
 }
 
+/// How this process reaches a host right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reach {
+    /// The relay that carries the traffic, or none on a direct path.
+    pub relay: Option<String>,
+    /// The round trip on that path.
+    pub round_trip: Duration,
+}
+impl Reach {
+    /// `direct, 23 ms` or `through relay relay.example, 80 ms`.
+    pub fn label(&self) -> String {
+        let ms = self.round_trip.as_millis().max(1);
+        match &self.relay {
+            None => format!("direct, {ms} ms"),
+            Some(relay) => format!("through relay {relay}, {ms} ms"),
+        }
+    }
+}
+
+/// The path the connection to this host uses, when there is a connection.
+/// It is what is true at this moment: a connection starts on a relay and
+/// moves to a direct path when the two networks allow one.
+pub fn reach(origin: &str) -> Option<Reach> {
+    let connection = live(id(origin).ok()?)?;
+    let paths = connection.paths();
+    let path = paths.iter().find(|path| path.is_selected())?;
+    let relay = match path.remote_addr() {
+        iroh::TransportAddr::Relay(url) => Some(
+            url.host_str()
+                .unwrap_or(url.as_str())
+                .trim_end_matches('.')
+                .to_owned(),
+        ),
+        _ => None,
+    };
+    Some(Reach {
+        relay,
+        round_trip: path.rtt(),
+    })
+}
+
 /// Stop reusing this connection. A newer connection to the same host stays.
 fn evict(id: EndpointId, connection: usize) {
     if let Some(live) = LIVE.lock().unwrap().as_mut()
@@ -914,7 +955,24 @@ mod tests {
         // A connection records where it reached its host.
         let (other, addr) = unknown_host().await;
         know(addr.clone());
+        assert_eq!(reach(&other.origin), None);
         open(&other.origin).await.unwrap();
+        // Tests have no relay, so the path is a direct one.
+        let reached = reach(&other.origin).unwrap();
+        assert_eq!(reached.relay, None);
+        assert!(
+            reached.label().starts_with("direct, "),
+            "{}",
+            reached.label()
+        );
+        assert_eq!(
+            Reach {
+                relay: Some("relay.example".into()),
+                round_trip: Duration::from_millis(80)
+            }
+            .label(),
+            "through relay relay.example, 80 ms"
+        );
         let found = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if let Some(info) = remembered().get_endpoint_info(other.id) {
