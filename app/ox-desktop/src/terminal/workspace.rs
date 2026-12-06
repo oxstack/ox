@@ -436,10 +436,15 @@ impl Workspace {
                         cx.listener(|s, _, w, cx| {
                             if s.split.take().is_none() {
                                 let other = s.active;
-                                if s.tabs.len() == 1 {
-                                    s.add(s.new_target(cx), w, cx);
+                                let next = (1..s.tabs.len())
+                                    .map(|offset| (other + offset) % s.tabs.len())
+                                    .find(|&i| {
+                                        !s.request.is_shell() || !s.tabs[i].read(cx).finished
+                                    });
+                                if let Some(index) = next {
+                                    s.select(index, w, cx);
                                 } else {
-                                    s.select((other + 1) % s.tabs.len(), w, cx);
+                                    s.add(s.new_target(cx), w, cx);
                                 }
                                 s.split = Some(other);
                             }
