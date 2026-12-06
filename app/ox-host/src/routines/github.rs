@@ -48,10 +48,8 @@ pub(crate) fn apply(
             }) {
                 return Err("Enter the GitHub repository as OWNER/REPO.".into());
             }
-            if !(32..=1024).contains(&secret.0.len())
-                || !secret.0.bytes().all(|c| c.is_ascii_graphic())
-            {
-                return Err("Use a random GitHub webhook secret of at least 32 characters.".into());
+            if secret.0.is_empty() {
+                return Err("A signing secret is required for the workspace webhook.".into());
             }
             registered_project(state, &project, &repository)?;
             update_preference_at(&path, Webhooks::new, |mut current| {
@@ -133,13 +131,7 @@ impl Webhook {
         {
             return Ok(None);
         }
-        if delivery.id.is_empty()
-            || delivery.id.len() > 128
-            || !delivery
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
+        if delivery.id.is_empty() {
             return Err("Invalid GitHub delivery ID.".into());
         }
         Ok(Some(RoutineEvent {
@@ -155,6 +147,24 @@ impl Webhook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn can_configure_an_existing_nonempty_secret() {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state.path().join("projects.json"),
+            serde_json::to_vec(&[state.path()]).unwrap(),
+        )
+        .unwrap();
+        let project = crate::projects::read(state.path()).unwrap().remove(0);
+        let request = |secret: &str| GithubWebhookRequest::Configure {
+            project: project.id.clone(),
+            repository: "oxstack/ox".into(),
+            secret: GithubWebhookSecret(secret.into()),
+        };
+        assert!(apply(state.path(), request("")).is_err());
+        assert_eq!(apply(state.path(), request("øx")), Ok(None));
+    }
 
     #[test]
     fn delivery_requires_the_workspace_secret_and_repository() {

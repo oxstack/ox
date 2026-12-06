@@ -15,7 +15,12 @@ pub(super) async fn run(command: &[&str]) -> Result<u8, RelayError> {
     match command {
         ["configure", project, repository] => {
             let mut secret = String::new();
-            std::io::stdin().take(1025).read_to_string(&mut secret)?;
+            std::io::stdin()
+                .take(crate::ps::MAX_FRAME)
+                .read_to_string(&mut secret)?;
+            if secret.len() as u64 == crate::ps::MAX_FRAME {
+                return Err("Webhook configuration exceeds the OX host frame size.".into());
+            }
             host(json!({
                 "action": "configure", "project": project, "repository": repository,
                 "secret": secret.trim_end_matches(['\r', '\n'])

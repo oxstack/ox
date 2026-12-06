@@ -108,10 +108,10 @@ async fn receive(request: Request<Incoming>, broker: &mpsc::Sender<Message>) -> 
     else {
         return StatusCode::UNAUTHORIZED;
     };
-    let Some(name) = header("x-github-event").filter(|value| value.len() <= 64) else {
+    let Some(name) = header("x-github-event") else {
         return StatusCode::BAD_REQUEST;
     };
-    let Some(id) = header("x-github-delivery").filter(|value| value.len() <= 128) else {
+    let Some(id) = header("x-github-delivery") else {
         return StatusCode::BAD_REQUEST;
     };
     let Ok(Ok(body)) = tokio::time::timeout(

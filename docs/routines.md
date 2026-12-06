@@ -111,7 +111,9 @@ On the routine's owner, bind a registered workspace to the repository and
 give OX a randomly generated signing secret. Keep the secret in a private file
 and pass it on standard input.
 
-For example, generate a secret into a file readable only by your account.
+For a new webhook, generate a strong random secret into a file readable
+only by your account. When migrating an existing webhook, supply its
+current secret instead.
 
 ```sh
 umask 077
