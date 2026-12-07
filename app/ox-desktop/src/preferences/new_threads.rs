@@ -142,11 +142,16 @@ impl Preferences {
             view = view.child(super::rail::settings_status_pill(p, label, tone));
         }
         if let Some(error) = &self.new_threads.error {
-            view = view.child(crate::kit::banner_tone(
+            view = view.child(crate::kit::banner_tone_dismiss(
                 p,
                 "default-route-error",
+                "default-route-error-dismiss",
                 p.error,
                 error.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.new_threads.error = None;
+                    cx.notify();
+                }),
             ));
         }
         if let Some(route) = self.new_threads.failed_route.clone() {

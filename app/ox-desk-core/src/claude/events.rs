@@ -85,10 +85,41 @@ pub struct TurnResult {
     pub is_error: bool,
     #[serde(default)]
     pub errors: Vec<String>,
+    /// The turn's final text. Claude Code reports a failed request that never reached the
+    /// model, such as "Not logged in · Please run /login", as `subtype: "success"` with
+    /// `is_error: true` and the reason here, not in `errors`.
+    #[serde(default)]
+    pub result: Option<String>,
     pub stop_reason: Option<String>,
     /// Per-model usage, including the context window Claude Code used.
     #[serde(default, rename = "modelUsage")]
     pub model_usage: std::collections::BTreeMap<String, ModelUsage>,
+}
+impl TurnResult {
+    /// What the user should read when the turn failed.
+    pub fn error_message(&self) -> String {
+        let errors: Vec<&str> = self
+            .errors
+            .iter()
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty())
+            .collect();
+        if !errors.is_empty() {
+            return errors.join("\n");
+        }
+        if let Some(result) = self
+            .result
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            return result.to_owned();
+        }
+        match self.subtype.as_str() {
+            "success" | "" => "Claude Code reported an error without details.".to_owned(),
+            subtype => format!("Claude turn ended ({subtype})"),
+        }
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ModelUsage {
@@ -306,5 +337,25 @@ mod window_tests {
         }))
         .unwrap();
         assert!(old.model_usage.is_empty());
+    }
+    #[test]
+    fn a_failed_success_result_reports_its_text_not_its_subtype() {
+        let r: TurnResult = serde_json::from_value(serde_json::json!({
+            "type":"result","subtype":"success","is_error":true,"session_id":"s",
+            "result":"Not logged in · Please run /login","stop_reason":null
+        }))
+        .unwrap();
+        assert_eq!(r.error_message(), "Not logged in · Please run /login");
+        let bare: TurnResult = serde_json::from_value(serde_json::json!({
+            "subtype":"success","is_error":true,"session_id":"s","stop_reason":null
+        }))
+        .unwrap();
+        assert!(!bare.error_message().contains("(success)"));
+        let max: TurnResult = serde_json::from_value(serde_json::json!({
+            "subtype":"error_max_turns","is_error":true,"session_id":"s","stop_reason":null,
+            "errors":["", "limit"]
+        }))
+        .unwrap();
+        assert_eq!(max.error_message(), "limit");
     }
 }

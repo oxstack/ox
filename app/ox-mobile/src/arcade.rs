@@ -832,13 +832,36 @@ mod gpui_impl {
     }
     impl Global for ErrorCopy {}
 
-    /// A diagnostic banner with two equally weighted, wrapping touch actions.
-    pub(crate) fn error_banner(
+    /// What a Dismiss control does to the app that shows the banner.
+    pub(crate) type Dismiss = Box<
+        dyn Fn(
+            &mut crate::mobile::Mobile,
+            &mut gpui::Window,
+            &mut gpui::Context<crate::mobile::Mobile>,
+        ),
+    >;
+
+    /// A diagnostic banner with equally weighted, wrapping touch actions: Copy, Send to
+    /// agent and Dismiss. The caller clears the error on Dismiss; the next one shows.
+    pub(crate) fn error_banner_dismiss(
+        p: Palette,
+        ids: (&'static str, &'static str),
+        message: &str,
+        source: (&str, Option<std::path::PathBuf>),
+        can_send: bool,
+        dismiss: (&'static str, Dismiss),
+        cx: &mut gpui::Context<crate::mobile::Mobile>,
+    ) -> Stateful<Div> {
+        error_card(p, ids, message, source, can_send, dismiss, cx)
+    }
+
+    fn error_card(
         p: Palette,
         (id, label): (&'static str, &'static str),
         message: &str,
         (location, project): (&str, Option<std::path::PathBuf>),
         can_send: bool,
+        (dismiss_id, dismiss): (&'static str, Dismiss),
         cx: &mut gpui::Context<crate::mobile::Mobile>,
     ) -> Stateful<Div> {
         use gpui_component::Disableable as _;
@@ -916,6 +939,15 @@ mod gpui_impl {
                                     window,
                                     cx,
                                 );
+                            })),
+                    )
+                    .child(
+                        crate::mobile::button(dismiss_id, "Dismiss")
+                            .ghost()
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                haptics::trigger(haptics::Haptic::Light);
+                                dismiss(app, window, cx);
+                                cx.notify();
                             })),
                     ),
             )
@@ -1009,9 +1041,9 @@ mod gpui_impl {
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
-    apply_font_size, apply_theme, banner, card, cartridge, error_banner, eyebrow, flame, marquee,
-    mono_well, ox, primary_keycap, refresh_motion, section_rule, selectable_card, status_pill,
-    tab_icon, tappable_card,
+    apply_font_size, apply_theme, banner, card, cartridge, error_banner_dismiss, eyebrow, flame,
+    marquee, mono_well, ox, primary_keycap, refresh_motion, section_rule, selectable_card,
+    status_pill, tab_icon, tappable_card,
 };
 
 #[cfg(test)]

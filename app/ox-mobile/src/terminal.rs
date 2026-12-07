@@ -1500,7 +1500,19 @@ impl Render for Terminal {
                 view.child(self.session_picker(palette, cx))
             })
             .when_some(self.error.clone(), |view, error| {
-                view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
+                view.child(
+                    arcade::banner(palette, Tone::Error, "ERROR", error, cx).child(
+                        div().flex().items_center().pr(px(8.)).child(
+                            button("dismiss-terminal-error", "Dismiss")
+                                .ghost()
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    view.error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+                )
             })
             .when_some(self.notice.clone(), |view, notice| {
                 view.child(div().text_sm().child(notice))

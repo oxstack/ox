@@ -347,7 +347,7 @@ impl Mobile {
                 });
         }
         if let Some(error) = &form.error {
-            view = view.child(arcade::error_banner(
+            view = view.child(arcade::error_banner_dismiss(
                 p,
                 ("worker-error", "Worker error"),
                 error,
@@ -356,6 +356,16 @@ impl Mobile {
                     self.scope.as_ref().map(|scope| scope.project.clone()),
                 ),
                 !self.busy,
+                (
+                    "dismiss-worker-error",
+                    Box::new(
+                        |app: &mut Mobile, _: &mut Window, _: &mut Context<Mobile>| {
+                            if let Some(form) = app.worker_form.as_mut() {
+                                form.error = None;
+                            }
+                        },
+                    ),
+                ),
                 cx,
             ));
         }

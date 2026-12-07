@@ -1909,24 +1909,19 @@ impl Workbench {
                 error.to_owned()
             };
             notices.push(
-                crate::kit::error_banner(
+                crate::kit::error_banner_dismiss(
                     p,
                     ("workbench-launch-error", "Copy"),
                     &error,
                     ("Desktop → Session controls", None),
                     |_, report, _, cx| cx.emit(report),
-                    cx,
-                )
-                .child(crate::kit::toolbar_button(
-                    p,
                     "workbench-launch-error-dismiss",
-                    "Dismiss",
-                    true,
                     cx.listener(|s, _, _, cx| {
                         s.launch_error = None;
                         cx.notify();
                     }),
-                ))
+                    cx,
+                )
                 .into_any_element(),
             );
         }
@@ -1982,18 +1977,21 @@ impl Workbench {
                 ),
                 _ => {}
             }
-            if let Some(error) = store
+            if let Some((id, error)) = store
                 .selected()
-                .and_then(|id| store.transcript(id))
-                .and_then(|transcript| transcript.error())
+                .and_then(|id| Some((id.to_owned(), store.transcript(id)?.error()?.to_owned())))
             {
                 notices.push(
-                    crate::kit::error_banner(
+                    crate::kit::error_banner_dismiss(
                         p,
                         ("workbench-transcript-error", "Copy"),
-                        error,
+                        &error,
                         ("Desktop → Session transcript", Some(self.project.clone())),
                         |_, report, _, cx| cx.emit(report),
+                        "workbench-transcript-error-dismiss",
+                        cx.listener(move |s, _, _, cx| {
+                            s.action(cx, DeskAction::DismissError(id.clone()))
+                        }),
                         cx,
                     )
                     .into_any_element(),
@@ -2105,6 +2103,7 @@ impl Workbench {
                                 p.accent,
                                 message,
                             )
+                            .flex_shrink_0()
                             .child(crate::kit::diagnostic_actions(
                                 p,
                                 ("copy-command-notice", "Copy"),
@@ -2128,6 +2127,7 @@ impl Workbench {
                     view.child(
                         col()
                             .w_full()
+                            .flex_shrink_0()
                             .gap(px(crate::kit::SPACE_XS))
                             .children(notices),
                     )

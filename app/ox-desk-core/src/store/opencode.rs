@@ -400,6 +400,10 @@ impl Store {
                     self.dismiss_notice();
                     return Ok(());
                 }
+                Action::DismissError(id) => {
+                    self.dismiss_error(&id);
+                    return Ok(());
+                }
                 Action::OpenCatalogRow(row) => Command::Select(row.id),
                 Action::SelectThread(id) => Command::Select(id),
                 Action::LoadOlder(id) => Command::LoadOlder(id),

@@ -6594,29 +6594,22 @@ impl Render for Mobile {
                         },
                     )
                     .when_some(self.error.as_ref(), |root, error| {
-                        root.child(
-                            arcade::error_banner(
-                                palette,
-                                ("global-error", "Error"),
-                                error,
-                                (&error_location, None),
-                                self.client.is_some() && !self.busy,
-                                cx,
-                            )
-                            .child(
-                                div().flex().items_center().pr(px(8.)).child(
-                                    button("dismiss-global-error", "Dismiss").ghost().on_click(
-                                        cx.listener(|app, _, _, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            app.error = None;
-                                            cx.notify();
-                                        }),
-                                    ),
+                        root.child(arcade::error_banner_dismiss(
+                            palette,
+                            ("global-error", "Error"),
+                            error,
+                            (&error_location, None),
+                            self.client.is_some() && !self.busy,
+                            (
+                                "dismiss-global-error",
+                                Box::new(
+                                    |app: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                                        app.error = None;
+                                    },
                                 ),
                             ),
-                        )
+                            cx,
+                        ))
                     })
                     .when_some(self.notice.as_ref(), |root, notice| {
                         root.child(
@@ -10073,7 +10066,7 @@ impl Mobile {
             ));
         }
         if let Some(error) = &form.error {
-            view = view.child(arcade::error_banner(
+            view = view.child(arcade::error_banner_dismiss(
                 palette,
                 ("handoff-error", "Handoff error"),
                 error,
@@ -10082,6 +10075,14 @@ impl Mobile {
                     self.scope.as_ref().map(|scope| scope.project.clone()),
                 ),
                 !self.busy,
+                (
+                    "dismiss-handoff-error",
+                    Box::new(|app: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                        if let Some(form) = app.handoff.as_mut() {
+                            form.error = None;
+                        }
+                    }),
+                ),
                 cx,
             ));
         }
@@ -11682,19 +11683,23 @@ impl Mobile {
                     .and_then(Store::notice)
                     .filter(|notice| Some(*notice) != transcript.and_then(Transcript::error)),
                 |view, notice| {
-                    view.child(arcade::banner(
-                        palette,
-                        Tone::Accent,
-                        "HOST NOTICE",
-                        notice.to_owned(),
-                        cx,
-                    ))
+                    view.child(
+                        arcade::banner(palette, Tone::Accent, "HOST NOTICE", notice.to_owned(), cx)
+                            .child(div().flex().items_center().pr(px(8.)).child(
+                                button("dismiss-host-notice", "Dismiss").ghost().on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.action(Action::DismissNotice, window, cx);
+                                    }),
+                                ),
+                            )),
+                    )
                 },
             )
             .when_some(
-                transcript.and_then(|transcript| transcript.error()),
-                |view, error| {
-                    view.child(arcade::error_banner(
+                owner.and_then(|id| Some((id.to_owned(), store?.transcript(id)?.error()?))),
+                |view, (id, error)| {
+                    view.child(arcade::error_banner_dismiss(
                         palette,
                         ("transcript-error", "Transcript error"),
                         error,
@@ -11703,6 +11708,16 @@ impl Mobile {
                             self.scope.as_ref().map(|scope| scope.project.clone()),
                         ),
                         !self.busy,
+                        (
+                            "dismiss-transcript-error",
+                            Box::new(
+                                move |app: &mut Self,
+                                      window: &mut Window,
+                                      cx: &mut Context<Self>| {
+                                    app.action(Action::DismissError(id.clone()), window, cx);
+                                },
+                            ),
+                        ),
                         cx,
                     ))
                 },
