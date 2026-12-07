@@ -510,7 +510,7 @@ pub(crate) struct Mobile {
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
     access_picker: access_picker::AccessPicker,
-    file_preview: crate::file_preview::FilePreviewState,
+    file_preview: crate::file_preview::FilePreviewState<Entity<std::sync::Arc<gpui::RenderImage>>>,
     file_preview_task: Option<Task<()>>,
     preview_access: preview_access::Access,
     _subscriptions: Vec<Subscription>,

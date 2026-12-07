@@ -8,7 +8,7 @@ use super::{Mobile, Screen, button, column};
 use crate::{
     arcade::{self, Palette, Tone, mix},
     code_copy::{self, CopyState},
-    file_preview::{LoadState, PAGE_LINES, ViewMode, bounded_line, format_bytes},
+    file_preview::{LoadState, PAGE_LINES, PreviewReply, ViewMode, bounded_line, format_bytes},
     remote,
 };
 use gpui::{
@@ -89,16 +89,36 @@ impl Mobile {
         let literal_path = file.literal_path.clone();
         let project = binding.scope.project.clone();
         let generation = self.file_preview.begin(file, Some(binding.clone()));
+        let renderer = cx.svg_renderer();
         self.file_preview_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    remote::read_workspace_file(client, project, request_path, literal_path)
-                        .map_err(|error| error.to_string())
+                    let file =
+                        remote::read_workspace_file(client, project, request_path, literal_path)
+                            .map_err(|error| error.to_string())?;
+                    Ok(PreviewReply::decode(file, |png| {
+                        gpui::Image::from_bytes(gpui::ImageFormat::Png, png.into_bytes())
+                            .to_image_data(renderer)
+                            .map_err(|_| {
+                                "The PNG could not be decoded. You can still copy its path."
+                                    .to_owned()
+                            })
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if binding.matches(app.preview_binding().as_ref())
-                    && app.file_preview.finish(generation, result)
+                    && app.file_preview.finish(generation, result, |pixels| {
+                        cx.new(|cx| {
+                            // The final sheet handle releases the native texture on close,
+                            // replacement, host switch or window teardown.
+                            cx.on_release(|image: &mut std::sync::Arc<gpui::RenderImage>, cx| {
+                                cx.drop_image(image.clone(), None)
+                            })
+                            .detach();
+                            pixels
+                        })
+                    })
                 {
                     app.file_preview_task = None;
                     cx.notify();
@@ -300,7 +320,7 @@ impl Mobile {
                     column()
                         .items_start()
                         .child(
-                            gpui::img(png.image.clone())
+                            gpui::img(png.image.read(cx).clone())
                                 .w_full()
                                 .max_w(px(width as f32))
                                 .aspect_ratio(width as f32 / height as f32)

@@ -136,29 +136,19 @@ impl Mobile {
                 );
             })
             .unwrap();
-            loop {
+            let (sheet_image, decoded_pixels) = loop {
                 executor.timer(Duration::from_millis(100)).await;
-                let ready = app
-                    .update_in(cx, |app, _, _| {
-                        match app.file_preview.current().map(|file| &file.state) {
-                            Some(LoadState::Image(image)) => {
-                                assert_eq!(image.dimensions, (120, 80));
-                                true
-                            }
-                            Some(
-                                LoadState::Error(message)
-                                | LoadState::OutsideWorkspace {
-                                    error: Some(message),
-                                },
-                            ) => panic!("preview phone: {message}"),
-                            _ => false,
-                        }
-                    })
-                    .unwrap();
-                if ready {
-                    break;
-                }
-            }
+                let image = app.update_in(cx, |app, _, cx| match app.file_preview.current().map(|file| &file.state) {
+                    Some(LoadState::Image(image)) => {
+                        assert_eq!(image.dimensions, (120,80));
+                        Some((image.image.downgrade(), std::sync::Arc::downgrade(image.image.read(cx))))
+                    }
+                    Some(LoadState::Error(message) | LoadState::OutsideWorkspace { error: Some(message) }) =>
+                        panic!("preview phone: {message}"),
+                    _ => None,
+                }).unwrap();
+                if let Some(image) = image { break image; }
+            };
             assert!(
                 TAP.get().is_none(),
                 "the native enable button had to be tapped"
@@ -180,6 +170,8 @@ impl Mobile {
                 }).unwrap();
                 if disabled { break }
             }
+            assert!(sheet_image.upgrade().is_none(), "dismissed sheet still owns its image");
+            assert!(decoded_pixels.upgrade().is_none(), "dismissed sheet still retains decoded pixels");
             report("preview disabled");
         })
         .detach();
