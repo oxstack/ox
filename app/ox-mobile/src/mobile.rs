@@ -511,8 +511,9 @@ pub(crate) struct Mobile {
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
     access_picker: access_picker::AccessPicker,
-    file_preview: crate::file_preview::FilePreviewState,
+    file_preview: crate::file_preview::FilePreviewState<Entity<std::sync::Arc<gpui::RenderImage>>>,
     file_preview_task: Option<Task<()>>,
+    preview_access: preview_access::Access,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -1052,6 +1053,7 @@ impl Mobile {
             access_picker: access_picker::AccessPicker::default(),
             file_preview: crate::file_preview::FilePreviewState::default(),
             file_preview_task: None,
+            preview_access: preview_access::Access::default(),
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -2705,6 +2707,7 @@ impl Mobile {
         if screen == Screen::Settings {
             self.interrupt_tap();
             host_details::service::refresh_in_background(self, window, cx);
+            self.refresh_preview_access(window, cx);
         }
         if leaving_project_memory && screen == Screen::Conversation {
             self.refresh_conversation(window, cx);
@@ -3041,6 +3044,9 @@ impl Mobile {
         self.pairing = Some(pairing);
         self.origin = origin;
         self.client = Some(client);
+        if self.screen == Screen::Settings {
+            self.refresh_preview_access(window, cx);
+        }
         if matches!(self.screen, Screen::Settings | Screen::HostDetails) {
             host_details::service::read_if_needed(self, window, cx);
         }
@@ -3148,6 +3154,7 @@ impl Mobile {
         self.updates.reset();
         self.devices = devices::Devices::default();
         self.details.reset(window, cx);
+        self.preview_access.reset();
         self.provider_keys = None;
         self.providers = None;
         self.handoff = None;
@@ -9965,6 +9972,7 @@ impl Mobile {
         scroll("host-settings")
             .child(switch_host)
             .child(arcade::section_rule(palette, "HOST & FLEET", cx))
+            .child(self.outside_preview_setting(cx))
             .child(host_details::service::settings_card(self, cx))
             .child(host_details_row)
             .child(host_connection_row)
@@ -11420,6 +11428,11 @@ impl Mobile {
     }
 
     fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(sheet) = self.file_preview_sheet(cx) {
+            // On small screens the centered empty-chat sprite can extend past
+            // its flex row. Give the open sheet its own visible touch surface.
+            return column().flex_1().min_h_0().child(sheet);
+        }
         let inline_terminal = self.inline_terminal_is_current();
         let store = self.store();
         let owner = self.owner();
@@ -11872,7 +11885,6 @@ impl Mobile {
             .when_some(self.access_picker_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
-            .when_some(self.file_preview_sheet(cx), |view, sheet| view.child(sheet))
             .when_some(
                 store
                     .and_then(Store::notice)
@@ -14251,6 +14263,15 @@ mod access_picker;
 mod file_preview;
 mod interactive_terminal;
 mod model_picker;
+mod preview_access;
+#[cfg(all(
+    feature = "paired-terminal-smoke",
+    any(
+        all(target_os = "ios", target_abi = "sim"),
+        all(target_os = "android", debug_assertions)
+    )
+))]
+pub(crate) mod preview_smoke;
 mod session_actions;
 mod session_details;
 mod usage;

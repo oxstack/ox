@@ -71,10 +71,12 @@ pub(super) fn import(
     }
     let mut saved = SavedKeys::load(home)?;
     let registry = document(home, REGISTRY)?;
-    let had_registry = !registry.revision.is_empty();
-    let config = had_registry
-        .then(|| CodeoxConfig::load_from_str(&registry.text))
-        .transpose()?;
+    let config = if registry.revision.is_empty() {
+        None
+    } else {
+        CodeoxConfig::from_optional_str(&registry.text)?
+    };
+    let had_registry = config.is_some();
     let legacy = if had_registry {
         None
     } else {

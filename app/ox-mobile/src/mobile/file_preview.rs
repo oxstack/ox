@@ -8,16 +8,17 @@ use super::{Mobile, Screen, button, column};
 use crate::{
     arcade::{self, Palette, Tone, mix},
     code_copy::{self, CopyState},
-    file_preview::{LoadState, PAGE_LINES, ViewMode, bounded_line, format_bytes},
+    file_preview::{LoadState, PAGE_LINES, PreviewReply, ViewMode, bounded_line, format_bytes},
     remote,
 };
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, FontWeight, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px, relative, rgb,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
-    ActiveTheme as _, Selectable as _, button::ButtonVariants as _, text::TextView,
+    ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
+    text::TextView,
 };
 use ox_desk_core::file_links::{FileLink, LinkTarget, classify};
 use std::path::Path;
@@ -52,7 +53,12 @@ impl Mobile {
         }
     }
 
-    fn open_file_preview(&mut self, file: FileLink, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_file_preview(
+        &mut self,
+        file: FileLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.blur(cx);
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         // Only one inline sheet is open at a time so the composer stays tucked away cleanly.
@@ -69,7 +75,7 @@ impl Mobile {
             cx.notify();
             return;
         };
-        let Some(project) = self.scope.as_ref().map(|scope| scope.project.clone()) else {
+        let Some(binding) = self.preview_binding() else {
             self.file_preview_task = None;
             self.file_preview.fail_immediately(
                 file,
@@ -81,16 +87,39 @@ impl Mobile {
 
         let request_path = file.path.clone();
         let literal_path = file.literal_path.clone();
-        let generation = self.file_preview.begin(file);
+        let project = binding.scope.project.clone();
+        let generation = self.file_preview.begin(file, Some(binding.clone()));
+        let renderer = cx.svg_renderer();
         self.file_preview_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    remote::read_workspace_file(client, project, request_path, literal_path)
-                        .map_err(|error| error.to_string())
+                    let file =
+                        remote::read_workspace_file(client, project, request_path, literal_path)
+                            .map_err(|error| error.to_string())?;
+                    Ok(PreviewReply::decode(file, |png| {
+                        gpui::Image::from_bytes(gpui::ImageFormat::Png, png.into_bytes())
+                            .to_image_data(renderer)
+                            .map_err(|_| {
+                                "The PNG could not be decoded. You can still copy its path."
+                                    .to_owned()
+                            })
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.file_preview.finish(generation, result) {
+                if binding.matches(app.preview_binding().as_ref())
+                    && app.file_preview.finish(generation, result, |pixels| {
+                        cx.new(|cx| {
+                            // The final sheet handle releases the native texture on close,
+                            // replacement, host switch or window teardown.
+                            cx.on_release(|image: &mut std::sync::Arc<gpui::RenderImage>, cx| {
+                                cx.drop_image(image.clone(), None)
+                            })
+                            .detach();
+                            pixels
+                        })
+                    })
+                {
                     app.file_preview_task = None;
                     cx.notify();
                 }
@@ -111,6 +140,7 @@ impl Mobile {
         let path_text = preview.path.display().to_string();
         let eyebrow = match &preview.state {
             LoadState::Loaded(file) if file.is_directory => "WORKSPACE FOLDER",
+            LoadState::Image(_) => "PNG IMAGE",
             _ => "WORKSPACE FILE",
         };
 
@@ -147,7 +177,7 @@ impl Mobile {
             arcade::card(p)
                 .id("file-preview-sheet")
                 .border_color(rgb(p.line_strong))
-                .max_h(relative(0.82))
+                .max_h_full()
                 .overflow_y_scroll()
                 .child(
                     div()
@@ -237,6 +267,46 @@ impl Mobile {
                     .text_color(rgb(p.muted))
                     .child("Reading file from host…"),
             ),
+            LoadState::OutsideWorkspace { error } => {
+                let generation = preview.generation;
+                let busy = self.preview_access.busy();
+                let mut restricted = column().child(arcade::banner(p, Tone::Muted, "OUTSIDE WORKSPACE",
+                    "This file is outside the selected workspace. Allow previews outside workspaces on this host to open it.", cx));
+                if let Some(error) = error {
+                    restricted = restricted.child(arcade::banner(
+                        p,
+                        Tone::Warning,
+                        "PREVIEW ACCESS",
+                        error.clone(),
+                        cx,
+                    ));
+                }
+                let enable = button(
+                    "file-preview-enable",
+                    if busy {
+                        "Updating host setting…"
+                    } else {
+                        "Allow on this host and open"
+                    },
+                )
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.enable_for_preview(generation, window, cx)
+                }));
+                #[cfg(all(
+                    feature = "paired-terminal-smoke",
+                    any(
+                        all(target_os = "ios", target_abi = "sim"),
+                        all(target_os = "android", debug_assertions)
+                    )
+                ))]
+                let enable = super::preview_smoke::tap_when_ready(
+                    enable,
+                    super::preview_smoke::Stage::Enable,
+                    !busy,
+                );
+                card.child(restricted.child(enable))
+            }
             LoadState::Error(message) => card.child(arcade::banner(
                 p,
                 Tone::Warning,
@@ -244,6 +314,24 @@ impl Mobile {
                 message.clone(),
                 cx,
             )),
+            LoadState::Image(png) => {
+                let (width, height) = png.dimensions;
+                card.child(
+                    column()
+                        .items_start()
+                        .child(
+                            gpui::img(png.image.read(cx).clone())
+                                .w_full()
+                                .max_w(px(width as f32))
+                                .aspect_ratio(width as f32 / height as f32)
+                                .max_h(px(360.)),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+                            "{width} × {height} pixels · {}",
+                            format_bytes(png.total_bytes)
+                        ))),
+                )
+            }
             LoadState::Loaded(file) if file.is_binary => card.child(arcade::banner(
                 p,
                 Tone::Muted,

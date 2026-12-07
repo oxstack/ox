@@ -967,17 +967,53 @@ impl CodeoxConfig {
         codex_home.join(CONFIG_FILE)
     }
 
-    pub fn load(path: &Path) -> Result<Self, RelayError> {
-        let metadata = std::fs::metadata(path).map_err(|_| "could not read codeox.toml")?;
+    fn read_optional(path: &Path) -> Result<Option<String>, RelayError> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("could not read codeox.toml".into()),
+        };
         if metadata.len() > MAX_CONFIG_BYTES {
             return Err("codeox.toml is too large".into());
         }
-        let raw = std::fs::read_to_string(path).map_err(|_| "could not read codeox.toml")?;
-        Self::load_from_str(&raw)
+        Ok(Some(
+            std::fs::read_to_string(path).map_err(|_| "could not read codeox.toml")?,
+        ))
+    }
+
+    pub fn load(path: &Path) -> Result<Self, RelayError> {
+        Self::load_from_str(&Self::read_optional(path)?.ok_or("could not read codeox.toml")?)
+    }
+
+    pub fn load_optional(path: &Path) -> Result<Option<Self>, RelayError> {
+        match Self::read_optional(path)? {
+            Some(raw) => Self::from_optional_str(&raw),
+            None => Ok(None),
+        }
+    }
+
+    /// A host operator can configure previews before ever configuring an API provider.
+    /// Every other existing document still goes through normal registry validation.
+    pub fn host_only(table: &toml_edit::Table) -> bool {
+        table.len() == 1 && table.get("host").is_some_and(Item::is_table_like)
+    }
+
+    pub fn registry_present(path: &Path) -> Result<bool, RelayError> {
+        Ok(Self::read_optional(path)?.is_some_and(|raw| {
+            !Document::parse(raw).is_ok_and(|doc| Self::host_only(doc.as_table()))
+        }))
     }
 
     pub fn load_from_str(raw: &str) -> Result<Self, RelayError> {
+        Self::from_optional_str(raw)?
+            .ok_or_else(|| "codeox.toml needs a [providers.<name>] table".into())
+    }
+
+    pub fn from_optional_str(raw: &str) -> Result<Option<Self>, RelayError> {
         let document = Document::parse(raw).map_err(|_| "could not parse codeox.toml")?;
+        if Self::host_only(document.as_table()) {
+            return Ok(None);
+        }
         let providers = document
             .get("providers")
             .ok_or("codeox.toml needs a [providers.<name>] table")?;
@@ -1012,12 +1048,12 @@ impl CodeoxConfig {
             Some(item) => parse_workers(item)?,
             None => (WorkersHost::Auto, Vec::new()),
         };
-        Ok(Self {
+        Ok(Some(Self {
             vendors,
             search,
             workers_host,
             yolo_grant_projects,
-        })
+        }))
     }
 
     /// Environment variable names that must never reach the Codex child.

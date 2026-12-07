@@ -242,7 +242,7 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         }
         Some("doctor")
             if args[1..].iter().all(|arg| arg == "--strict")
-                && !CodeoxConfig::path(&codex_home).try_exists()?
+                && !CodeoxConfig::registry_present(&CodeoxConfig::path(&codex_home))?
                 && matches!(
                     provider::Provider::load_if_configured(&codex_home, &provider::process_env),
                     Ok(None)
@@ -274,8 +274,8 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     let config_path = CodeoxConfig::path(&codex_home);
-    let config = if config_path.exists() {
-        LaunchConfig::Codeox(load_config(&config_path)?)
+    let config = if let Some(config) = load_config(&config_path)? {
+        LaunchConfig::Codeox(config)
     } else if matches!(client_kind, ClientKind::Codex)
         && let Some(provider) =
             provider::Provider::load_if_configured(&codex_home, &provider::process_env)?
@@ -305,7 +305,7 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         }
         match first_run(client_kind, &codex_home).await? {
             Some(code) => return Ok(code),
-            None => LaunchConfig::Codeox(load_config(&config_path)?),
+            None => LaunchConfig::Codeox(load_config(&config_path)?.ok_or(NO_PROVIDER)?),
         }
     };
     if interactive
@@ -573,8 +573,8 @@ fn mistyped_command(first: &str) -> Option<&'static str> {
 
 /// Loads `codeox.toml` for a launch and points at the doctor when the error
 /// has no more specific remedy.
-fn load_config(path: &Path) -> Result<CodeoxConfig, RelayError> {
-    CodeoxConfig::load(path).map_err(|error| {
+fn load_config(path: &Path) -> Result<Option<CodeoxConfig>, RelayError> {
+    CodeoxConfig::load_optional(path).map_err(|error| {
         let message = error.to_string();
         if ui::fix_hint(&message).is_some() {
             return error;

@@ -14,12 +14,14 @@ use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{ActiveTheme, scroll::ScrollableElement, text::TextView};
 use ox_desk_core::{
     file_links::{FileLink, LinkTarget, classify, is_markdown_path, preview_window},
-    host_protocol::WorkspaceFile,
+    host_protocol::{WorkspaceFile, WorkspacePng},
+    settings_protocol::workspace_preview,
 };
 use std::{
     fs::{self, File},
     io::Read as _,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const PAGE_LINES: usize = 80;
@@ -35,6 +37,15 @@ enum ViewMode {
 enum LoadState {
     Loading,
     Loaded(WorkspaceFile),
+    Png {
+        image: Entity<Arc<RenderImage>>,
+        total_bytes: u64,
+    },
+    OutsideWorkspace {
+        message: String,
+        saving: bool,
+        save_error: Option<String>,
+    },
     Error(String),
 }
 
@@ -52,8 +63,31 @@ pub(super) struct FilePreview {
     _task: Option<Task<()>>,
 }
 
+/// Decode once on the existing reader task. A preview owns its texture so
+/// opening a succession of files cannot fill GPUI's process-wide asset cache.
+struct PreparedFile {
+    file: WorkspaceFile,
+    image: Option<Arc<RenderImage>>,
+}
+
+impl PreparedFile {
+    fn new(mut file: WorkspaceFile, renderer: SvgRenderer) -> Result<Self, String> {
+        let image = file
+            .png
+            .take()
+            .map(|png| {
+                Image::from_bytes(ImageFormat::Png, png.into_bytes())
+                    .to_image_data(renderer)
+                    .map_err(|_| "Could not decode this PNG.".to_owned())
+            })
+            .transpose()?;
+        Ok(Self { file, image })
+    }
+}
+
 impl FilePreview {
-    fn apply_loaded(&mut self, file: WorkspaceFile) {
+    fn apply_loaded(&mut self, prepared: PreparedFile, cx: &mut App) {
+        let PreparedFile { file, image } = prepared;
         if file.matched_literal {
             self.link.line = None;
             self.link.path = file.path.clone();
@@ -75,7 +109,22 @@ impl FilePreview {
         };
         self.window_start = start;
         self.window_len = end.saturating_sub(start).max(PAGE_LINES);
-        self.state = LoadState::Loaded(file);
+        self.state = if let Some(image) = image {
+            #[cfg(test)]
+            crate::platform::layout_probe::observe_preview_pixels(&image);
+            LoadState::Png {
+                image: cx.new(|cx| {
+                    cx.on_release(|image: &mut Arc<RenderImage>, cx| {
+                        cx.drop_image(image.clone(), None)
+                    })
+                    .detach();
+                    image
+                }),
+                total_bytes: file.total_bytes,
+            }
+        } else {
+            LoadState::Loaded(file)
+        };
     }
 
     fn is_markdown_file(&self) -> bool {
@@ -136,13 +185,14 @@ fn read_local_preview(path: &Path, matched_literal: bool) -> Result<WorkspaceFil
             total_bytes: total,
             is_directory: true,
             is_binary: false,
+            png: None,
             matched_literal,
         });
     }
     if !meta.is_file() {
         return Err("Only regular files and folders can be previewed.".into());
     }
-    let file = File::open(&canonical).map_err(|e| format!("Could not open file: {e}"))?;
+    let mut file = File::open(&canonical).map_err(|e| format!("Could not open file: {e}"))?;
     let opened_meta = file
         .metadata()
         .map_err(|e| format!("Could not inspect file: {e}"))?;
@@ -151,9 +201,24 @@ fn read_local_preview(path: &Path, matched_literal: bool) -> Result<WorkspaceFil
     }
     let total_bytes = opened_meta.len();
     let mut buf = Vec::with_capacity((total_bytes as usize).min(LOCAL_PREVIEW_BYTES + 1));
-    file.take((LOCAL_PREVIEW_BYTES + 1) as u64)
+    file.by_ref()
+        .take((LOCAL_PREVIEW_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Could not read file: {e}"))?;
+    if let Some(png) = WorkspacePng::read_after_prefix(&buf, file, total_bytes)
+        .map_err(|err| format!("Could not read this PNG: {err}"))?
+    {
+        return Ok(WorkspaceFile {
+            path: canonical,
+            content: None,
+            truncated: false,
+            total_bytes,
+            is_directory: false,
+            is_binary: true,
+            matched_literal,
+            png: Some(png),
+        });
+    }
     let truncated = buf.len() > LOCAL_PREVIEW_BYTES;
     if truncated {
         buf.truncate(LOCAL_PREVIEW_BYTES);
@@ -166,6 +231,7 @@ fn read_local_preview(path: &Path, matched_literal: bool) -> Result<WorkspaceFil
             total_bytes,
             is_directory: false,
             is_binary: true,
+            png: None,
             matched_literal,
         });
     }
@@ -186,6 +252,7 @@ fn read_local_preview(path: &Path, matched_literal: bool) -> Result<WorkspaceFil
                     total_bytes,
                     is_directory: false,
                     is_binary: true,
+                    png: None,
                     matched_literal,
                 });
             }
@@ -198,6 +265,7 @@ fn read_local_preview(path: &Path, matched_literal: bool) -> Result<WorkspaceFil
                 total_bytes,
                 is_directory: false,
                 is_binary: true,
+                png: None,
                 matched_literal,
             });
         }
@@ -209,6 +277,7 @@ fn read_local_preview(path: &Path, matched_literal: bool) -> Result<WorkspaceFil
         total_bytes,
         is_directory: false,
         is_binary: false,
+        png: None,
         matched_literal,
     })
 }
@@ -269,9 +338,13 @@ impl Workbench {
                 self.file_preview_generation = self.file_preview_generation.wrapping_add(1);
                 let generation = self.file_preview_generation;
                 let path = existing.clone();
+                let renderer = cx.svg_renderer();
                 let task = cx.spawn_in(window, async move |view, cx| {
                     let result = cx
-                        .background_spawn(async move { read_local_preview(&path, matched_literal) })
+                        .background_spawn(async move {
+                            read_local_preview(&path, matched_literal)
+                                .and_then(|file| PreparedFile::new(file, renderer))
+                        })
                         .await;
                     let _ = view.update(cx, |s, cx| {
                         let Some(preview) = s
@@ -282,7 +355,7 @@ impl Workbench {
                             return;
                         };
                         match result {
-                            Ok(loaded) => preview.apply_loaded(loaded),
+                            Ok(loaded) => preview.apply_loaded(loaded, cx),
                             Err(err) => preview.state = LoadState::Error(err),
                         }
                         cx.notify();
@@ -333,33 +406,6 @@ impl Workbench {
         self.file_preview_generation = self.file_preview_generation.wrapping_add(1);
         let generation = self.file_preview_generation;
         let resolved_path = file.path.clone();
-        let host_link = self.link.clone();
-        let project = self.project.clone();
-        let request_path = file.path.clone();
-        let literal_path = file.literal_path.clone();
-        let task = cx.spawn_in(window, async move |view, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    host_link
-                        .read_workspace_file(project, request_path, literal_path)
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-            let _ = view.update(cx, |s, cx| {
-                let Some(preview) = s
-                    .file_preview
-                    .as_mut()
-                    .filter(|p| p.generation == generation)
-                else {
-                    return;
-                };
-                match result {
-                    Ok(loaded) => preview.apply_loaded(loaded),
-                    Err(err) => preview.state = LoadState::Error(err),
-                }
-                cx.notify();
-            });
-        });
         self.file_preview = Some(FilePreview {
             generation,
             link: file,
@@ -371,8 +417,126 @@ impl Workbench {
             view_mode: ViewMode::Source,
             window_start: 0,
             window_len: PAGE_LINES,
-            _task: Some(task),
+            _task: None,
         });
+        self.read_remote_preview(window, cx);
+    }
+
+    fn read_remote_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = &mut self.file_preview else {
+            return;
+        };
+        let generation = preview.generation;
+        let host = self.link.clone();
+        let project = self.project.clone();
+        let renderer = cx.svg_renderer();
+        let path = preview.link.path.clone();
+        let literal = preview.link.literal_path.clone();
+        preview.state = LoadState::Loading;
+        preview._task = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let file = host
+                        .read_workspace_file(project, path, literal)
+                        .map_err(|e| e.to_string())?;
+                    PreparedFile::new(file, renderer)
+                })
+                .await;
+            let _ = view.update(cx, |s, cx| {
+                let Some(preview) = s
+                    .file_preview
+                    .as_mut()
+                    .filter(|p| p.generation == generation)
+                else {
+                    return;
+                };
+                match result {
+                    Ok(file) => preview.apply_loaded(file, cx),
+                    Err(message) => {
+                        preview.state = if workspace_preview::is_outside_workspace(&message) {
+                            LoadState::OutsideWorkspace {
+                                message,
+                                saving: false,
+                                save_error: None,
+                            }
+                        } else {
+                            LoadState::Error(message)
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn allow_outside_preview(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self
+            .file_preview
+            .as_mut()
+            .filter(|p| p.generation == generation)
+        else {
+            return;
+        };
+        let LoadState::OutsideWorkspace {
+            saving, save_error, ..
+        } = &mut preview.state
+        else {
+            return;
+        };
+        if *saving {
+            return;
+        }
+        let Some(host) = self.link.remote().cloned() else {
+            return;
+        };
+        *saving = true;
+        *save_error = None;
+        let link = self.link.clone();
+        let project = self.project.clone();
+        preview._task = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move { link.workspace_preview_setting(Some(true)) })
+                .await;
+            let _ = view.update_in(cx, |s, window, cx| {
+                if s.project != project
+                    || !s
+                        .link
+                        .remote()
+                        .is_some_and(|selected| selected.same_pairing(&host))
+                {
+                    return;
+                }
+                let Some(preview) = s
+                    .file_preview
+                    .as_mut()
+                    .filter(|p| p.generation == generation)
+                else {
+                    return;
+                };
+                let LoadState::OutsideWorkspace {
+                    saving, save_error, ..
+                } = &mut preview.state
+                else {
+                    return;
+                };
+                *saving = false;
+                match result {
+                    Ok(status) if status.enabled() => s.read_remote_preview(window, cx),
+                    Ok(_) => {
+                        *save_error =
+                            Some("The host still limits previews to the workspace.".into())
+                    }
+                    Err(err) => *save_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -460,7 +624,7 @@ impl Workbench {
             .text_size(p.text(Step::Meta))
             .text_color(rgb(p.muted))
             .truncate()
-            .child(path_text);
+            .child(path_text.clone());
 
         let body: AnyElement = match &preview.state {
             LoadState::Loading => div()
@@ -469,6 +633,69 @@ impl Workbench {
                 .text_color(rgb(p.muted))
                 .child("Reading file from host…")
                 .into_any_element(),
+            LoadState::OutsideWorkspace {
+                message,
+                saving,
+                save_error,
+            } => {
+                let generation = preview.generation;
+                let allow = button(
+                    p,
+                    "allow-outside-preview",
+                    if *saving {
+                        "Saving…"
+                    } else {
+                        "Allow previews outside the workspace"
+                    },
+                    true,
+                    !*saving,
+                    cx.listener(move |s, _, window, cx| {
+                        s.allow_outside_preview(generation, window, cx)
+                    }),
+                );
+                col()
+                    .gap_2()
+                    .child(format!("This file is outside the workspace on {}.", preview.host_label))
+                    .child(small(p, "Paired devices will be able to preview other files on this host. Change this in Settings → Hosts → File previews."))
+                    .child(row().child(allow))
+                    .when_some(save_error.as_ref(), |section, err| {
+                        section.child(crate::platform::layout_probe::mark_element(
+                            div().relative().child(small(p, err.clone()).text_color(rgb(p.warning))),
+                            &"file-preview-save-error".into(), &err.clone().into(), false,
+                        )).child(small(p, message.clone()))
+                    })
+                    .into_any_element()
+            }
+            LoadState::Png { image, total_bytes } => {
+                let image = image.read(cx);
+                let size = image.size(0);
+                let (width, height) = (u32::from(size.width), u32::from(size.height));
+                let display_height = px(height as f32).min(max_height * 0.57);
+                let image_box = div().relative().w_full().h(display_height).child(
+                    img(image.clone())
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(display_height)
+                        .object_fit(ObjectFit::ScaleDown),
+                );
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(crate::platform::layout_probe::mark_element(
+                        image_box,
+                        &"file-preview-image".into(),
+                        &"PNG preview".into(),
+                        false,
+                    ))
+                    .child(small(
+                        p,
+                        format!("{width} × {height} · {}", format_bytes(*total_bytes)),
+                    ))
+                    .into_any_element()
+            }
             LoadState::Error(message) => div()
                 .p_2()
                 .rounded_md()
@@ -856,7 +1083,12 @@ impl Workbench {
         Some(
             frame
                 .child(header.flex_shrink_0())
-                .child(path_well.flex_shrink_0())
+                .child(crate::platform::layout_probe::mark_element(
+                    path_well.relative().flex_shrink_0(),
+                    &"file-preview-path".into(),
+                    &path_text.into(),
+                    false,
+                ))
                 .child(
                     div()
                         .id("file-preview-body")
@@ -876,6 +1108,23 @@ mod tests {
     use ox_desk_core::file_links::{LinkTarget, classify};
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn local_previews_recognize_png_bytes_in_a_literal_filename() {
+        let dir = TempDir::new().unwrap();
+        let literal = dir.path().join("cover.png:17");
+        let image = include_bytes!("../../../assets/workstation.png");
+        fs::write(&literal, image).unwrap();
+        let file = read_local_preview(&literal, true).unwrap();
+        let png = file.png.unwrap();
+        assert_eq!(png.dimensions(), (441, 300));
+        assert_eq!(png.into_bytes(), &image[..]);
+        assert!(file.matched_literal);
+        assert!(file.content.is_none());
+        fs::write(&literal, b"Exif\0not a PNG").unwrap();
+        let file = read_local_preview(&literal, true).unwrap();
+        assert!(file.is_binary && file.png.is_none());
+    }
 
     #[test]
     fn resolves_local_worktree_links_from_all_harness_formats() {

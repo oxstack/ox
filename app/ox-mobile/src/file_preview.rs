@@ -4,7 +4,8 @@
 //! loading, stale-response filtering, line-window positioning, and pagination.
 use ox_desk_core::{
     file_links::{FileLink, is_markdown_path, preview_window},
-    host_protocol::WorkspaceFile,
+    host_protocol::{Scope, WorkspaceFile, WorkspacePng},
+    settings_protocol::workspace_preview,
 };
 use std::path::PathBuf;
 
@@ -19,25 +20,85 @@ pub(crate) enum ViewMode {
     Source,
 }
 
+/// Captured at the tap. A saved grant belongs to this host; a retry belongs
+/// to this conversation and this instance of its file sheet.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LoadState {
+pub(crate) struct PreviewHost {
+    pub origin: String,
+    pub pairing: Option<String>,
+    pub credential: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewBinding {
+    pub host: PreviewHost,
+    pub scope: Scope,
+    pub thread: String,
+}
+
+impl PreviewBinding {
+    pub(crate) fn matches(&self, current: Option<&Self>) -> bool {
+        current.is_some_and(|current| {
+            self.host == current.host
+                && self.scope.project.as_os_str() == current.scope.project.as_os_str()
+                && self.scope.route == current.scope.route
+                && self.thread == current.thread
+        })
+    }
+}
+
+/// Decoded on the read task; only an accepted reply installs its image in GPUI.
+pub(crate) struct PreviewReply<P> {
+    file: WorkspaceFile,
+    png: Option<Result<PreviewImage<P>, String>>,
+}
+
+impl<P> PreviewReply<P> {
+    pub(crate) fn decode(
+        mut file: WorkspaceFile,
+        decode: impl FnOnce(WorkspacePng) -> Result<P, String>,
+    ) -> Self {
+        let png = file.png.take().map(|png| {
+            let dimensions = png.dimensions();
+            decode(png).map(|image| PreviewImage {
+                image,
+                dimensions,
+                total_bytes: file.total_bytes,
+            })
+        });
+        Self { file, png }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewImage<I> {
+    pub image: I,
+    pub total_bytes: u64,
+    pub dimensions: (u32, u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoadState<I> {
     Loading,
     Loaded(WorkspaceFile),
+    Image(PreviewImage<I>),
+    OutsideWorkspace { error: Option<String> },
     Error(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OpenFilePreview {
+pub(crate) struct OpenFilePreview<I> {
     pub(crate) generation: u64,
+    pub(crate) binding: Option<PreviewBinding>,
     pub(crate) link: FileLink,
     pub(crate) path: PathBuf,
-    pub(crate) state: LoadState,
+    pub(crate) state: LoadState<I>,
     pub(crate) view_mode: ViewMode,
     pub(crate) window_start: usize,
     pub(crate) window_len: usize,
 }
 
-impl OpenFilePreview {
+impl<I> OpenFilePreview<I> {
     pub(crate) fn is_markdown_file(&self) -> bool {
         matches!(
             &self.state,
@@ -47,27 +108,36 @@ impl OpenFilePreview {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct FilePreviewState {
+pub(crate) struct FilePreviewState<I = ()> {
     next_generation: u64,
-    open: Option<OpenFilePreview>,
+    open: Option<OpenFilePreview<I>>,
 }
 
-impl FilePreviewState {
+impl<I> Default for FilePreviewState<I> {
+    fn default() -> Self {
+        Self {
+            next_generation: 0,
+            open: None,
+        }
+    }
+}
+
+impl<I> FilePreviewState<I> {
     pub(crate) fn is_open(&self) -> bool {
         self.open.is_some()
     }
 
-    pub(crate) fn current(&self) -> Option<&OpenFilePreview> {
+    pub(crate) fn current(&self) -> Option<&OpenFilePreview<I>> {
         self.open.as_ref()
     }
 
-    pub(crate) fn begin(&mut self, link: FileLink) -> u64 {
+    pub(crate) fn begin(&mut self, link: FileLink, binding: Option<PreviewBinding>) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let generation = self.next_generation;
         let path = link.path.clone();
         self.open = Some(OpenFilePreview {
             generation,
+            binding,
             link,
             path,
             state: LoadState::Loading,
@@ -79,30 +149,42 @@ impl FilePreviewState {
     }
 
     pub(crate) fn fail_immediately(&mut self, link: FileLink, message: impl Into<String>) {
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        let path = link.path.clone();
-        self.open = Some(OpenFilePreview {
-            generation: self.next_generation,
-            link,
-            path,
-            state: LoadState::Error(message.into()),
-            view_mode: ViewMode::Source,
-            window_start: 0,
-            window_len: PAGE_LINES,
-        });
+        self.begin(link, None);
+        self.open.as_mut().unwrap().state = LoadState::Error(message.into());
+    }
+
+    pub(crate) fn blocked_link(
+        &self,
+        generation: u64,
+        current: Option<&PreviewBinding>,
+    ) -> Option<&FileLink> {
+        let open = self.open.as_ref()?;
+        (open.generation == generation
+            && matches!(open.state, LoadState::OutsideWorkspace { .. })
+            && open.binding.as_ref()?.matches(current))
+        .then_some(&open.link)
+    }
+
+    pub(crate) fn enable_failed(&mut self, generation: u64, message: String) {
+        if let Some(open) = self.open.as_mut().filter(|f| f.generation == generation)
+            && let LoadState::OutsideWorkspace { error } = &mut open.state
+        {
+            *error = Some(message);
+        }
     }
 
     /// Apply a completed host fetch only if it matches the currently open generation.
-    pub(crate) fn finish(
+    pub(crate) fn finish<P>(
         &mut self,
         generation: u64,
-        result: Result<WorkspaceFile, String>,
+        result: Result<PreviewReply<P>, String>,
+        attach: impl FnOnce(P) -> I,
     ) -> bool {
         let Some(open) = self.open.as_mut().filter(|o| o.generation == generation) else {
             return false;
         };
         match result {
-            Ok(file) => {
+            Ok(PreviewReply { file, png }) => {
                 if file.matched_literal {
                     open.link.line = None;
                     open.link.path = file.path.clone();
@@ -124,7 +206,18 @@ impl FilePreviewState {
                 };
                 open.window_start = start;
                 open.window_len = end.saturating_sub(start).max(PAGE_LINES);
-                open.state = LoadState::Loaded(file);
+                open.state = match png {
+                    Some(Ok(png)) => LoadState::Image(PreviewImage {
+                        image: attach(png.image),
+                        dimensions: png.dimensions,
+                        total_bytes: png.total_bytes,
+                    }),
+                    Some(Err(error)) => LoadState::Error(error),
+                    None => LoadState::Loaded(file),
+                };
+            }
+            Err(message) if workspace_preview::is_outside_workspace(&message) => {
+                open.state = LoadState::OutsideWorkspace { error: None };
             }
             Err(message) => {
                 open.state = LoadState::Error(message);
@@ -196,6 +289,18 @@ mod tests {
     use ox_desk_core::file_links::{LinkTarget, classify};
     use std::path::Path;
 
+    fn finish(
+        state: &mut FilePreviewState,
+        generation: u64,
+        result: Result<WorkspaceFile, String>,
+    ) -> bool {
+        state.finish(
+            generation,
+            result.map(|file| PreviewReply::decode(file, |_| Ok(()))),
+            |pixels| pixels,
+        )
+    }
+
     fn sample_link(href: &str) -> FileLink {
         match classify(href, Path::new("/repo")) {
             LinkTarget::File(link) => link,
@@ -206,13 +311,15 @@ mod tests {
     #[test]
     fn ignores_stale_responses_and_centers_on_linked_lines() {
         let mut state = FilePreviewState::default();
-        let gen1 = state.begin(sample_link("/repo/a.md"));
-        let gen2 = state.begin(sample_link("file:///repo/b.rs#L120-L125"));
+        let gen1 = state.begin(sample_link("/repo/a.md"), None);
+        let gen2 = state.begin(sample_link("file:///repo/b.rs#L120-L125"), None);
 
         // Stale reply for gen1 must be ignored.
-        assert!(!state.finish(
+        assert!(!finish(
+            &mut state,
             gen1,
             Ok(WorkspaceFile {
+                png: None,
                 path: PathBuf::from("/repo/a.md"),
                 content: Some("old".into()),
                 truncated: false,
@@ -228,9 +335,11 @@ mod tests {
             .map(|n| format!("line {n}"))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(state.finish(
+        assert!(finish(
+            &mut state,
             gen2,
             Ok(WorkspaceFile {
+                png: None,
                 path: PathBuf::from("/repo/b.rs"),
                 content: Some(content),
                 truncated: false,
@@ -251,10 +360,12 @@ mod tests {
         assert!(!state.is_open());
 
         // Markdown files without a line target default to Rendered and can toggle to Source.
-        let gen3 = state.begin(sample_link("/repo/docs/routines.md"));
-        assert!(state.finish(
+        let gen3 = state.begin(sample_link("/repo/docs/routines.md"), None);
+        assert!(finish(
+            &mut state,
             gen3,
             Ok(WorkspaceFile {
+                png: None,
                 path: PathBuf::from("/repo/docs/routines.md"),
                 content: Some("# Routines\nBody".into()),
                 truncated: false,
@@ -271,10 +382,12 @@ mod tests {
         assert_eq!(state.current().unwrap().view_mode, ViewMode::Source);
 
         // When the host matched a literal `:digits` filename, clear the parsed line reference.
-        let gen4 = state.begin(sample_link("/repo/report:2026"));
-        assert!(state.finish(
+        let gen4 = state.begin(sample_link("/repo/report:2026"), None);
+        assert!(finish(
+            &mut state,
             gen4,
             Ok(WorkspaceFile {
+                png: None,
                 path: PathBuf::from("/repo/report:2026"),
                 content: Some("2026 report".into()),
                 truncated: false,
@@ -290,6 +403,156 @@ mod tests {
     }
 
     #[test]
+    fn enabling_requires_the_same_host_credential_conversation_and_open_sheet() {
+        use ox_desk_core::runtime::Route;
+        let binding = PreviewBinding {
+            host: PreviewHost {
+                origin: "iroh://work".into(),
+                pairing: Some("work".into()),
+                credential: "key1".into(),
+            },
+            scope: Scope {
+                project: "/repo".into(),
+                route: Route::CODEX_SUBSCRIPTION,
+            },
+            thread: "chat".into(),
+        };
+        let link = sample_link("file:///outside/result.md#L5");
+        let mut state = FilePreviewState::default();
+        let first = state.begin(link.clone(), Some(binding.clone()));
+        let denied = || Err(workspace_preview::OUTSIDE_WORKSPACE_MESSAGE.to_owned());
+        assert!(finish(&mut state, first, denied()));
+        assert_eq!(state.blocked_link(first, Some(&binding)), Some(&link));
+        for changed in [
+            PreviewBinding {
+                host: PreviewHost {
+                    origin: "iroh://other".into(),
+                    ..binding.host.clone()
+                },
+                ..binding.clone()
+            },
+            PreviewBinding {
+                host: PreviewHost {
+                    credential: "rotated".into(),
+                    ..binding.host.clone()
+                },
+                ..binding.clone()
+            },
+            PreviewBinding {
+                host: PreviewHost {
+                    pairing: Some("other".into()),
+                    ..binding.host.clone()
+                },
+                ..binding.clone()
+            },
+            PreviewBinding {
+                scope: Scope {
+                    project: "/other".into(),
+                    ..binding.scope.clone()
+                },
+                ..binding.clone()
+            },
+            PreviewBinding {
+                thread: "other-thread".into(),
+                ..binding.clone()
+            },
+        ] {
+            assert!(state.blocked_link(first, Some(&changed)).is_none());
+        }
+        assert!(state.blocked_link(first, None).is_none());
+        state.enable_failed(first, "Host could not save".into());
+        assert!(matches!(
+            state.current().unwrap().state,
+            LoadState::OutsideWorkspace { error: Some(_) }
+        ));
+        assert!(state.close());
+        let next = state.begin(link, Some(binding.clone()));
+        assert!(finish(&mut state, next, denied()));
+        assert!(state.blocked_link(first, Some(&binding)).is_none());
+        assert!(finish(&mut state, next, Err("Protected OX state".into())));
+        assert!(state.blocked_link(next, Some(&binding)).is_none());
+    }
+
+    #[test]
+    fn a_bounded_png_uses_the_image_view_and_other_binary_files_keep_their_fallback() {
+        use ox_desk_core::host_protocol::WorkspacePng;
+        let bytes = include_bytes!("../android/res/mipmap-mdpi/ic_launcher.png");
+        let png = WorkspacePng::from_bytes(bytes.to_vec()).unwrap();
+        let mut state = FilePreviewState::default();
+        let generation = state.begin(sample_link("/repo/logo.png"), None);
+        let mut file = WorkspaceFile {
+            path: "/repo/logo.png".into(),
+            content: None,
+            png: Some(png),
+            is_binary: true,
+            is_directory: false,
+            truncated: false,
+            total_bytes: bytes.len() as u64,
+            matched_literal: false,
+        };
+        assert!(finish(&mut state, generation, Ok(file.clone())));
+        let LoadState::Image(image) = &state.current().unwrap().state else {
+            panic!("expected image")
+        };
+        assert_eq!(image.dimensions, (48, 48));
+        assert_eq!(image.total_bytes, bytes.len() as u64);
+        assert!(!state.current().unwrap().is_markdown_file());
+        file.png = None;
+        assert!(finish(&mut state, generation, Ok(file)));
+        assert!(
+            matches!(state.current().unwrap().state, LoadState::Loaded(ref file) if file.is_binary)
+        );
+    }
+
+    #[test]
+    fn images_are_owned_only_by_the_current_sheet_and_failed_decodes_keep_the_host_path() {
+        use std::rc::Rc;
+        let link = sample_link("/repo/logo.png:2");
+        let file = || WorkspaceFile {
+            path: "/repo/logo.png:2".into(),
+            content: None,
+            png: Some(
+                WorkspacePng::from_bytes(
+                    include_bytes!("../android/res/mipmap-mdpi/ic_launcher.png").to_vec(),
+                )
+                .unwrap(),
+            ),
+            is_binary: true,
+            is_directory: false,
+            total_bytes: 123,
+            matched_literal: true,
+            truncated: false,
+        };
+        let mut state = FilePreviewState::default();
+        let first = state.begin(link.clone(), None);
+        let pixels = Rc::new(());
+        let weak = Rc::downgrade(&pixels);
+        let response = PreviewReply::decode(file(), |_| Ok(pixels));
+        assert!(state.finish(first, Ok(response), |pixels| pixels));
+        assert!(weak.upgrade().is_some());
+        let second = state.begin(link.clone(), None);
+        assert!(weak.upgrade().is_none());
+        let stale = PreviewReply::decode(file(), |_| Ok(()));
+        assert!(!state.finish(first, Ok(stale), |_| panic!("attached a dismissed sheet")));
+        let failed = PreviewReply::decode(file(), |_| Err::<(), _>("PNG decode failed".into()));
+        assert!(state.finish(second, Ok(failed), |_| panic!("attached an invalid PNG")));
+        let open = state.current().unwrap();
+        assert_eq!(open.path, file().path);
+        assert_eq!(open.link.line, None);
+        assert!(matches!(&open.state, LoadState::Error(e) if e == "PNG decode failed"));
+        let third = state.begin(link, None);
+        let pixels = Rc::new(());
+        let weak = Rc::downgrade(&pixels);
+        assert!(state.finish(
+            third,
+            Ok(PreviewReply::decode(file(), |_| Ok(pixels))),
+            |p| p
+        ));
+        assert!(state.close());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn bounds_very_long_lines_at_utf8_boundary() {
         let long = format!("{}é{}", "x".repeat(MAX_LINE_DISPLAY_BYTES - 1), "tail");
         let clipped = bounded_line(&long);
@@ -299,7 +562,7 @@ mod tests {
 
     #[test]
     fn immediate_failure_and_byte_formatting_stay_actionable() {
-        let mut state = FilePreviewState::default();
+        let mut state = FilePreviewState::<()>::default();
         state.fail_immediately(sample_link("/repo/plan.md"), "Offline");
         assert!(state.is_open());
         assert_eq!(
