@@ -983,6 +983,7 @@ impl Store {
                             .and_then(|pair| pair.validate(decisions.len(), questions.len()));
                         Ask {
                             reply_as_message: false,
+                            elicit_fields: Vec::new(),
                             command: v.command,
                             id: v.id,
                             thread: v.thread,

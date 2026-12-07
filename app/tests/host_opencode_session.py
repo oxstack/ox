@@ -313,7 +313,7 @@ def exercise(root, host, ox, stock, provider, network):
                     break
                 time.sleep(.08)
             pending = state["asks"][0]
-            assert pending["thread"] == thread and pending["choices"] == ["Allow once", "Reject"], pending
+            assert pending["thread"] == thread and pending["choices"] == ["Allow once", "Allow always", "Reject"], pending
             request_failure(client, route, "wrong-token", {"answer_ask": [pending["id"], 0]}, "already resolved", "wrong")
             assert not (project / "allow.txt").exists()
             client.act(route, "allow-once", {"answer_ask": [pending["id"], 0]}, pending["token"])

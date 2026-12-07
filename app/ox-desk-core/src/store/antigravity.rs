@@ -197,15 +197,7 @@ impl PromptInput {
             prompt.push(json!({"type":"text", "text": self.text}));
         }
         for image in &self.images {
-            let ImageInput::Clipboard(mime, url) = image else {
-                return Err(io::Error::other(
-                    "Choose an image from the device to send it to Antigravity.",
-                ));
-            };
-            let data = url
-                .strip_prefix(&format!("data:{mime};base64,"))
-                .filter(|data| !data.is_empty() && mime.starts_with("image/"))
-                .ok_or_else(|| io::Error::other("Could not read the attached image."))?;
+            let (mime, data) = image.read_base64()?;
             prompt.push(json!({"type": "image", "mimeType": mime, "data": data}));
         }
         Ok(())
@@ -1805,6 +1797,7 @@ impl Store {
             .collect();
         self.asks.push(Ask {
             reply_as_message: false,
+            elicit_fields: Vec::new(),
             id: ask_id.clone(),
             thread: Some(owner),
             turn: Some(turn),
@@ -1967,5 +1960,38 @@ impl Stream {
             self.turn.to_string(),
             self.chunk.as_ref().expect("new chunk").1.clone(),
         )
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_input_encodes_local_image_files_and_clipboard_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("diagram.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n\x01\x02\x03").unwrap();
+        let input = PromptInput {
+            text: "Inspect these".into(),
+            images: vec![
+                ImageInput::File(file),
+                ImageInput::Clipboard(
+                    "image/jpeg".into(),
+                    Arc::from("data:image/jpeg;base64,/9j/"),
+                ),
+            ],
+        };
+        let mut prompt = Vec::new();
+        input.append_to(&mut prompt).unwrap();
+        assert_eq!(prompt.len(), 3);
+        assert_eq!(prompt[0], json!({"type": "text", "text": "Inspect these"}));
+        assert_eq!(prompt[1]["type"], "image");
+        assert_eq!(prompt[1]["mimeType"], "image/png");
+        assert_eq!(prompt[1]["data"], "iVBORw0KGgoBAgM=");
+        assert_eq!(
+            prompt[2],
+            json!({"type": "image", "mimeType": "image/jpeg", "data": "/9j/"})
+        );
     }
 }

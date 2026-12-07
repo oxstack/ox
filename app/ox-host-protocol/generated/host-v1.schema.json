@@ -11,6 +11,7 @@
         "auto",
         "accept_edits",
         "plan",
+        "dont_ask",
         "bypass_permissions"
       ],
       "type": "string"

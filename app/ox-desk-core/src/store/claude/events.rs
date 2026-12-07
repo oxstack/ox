@@ -11,19 +11,21 @@ pub(super) struct EventState {
     // Background tasks can finish after their spawning turn or during the next turn.
     pub(super) pending: HashMap<String, HashMap<String, String>>,
     alive: Arc<()>,
-    awaiting_echo: Vec<(String, String)>,
+    awaiting_echo: Vec<(String, String, Vec<crate::mentions::ImageInput>)>,
     needs_sign_in: bool,
 }
 impl EventState {
     pub(super) fn lifetime(&self) -> std::sync::Weak<()> {
         Arc::downgrade(&self.alive)
     }
-    pub(super) fn take_awaiting_echo(&mut self) -> Vec<(String, String)> {
+    pub(super) fn take_awaiting_echo(
+        &mut self,
+    ) -> Vec<(String, String, Vec<crate::mentions::ImageInput>)> {
         std::mem::take(&mut self.awaiting_echo)
     }
     // A successful queue write alone cannot attest that the CLI read the prompt.
-    pub(super) fn sent(&mut self, id: &str, text: &str) {
-        self.awaiting_echo.push((id.into(), text.into()));
+    pub(super) fn sent(&mut self, id: &str, text: &str, images: Vec<crate::mentions::ImageInput>) {
+        self.awaiting_echo.push((id.into(), text.into(), images));
     }
 }
 impl Store {
@@ -125,13 +127,17 @@ impl Store {
         }
         let mode = p.mode;
         let model = p.capabilities.as_ref().map(|c| c.model.clone());
+        let effort = p.selected_effort.clone();
         let t = self.transcripts.entry(owner.into()).or_default();
         t.access = mode;
         t.error = None;
         self.resume_access.remove(owner);
         self.resume_models.remove(owner);
+        self.claude_mut().resume_efforts.remove(owner);
         self.unsaved_claude_drafts.remove(owner);
+        let t = self.transcripts.entry(owner.into()).or_default();
         t.model = model;
+        t.effort = effort;
         self.state = Connection::Ready;
         self.changed.mark(Changed::CONNECTION);
         self.flush_claude(owner)?;
@@ -211,10 +217,13 @@ impl Store {
 
     pub(super) fn restore_claude_input(&mut self, owner: &str, p: &mut Process) {
         let mut unsent = p.events.take_awaiting_echo();
-        unsent.extend(p.first.take());
+        if let Some((id, text)) = p.first.take() {
+            let images = std::mem::take(&mut p.first_images);
+            unsent.push((id, text, images));
+        }
         if let Some((uuid, _)) = p.worker_notice.take() {
             // The host outbox owns uncertain notices. Only human messages belong in the composer.
-            unsent.retain(|(id, _)| id != &uuid);
+            unsent.retain(|(id, _, _)| id != &uuid);
         }
         if !unsent.is_empty() {
             self.ended_threads.insert(owner.into());
@@ -230,27 +239,50 @@ impl Store {
             if let Some(model) = p.selected_model.take() {
                 self.resume_models.insert(owner.into(), model);
             }
+            if let Some(effort) = p.selected_effort.take() {
+                self.claude_mut()
+                    .resume_efforts
+                    .insert(owner.into(), effort);
+            }
         }
         self.restore_claude_drafts(owner, unsent);
     }
 
-    pub(super) fn restore_claude_drafts(&mut self, owner: &str, messages: Vec<(String, String)>) {
-        if let Some((id, _)) = messages.last() {
+    pub(super) fn restore_claude_drafts(
+        &mut self,
+        owner: &str,
+        messages: Vec<(String, String, Vec<crate::mentions::ImageInput>)>,
+    ) {
+        if let Some((id, _, _)) = messages.last() {
             let id = id.clone();
-            let mut unsent: Vec<_> = messages.into_iter().map(|(_, text)| text).collect();
-            let draft = self.draft(Some(owner));
-            if !draft.is_empty() && unsent.last().is_none_or(|s| s != draft) {
-                unsent.push(draft.to_owned());
+            let mut unsent_text = Vec::new();
+            let mut unsent_images = Vec::new();
+            for (_, text, images) in messages {
+                if !text.is_empty() {
+                    unsent_text.push(text);
+                }
+                unsent_images.extend(images);
             }
-            let text = unsent.join("\n");
-            self.restored_drafts.insert(
-                owner.to_owned(),
-                vec![crate::store::RestoredDraft {
-                    message: id,
-                    text: text.clone(),
-                }],
+            let draft = self.draft(Some(owner));
+            if !draft.is_empty() && unsent_text.last().is_none_or(|s| s != draft) {
+                unsent_text.push(draft.to_owned());
+            }
+            let text = unsent_text.join("\n");
+            if !text.is_empty() {
+                self.restored_drafts.insert(
+                    owner.to_owned(),
+                    vec![crate::store::RestoredDraft {
+                        message: id,
+                        text: text.clone(),
+                    }],
+                );
+            }
+            let existing_images = self.draft_images(Some(owner)).to_vec();
+            unsent_images.extend(existing_images);
+            self.drafts.insert(
+                Some(owner.to_owned()),
+                crate::store::compose::Draft::with_input(text, unsent_images),
             );
-            self.edit(Some(owner), text);
             self.changed.mark(Changed::THREADS);
         }
     }
@@ -460,7 +492,10 @@ impl Store {
                 let is_user = matches!(item, Item::UserMessage { .. });
                 if display == owner && is_user {
                     let process = self.claude_mut().sessions.get_mut(owner).unwrap();
-                    process.events.awaiting_echo.retain(|(uuid, _)| uuid != &id);
+                    process
+                        .events
+                        .awaiting_echo
+                        .retain(|(uuid, _, _)| uuid != &id);
                     let notice = process.worker_notice.take_if(|(uuid, _)| uuid == &id);
                     let attachment = process.memory_attachment.take_if(|(uuid, _)| uuid == &id);
                     if let Some((_, notice)) = notice {
@@ -757,10 +792,19 @@ impl Store {
                         if is_default {
                             caps.model = model.value.clone();
                         }
+                        let efforts = model
+                            .supported_effort_levels
+                            .into_iter()
+                            .map(|level| crate::store::routes_thread::Effort {
+                                description: claude_effort_description(&level).into(),
+                                reasoning_effort: level,
+                            })
+                            .collect();
                         models.insert(
                             model.value,
                             ModelInfo {
                                 label: model.display_name,
+                                efforts,
                                 rank: Some(rank as u32),
                                 is_default,
                                 resolved: model.resolved_model,
@@ -867,6 +911,14 @@ impl Store {
                     row.model = Some(route_model);
                 }
             }
+            Control::Effort(effort) => {
+                self.claude_mut()
+                    .sessions
+                    .get_mut(owner)
+                    .unwrap()
+                    .selected_effort = Some(effort.clone());
+                self.transcripts.entry(owner.into()).or_default().effort = Some(effort);
+            }
             // The interrupt acknowledgment does not complete the turn. Claude's result does.
             Control::Interrupt => {
                 // The receipt names queued prompts that survived Stop, and (on supporting
@@ -892,12 +944,12 @@ impl Store {
                     let pending = &mut process.events.awaiting_echo;
                     let (mut cancelled, survivors): (Vec<_>, _) = std::mem::take(pending)
                         .into_iter()
-                        .partition(|(id, _)| cancelled.contains(id.as_str()));
+                        .partition(|(id, _, _)| cancelled.contains(id.as_str()));
                     *pending = survivors;
                     if let Some((uuid, notice)) = notice {
                         self.worker_notice_receipts
                             .push(crate::store::WorkerNoticeReceipt::Rejected(notice));
-                        cancelled.retain(|(id, _)| id != &uuid);
+                        cancelled.retain(|(id, _, _)| id != &uuid);
                     }
                     self.restore_claude_drafts(owner, cancelled);
                 }
@@ -923,6 +975,17 @@ impl Store {
         Ok(())
     }
 }
+fn claude_effort_description(level: &str) -> &str {
+    match level {
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra high",
+        "max" => "Max",
+        other => other,
+    }
+}
+
 pub(super) fn rebase_agents(
     owner: &str,
     display: &str,
@@ -984,6 +1047,7 @@ mod tests {
             serial: 2,
             native: Default::default(),
             failed_before_send: Default::default(),
+            resume_efforts: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project)));
         for k in [&a, &b] {
@@ -1052,6 +1116,7 @@ mod tests {
                     permission_mode: None,
                     contract: None,
                     model: None,
+                    effort: None,
                 },
                 move |event| {
                     let _ = sender.send((id.clone(), event));
@@ -1549,8 +1614,8 @@ mod tests {
         assert_ne!(s.asks[0].id, s.asks[1].id);
         s.claude_mut().sessions.get_mut(&a).unwrap().first = Some(("m".into(), "unsent".into()));
         let pending = &mut s.claude_mut().sessions.get_mut(&a).unwrap().events;
-        pending.sent("delivered", "already confirmed");
-        pending.sent("lost", "writer accepted, not echoed");
+        pending.sent("delivered", "already confirmed", vec![]);
+        pending.sent("lost", "writer accepted, not echoed", vec![]);
         let user = decode(
             json!({"type":"user","session_id":A,"uuid":"delivered","message":{"content":"already confirmed"}}),
         );
@@ -1808,5 +1873,133 @@ mod tests {
         // A second end, and the other session, are unaffected.
         assert!(s.end_session(&a).is_err());
         assert!(s.has_live_session(&b));
+    }
+
+    #[test]
+    fn claude_images_serialize_into_anthropic_base64_blocks_and_decode_image_only_echo() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("screen.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n\x01\x02").unwrap();
+        let blocks = claude_content(
+            "Check this",
+            &[
+                crate::mentions::ImageInput::Clipboard(
+                    "image/jpeg".into(),
+                    Arc::from("data:image/jpeg;base64,/9j/"),
+                ),
+                crate::mentions::ImageInput::File(png),
+            ],
+        )
+        .unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], json!({"type": "text", "text": "Check this"}));
+        assert_eq!(
+            blocks[1],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/"}})
+        );
+        assert_eq!(blocks[2]["type"], "image");
+        assert_eq!(blocks[2]["source"]["type"], "base64");
+        assert_eq!(blocks[2]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[2]["source"]["data"], "iVBORw0KGgoBAg==");
+
+        // Image-only user message echoed by Claude still decodes into a UserMessage item.
+        let event = decode(json!({
+            "type": "user",
+            "uuid": "msg-img-1",
+            "session_id": A,
+            "parent_tool_use_id": null,
+            "message": {
+                "role": "user",
+                "content": [blocks[1].clone()]
+            }
+        }));
+        assert!(matches!(
+            event,
+            wire::Event::Item {
+                id,
+                item: Item::UserMessage { content },
+                ..
+            } if id == "msg-img-1" && content.len() == 1 && content[0].text.is_none()
+        ));
+    }
+
+    #[test]
+    fn claude_init_populates_efforts_handles_dont_ask_and_confirms_effort_control() {
+        let (mut s, a, _b) = fixture();
+        s.claude_mut().sessions.get_mut(&a).unwrap().initialized = false;
+        let init_reply = wire::Event::ControlReply(wire::ControlReply {
+            request_id: "ox-init".into(),
+            payload: Ok(json!({
+                "claude_code_version": pipe::minimum(),
+                "current_permission_mode": "dontAsk",
+                "commands": [],
+                "models": [
+                    {
+                        "value": "default",
+                        "displayName": "Default",
+                        "resolvedModel": "claude-opus-5-5",
+                        "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                    },
+                    {
+                        "value": "haiku",
+                        "displayName": "Haiku",
+                        "supportedEffortLevels": []
+                    }
+                ],
+                "account": {
+                    "apiProvider": "firstParty",
+                    "subscriptionType": "Claude Max"
+                }
+            })),
+        });
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(init_reply))).unwrap();
+
+        assert_eq!(s.claude().sessions[&a].mode, Some(Access::DontAsk));
+        assert_eq!(
+            crate::modes::Level::of(Runtime::Claude, Access::DontAsk),
+            Some(crate::modes::Level::Read)
+        );
+        let caps = s.command_caps(Some(&a));
+        let efforts: Vec<&str> = caps.models["default"]
+            .efforts
+            .iter()
+            .map(|e| e.reasoning_effort.as_str())
+            .collect();
+        assert_eq!(efforts, ["low", "medium", "high", "xhigh", "max"]);
+        assert!(caps.models["haiku"].efforts.is_empty());
+
+        // Draft effort choice validates against advertised efforts.
+        s.state = Connection::Ready;
+        s.choose(
+            None,
+            crate::store::routes_thread::Choice::Effort("high".into()),
+        )
+        .unwrap();
+        assert_eq!(s.options(None).effort.as_deref(), Some("high"));
+        assert!(
+            s.choose(
+                None,
+                crate::store::routes_thread::Choice::Effort("unsupported".into())
+            )
+            .is_err()
+        );
+
+        // Confirming an apply_flag_settings control response updates transcript effort.
+        s.claude_mut()
+            .sessions
+            .get_mut(&a)
+            .unwrap()
+            .controls
+            .insert("ox-effort-1".into(), Control::Effort("xhigh".into()));
+        let effort_reply = wire::Event::ControlReply(wire::ControlReply {
+            request_id: "ox-effort-1".into(),
+            payload: Ok(Value::Null),
+        });
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(effort_reply))).unwrap();
+        assert_eq!(s.transcript(&a).unwrap().effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            s.claude().sessions[&a].selected_effort.as_deref(),
+            Some("xhigh")
+        );
     }
 }

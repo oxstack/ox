@@ -359,12 +359,8 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     let origin = format!("http://{}", listener.local_addr()?);
     let base_url = format!("{origin}/v1");
     let token = random_token()?;
-    let overrides = match &config {
-        LaunchConfig::Codeox(config) => codeox_overrides(
-            &base_url,
-            config.vendors.iter().any(|v| v.wire.is_translated()),
-            search_launch,
-        ),
+    let legacy_launch_overrides = match &config {
+        LaunchConfig::Codeox(_) => None,
         LaunchConfig::Legacy(provider) => {
             let mut options = legacy_overrides(&provider.id, &base_url);
             if native::title_generation() {
@@ -381,7 +377,7 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
                     provider.id
                 ));
             }
-            options
+            Some(options)
         }
     };
 
@@ -444,6 +440,13 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     let (mcp, gateway) = gateway.map_or((vec![], None), |(mcp, g)| (mcp, Some(g)));
     let (mut command, _claude_settings) = match codex_profile {
         Some(home) => {
+            let overrides = legacy_launch_overrides.unwrap_or_else(|| {
+                codeox_overrides(
+                    &base_url,
+                    app.selected_route_is_translated(&args),
+                    search_launch,
+                )
+            });
             let mut command = codex_relay_command(&home)?;
             for name in &env_refs {
                 command.env_remove(name);
@@ -1054,6 +1057,29 @@ impl App {
         let (_, state, _) = resolve_model(vendors, routes, model).ok()?;
         let vendor = &state.vendor;
         (vendor.base_url.scheme() == "https" && !vendor.discovery).then(|| vendor.base_url.clone())
+    }
+
+    /// Whether the active launch's selected model/provider uses a translated wire
+    /// (`anthropic_messages` / `chat_completions`) that cannot honor provider-side
+    /// hosted web search.
+    fn selected_route_is_translated(&self, args: &[OsString]) -> bool {
+        let Mode::Codeox {
+            vendors, routes, ..
+        } = &self.mode
+        else {
+            return false;
+        };
+        if let Some(requested) = clients::explicit_model(args) {
+            return match routes.resolve(requested) {
+                Resolution::Route(route) => route.wire.is_translated(),
+                Resolution::Ambiguous(_) => false,
+                Resolution::Unknown => requested
+                    .split_once('/')
+                    .and_then(|(prefix, _)| vendors.iter().find(|v| v.vendor.key == prefix))
+                    .is_some_and(|v| v.vendor.wire.is_translated()),
+            };
+        }
+        !vendors.is_empty() && vendors.iter().all(|v| v.vendor.wire.is_translated())
     }
 
     fn check_launch_model(&self, requested: &str) -> Result<(), RelayError> {
@@ -4263,6 +4289,76 @@ wire_api = "responses"
             !pinned.iter().any(|entry| entry.starts_with("web_search=")),
             "a pinned policy is never rewritten"
         );
+    }
+
+    #[tokio::test]
+    async fn web_search_is_disabled_only_when_the_selected_route_is_translated() {
+        let mixed = CodeoxConfig::load_from_str(
+            r#"
+[providers.native]
+base_url = "https://native.example.com/v1"
+wire_api = "responses"
+env_key = "NATIVE_KEY"
+discovery = false
+[[providers.native.models]]
+id = "gpt-5"
+
+[providers.translated]
+base_url = "https://translated.example.com/v1"
+wire_api = "anthropic_messages"
+env_key = "TRANSLATED_KEY"
+discovery = false
+[[providers.translated.models]]
+id = "claude-sonnet"
+"#,
+        )
+        .unwrap();
+        let env = |_: &str| Some("test-key".to_owned());
+        let app = App::codeox(
+            mixed,
+            BundledModels::default(),
+            "tok",
+            upstream_client().unwrap(),
+            MAX_REQUEST_BYTES,
+            &env,
+            None,
+            Catalog::For(ClientKind::Codex),
+        )
+        .await
+        .unwrap();
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        // Native Responses provider keeps web_search untouched even though a translated vendor exists.
+        assert!(!app.selected_route_is_translated(&args(&["--model", "native/gpt-5"])));
+        assert!(!app.selected_route_is_translated(&args(&[])));
+        // Selecting the translated provider disables hosted web search when Brave search is off.
+        assert!(app.selected_route_is_translated(&args(&["--model", "translated/claude-sonnet"])));
+        assert!(app.selected_route_is_translated(&args(&["--model", "translated/unlisted"])));
+
+        let translated_only = CodeoxConfig::load_from_str(
+            r#"
+[providers.translated]
+base_url = "https://translated.example.com/v1"
+wire_api = "chat_completions"
+env_key = "TRANSLATED_KEY"
+discovery = false
+[[providers.translated.models]]
+id = "model-a"
+"#,
+        )
+        .unwrap();
+        let app_only = App::codeox(
+            translated_only,
+            BundledModels::default(),
+            "tok",
+            upstream_client().unwrap(),
+            MAX_REQUEST_BYTES,
+            &env,
+            None,
+            Catalog::For(ClientKind::Codex),
+        )
+        .await
+        .unwrap();
+        assert!(app_only.selected_route_is_translated(&args(&[])));
     }
 
     #[test]

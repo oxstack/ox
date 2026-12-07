@@ -254,7 +254,11 @@ impl Worker<'_> {
                     (_, 0) => self
                         .runtime
                         .answer(owner, id, &request, &token, Decision::AllowOnce),
-                    (_, 1) => self
+                    (_, 1) => {
+                        self.runtime
+                            .answer(owner, id, &request, &token, Decision::AllowAlways)
+                    }
+                    (_, 2) => self
                         .runtime
                         .answer(owner, id, &request, &token, Decision::Reject),
                     _ => return Err(Error::UnknownPermission),

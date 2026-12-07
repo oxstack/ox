@@ -40,14 +40,16 @@ impl Hosted {
         let (control, peer) = UnixStream::pair()?;
         control.set_write_timeout(Some(Duration::from_secs(5)))?;
         control.set_read_timeout(Some(Duration::from_secs(35)))?;
-        let child = Command::new(ox)
-            .arg(protocol::COMMAND)
+        let options = ox_desk_core::stock_options::Options::load("opencode")?;
+        let mut cmd = Command::new(ox);
+        cmd.arg(protocol::COMMAND)
             .current_dir(profile.owner().project())
             .env("PATH", path)
             .stdin(Stdio::from(OwnedFd::from(peer)))
             .stdout(Stdio::null())
-            .process_group(0)
-            .spawn()?;
+            .process_group(0);
+        options.forward_environment(&mut cmd)?;
+        let child = cmd.spawn()?;
         let mut process = Process { child, control };
         let credential = tools_credential(&profile)?;
         let request = protocol::Launch {
@@ -59,6 +61,7 @@ impl Hosted {
                     socket: socket.into(),
                     token: credential.environment().1.to_owned(),
                 }),
+            args: options.args,
         };
         process.control.write_all(&protocol::frame(&request)?)?;
         let mut header = [0; 4];

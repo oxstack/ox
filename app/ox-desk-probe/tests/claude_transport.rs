@@ -32,6 +32,7 @@ fn scripted_claude_permission_uses_its_captured_session() {
             permission_mode: Some("default".into()),
             contract: None,
             model: None,
+            effort: None,
         },
         move |frame| {
             let _ = tx.send(frame);

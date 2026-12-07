@@ -971,6 +971,7 @@ fn as_ask(view: &AskView) -> Ask {
         .and_then(|pair| pair.validate(decisions.len(), view.questions.len()));
     Ask {
         reply_as_message: false,
+        elicit_fields: Vec::new(),
         command: view.command.clone(),
         id: view.id.clone(),
         thread: view.thread.clone(),

@@ -271,12 +271,11 @@ impl Store {
             if self.antigravity_accepts_images(id) {
                 caps.push("attach_image".into());
             }
-        } else if !self.is_session_scoped()
-            && schema
-                .models
-                .get(&self.options(id).model)
-                .and_then(|m| m.input_modalities.as_ref())
-                .is_none_or(|kinds| kinds.iter().any(|kind| kind == "image"))
+        } else if schema
+            .models
+            .get(&self.options(id).model)
+            .and_then(|m| m.input_modalities.as_ref())
+            .is_none_or(|kinds| kinds.iter().any(|kind| kind == "image"))
         {
             caps.push("attach_image".into());
         }
@@ -1693,6 +1692,7 @@ mod session_change_tests {
         };
         store.asks.push(Ask {
             reply_as_message: false,
+            elicit_fields: Vec::new(),
             command: None,
             id: RequestId::Number(1),
             thread: Some("thread".into()),
@@ -1762,6 +1762,7 @@ mod session_change_tests {
             let mut state = store.host_snapshot(&scope);
             store.asks.push(Ask {
                 reply_as_message: false,
+                elicit_fields: Vec::new(),
                 command: None,
                 id: RequestId::Number(7),
                 thread: Some("thread".into()),

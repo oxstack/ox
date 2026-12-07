@@ -10823,6 +10823,350 @@ mod tests {
         }
 
         #[test]
+        fn hosted_all_four_runtimes_discover_and_exchange_session_messages() {
+            use ox_desk_core::codex::{
+                frame::RequestId,
+                reply::{Reply, TurnStatus},
+            };
+            use ox_desk_core::store::opencode::{
+                Command as OpenCodeCommand, Event as OpenCodeEvent,
+            };
+
+            let root = tempfile::tempdir().unwrap();
+            let (claude, _claude_id, mut engine, _claude_rx) = warm_claude(root.path());
+
+            // 1. Live Codex session
+            let codex = Scope {
+                project: claude.project.clone(),
+                route: Route::CODEX_SUBSCRIPTION,
+            };
+            let codex_id = "codex-all4";
+            let frame = |id, reply| {
+                LinkEvent::Frame(Frame::Reply {
+                    id: RequestId::Number(id),
+                    result: Ok(reply),
+                })
+            };
+            let account = || {
+                Reply::Account(
+                    serde_json::from_value(json!({
+                        "account":{"type":"chatgpt","email":"fixture@example.test"}
+                    }))
+                    .unwrap(),
+                )
+            };
+            let mut codex_live = local_live(&codex);
+            codex_live.store.apply(frame(1, Reply::Acknowledged));
+            codex_live.store.apply(frame(2, account()));
+            codex_live
+                .store
+                .dispatch(Action::SendText(None, "codex ready".into()))
+                .unwrap();
+            codex_live.store.apply(frame(
+                4,
+                Reply::Opened(
+                    serde_json::from_value(json!({
+                        "thread":{"id":codex_id,"modelProvider":"openai","cwd":codex.project},
+                        "modelProvider":"openai","model":"stock-model",
+                        "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
+                        "approvalsReviewer":"user","activePermissionProfile":null
+                    }))
+                    .unwrap(),
+                ),
+            ));
+            codex_live.store.apply(frame(5, account()));
+            codex_live.store.apply(frame(
+                6,
+                Reply::Turn(TurnStatus {
+                    id: "codex-turn".into(),
+                    status: "inProgress".into(),
+                }),
+            ));
+            engine.running.insert(codex.clone(), codex_live);
+            engine.process(&codex, vec![], true).unwrap();
+
+            // 2. Live Antigravity session backed by a minimal offline ACP script
+            let bin = root.path().join("agy-bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let agy_log = root.path().join("agy-prompts.jsonl");
+            crate::executable::write(
+                &bin.join("agy"),
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True,"promptCapabilities":{{"embeddedContext":True}}}}}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"sessionId":"agy-peer-1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}}]}},"models":{{"currentModelId":"gemini-test","availableModels":[{{"modelId":"gemini-test"}}]}}}}}}), flush=True)
+    elif method == "session/prompt":
+        with open({log:?}, "a") as f:
+            f.write(json.dumps(msg["params"]) + "\n")
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                    log = agy_log.display().to_string(),
+                ),
+            );
+            let agy_scope = Scope {
+                project: claude.project.clone(),
+                route: Runtime::Antigravity.route(None),
+            };
+            let (agy_tx, agy_rx) = std::sync::mpsc::channel();
+            let agy_path = std::env::join_paths([
+                bin.as_path(),
+                std::path::Path::new("/usr/bin"),
+                std::path::Path::new("/bin"),
+            ])
+            .unwrap();
+            let mut agy_store = Store::open_antigravity(
+                Profile {
+                    project: agy_scope.project.clone(),
+                    route: agy_scope.route.clone(),
+                    provider: ox_desk_core::store::antigravity::PROVIDER.into(),
+                },
+                agy_path,
+                std::path::PathBuf::from("/usr/bin/false"),
+                root.path().join("agy-index.json"),
+                move |event| {
+                    let _ = agy_tx.send(event);
+                },
+            )
+            .unwrap();
+            agy_store
+                .dispatch(Action::SendText(None, "agy boot".into()))
+                .unwrap();
+            engine.running.insert(
+                agy_scope.clone(),
+                Live {
+                    state: agy_store.host_snapshot(&agy_scope),
+                    store: agy_store,
+                    launching: None,
+                    fork_origin: None,
+                    confirming: None,
+                    opening: None,
+                    awaiting_input: Default::default(),
+                    terminal: None,
+                    schema_started: true,
+                    recovered: vec![],
+                    inbox: Inbox::new(|| {}),
+                    generation: 1,
+                    tokens: HashMap::new(),
+                    tracker: Tracker::new(),
+                    held_handoff: None,
+                },
+            );
+            let agy_id = "antigravity:agy-peer-1";
+            pump_engine(&mut engine, &agy_scope, &agy_rx, &|engine| {
+                let store = &engine.running[&agy_scope].store;
+                store.live_threads().iter().any(|id| id == agy_id)
+                    && !store.thread_busy(agy_id)
+                    && store.transcript(agy_id).is_some_and(|t| t.is_ready())
+            });
+
+            // 3. Live OpenCode session
+            let opencode_scope = Scope {
+                project: claude.project.clone(),
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let opencode_id = "opencode-peer-1";
+            let (oc_tx, oc_rx) = std::sync::mpsc::sync_channel(8);
+            let mut oc_store = Store::open_opencode(
+                Profile {
+                    project: opencode_scope.project.clone(),
+                    route: opencode_scope.route.clone(),
+                    provider: "opencode".into(),
+                },
+                oc_tx,
+            );
+            oc_store.apply(LinkEvent::OpenCode(OpenCodeEvent::Ready(vec![])));
+            let oc_session = ox_desk_core::host_protocol::SessionView {
+                id: opencode_id.into(),
+                title: "OpenCode peer".into(),
+                parent: None,
+                status: "idle".into(),
+                updated_at: 1,
+                capabilities: vec![],
+                detail: json!({"owned": true, "access": ox_desk_core::runtime::Access::Default}),
+            };
+            let oc_timeline = ox_desk_core::host_protocol::Timeline {
+                items: vec![],
+                detail: json!({"ready": true, "loading": false, "older": false}),
+                ..Default::default()
+            };
+            oc_store.apply(LinkEvent::OpenCode(OpenCodeEvent::Snapshot {
+                session: Box::new(oc_session),
+                transcript: oc_timeline,
+                asks: vec![],
+                sequence: Some(1),
+            }));
+            oc_store
+                .dispatch(Action::SelectThread(opencode_id.into()))
+                .unwrap();
+            let _ = oc_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            engine.running.insert(
+                opencode_scope.clone(),
+                Live {
+                    state: oc_store.host_snapshot(&opencode_scope),
+                    store: oc_store,
+                    launching: None,
+                    fork_origin: None,
+                    confirming: None,
+                    opening: None,
+                    awaiting_input: Default::default(),
+                    terminal: None,
+                    schema_started: true,
+                    recovered: vec![],
+                    inbox: Inbox::new(|| {}),
+                    generation: 1,
+                    tokens: HashMap::new(),
+                    tracker: Tracker::new(),
+                    held_handoff: None,
+                },
+            );
+            engine.process(&opencode_scope, vec![], true).unwrap();
+
+            // Verify Codex (while running a turn) discovers Claude, Antigravity, AND OpenCode
+            let codex_peers = engine
+                .parent_call(&thread(&codex, codex_id), ParentCall::ListSessions)
+                .unwrap();
+            let mut codex_runtimes: Vec<_> = codex_peers["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["runtime"].as_str().unwrap())
+                .collect();
+            codex_runtimes.sort_unstable();
+            assert_eq!(codex_runtimes, ["antigravity", "claude", "opencode"]);
+
+            // Deliver Codex -> Antigravity while preserving Antigravity's unsent draft
+            engine
+                .running
+                .get_mut(&agy_scope)
+                .unwrap()
+                .store
+                .edit(Some(agy_id), "agy human draft".into());
+            engine
+                .parent_call(
+                    &thread(&codex, codex_id),
+                    ParentCall::MessageSession {
+                        thread: agy_id.into(),
+                        text: "Ping Antigravity".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                engine.running[&agy_scope].store.draft(Some(agy_id)),
+                "agy human draft"
+            );
+            pump_engine(&mut engine, &agy_scope, &agy_rx, &|engine| {
+                engine.ledger.data.worker_notices.pending.is_empty()
+            });
+            let agy_recorded = std::fs::read_to_string(&agy_log).unwrap();
+            assert!(agy_recorded.contains("Ping Antigravity"), "{agy_recorded}");
+
+            // Deliver Codex -> OpenCode while preserving OpenCode's unsent draft
+            engine
+                .running
+                .get_mut(&opencode_scope)
+                .unwrap()
+                .store
+                .edit(Some(opencode_id), "oc human draft".into());
+            engine
+                .parent_call(
+                    &thread(&codex, codex_id),
+                    ParentCall::MessageSession {
+                        thread: opencode_id.into(),
+                        text: "Ping OpenCode".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                engine.running[&opencode_scope]
+                    .store
+                    .draft(Some(opencode_id)),
+                "oc human draft"
+            );
+            let (key, command) = oc_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(command, OpenCodeCommand::Send { ref id, ref text, .. } if id.as_deref() == Some(opencode_id) && text.contains("Ping OpenCode"))
+            );
+            engine
+                .process(
+                    &opencode_scope,
+                    vec![LinkEvent::OpenCode(OpenCodeEvent::Finished {
+                        key,
+                        result: Ok(None),
+                    })],
+                    false,
+                )
+                .unwrap();
+            assert!(engine.ledger.data.worker_notices.pending.is_empty());
+
+            // Verify OpenCode (during its active turn) also discovers Codex, Claude, AND Antigravity
+            let oc_running_session = ox_desk_core::host_protocol::SessionView {
+                id: opencode_id.into(),
+                title: "OpenCode peer".into(),
+                parent: None,
+                status: "running".into(),
+                updated_at: 2,
+                capabilities: vec![],
+                detail: json!({"owned": true, "access": ox_desk_core::runtime::Access::Default}),
+            };
+            let oc_running_timeline = ox_desk_core::host_protocol::Timeline {
+                items: vec![],
+                detail: json!({"ready": true, "loading": false, "older": false, "active": "msg_oc_1"}),
+                ..Default::default()
+            };
+            engine
+                .process(
+                    &opencode_scope,
+                    vec![LinkEvent::OpenCode(OpenCodeEvent::Snapshot {
+                        session: Box::new(oc_running_session),
+                        transcript: oc_running_timeline,
+                        asks: vec![],
+                        sequence: Some(2),
+                    })],
+                    false,
+                )
+                .unwrap();
+            let oc_peers = engine
+                .parent_call(
+                    &thread(&opencode_scope, opencode_id),
+                    ParentCall::ListSessions,
+                )
+                .unwrap();
+            let mut oc_runtimes: Vec<_> = oc_peers["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["runtime"].as_str().unwrap())
+                .collect();
+            oc_runtimes.sort_unstable();
+            assert_eq!(oc_runtimes, ["antigravity", "claude", "codex"]);
+
+            // OpenCode sends a peer message back to idle Antigravity
+            engine
+                .parent_call(
+                    &thread(&opencode_scope, opencode_id),
+                    ParentCall::MessageSession {
+                        thread: agy_id.into(),
+                        text: "Reply from OpenCode".into(),
+                    },
+                )
+                .unwrap();
+            pump_engine(&mut engine, &agy_scope, &agy_rx, &|engine| {
+                engine.ledger.data.worker_notices.pending.is_empty()
+            });
+            let agy_recorded = std::fs::read_to_string(&agy_log).unwrap();
+            assert!(
+                agy_recorded.contains("Reply from OpenCode"),
+                "{agy_recorded}"
+            );
+        }
+
+        #[test]
         fn worker_notices_wait_for_a_busy_parent_and_confirm_native_acceptance() {
             let root = tempfile::tempdir().unwrap();
             let (scope, lead, mut engine, rx) = warm_claude(root.path());
