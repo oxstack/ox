@@ -439,6 +439,62 @@ impl Workbench {
     }
 
     fn transcript_row(&mut self, id: &str, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let summary = self
+            .store
+            .as_ref()
+            .and_then(|store| store.transcript(id))
+            .and_then(|transcript| transcript.turn_change_summary(index))
+            .map(|(turn, summary)| (turn.to_owned(), summary));
+        let body = self.transcript_row_body(id, index, cx);
+        let Some((turn, summary)) = summary else {
+            return body;
+        };
+        let owner = id.to_owned();
+        let p = Palette::get(cx);
+        let chip = button(
+            p,
+            ("turn-change-summary", index),
+            summary.files_label(),
+            false,
+            true,
+            cx.listener(move |s, _, window, cx| s.open_turn_review(&owner, &turn, window, cx)),
+        )
+        .accessibility_label(summary.accessibility_label())
+        .when(summary.added != 0 || summary.removed != 0, |button| {
+            button
+                .child(
+                    div()
+                        .text_color(rgb(p.success))
+                        .child(format!("+{}", summary.added)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(p.error))
+                        .child(format!("−{}", summary.removed)),
+                )
+        });
+        col()
+            .w_full()
+            .child(body)
+            .child(row().gap_2().child(chip).when(summary.partial, |line| {
+                line.child(small(
+                    p,
+                    if summary.added == 0 && summary.removed == 0 {
+                        "Line counts unavailable"
+                    } else {
+                        "Partial line counts"
+                    },
+                ))
+            }))
+            .into_any_element()
+    }
+
+    fn transcript_row_body(
+        &mut self,
+        id: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if let Some(stats) = &mut self.stats {
             stats.rows += 1;
         }
@@ -731,7 +787,8 @@ impl Workbench {
                             let local_review = (self.link.remote().is_none()
                                 && t.active_turn().is_none())
                             .then(|| super::terminal_review::Review::failed(entry, &self.project))
-                            .flatten();
+                            .flatten()
+                            .filter(super::terminal_review::Review::local_available);
                             let show_all = shown_all.contains(item_key);
                             let view = cx.weak_entity();
                             let (id, item) = (owner.clone(), item_key.clone());
@@ -806,7 +863,7 @@ impl Workbench {
                                             ("terminal-tool", offset),
                                             "Run in OX terminal",
                                             false,
-                                            true,
+                                            self.inline_terminal_available(&owner),
                                             cx.listener(move |s, _, _, cx| {
                                                 s.review_tool_command(
                                                     source.clone(),

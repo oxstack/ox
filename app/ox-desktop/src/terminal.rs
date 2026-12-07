@@ -8,7 +8,10 @@ mod remote;
 #[path = "../../common/terminal_theme.rs"]
 mod theme;
 use ox_pty as pty;
-pub(crate) use remote::{Workspace, open as open_remote, open_local as open_host_shell};
+pub(crate) use remote::{
+    Panel as PairedPanel, Workspace, inline as inline_paired, open as open_remote,
+    open_local as open_host_shell,
+};
 
 use crate::{
     appearance::Palette,
@@ -24,6 +27,7 @@ use std::{
 
 pub use ox_pty::TerminalCommand;
 type OnExit = Box<dyn FnOnce(Option<i32>, &mut App)>;
+pub(crate) type RequestApproval = Box<dyn Fn(&mut App) -> Result<(), String>>;
 pub fn open(
     project: PathBuf,
     command: Option<TerminalCommand>,
@@ -64,32 +68,17 @@ fn open_panel(
             let view = cx.new(|cx| {
                 cx.observe_window_activation(window, |_, _, cx| cx.notify())
                     .detach();
-                let focus = cx.focus_handle();
-                focus.focus(window, cx);
-                cx.on_release(|s: &mut Panel, cx| {
-                    s.terminal.take();
-                    if let Some(callback) = s.on_exit.take() {
-                        callback(None, cx);
-                    }
-                })
-                .detach();
-                let mut panel = Panel {
+                let mut panel = Panel::new(
                     project,
                     command,
                     preview,
                     shell,
-                    prepare: Some(prepare),
-                    on_exit: Some(on_exit),
-                    focus,
-                    screen: None,
-                    terminal: None,
-                    status: None,
-                    display: display::Display::default(),
-                    pending_paste: None,
-                    scroll_remainder: 0.,
-                    size: None,
-                    theme: None,
-                };
+                    prepare,
+                    Some(on_exit),
+                    false,
+                    cx,
+                );
+                panel.focus.focus(window, cx);
                 if shell {
                     panel.run(window, cx);
                 }
@@ -103,7 +92,11 @@ fn open_panel(
     Ok(())
 }
 
-struct Panel {
+pub(crate) struct Panel {
+    inline: bool,
+    request_approval: Option<RequestApproval>,
+    awaiting_approval: bool,
+    cancels_turn: bool,
     project: PathBuf,
     command: TerminalCommand,
     preview: String,
@@ -119,6 +112,41 @@ struct Panel {
     scroll_remainder: f32,
     size: Option<pty::Size>,
     theme: Option<ox_host_web::terminal_protocol::ClientTheme>,
+}
+
+pub(crate) fn inline(
+    project: PathBuf,
+    mut command: TerminalCommand,
+    request_approval: Option<RequestApproval>,
+    cancels_turn: bool,
+    cx: &mut App,
+) -> Result<Entity<Panel>, String> {
+    command.resolve()?;
+    let preview = command.preview()?;
+    Ok(cx.new(|cx| {
+        let mut panel = Panel::new(
+            project,
+            command,
+            preview,
+            false,
+            Box::new(|| Ok(())),
+            None,
+            true,
+            cx,
+        );
+        panel.request_approval = request_approval;
+        panel.cancels_turn = cancels_turn;
+        panel
+    }))
+}
+
+#[derive(serde::Serialize)]
+struct TerminalProbe<'a> {
+    reviewing: bool,
+    running: bool,
+    exited: bool,
+    status: Option<&'a str>,
+    echo: Option<bool>,
 }
 
 const FONT: &str = if cfg!(target_os = "macos") {
@@ -196,12 +224,13 @@ fn measure_terminal(
 fn terminal_metrics(
     display: &display::Display,
     p: Palette,
+    window: &Window,
     cx: &App,
 ) -> (Font, Pixels, Size<Pixels>) {
     let font = terminal_font(display, cx);
     let font_size = display.font_size(p.text(Step::Ui));
     let cells = size(
-        display::cell_advance(cx, &font, font_size),
+        display::cell_advance(window, &font, font_size),
         font_size * 1.35,
     );
     (font, font_size, cells)
@@ -235,6 +264,7 @@ fn terminal_shortcut<V: 'static>(
 
 #[derive(Clone, Copy)]
 enum DisplayAction {
+    Paste,
     Find,
     Font,
     ApplyFont,
@@ -270,7 +300,7 @@ impl DisplayAction {
                 focus.focus(window, cx);
             }
             Self::Zoom(delta) => display.zoom(delta),
-            Self::FindMatch(_) | Self::Prompt(_) | Self::CopyOutput => {}
+            Self::Paste | Self::FindMatch(_) | Self::Prompt(_) | Self::CopyOutput => {}
         }
         cx.notify();
     }
@@ -279,9 +309,11 @@ impl DisplayAction {
 fn terminal_toolbar(
     p: Palette,
     display: &display::Display,
+    can_paste: bool,
     trailing: Option<AnyElement>,
     handle: impl Fn(DisplayAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let paste = handle.clone();
     let handle_font = handle.clone();
     let handle_search = handle.clone();
     let font_label = if display.font_field().is_some() {
@@ -296,6 +328,13 @@ fn terminal_toolbar(
             row()
                 .flex_wrap()
                 .gap_1()
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "terminal-paste",
+                    "Paste",
+                    can_paste,
+                    move |_, w, cx| paste(DisplayAction::Paste, w, cx),
+                ))
                 .child(crate::kit::toolbar_button(
                     p,
                     "terminal-find",
@@ -360,7 +399,114 @@ fn terminal_toolbar(
 }
 
 impl Panel {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        project: PathBuf,
+        command: TerminalCommand,
+        preview: String,
+        shell: bool,
+        prepare: pty::Check,
+        on_exit: Option<OnExit>,
+        inline: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.on_release(|s: &mut Panel, cx| {
+            s.terminal.take();
+            if let Some(callback) = s.on_exit.take() {
+                callback(None, cx);
+            }
+        })
+        .detach();
+        Self {
+            inline,
+            request_approval: None,
+            cancels_turn: false,
+            awaiting_approval: false,
+            project,
+            command,
+            preview,
+            shell,
+            prepare: Some(prepare),
+            on_exit,
+            focus: cx.focus_handle(),
+            screen: None,
+            terminal: None,
+            status: None,
+            display: display::Display::default(),
+            pending_paste: None,
+            scroll_remainder: 0.,
+            size: None,
+            theme: None,
+        }
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.terminal.is_some()
+    }
+
+    pub(crate) fn inline_focus(&self) -> Option<FocusHandle> {
+        self.is_running().then(|| self.focus.clone())
+    }
+
+    fn probe(&self) -> TerminalProbe<'_> {
+        TerminalProbe {
+            reviewing: self.prepare.is_some(),
+            running: self.is_running(),
+            exited: self.prepare.is_none() && !self.is_running(),
+            status: self.status.as_deref(),
+            echo: self
+                .screen
+                .as_ref()
+                .and_then(|screen| screen.lock().unwrap().echo),
+        }
+    }
+
+    fn request_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaiting_approval {
+            return;
+        }
+        if let Some(request) = &self.request_approval {
+            match request(cx) {
+                Ok(()) => {
+                    self.request_approval = None;
+                    self.awaiting_approval = true;
+                    self.status =
+                        Some("Waiting for the host to decline the original command…".into());
+                }
+                Err(error) => self.status = Some(error),
+            }
+            cx.notify();
+        } else {
+            self.run(window, cx);
+        }
+    }
+
+    pub(crate) fn finish_approval(
+        &mut self,
+        accepted: bool,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !std::mem::take(&mut self.awaiting_approval) {
+            return;
+        }
+        if accepted {
+            self.status = None;
+            self.launch(focus, window, cx);
+        } else {
+            self.prepare = None;
+            self.status =
+                Some("The host did not confirm that it declined the original command.".into());
+            cx.notify();
+        }
+    }
+
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.launch(true, window, cx);
+    }
+
+    fn launch(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prepare) = self.prepare.take() else {
             return;
         };
@@ -378,7 +524,7 @@ impl Panel {
             prepare,
             dimensions(
                 window.viewport_size(),
-                terminal_metrics(&self.display, Palette::get(cx), cx).2,
+                terminal_metrics(&self.display, Palette::get(cx), window, cx).2,
             ),
             pty::TerminalOptions {
                 theme,
@@ -393,7 +539,9 @@ impl Panel {
                 }
                 self.terminal = Some(terminal);
                 self.screen = Some(screen.clone());
-                self.focus.focus(window, cx);
+                if focus {
+                    self.focus.focus(window, cx);
+                }
                 let callback = self.on_exit.take();
                 cx.spawn(async move |view, cx| {
                     while updates.recv_async().await.is_ok() {
@@ -439,6 +587,11 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, DisplayAction::Paste) {
+            self.focus.focus(window, cx);
+            self.paste_clipboard(cx);
+            return;
+        }
         if let Some(screen) = &self.screen {
             let mut screen = screen.lock().unwrap();
             match action {
@@ -486,19 +639,7 @@ impl Panel {
             return;
         };
         match input::key(event, behavior.terminal_option_as_alt, false, false) {
-            input::Input::Paste => {
-                let Some(text) = input::clipboard(cx) else {
-                    return;
-                };
-                let bracketed = screen.lock().unwrap().input_modes().bracketed_paste;
-                if input::confirm_paste(behavior.terminal_confirm_multiline_paste, bracketed, &text)
-                {
-                    self.pending_paste = Some(text);
-                    cx.notify();
-                } else {
-                    self.paste(&text, cx);
-                }
-            }
+            input::Input::Paste => self.paste_clipboard(cx),
             input::Input::Key(key) => {
                 let bytes = screen.lock().unwrap().encode_key(pty::KeyEvent {
                     key: &key.name,
@@ -517,6 +658,23 @@ impl Panel {
             input::Input::Copy | input::Input::Ignore => return,
         }
         cx.stop_propagation();
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        let (Some(_), Some(screen), Some(text)) =
+            (&self.terminal, &self.screen, input::clipboard(cx))
+        else {
+            return;
+        };
+        let behavior = cx.global::<crate::preferences::behavior::Active>().0;
+        let bracketed = screen.lock().unwrap().input_modes().bracketed_paste;
+        if input::confirm_paste(behavior.terminal_confirm_multiline_paste, bracketed, &text) {
+            self.pending_paste = Some(text);
+            cx.notify();
+        } else {
+            self.pending_paste = None;
+            self.paste(&text, cx);
+        }
     }
 
     fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -547,16 +705,13 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::platform::layout_probe::begin_frame(window, "OX Terminal", || {
-            serde_json::json!({
-                "reviewing": self.prepare.is_some(),
-                "running": self.terminal.is_some(),
-                // The command ran and ended (or failed to start) and Close is shown.
-                "exited": self.prepare.is_none() && self.terminal.is_none(),
-                "status": self.status,
-                "echo": self.screen.as_ref().and_then(|s| s.lock().unwrap().echo),
-            })
-        });
+        if self.inline {
+            crate::platform::layout_probe::embedded_state(window, "inline_terminal", || {
+                self.probe()
+            });
+        } else {
+            crate::platform::layout_probe::begin_frame(window, "OX Terminal", || self.probe());
+        }
         let p = Palette::get(cx);
         let palette = client_theme(p);
         if self.theme != Some(palette)
@@ -579,29 +734,40 @@ impl Render for Panel {
             .text_color(rgb(p.fg))
             .overflow_hidden();
         if let Some(screen) = &self.screen {
-            let (font, font_size, cells) = terminal_metrics(&self.display, p, cx);
+            let (font, font_size, cells) = terminal_metrics(&self.display, p, window, cx);
             let grid = screen.lock().unwrap().grid().ok();
             let status = self
                 .status
                 .clone()
                 .unwrap_or_else(|| self.project.display().to_string());
-            let header = crate::chrome::secondary_titlebar(
-                p,
-                "terminal-live-titlebar",
-                status,
-                Some(
-                    button(p, "terminal-close", "Close", false, true, |_, w, _| {
-                        w.remove_window()
-                    })
-                    .into_any_element(),
-                ),
-                window,
-                cx,
-            );
+            let header = if self.inline {
+                small(p, status).px_3().py_1().into_any_element()
+            } else {
+                crate::chrome::secondary_titlebar(
+                    p,
+                    "terminal-live-titlebar",
+                    status,
+                    Some(
+                        button(p, "terminal-close", "Close", false, true, |_, w, _| {
+                            w.remove_window()
+                        })
+                        .into_any_element(),
+                    ),
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            };
             let entity = cx.entity();
-            let toolbar = terminal_toolbar(p, &self.display, None, move |action, w, cx| {
-                entity.update(cx, |s, cx| s.display_action(action, w, cx));
-            });
+            let toolbar = terminal_toolbar(
+                p,
+                &self.display,
+                self.terminal.is_some(),
+                None,
+                move |action, w, cx| {
+                    entity.update(cx, |s, cx| s.display_action(action, w, cx));
+                },
+            );
             let resize = cx.entity().downgrade();
             body = body
                 .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
@@ -704,14 +870,16 @@ impl Render for Panel {
         } else if self.prepare.is_some() {
             let preview = self.preview.clone();
             body = body
-                .child(crate::chrome::secondary_titlebar(
-                    p,
-                    "terminal-review-titlebar",
-                    "OX Terminal",
-                    None,
-                    window,
-                    cx,
-                ))
+                .when(!self.inline, |body| {
+                    body.child(crate::chrome::secondary_titlebar(
+                        p,
+                        "terminal-review-titlebar",
+                        "OX Terminal",
+                        None,
+                        window,
+                        cx,
+                    ))
+                })
                 .child(
                     col()
                         .id("terminal-review-body")
@@ -737,10 +905,14 @@ impl Render for Panel {
                                 .child(button(
                                     p,
                                     "terminal-run",
-                                    "Run",
+                                    if self.cancels_turn {
+                                        "Cancel turn and run"
+                                    } else {
+                                        "Run"
+                                    },
                                     true,
-                                    self.prepare.is_some(),
-                                    cx.listener(|s, _, w, cx| s.run(w, cx)),
+                                    self.prepare.is_some() && !self.awaiting_approval,
+                                    cx.listener(|s, _, w, cx| s.request_run(w, cx)),
                                 ))
                                 .child(button(
                                     p,
@@ -754,16 +926,28 @@ impl Render for Panel {
                                         ))
                                     },
                                 ))
-                                .child(button(
-                                    p,
-                                    "terminal-cancel",
-                                    "Cancel",
-                                    false,
-                                    true,
-                                    |_, w, _| w.remove_window(),
-                                )),
+                                .when(!self.inline, |row| {
+                                    row.child(button(
+                                        p,
+                                        "terminal-cancel",
+                                        "Cancel",
+                                        false,
+                                        true,
+                                        |_, w, _| w.remove_window(),
+                                    ))
+                                }),
                         ),
                 );
+        } else if self.inline {
+            body = body.child(
+                small(
+                    p,
+                    self.status
+                        .clone()
+                        .unwrap_or_else(|| "Terminal closed".into()),
+                )
+                .p_3(),
+            );
         } else {
             body = body.child(crate::chrome::secondary_titlebar(
                 p,

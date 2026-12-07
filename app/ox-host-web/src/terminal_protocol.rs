@@ -279,7 +279,7 @@ pub fn normalize_keyboard_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {
@@ -291,6 +291,13 @@ pub enum OpenTerminal {
     NativeSession {
         scope: ox_desk_core::host_protocol::Scope,
         thread: String,
+    },
+    /// Execute a live Codex approval's exact reviewed command on its host.
+    ReviewedApproval {
+        scope: ox_desk_core::host_protocol::Scope,
+        thread: String,
+        ask: ox_desk_core::runtime::RequestId,
+        token: String,
     },
     List,
     ShellFrom {
@@ -569,6 +576,8 @@ pub(crate) enum Control {
     Review {
         review: String,
         cwd: PathBuf,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancels_turn: bool,
     },
     Running {
         running: bool,
@@ -601,16 +610,34 @@ fn required_exit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, 
 }
 
 pub enum Event {
-    Review { review: String, cwd: PathBuf },
-    Running { running: bool },
+    Review {
+        review: String,
+        cwd: PathBuf,
+        cancels_turn: bool,
+    },
+    Running {
+        running: bool,
+    },
     Viewport(Viewport),
-    Session { session: TerminalSession },
-    Sessions { sessions: Vec<TerminalSession> },
-    Notice { notice: TerminalNotice },
-    Closed { closed: bool },
+    Session {
+        session: TerminalSession,
+    },
+    Sessions {
+        sessions: Vec<TerminalSession>,
+    },
+    Notice {
+        notice: TerminalNotice,
+    },
+    Closed {
+        closed: bool,
+    },
 
-    Error { error: String },
-    Exit { exit: Option<i32> },
+    Error {
+        error: String,
+    },
+    Exit {
+        exit: Option<i32>,
+    },
     Unknown(serde::de::IgnoredAny),
 }
 
@@ -692,14 +719,30 @@ mod tests {
     // paired client. A change to either side has to keep them true.
     #[test]
     fn operator_events_from_the_host_reach_a_typed_client() {
-        let Control::Review { review, cwd } = serde_json::from_str(
+        let Control::Review {
+            review,
+            cwd,
+            cancels_turn,
+        } = serde_json::from_str(
             r#"{"type":"review","review":"ox login claude","cwd":"/work/ox"}"#,
         )
-        .unwrap() else {
+        .unwrap()
+        else {
             panic!("expected the review frame");
         };
         assert_eq!(review, "ox login claude");
         assert_eq!(cwd, PathBuf::from("/work/ox"));
+        assert!(!cancels_turn);
+        assert!(matches!(
+            serde_json::from_str::<Control>(
+                r#"{"type":"review","review":"sudo -- true","cwd":"/work/ox","cancels_turn":true}"#
+            )
+            .unwrap(),
+            Control::Review {
+                cancels_turn: true,
+                ..
+            }
+        ));
 
         assert!(matches!(
             serde_json::from_str::<Control>(r#"{"type":"running","running":true}"#).unwrap(),

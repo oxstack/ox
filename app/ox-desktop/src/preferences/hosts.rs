@@ -712,7 +712,7 @@ impl Render for Hosts {
             // While this desktop is connected to the host: whether the
             // traffic goes directly or through a relay, and how fast.
             let address = match ox_host_web::iroh_link::reach(&host.origin) {
-                Some(reach) => format!("{address} · {}", reach.label()),
+                Some(reach) => format!("{address} · {}", reach.short()),
                 None => address,
             };
             let origin = host.origin.clone();

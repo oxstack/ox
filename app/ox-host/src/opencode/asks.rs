@@ -160,7 +160,7 @@ impl Adapter {
         let deadline = Instant::now() + IO_TIMEOUT;
         let mut verified = HashMap::from([(root.to_owned(), true)]);
         let mut owned = Vec::new();
-        for ask in requests {
+        for mut ask in requests {
             let session = ask.session_id();
             let belongs = match verified.get(session) {
                 Some(&belongs) => belongs,
@@ -185,6 +185,11 @@ impl Adapter {
                         NativeAsk::Question(_) => "que_",
                     },
                 )?;
+                if self.contract == Contract::Sessions
+                    && let NativeAsk::Permission(permission) = &mut ask
+                {
+                    self.verify_v1_shell_directory(permission);
+                }
                 owned.push(ask);
             }
         }

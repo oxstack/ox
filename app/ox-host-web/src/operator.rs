@@ -69,6 +69,8 @@ struct Request {
     scope: Option<ox_desk_core::host_protocol::Scope>,
     thread: Option<String>,
     session: Option<String>,
+    ask: Option<ox_desk_core::runtime::RequestId>,
+    token: Option<String>,
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -82,6 +84,7 @@ enum Preset {
     ClaudeLogin,
     AntigravityLogin,
     NativeSession,
+    ReviewedApproval,
 }
 use crate::terminal_protocol::{
     ClientTheme, Control, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, Offers, Pointer,
@@ -299,6 +302,11 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             .await;
         return;
     };
+    if !matches!(request.preset, Preset::ReviewedApproval)
+        && (request.ask.is_some() || request.token.is_some())
+    {
+        return;
+    }
     if matches!(
         request.preset,
         Preset::List | Preset::Attach | Preset::Close
@@ -320,6 +328,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     };
     let interactive_shell = matches!(request.preset, Preset::Shell | Preset::ShellFrom);
     let mut lease = None;
+    let mut approval = None;
     let login_matcher = match request.preset {
         Preset::AntigravityLogin => {
             Some(Box::new(|line: &str| antigravity_login_url(line).is_some()) as ox_pty::LineMatcher)
@@ -351,6 +360,43 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
                 source.working_directory.unwrap_or(source.cwd),
                 TerminalCommand::shell(),
             )
+        }
+        Preset::ReviewedApproval => {
+            use crate::admin::DeviceClass;
+            let (Some((device, _)), Some(scope), Some(thread), Some(ask), Some(token), None) = (
+                &grant,
+                request.scope,
+                request.thread,
+                request.ask,
+                request.token,
+                request.project,
+            ) else {
+                ws.send_error("This command needs a paired approval on its execution host.")
+                    .await;
+                return;
+            };
+            if !matches!(
+                app.state.lock().unwrap().device_class(device),
+                Some(DeviceClass::Phone | DeviceClass::Desktop)
+            ) {
+                return;
+            }
+            match timeout(
+                Duration::from_secs(8),
+                super::operator_approval::Approval::preview(&app, scope, thread, ask, token),
+            )
+            .await
+            {
+                Ok(Ok((claim, cwd, command))) => {
+                    approval = Some(claim);
+                    (cwd, command)
+                }
+                _ => {
+                    ws.send_error("This command approval changed or is unavailable on this host.")
+                        .await;
+                    return;
+                }
+            }
         }
         Preset::NativeSession => {
             let (Some(scope), Some(thread), None) =
@@ -445,6 +491,9 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
                 .send(Control::Review {
                     review: preview,
                     cwd: cwd.clone(),
+                    cancels_turn: approval
+                        .as_ref()
+                        .is_some_and(|approval| approval.cancels_turn),
                 })
                 .await
         {
@@ -459,6 +508,17 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             tokio::select! {biased;
                 _=revoked.changed()=>continue,
                 _=&mut review_timeout=>{ws.send_error("Terminal review expired. Open the terminal again.").await;return;},
+                update = async {
+                    match approval.as_mut() {
+                        Some(claim) => claim.receive_preview_update().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if update.is_err() {
+                        ws.send_error("This command approval changed or is unavailable on this host.").await;
+                        return;
+                    }
+                },
                 msg=ws.recv()=>match msg{
                     Some(Message::Ping(_) | Message::Pong(_))=>continue,
                     Some(Message::Text(s)) if matches!(serde_json::from_str::<Input>(&s),Ok(Input::Run))=>break,
@@ -487,6 +547,29 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
                 },
                 result=&mut acquire=>{
                     if !matches!(result,Ok(Ok(()))){ws.send_error("Native session handoff was refused.").await;return;}
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(approval) = approval {
+        let claim = timeout(Duration::from_secs(8), approval.decline());
+        tokio::pin!(claim);
+        loop {
+            if !allowed(&app, &grant) {
+                return;
+            }
+            tokio::select! { biased;
+                _ = revoked.changed() => continue,
+                msg = ws.recv() => match msg {
+                    Some(Message::Ping(_) | Message::Pong(_)) => continue,
+                    _ => return,
+                },
+                result = &mut claim => {
+                    if !matches!(result, Ok(Ok(()))) {
+                        ws.send_error("The approval could not be transferred. The terminal command did not run.").await;
+                        return;
+                    }
                     break;
                 }
             }
@@ -554,7 +637,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     )
     .await;
     if session.info.is_none() {
-        // Login commands remain bound to their original operator connection.
+        // Login and reviewed commands remain bound to their original connection.
         session.close();
     }
 }

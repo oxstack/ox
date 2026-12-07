@@ -715,6 +715,12 @@ state and logs in that profile by default. Project and managed settings still ap
 Signing in or changing preferences after choosing a **subscription** in ox uses
 the same profile as the plain command.
 
+Claude subscription launches preserve an unset `CLAUDE_CONFIG_DIR`, so stock
+Claude uses its default account and credential store on macOS and Linux. If you
+explicitly set `CLAUDE_CONFIG_DIR`, OX uses that custom profile for both sign-in
+and subscription sessions. Setting it to `~/.claude` is not equivalent to leaving
+it unset: stock Claude can select different account state and credentials.
+
 If an older ox launch left its alias selected as the native default, open plain
 `codex` or `claude`, use `/model` to choose a model from that client's subscription,
 and start a new session.
@@ -1191,7 +1197,7 @@ To resume a legacy session, keep its original mode and model slug available. A
 
 ## Choose the iroh relay
 
-A host reaches paired devices directly when the networks allow and otherwise through an iroh relay that cannot read the traffic. Each host chooses its relay: in OX Desktop under Settings → Remote access, on the phone under the host's details, or here:
+A host reaches paired devices directly when the networks allow and otherwise through an iroh relay that cannot read the traffic. Each host chooses its relay: in OX Desktop under Settings → Remote access, on the phone under Settings → Host connection, or here:
 
 ```sh
 ox host relay              # the choice, the admission and the last vouch
@@ -1202,6 +1208,8 @@ ox host relay use public   # iroh's public relays, and no request to any gate
 - **The OX relay in Helsinki** (`https://relay-hel1.oxstack.eu`, gate `https://gate.oxstack.eu`). The relay carries only keys its gate admits. The host asks the gate how long its key is admitted (`/v1/endpoint/status`) at start, every 15 minutes, and soon after a device connects while it is not yet admitted. While it is admitted it makes the OX relay its home; until then it uses iroh's public relays, and it switches without restarting. A host is admitted when OX on an iPhone vouches for it with App Attest, for 30 days from the phone's last use, or when an admitted host vouches for it. An admitted host vouches with its own key (`/v1/endpoint/vouch`) for the keys its paired devices and incoming worker links connected with, the key it dials linked hosts with and the worker hosts it links to: at start, whenever one is new, and twice a day. Those last until the host's own admission ends, so the whole network around one phone in use, including a headless worker host that the phone never talks to, uses the OX relay, and stops when the phone has not vouched for 30 days. The host publishes the gate's origin in its address record from the start, so a device that pairs admits itself there for 15 minutes.
 - **Public relays.** iroh's public relays only. The host sends nothing to any gate.
 - **Your own relay**, below.
+
+The chosen relay is a fallback, not the path in use. The phone's Hosts tab and Host connection page, and the Hosts list in OX Desktop, show how the device reaches each host right now and the round trip: `Direct · 4 ms`, or `Relay · OX relay in Helsinki · 38 ms` while no direct path is open.
 
 With the OX relay or your own, when the relay has not been connected for a minute the listener also uses iroh's public relays, and returns once the relay answers and the host is still admitted, checked every 15 minutes. `ox host doctor` shows the home relay and the admission.
 

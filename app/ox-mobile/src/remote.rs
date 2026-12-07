@@ -47,6 +47,12 @@ pub(crate) struct DamagedPairing {
     defect: client::LocalCorruption,
 }
 
+impl DamagedPairing {
+    pub(crate) fn pairing(&self) -> &str {
+        &self.pairing
+    }
+}
+
 impl std::fmt::Debug for DamagedPairing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DamagedPairing")

@@ -1230,7 +1230,7 @@ impl Store {
     }
 }
 pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
-    t.active_turn = bits(&d["active"]);
+    t.set_active_turn(bits(&d["active"]));
     t.last_finished = bits(&d["last_finished"]);
     t.interrupted = d["interrupted"] == true;
     t.ready = d["ready"] == true;
@@ -1484,6 +1484,7 @@ mod local_command_tests {
                 command: "sudo id".into(),
                 cwd: Some("/tool-directory".into()),
                 decline: 2,
+                codex_execution: None,
             }),
             title: "Run command".into(),
             detail: String::new(),

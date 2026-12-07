@@ -379,12 +379,27 @@ impl Workspace {
         };
         let owner = cx.weak_entity();
         let handle = w.window_handle();
+        let catalog = entry.downgrade();
         self.error = crate::views::routines::open(
             target,
             move |scope, thread, cx| {
+                catalog
+                    .upgrade()?
+                    .read(cx)
+                    .native_row(scope, thread)
+                    .cloned()
+            },
+            move |scope, row, cx| {
                 let _ = handle.update(cx, |_, w, cx| {
                     let _ = owner.update(cx, |s, cx| {
-                        s.open_confirmed_result(host.clone(), scope, Some(thread), true, w, cx)
+                        s.open_resolved_result(
+                            host.clone(),
+                            scope,
+                            Some(row.id.clone()),
+                            Some(row),
+                            w,
+                            cx,
+                        )
                     });
                     w.activate_window();
                 });

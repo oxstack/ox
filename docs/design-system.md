@@ -30,6 +30,23 @@ Desktop (`app/ox-desktop/src/appearance.rs`) and Mobile (`app/ox-mobile/src/arca
 - **4 px grid & typography restraint.** Pixel/mono uppercase labels (`section_rule`, `status_pill`, `eyebrow`, key hints) stay short (1–4 words). Never set prose or sentences in uppercase monospace.
 - **No visual clutter.** No CRT scanlines, neon bloom/glow, gradients over readable text, or heavy blurred shadows over content. Elevation comes from surface step (`nav` → `bg` → `panel` → `raised`) and crisp `1px` `line` / `line_strong` borders.
 
+### Native terminal typography
+
+A shell prompt should read as a continuous line at the typeface's natural monospace rhythm. Keep the arcade styling on the terminal frame and controls. The PTY uses zero added letter spacing.
+
+| Platform | Default text face |
+| --- | --- |
+| iOS | Menlo, then Courier New |
+| Android | Droid Sans Mono, then an installed Roboto Mono, Noto Sans Mono or DejaVu Sans Mono |
+| macOS | Menlo |
+| Linux, including Omarchy | The concrete family selected by Fontconfig for `monospace` |
+
+Phones register the bundled Liberation Mono face if the native choices are unavailable. Keep the terminal font override and zoom available across clients. Nerd Font symbols, CJK and emoji use glyph fallbacks within the same grid. ANSI text styles and the user's terminal palette continue to apply.
+
+Measure one regular `0` with the same native shaper, family and zoomed logical font size used to paint. Keep the fractional advance all the way to painting. Apply display density once during rasterization. Use that advance for the viewport's column count, terminal resize messages, cursor, search, selections, links and pointer hit testing. Ghostty assigns each grapheme its columns. A combining sequence stays in its cell, and a double-width glyph occupies its lead and continuation cells. Both regular and styled text start on the same column boundaries.
+
+Verify native iOS and Android at the default size and one zoom step. The terminal grid fixture compares every boundary in `Wi0.lMWi` with the untracked native text layout. Its screenshot also shows a double-width glyph, a combining mark, emoji, a Nerd Font symbol, the cursor and connected box drawing. [Native fixture](../app/ox-mobile/src/terminal_grid_smoke.rs) · [Shared renderer and geometry tests](../app/common/terminal_view.rs)
+
 ---
 
 ## 2. Button & Control Grammar

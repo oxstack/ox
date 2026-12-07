@@ -148,6 +148,22 @@ Use **Thread actions** to rename, fork, archive, or search a conversation. A for
 
 Right-click a message to copy its Markdown source or an individual code block. In **Find in transcript**, enter a phrase and move between matching rows with **Next** and **Previous**. The **Copy** menu also works from a search result. When the loaded history contains no match, **Next** continues into earlier pages. **Thread actions** also lets you expand or fold details and toggle thinking summaries.
 
+### Review and run a command in the conversation
+
+On Desktop or Mobile, choose **Review in terminal** on an eligible `sudo`
+approval. Check the command, working directory, and execution host, then choose
+**Run**. OX declines the original agent request and runs the command in the
+conversation's terminal. Enter the password there. Closing the preview before
+**Run** leaves the original approval pending.
+
+If Codex offers only a turn cancellation, the preview says **Cancel turn and
+run**. You can reveal the composer while the terminal is running. On Mobile,
+return to the conversation to see the same terminal after navigating away.
+
+The option requires the harness to provide the exact command, its working
+directory, and a supported way to decline the request. Approvals without this
+information keep their standard actions.
+
 ## Local state
 
 Codex owns the thread history, approval requests and ChatGPT session. The session host reads and updates them through the stock app-server. It connects each project and billing route to its own server so tool calls run in the selected directory. The OX companion handles provider configuration, saved API keys and OX workers.

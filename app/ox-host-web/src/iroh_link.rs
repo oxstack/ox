@@ -564,13 +564,45 @@ pub struct Reach {
     pub round_trip: Duration,
 }
 impl Reach {
-    /// `direct, 23 ms` or `through relay relay.example, 80 ms`.
+    /// `direct, 23 ms` or `through OX relay in Helsinki, 80 ms`.
     pub fn label(&self) -> String {
-        let ms = self.round_trip.as_millis().max(1);
-        match &self.relay {
-            None => format!("direct, {ms} ms"),
-            Some(relay) => format!("through relay {relay}, {ms} ms"),
+        match self.relay_name() {
+            None => format!("direct, {} ms", self.millis()),
+            Some(relay) => format!("through {relay}, {} ms", self.millis()),
         }
+    }
+
+    /// `Direct · 23 ms` or `Relay · OX relay in Helsinki · 80 ms`, for a
+    /// status line.
+    pub fn short(&self) -> String {
+        format!("{} · {} ms", self.path(), self.millis())
+    }
+
+    /// `Direct` or `Relay · OX relay in Helsinki`.
+    pub fn path(&self) -> String {
+        match self.relay_name() {
+            None => "Direct".to_owned(),
+            Some(relay) => format!("Relay · {relay}"),
+        }
+    }
+
+    /// The round trip in whole milliseconds, at least 1.
+    pub fn millis(&self) -> u128 {
+        self.round_trip.as_millis().max(1)
+    }
+
+    /// The relay by the name Settings gives it: the OX relay, one of iroh's
+    /// public relays, or the host name of any other.
+    pub fn relay_name(&self) -> Option<String> {
+        let relay = self.relay.as_deref()?;
+        let ox = crate::relay::OX_RELAY.trim_start_matches("https://");
+        Some(if relay == ox {
+            crate::relay::Choice::Ox.label().to_owned()
+        } else if relay.ends_with(".iroh.link") {
+            "public relay".to_owned()
+        } else {
+            relay.to_owned()
+        })
     }
 }
 
@@ -1025,7 +1057,7 @@ mod tests {
                 round_trip: Duration::from_millis(80)
             }
             .label(),
-            "through relay relay.example, 80 ms"
+            "through relay.example, 80 ms"
         );
         let found = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -1041,6 +1073,27 @@ mod tests {
             found
                 .ip_addrs()
                 .any(|socket| addr.ip_addrs().any(|a| a == socket))
+        );
+    }
+
+    #[test]
+    fn a_path_is_named_as_settings_names_its_relay() {
+        let reach = |relay: Option<&str>, ms| Reach {
+            relay: relay.map(str::to_owned),
+            round_trip: Duration::from_millis(ms),
+        };
+        assert_eq!(reach(None, 0).short(), "Direct · 1 ms");
+        assert_eq!(
+            reach(Some("relay-hel1.oxstack.eu"), 38).short(),
+            "Relay · OX relay in Helsinki · 38 ms"
+        );
+        assert_eq!(
+            reach(Some("euc1-1.relay.n0.iroh-canary.iroh.link"), 41).label(),
+            "through public relay, 41 ms"
+        );
+        assert_eq!(
+            reach(Some("relay.example.org"), 12).path(),
+            "Relay · relay.example.org"
         );
     }
 

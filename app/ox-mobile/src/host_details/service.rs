@@ -271,7 +271,7 @@ pub(crate) fn settings_card(app: &Mobile, cx: &mut Context<Mobile>) -> impl Into
     card
 }
 
-/// Full section inside Host details, alongside Starting permissions and Relay.
+/// Full section inside Host details, alongside Starting permissions.
 pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
     let palette = Palette::get(cx);
     let state = &app.details.service;

@@ -42,23 +42,40 @@ def desktop_window(gui, root, env, project, name):
                 app.wait(timeout=8)
 
 
+def inline_terminal(snapshot):
+    for rendered in snapshot["windows"]:
+        if rendered["title"] == "OX Desktop":
+            return (rendered["state"] or {}).get("inline_terminal") or {}
+    return {}
+
+
 def run_reviewed_fixture(window, marker, expected):
-    app_window = window.id
-    window.id = window.command("xdotool", "search", "--sync", "--onlyvisible", "--all", "--pid",
-                               str(window.app.pid), "--name", "^OX Terminal$").splitlines()[-1]
-    try:
-        window.command("xdotool", "windowfocus", window.id)
-        window.word(expected[-2])
-        assert not marker.exists(), "Original request or unconfirmed terminal review executed"
-        # Run is the terminal review's first focusable control.
-        window.key("Tab")
-        window.key("Return")
-        window.word("Exited")
-        assert marker.read_text().splitlines() == expected
-        window.word("Close", click=True)
-    finally:
-        window.id = app_window
-        window.command("xdotool", "windowfocus", window.id)
+    staged = window.wait(lambda s: inline_terminal(s).get("reviewing"),
+                         "an inline terminal review in the existing desktop window")
+    assert not any(w["title"] == "OX Terminal" for w in staged["windows"])
+    assert not marker.exists(), "Original request or unconfirmed terminal review executed"
+    window.press("terminal-run")
+    window.wait(lambda s: inline_terminal(s).get("echo") is False,
+                "the terminal to take focus at a no-echo prompt")
+    window.press("inline-terminal-composer")
+    window.text("composer focus test")
+    window.wait(lambda s: s["draft"] == "composer focus test",
+                "the composer to accept input while the terminal is still running")
+    window.key("ctrl+a")
+    window.key("BackSpace")
+    window.wait(lambda s: not s["draft"], "clear the composer test input")
+    window.press("inline-terminal-composer")
+    window.key("ctrl+l")
+    window.key("ctrl+u")  # Clear a Ctrl+L byte if the key was forwarded to the PTY.
+    window.text("fixture-secret-42")
+    window.key("Return")
+    result = window.wait(lambda s: inline_terminal(s).get("exited"),
+                         "the reviewed command to exit")
+    assert inline_terminal(result)["status"] == "Exited with status 0", result
+    assert not result["draft"], "Terminal input appeared in the composer"
+    assert marker.read_text().splitlines() == expected
+    window.press("inline-terminal-close")
+    window.wait(lambda s: not inline_terminal(s), "the terminal card to close")
 
 
 def capture(window, name):
@@ -80,22 +97,35 @@ def open_transcript_find(window):
 
 def local_tool_terminal(window, provider, root, project):
     import shlex
-    program = root / "bin/sudo"
-    # Exercise stock Bash's real no-TTY failure without touching the system sudo.
+    program = root / "bin/tty-demo"
+    # Exercise Bash's real no-TTY failure without running privileged commands.
     program.write_text("#!/bin/sh\n" +
-                       'if ! test -t 0 || ! test -t 1; then echo "sudo: a terminal is required to read the password" >&2; exit 91; fi\n' +
+                       'if ! test -t 0 || ! test -t 1; then echo "tty-demo: a terminal is required" >&2; exit 91; fi\n' +
+                       'stty -echo; printf "Password: "; IFS= read -r secret; stty echo\n' +
+                       'test "$secret" = fixture-secret-42 || exit 92\n' +
                        '{ pwd -P; printf "%s\\n" "$@"; } >> terminal-witness\n' +
                        'echo PrivateTerminalOutput\n')
     program.chmod(0o700)
     marker = project / "terminal-witness"
-    provider.review_command = "sudo -- fixture-check 'two words'"
+    provider.review_command = "/usr/bin/sudo -- /usr/bin/true"
     window.prompt("TERMINAL-REVIEW manual command")
-    owner = window.wait(lambda s: s["selected_requests"], "stock command approval")["selected_thread"]
+    owner = window.wait(lambda s: s["selected_requests"], "stock sudo approval")["selected_thread"]
     window.press("terminal-approval")
-    run_reviewed_fixture(window, marker, [str(project.resolve()), "--", "fixture-check", "two words"])
-    window.wait(lambda s: s["selected_thread"] == owner and not s["selected_requests"] and not s["visible_turn"],
-                "original native request denied in its own thread")
-    marker.unlink()
+    window.wait(lambda s: s["selected_requests"] and inline_terminal(s).get("reviewing"),
+                "sudo preview with the original approval still pending")
+    window.press("inline-terminal-close")
+    window.wait(lambda s: s["selected_thread"] == owner and s["selected_requests"] and not inline_terminal(s),
+                "closing the preview to leave the approval in its original thread")
+    window.press("terminal-approval")
+    window.press("terminal-run")
+    window.wait(
+        lambda s: not s["selected_requests"]
+        and (inline_terminal(s).get("running") or inline_terminal(s).get("exited")),
+        "Run to decline the original approval before the local terminal starts",
+    )
+    window.press("inline-terminal-close")
+    window.wait(lambda s: not s["visible_turn"] and not inline_terminal(s),
+                "the original turn to finish and the command terminal to close")
     provider.review_command = f"{shlex.quote(str(program))} -- fixture-failed 'two words'"
     window.prompt("TERMINAL-REVIEW failed command")
     window.wait(lambda s:s["selected_requests"], "stock non-PTY command request")
@@ -112,8 +142,10 @@ def local_tool_terminal(window, provider, root, project):
         capture(window, "run")
         raise
     run_reviewed_fixture(window, marker, [str(project.resolve()), "--", "fixture-failed", "two words"])
-    assert "PrivateTerminalOutput" not in json.dumps(provider.requests)
-    print("PASS real approval and failed tool handoffs, tty, argv, cwd, exactly one manual execution, private output.", flush=True)
+    requests = json.dumps(provider.requests)
+    assert "PrivateTerminalOutput" not in requests
+    assert "fixture-secret-42" not in requests
+    print("PASS approval cancel and Run, composer focus, and one no-echo retry with exact argv and cwd.", flush=True)
 
 
 def approval_written(marker):
