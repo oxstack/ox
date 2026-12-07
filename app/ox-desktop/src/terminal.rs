@@ -668,6 +668,7 @@ impl Panel {
             self.pending_paste = Some(text);
             cx.notify();
         } else {
+            self.pending_paste = None;
             self.paste(&text, cx);
         }
     }

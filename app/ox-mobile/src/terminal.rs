@@ -631,6 +631,7 @@ impl Terminal {
         ) {
             self.pending_paste = Some((text, from_review));
         } else {
+            self.pending_paste = None;
             self.send_paste(&text, from_review);
         }
         cx.notify();
