@@ -1,3 +1,4 @@
+#[cfg(test)]
 use super::*;
 use serde_json::json;
 use std::os::unix::fs::symlink;

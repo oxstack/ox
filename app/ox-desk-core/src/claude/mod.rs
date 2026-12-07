@@ -41,22 +41,16 @@ pub struct Decoder {
 impl Decoder {
     /// Merge decoder state for one subagent `scope` from a lazy tail read into a live
     /// follower's decoder so in-flight tool calls and multi-block messages stay continuous.
-    pub(crate) fn adopt_scope(&mut self, mut other: Self, scope: &Scope) {
+    pub(crate) fn adopt_scope(&mut self, other: &mut Self, scope: &Scope) {
         if let Some(msg) = other.messages.remove(scope) {
             self.messages.insert(scope.clone(), msg);
         }
         self.tools.retain(|(s, _), _| s != scope);
-        for ((s, id), tool) in other.tools {
-            if &s == scope {
-                self.tools.insert((s, id), tool);
-            }
-        }
+        self.tools
+            .extend(other.tools.extract_if(|(s, _), _| s == scope));
         self.agents.retain(|_, agent| &agent.scope != scope);
-        for (key, agent) in other.agents {
-            if &agent.scope == scope {
-                self.agents.insert(key, agent);
-            }
-        }
+        self.agents
+            .extend(other.agents.extract_if(|_, agent| &agent.scope == scope));
     }
     pub fn decode(&mut self, line: &[u8]) -> io::Result<Vec<Event>> {
         self.decode_value(
@@ -234,6 +228,8 @@ impl Decoder {
         let cursor = self.message(&scope, id);
         let start = cursor.next_index;
         cursor.next_index = cursor.next_index.saturating_add(blocks.len() as u64);
+        // Independent child history pages can start in the middle of a message.
+        let record_offset = row["journal_record_offset"].as_u64();
         for (index, b) in blocks.iter().enumerate() {
             if b["type"] == "tool_use" {
                 let id = required(b, "id")?;
@@ -262,7 +258,10 @@ impl Decoder {
             } else if let Some(item) = text_item(b) {
                 out.push(Event::Item {
                     scope: scope.clone(),
-                    id: format!("{id}:{}", start + index as u64),
+                    id: match record_offset {
+                        Some(offset) => format!("journal:{offset}:{index}"),
+                        None => format!("{id}:{}", start + index as u64),
+                    },
                     item,
                     completed: true,
                     output: None,

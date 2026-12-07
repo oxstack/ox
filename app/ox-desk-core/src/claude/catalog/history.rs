@@ -35,6 +35,7 @@ struct Position {
     offset: u64,
 }
 
+#[derive(Clone)]
 struct Child {
     agent: String,
     tool: String,
@@ -120,6 +121,7 @@ pub(crate) struct HistoryCursor {
     /// checked via `stat` for liveness without eagerly reading their `.jsonl`.
     monitored_agents: HashSet<String>,
     monitored_write: Option<SystemTime>,
+    invalidated_child: Option<String>,
 }
 
 impl HistoryCursor {
@@ -147,6 +149,30 @@ impl HistoryCursor {
             .map(|c| c.tool.clone())
             .chain(self.links.pending.keys().cloned())
             .collect()
+    }
+
+    pub(crate) fn positioned_children(&self) -> impl Iterator<Item = &str> {
+        self.links
+            .children
+            .iter()
+            .filter_map(|child| child.position.as_ref().map(|_| child.tool.as_str()))
+    }
+
+    pub(crate) fn invalidated_child(&self) -> Option<&str> {
+        self.invalidated_child.as_deref()
+    }
+
+    /// Restore a watch whose link lay outside the reloaded window.
+    pub(crate) fn retain_child(&mut self, previous: &Self, tool: &str) {
+        if let Some(child) = previous.links.children.iter().find(|c| c.tool == tool)
+            && self.links.agents.insert(child.agent.clone())
+        {
+            self.links.pending.remove(tool);
+            self.monitored_agents.remove(&child.agent);
+            self.links.children.push(child.clone());
+        } else if let Some(parent) = previous.links.pending.get(tool) {
+            self.watch_pending(tool.to_owned(), parent.clone());
+        }
     }
 
     /// Start following a lazily opened subagent from the tail EOF position it already read.
@@ -195,11 +221,39 @@ impl Session {
         if !replay.read(&self.path, None, &mut cursor.root)? {
             return Ok(false);
         }
-        if !replay.read_children()? {
+        cursor.invalidated_child = replay.read_children()?;
+        if cursor.invalidated_child.is_some() {
             return Ok(false);
         }
         self.refresh_monitored_writes(cursor)?;
         Ok(true)
+    }
+
+    /// An invalidated out-of-window child still has a known link, but its old position
+    /// cannot be reused. Replay it before restoring the other out-of-window watches.
+    pub(crate) fn reload_child(
+        &self,
+        cursor: &mut HistoryCursor,
+        previous: &HistoryCursor,
+        tool: &str,
+        mut consume: impl FnMut(Value) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(child) = previous.links.children.iter().find(|c| c.tool == tool) else {
+            return Ok(());
+        };
+        cursor.links.child(
+            child.agent.clone(),
+            child.tool.clone(),
+            child.parent_tool.clone(),
+            child.description.clone(),
+        );
+        let mut replay = Replay {
+            session: self,
+            links: &mut cursor.links,
+            consume: &mut consume,
+        };
+        let _ = replay.read_children()?;
+        Ok(())
     }
 
     /// Stat-only liveness check for active background subagents in a live viewer that
@@ -621,8 +675,8 @@ fn read_raw_range(
     let mut confirmed = !verify_cwd || child.is_some();
     let mut rows = Vec::new();
     let reader = BufReader::new(file.take(end - start));
-    let end_offset = records_with_offsets(reader, start, child.is_some(), |line_offset, row| {
-        let Some(row) = normalize_row(session, child, row, &mut confirmed)? else {
+    let end_offset = records_at(reader, start, child.is_some(), |line_offset, row| {
+        let Some(row) = normalize_row(session, child, line_offset, row, &mut confirmed)? else {
             return Ok(());
         };
         rows.push((line_offset, row));
@@ -631,47 +685,10 @@ fn read_raw_range(
     Ok((rows, end_offset))
 }
 
-fn records_with_offsets(
-    mut reader: impl BufRead,
-    start: u64,
-    child: bool,
-    mut f: impl FnMut(u64, Value) -> io::Result<()>,
-) -> io::Result<u64> {
-    let mut line = Vec::new();
-    let mut at = start;
-    loop {
-        line.clear();
-        if reader
-            .by_ref()
-            .take(MAX_RECORD as u64 + 1)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
-            return Ok(at);
-        }
-        if line.len() > MAX_RECORD {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Claude transcript record exceeds 64 MiB",
-            ));
-        }
-        let terminated = line.last() == Some(&b'\n');
-        if !terminated && !child {
-            return Ok(at);
-        }
-        let line_start = at;
-        match serde_json::from_slice(&line) {
-            Ok(value) => f(line_start, value)?,
-            Err(_) if !terminated => return Ok(at),
-            Err(_) => (),
-        }
-        at += line.len() as u64;
-    }
-}
-
 fn normalize_row(
     session: &Session,
     child: Option<&ChildMeta<'_>>,
+    line_offset: u64,
     mut row: Value,
     confirmed: &mut bool,
 ) -> io::Result<Option<Value>> {
@@ -689,6 +706,7 @@ fn normalize_row(
         }
         row["parent_tool_use_id"] = Value::String(child.tool.to_owned());
         row["agent_id"] = Value::String(child.agent.to_owned());
+        row["journal_record_offset"] = Value::from(line_offset);
     }
     if !*confirmed
         && child.is_none()
@@ -947,14 +965,19 @@ struct Replay<'a> {
 }
 
 impl Replay<'_> {
-    fn read_children(&mut self) -> io::Result<bool> {
+    fn read_children(&mut self) -> io::Result<Option<String>> {
         if self.links.children.is_empty() && self.links.pending.is_empty() {
-            return Ok(true);
+            return Ok(None);
         }
         let session_dir = self.session.path.with_extension("");
         let directory = session_dir.join("subagents");
         if !directory_is_plain(&session_dir)? || !directory_is_plain(&directory)? {
-            return Ok(self.links.children.iter().all(|c| c.position.is_none()));
+            return Ok(self
+                .links
+                .children
+                .iter()
+                .find(|c| c.position.is_some())
+                .map(|c| c.tool.clone()));
         }
         let mut known = std::mem::take(&mut self.links.children);
         let mut index = 0;
@@ -966,9 +989,10 @@ impl Replay<'_> {
                 match self.read(&path, Some(child), &mut position) {
                     Ok(true) => child.position = position,
                     Ok(false) => {
+                        let tool = child.tool.clone();
                         known.append(&mut self.links.children);
                         self.links.children = known;
-                        return Ok(false);
+                        return Ok(Some(tool));
                     }
                     Err(e) => {
                         known.append(&mut self.links.children);
@@ -995,7 +1019,7 @@ impl Replay<'_> {
             known.append(&mut self.links.children);
         }
         self.links.children = known;
-        Ok(true)
+        Ok(None)
     }
 
     fn read(
@@ -1058,8 +1082,15 @@ impl Replay<'_> {
             tool: &c.tool,
         });
         let reader = BufReader::new(file.take(stamp.length - start));
-        let offset = records_at(reader, start, child.is_some(), |row| {
-            let Some(row) = normalize_row(self.session, meta.as_ref(), row, &mut confirmed)? else {
+        let offset = records_at(reader, start, child.is_some(), |line_offset, row| {
+            let Some(row) = normalize_row(
+                self.session,
+                meta.as_ref(),
+                line_offset,
+                row,
+                &mut confirmed,
+            )?
+            else {
                 return Ok(());
             };
             // Follow only the named child of this tool result. The outputFile

@@ -364,13 +364,16 @@ impl Store {
                             &profile,
                             &key,
                             saved,
-                            follower.as_deref(),
+                            follower.as_deref_mut(),
                             watch_active,
                             &alive,
                             |batch| emit(Data::History(batch)),
                         )
                     })
-                    .map(|f| Some(Box::new(f))),
+                    .map(|mut f| {
+                        f.publish_tail(|tail| emit(Data::Tail(tail)));
+                        Some(Box::new(f))
+                    }),
                 Err(e) => Err(e),
             };
             emit(match loaded {
@@ -1580,22 +1583,25 @@ mod tests {
         // Now materialize the subagent journals on disk after parent open finished.
         let subagents = r.journal.with_extension("").join("subagents");
         std::fs::create_dir_all(&subagents).unwrap();
-        let child_line =
-            |agent: &str, kind: &str, uuid: &str, content: Value, extra: Option<(&str, Value)>| {
-                let mut v = json!({
-                    "type": kind,
-                    "uuid": uuid,
-                    "agentId": agent,
-                    "isSidechain": true,
-                    "cwd": r.project,
-                    "sessionId": ID,
-                    "message": {"role": kind, "id": uuid, "content": content}
-                });
-                if let Some((k, val)) = extra {
-                    v[k] = val;
-                }
-                format!("{v}\n")
-            };
+        let child_line = |agent: &str,
+                          kind: &str,
+                          uuid: &str,
+                          content: Value,
+                          extra: Option<(&str, Value)>| {
+            let mut v = json!({
+                "type": kind,
+                "uuid": uuid,
+                "agentId": agent,
+                "isSidechain": true,
+                "cwd": r.project,
+                "sessionId": ID,
+                "message": {"role": kind, "id": if agent == "a1" && kind == "assistant" { "shared-message" } else { uuid }, "content": content}
+            });
+            if let Some((k, val)) = extra {
+                v[k] = val;
+            }
+            format!("{v}\n")
+        };
 
         // Child 1 (`a0`) has a message and launches a nested grandchild (`call-grand` -> `g0`).
         let small_body = child_line(
@@ -1704,6 +1710,47 @@ mod tests {
             pump_history(&mut r.store, &r.rx);
         }
         assert_eq!(r.store.transcript(&large).unwrap().len(), 640);
+        // A fresh decoder for each page must agree with a single replay decoder, even
+        // when distinct records on both sides of the page boundary share message.id.
+        let saved = r
+            .store
+            .claude()
+            .launcher
+            .saved_session(&r.store.profile, ID, false)
+            .unwrap();
+        let mut decoder = wire::Decoder::default();
+        let mut replayed = Vec::new();
+        saved
+            .history(|row| {
+                for event in decoder.decode_value(row)? {
+                    if let wire::Event::Item {
+                        scope,
+                        id,
+                        item: Item::AgentMessage { text, .. },
+                        ..
+                    } = event
+                        && scope.parent_tool_use_id.as_deref() == Some("call-large")
+                    {
+                        replayed.push((id, text));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let large_t = r.store.transcript(&large).unwrap();
+        let paged: Vec<_> = (0..large_t.len())
+            .filter_map(|i| {
+                let crate::transcript::Row::Message(key) = large_t.row(i)? else {
+                    return None;
+                };
+                let Item::AgentMessage { text, .. } = &large_t.entry(key)?.item else {
+                    return None;
+                };
+                Some((key.item.clone(), text.clone()))
+            })
+            .collect();
+        assert_eq!(paged.len(), 320);
+        assert_eq!(paged, replayed);
 
         // 3) Opening foreground child resolves its sidecar on demand.
         r.store.select(&fg).unwrap();
@@ -1914,22 +1961,24 @@ mod tests {
                 format!("{v}\n")
             };
 
-        // Tail before attach has an in-flight Bash tool_use AND block 0 (thinking) of
-        // `msg_split` right at the attach boundary (so block 1 of `msg_split` arrives after).
-        let initial = child_line(
+        // The thinking and text records share a message ID across the attach boundary.
+        let tool = child_line(
             "assistant",
             "c-tool",
             "msg_tool",
             json!([{"type":"tool_use","id":"toolu_bash_1","name":"Bash","input":{"command":"npm test"}}]),
             None,
-        ) + &child_line(
+        );
+        let thinking = child_line(
             "assistant",
             "c-think",
             "msg_split",
             json!([{"type":"thinking","thinking":"working out the plan"}]),
             None,
         );
-        std::fs::write(&child_path, initial).unwrap();
+        let thinking_id = format!("journal:{}:0", tool.len());
+        let text_id = format!("journal:{}:0", tool.len() + thinking.len());
+        std::fs::write(&child_path, tool + &thinking).unwrap();
         append_child_link(&r);
 
         r.store.select(&r.key).unwrap();
@@ -1966,16 +2015,16 @@ mod tests {
         let t = r.store.transcript(&child).unwrap();
         let items = snapshot_items(t);
         assert!(
-            items.iter().any(|(_, id, desc)| id == "msg_split:0"
+            items.iter().any(|(_, id, desc)| id == &thinking_id
                 && desc.contains("Reasoning")
                 && desc.contains("working out the plan")),
             "thinking block must not be overwritten: {items:?}"
         );
         assert!(
-            items.iter().any(|(_, id, desc)| id == "msg_split:1"
+            items.iter().any(|(_, id, desc)| id == &text_id
                 && desc.contains("AgentMessage")
                 && desc.contains("after thinking")),
-            "second block must get next_index 1: {items:?}"
+            "text block must have its own record identity: {items:?}"
         );
         assert!(
             items.iter().any(|(_, id, desc)| id == "toolu_bash_1"
@@ -2058,6 +2107,7 @@ mod tests {
 
     #[test]
     fn follower_reload_on_large_journal_does_not_retire_out_of_window_children() {
+        use std::io::Write;
         let mut r = cold_rig("");
         let mut body = String::new();
         // Put `call-old` near byte 0 (well outside the 512 KiB tail window).
@@ -2073,6 +2123,14 @@ mod tests {
         res["toolUseResult"] =
             json!({"agentId":"old0","description":"Old child","status":"completed"});
         body.push_str(&row_json("user", &r.project, "start"));
+        body.push_str(&format!("{call}\n{res}\n"));
+        call["uuid"] = "33333333-0000-4000-8000-000000000001".into();
+        call["message"]["id"] = call["uuid"].clone();
+        call["message"]["content"][0]["id"] = "call-child".into();
+        res["uuid"] = "33333333-0000-4000-8000-000000000002".into();
+        res["message"]["id"] = res["uuid"].clone();
+        res["message"]["content"][0]["tool_use_id"] = "call-child".into();
+        res["toolUseResult"]["agentId"] = "a0".into();
         body.push_str(&format!("{call}\n{res}\n"));
 
         let pad = "filler-message-".repeat(180);
@@ -2092,9 +2150,15 @@ mod tests {
 
         let dir = r.journal.with_extension("").join("subagents");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut old_child: Value = serde_json::from_str(&child_row(&r, "old child msg")).unwrap();
-        old_child["agentId"] = "old0".into();
-        std::fs::write(dir.join("agent-old0.jsonl"), format!("{old_child}\n")).unwrap();
+        let old_path = dir.join("agent-old0.jsonl");
+        let other_path = dir.join("agent-a0.jsonl");
+        let old_row = |r: &Rig, text| {
+            let mut row: Value = serde_json::from_str(&child_row(r, text)).unwrap();
+            row["agentId"] = "old0".into();
+            format!("{row}\n")
+        };
+        std::fs::write(&old_path, old_row(&r, "old child msg")).unwrap();
+        std::fs::write(&other_path, child_row(&r, "before replacement")).unwrap();
 
         // Open live viewer (tail-only), page back to discover `call-old`, and lazily open it.
         r.store.select(&r.key).unwrap();
@@ -2108,6 +2172,42 @@ mod tests {
         r.store.select(&old_key).unwrap();
         pump_history(&mut r.store, &r.rx);
         assert!(r.store.transcript(&old_key).unwrap().is_ready());
+        r.store.select(&child_key(&r.key, "call-child")).unwrap();
+        pump_history(&mut r.store, &r.rx);
+        assert_eq!(child_messages(&r), ["before replacement"]);
+
+        let append_old = |r: &Rig, text| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&old_path)
+                .unwrap()
+                .write_all(old_row(r, text).as_bytes())
+                .unwrap();
+        };
+        let assert_old_messages = |r: &Rig, expected: &[&str]| {
+            let t = r.store.transcript(&old_key).unwrap();
+            assert!(t.is_ready());
+            assert_eq!(t.len(), expected.len());
+            for (i, expected) in expected.iter().enumerate() {
+                let Some(crate::transcript::Row::Message(key)) = t.row(i) else {
+                    panic!("expected a child message");
+                };
+                let entry = t.entry(key).unwrap();
+                assert_eq!(entry.revision, 0, "replayed child message");
+                assert!(matches!(&entry.item, Item::AgentMessage { text, .. } if text == expected));
+            }
+        };
+
+        // The first watch advances before the second detects replacement. Deliver those
+        // unpublished items alongside the reload, exactly once.
+        append_old(&r, "before sibling invalidation");
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, child_row(&r, "after replacement")).unwrap();
+        std::fs::rename(&replacement, &other_path).unwrap();
+        assert_eq!(poll_view(&mut r), (true, true));
+        assert_eq!(child_messages(&r), ["after replacement"]);
+        let mut expected = vec!["old child msg", "before sibling invalidation"];
+        assert_old_messages(&r, &expected);
 
         // Touch the parent's mtime without growing it so `advance` returns `Ok(false)` and
         // `Follower::load` reloads only the 512 KiB tail window (`chunk.start > 0`).
@@ -2122,6 +2222,21 @@ mod tests {
         // `call-old` is still on disk before `chunk.start` and must NOT be retired.
         assert!(r.store.catalog_row(&old_key).is_some());
         assert!(r.store.claude().children.contains_key(&old_key));
-        assert!(r.store.transcript(&old_key).unwrap().is_ready());
+        append_old(&r, "after parent touch");
+        assert_eq!(poll_view(&mut r), (false, true));
+        expected.push("after parent touch");
+        assert_old_messages(&r, &expected);
+
+        let replacement = r.journal.with_extension("replacement");
+        std::fs::write(&replacement, &body).unwrap();
+        std::fs::rename(&replacement, &r.journal).unwrap();
+        assert!(
+            poll_view(&mut r).0,
+            "expected reload after parent replacement"
+        );
+        append_old(&r, "after parent replacement");
+        assert_eq!(poll_view(&mut r), (false, true));
+        expected.push("after parent replacement");
+        assert_old_messages(&r, &expected);
     }
 }

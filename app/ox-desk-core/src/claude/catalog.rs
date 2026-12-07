@@ -218,7 +218,7 @@ fn records_at(
     mut reader: impl BufRead,
     start: u64,
     child: bool,
-    mut f: impl FnMut(Value) -> io::Result<()>,
+    mut f: impl FnMut(u64, Value) -> io::Result<()>,
 ) -> io::Result<u64> {
     let mut line = Vec::new();
     let mut at = start;
@@ -243,7 +243,7 @@ fn records_at(
             return Ok(at);
         }
         match serde_json::from_slice(&line) {
-            Ok(value) => f(value)?,
+            Ok(value) => f(at, value)?,
             Err(_) if !terminated => return Ok(at),
             Err(_) => (),
         }

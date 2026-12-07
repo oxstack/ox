@@ -704,8 +704,8 @@ impl Follower {
     pub(super) fn watches_children(&self) -> bool {
         self.cursor.watches_children()
     }
-    pub(super) fn attach_child(&mut self, child: AttachedChild) {
-        self.decoder.adopt_scope(child.decoder, &child.scope);
+    pub(super) fn attach_child(&mut self, mut child: AttachedChild) {
+        self.decoder.adopt_scope(&mut child.decoder, &child.scope);
         self.cursor.attach_child(child.watched);
         self.projection
             .parents
@@ -732,18 +732,19 @@ impl Follower {
         profile: &Profile,
         owner: &str,
         saved: wire::catalog::Session,
-        previous: Option<&Follower>,
+        previous: Option<&mut Follower>,
         watch_active: bool,
         alive: &Weak<()>,
         emit: impl FnMut(Batch),
     ) -> io::Result<Self> {
-        let eager: HashSet<String> = previous
+        let eager = previous
+            .as_ref()
             .map(|f| f.cursor.watched_children())
             .unwrap_or_default();
         let mut projection = Projection::new(owner, profile, saved.updated_at, true);
         let mut decoder = wire::Decoder::default();
         let mut cursor = wire::catalog::HistoryCursor::default();
-        let chunk = saved.history_tail_from(&mut cursor, &eager, watch_active, |record| {
+        let mut consume = |record| {
             if alive.strong_count() == 0 {
                 return Err(io::Error::other("Claude history was closed"));
             }
@@ -751,7 +752,32 @@ impl Follower {
                 projection.observe(e);
             }
             Ok(())
-        })?;
+        };
+        let chunk = saved.history_tail_from(&mut cursor, &eager, watch_active, &mut consume)?;
+        if let Some(prev) = previous.as_ref()
+            && let Some(tool) = prev.cursor.invalidated_child()
+            && chunk.start > 0
+            && !cursor.watched_children().contains(tool)
+            && !prev
+                .projection
+                .parents
+                .get(&child_key(owner, tool))
+                .is_some_and(|parent| {
+                    cursor
+                        .positioned_children()
+                        .any(|t| child_key(owner, t) == *parent)
+                })
+        {
+            saved.reload_child(&mut cursor, &prev.cursor, tool, &mut consume)?;
+            let id = child_key(owner, tool);
+            if let Some(parent) = prev.projection.parents.get(&id)
+                && let Some(s) = projection.threads.get_mut(&id)
+            {
+                // No parent link was replayed for this child. Keep its existing row.
+                s.row = None;
+                projection.parents.insert(id, parent.clone());
+            }
+        }
         if let Some(root) = projection.threads.get_mut(owner) {
             root.transcript.cursor = encode_cursor(&saved.id, chunk.start);
         }
@@ -768,12 +794,13 @@ impl Follower {
         // window was re-read (`chunk.start > 0`), retire only nested children whose
         // enclosing child was eagerly reloaded (never top-level children whose Agent call
         // simply fell before the new tail window).
-        let reloaded_children: HashSet<String> = eager
-            .iter()
+        let reloaded_children: HashSet<String> = cursor
+            .positioned_children()
             .map(|tool| child_key(owner, tool))
-            .filter(|id| projection.threads.contains_key(id))
             .collect();
-        let mut removed = Vec::new();
+        let mut removed = HashSet::new();
+        let mut retained = HashMap::new();
+        let mut born = Vec::new();
         if let Some(prev) = previous {
             for id in prev.projection.threads.keys() {
                 if projection.threads.contains_key(id) {
@@ -786,16 +813,54 @@ impl Follower {
                         .get(id)
                         .is_some_and(|parent| reloaded_children.contains(parent))
                 {
-                    removed.push(id.clone());
+                    removed.insert(id.clone());
                 }
             }
-            if chunk.start > 0 {
+            // Retire descendants of vanished links as well, without relying on map order.
+            loop {
+                let before = removed.len();
                 for (id, parent) in &prev.projection.parents {
-                    if !removed.contains(id) {
-                        parents.entry(id.clone()).or_insert_with(|| parent.clone());
+                    if removed.contains(parent) && !projection.threads.contains_key(id) {
+                        removed.insert(id.clone());
                     }
                 }
+                if removed.len() == before {
+                    break;
+                }
             }
+            for (id, s) in prev.projection.threads.drain() {
+                if removed.contains(&id) || projection.threads.contains_key(&id) {
+                    continue;
+                }
+                if let Some(parent) = prev.projection.parents.remove(&id) {
+                    parents.insert(id.clone(), parent);
+                }
+                retained.insert(id, s);
+            }
+            for tool in eager {
+                let id = child_key(owner, &tool);
+                // Pending links may not have produced a projection yet.
+                if retained.contains_key(&id)
+                    || (chunk.start > 0
+                        && !removed.contains(&id)
+                        && !projection.threads.contains_key(&id))
+                {
+                    cursor.retain_child(&prev.cursor, &tool);
+                    decoder.adopt_scope(
+                        &mut prev.decoder,
+                        &wire::Scope {
+                            session_id: saved.id.clone(),
+                            parent_tool_use_id: Some(tool),
+                        },
+                    );
+                }
+            }
+            born.extend(
+                prev.projection
+                    .born
+                    .drain(..)
+                    .filter(|row| retained.contains_key(&row.id)),
+            );
         }
         publish(
             projection.threads.into_values(),
@@ -815,21 +880,20 @@ impl Follower {
                 (id, s)
             })
             .collect();
+        let mut projection = follow.follow();
+        projection.threads.extend(retained);
+        projection.born = born;
         Ok(Self {
             saved,
             decoder,
-            projection: follow.follow(),
+            projection,
             cursor,
         })
     }
 
     /// Parse what was appended since the last read. `false` when the journal was truncated
     /// or replaced: the caller reads it again from the start.
-    pub(super) fn advance(
-        &mut self,
-        alive: &Weak<()>,
-        mut emit: impl FnMut(Tail),
-    ) -> io::Result<bool> {
+    pub(super) fn advance(&mut self, alive: &Weak<()>, emit: impl FnMut(Tail)) -> io::Result<bool> {
         let Self {
             saved,
             decoder,
@@ -848,7 +912,13 @@ impl Follower {
         if !current {
             return Ok(false);
         }
-        let ops: Vec<_> = projection
+        self.publish_tail(emit);
+        Ok(true)
+    }
+
+    pub(super) fn publish_tail(&mut self, mut emit: impl FnMut(Tail)) {
+        let ops: Vec<_> = self
+            .projection
             .threads
             .values_mut()
             .filter_map(|s| {
@@ -856,11 +926,10 @@ impl Follower {
                 (!log.is_empty()).then(|| (s.id.clone(), log))
             })
             .collect();
-        let born = std::mem::take(&mut projection.born);
+        let born = std::mem::take(&mut self.projection.born);
         if !ops.is_empty() || !born.is_empty() {
             emit(Tail { ops, born });
         }
-        Ok(true)
     }
 }
 fn publish(
