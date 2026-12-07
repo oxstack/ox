@@ -731,7 +731,8 @@ impl Workbench {
                             let local_review = (self.link.remote().is_none()
                                 && t.active_turn().is_none())
                             .then(|| super::terminal_review::Review::failed(entry, &self.project))
-                            .flatten();
+                            .flatten()
+                            .filter(super::terminal_review::Review::local_available);
                             let show_all = shown_all.contains(item_key);
                             let view = cx.weak_entity();
                             let (id, item) = (owner.clone(), item_key.clone());

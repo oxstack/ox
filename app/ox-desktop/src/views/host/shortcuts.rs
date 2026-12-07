@@ -63,7 +63,9 @@ impl Host {
                 match key {
                     Command::Find => pane.find_in_transcript(window, cx),
                     Command::Composer => {
-                        if let Some(editor) = pane.editors.get(&owner) {
+                        if !pane.focus_inline_terminal(window, cx)
+                            && let Some(editor) = pane.editors.get(&owner)
+                        {
                             editor.read(cx).focus_handle(cx).focus(window, cx);
                         }
                     }

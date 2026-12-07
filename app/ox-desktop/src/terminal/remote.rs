@@ -131,6 +131,10 @@ impl Panel {
         self.running
     }
 
+    pub(crate) fn inline_focus(&self) -> Option<FocusHandle> {
+        self.is_running().then(|| self.focus.clone())
+    }
+
     fn connect(
         &mut self,
         host: Host,
@@ -467,7 +471,7 @@ impl Render for Panel {
                     true,
                     true,
                     cx.listener(|s, _, w, cx| {
-                        if s.send(Input::Run) {
+                        if s.preview.is_some() && s.send(Input::Run) {
                             s.preview = None;
                             s.status = "Starting…".into();
                         }

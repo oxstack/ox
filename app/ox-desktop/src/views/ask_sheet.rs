@@ -334,6 +334,7 @@ impl Workbench {
             if self.link.remote().is_none() {
                 if let Some(review) =
                     super::terminal_review::Review::approval(command, &store.profile().project)
+                    && review.local_available()
                 {
                     let source = super::terminal_review::Source::Approval {
                         id: id.clone(),
@@ -344,10 +345,9 @@ impl Workbench {
                     footer = footer.child(button(
                         p,
                         "terminal-approval",
-                        "Decline and review in OX terminal…",
+                        "Review in OX terminal…",
                         false,
-                        self.pending_local_command.is_none()
-                            && self.inline_terminal_available(thread),
+                        self.inline_terminal_available(thread),
                         cx.listener(move |s, _, _, cx| {
                             s.review_tool_command(source.clone(), review.clone(), cx);
                         }),

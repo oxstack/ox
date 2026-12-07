@@ -27,6 +27,7 @@ use std::{
 
 pub use ox_pty::TerminalCommand;
 type OnExit = Box<dyn FnOnce(Option<i32>, &mut App)>;
+pub(crate) type RequestApproval = Box<dyn Fn(&mut App) -> Result<(), String>>;
 pub fn open(
     project: PathBuf,
     command: Option<TerminalCommand>,
@@ -93,6 +94,8 @@ fn open_panel(
 
 pub(crate) struct Panel {
     inline: bool,
+    request_approval: Option<RequestApproval>,
+    awaiting_approval: bool,
     project: PathBuf,
     command: TerminalCommand,
     preview: String,
@@ -113,12 +116,13 @@ pub(crate) struct Panel {
 pub(crate) fn inline(
     project: PathBuf,
     mut command: TerminalCommand,
+    request_approval: Option<RequestApproval>,
     cx: &mut App,
 ) -> Result<Entity<Panel>, String> {
     command.resolve()?;
     let preview = command.preview()?;
     Ok(cx.new(|cx| {
-        Panel::new(
+        let mut panel = Panel::new(
             project,
             command,
             preview,
@@ -127,7 +131,9 @@ pub(crate) fn inline(
             None,
             true,
             cx,
-        )
+        );
+        panel.request_approval = request_approval;
+        panel
     }))
 }
 
@@ -391,6 +397,8 @@ impl Panel {
         .detach();
         Self {
             inline,
+            request_approval: None,
+            awaiting_approval: false,
             project,
             command,
             preview,
@@ -413,6 +421,10 @@ impl Panel {
         self.terminal.is_some()
     }
 
+    pub(crate) fn inline_focus(&self) -> Option<FocusHandle> {
+        self.is_running().then(|| self.focus.clone())
+    }
+
     pub(crate) fn probe(&self) -> serde_json::Value {
         serde_json::json!({
             "reviewing": self.prepare.is_some(),
@@ -423,7 +435,52 @@ impl Panel {
         })
     }
 
+    fn request_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaiting_approval {
+            return;
+        }
+        if let Some(request) = &self.request_approval {
+            match request(cx) {
+                Ok(()) => {
+                    self.request_approval = None;
+                    self.awaiting_approval = true;
+                    self.status =
+                        Some("Waiting for the host to decline the original command…".into());
+                }
+                Err(error) => self.status = Some(error),
+            }
+            cx.notify();
+        } else {
+            self.run(window, cx);
+        }
+    }
+
+    pub(crate) fn finish_approval(
+        &mut self,
+        accepted: bool,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !std::mem::take(&mut self.awaiting_approval) {
+            return;
+        }
+        if accepted {
+            self.status = None;
+            self.launch(focus, window, cx);
+        } else {
+            self.prepare = None;
+            self.status =
+                Some("The host did not confirm that it declined the original command.".into());
+            cx.notify();
+        }
+    }
+
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.launch(true, window, cx);
+    }
+
+    fn launch(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prepare) = self.prepare.take() else {
             return;
         };
@@ -456,7 +513,9 @@ impl Panel {
                 }
                 self.terminal = Some(terminal);
                 self.screen = Some(screen.clone());
-                self.focus.focus(window, cx);
+                if focus {
+                    self.focus.focus(window, cx);
+                }
                 let callback = self.on_exit.take();
                 cx.spawn(async move |view, cx| {
                     while updates.recv_async().await.is_ok() {
@@ -806,8 +865,8 @@ impl Render for Panel {
                                     "terminal-run",
                                     "Run",
                                     true,
-                                    self.prepare.is_some(),
-                                    cx.listener(|s, _, w, cx| s.run(w, cx)),
+                                    self.prepare.is_some() && !self.awaiting_approval,
+                                    cx.listener(|s, _, w, cx| s.request_run(w, cx)),
                                 ))
                                 .child(button(
                                     p,
