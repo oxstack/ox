@@ -25,7 +25,7 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | `arcade::status_pill(palette, Tone::*, "LABEL", cx)` | Every status indicator (`LIVE`, `RUNNING`, `READY`, `NEEDS YOU`, `PENDING`, `APPLIED`, `ACTIVE`, `CLOSED`). |
 | `arcade::banner(palette, Tone::*, "LABEL", msg, cx)` | Errors, warnings, notices, and recovery prompts (`3px` semantic left stripe on a bordered `panel` card). |
 | `arcade::primary_keycap(button(...), palette)` | At most **one** primary CTA per screen (`48pt` tall, `accent` fill, `3pt` `accent_dim` bottom key-cap bevel). The one exception is Home's start row, **New thread** and **New project**, in a wrapping row. Never style destructive actions as primary. |
-| `arcade::mono_well(palette, cx)` | Shell commands, PTY screens, paths, patches, and raw config (`nav` recessed fill, `1px` `line` border, `mono_font_family`). |
+| `arcade::mono_well(palette, cx)` | Shell commands, paths, patches and raw config use the theme mono. PTY screens use the same recessed surface and the [native terminal typeface and cell metrics](../../docs/design-system.md#native-terminal-typography). |
 | `arcade::eyebrow(palette, Tone::*, "LABEL", cx)` | Uppercase monospaced role/card eyebrow (`YOU`, `AGENT`, `PLAN`, `COMMAND`, `FILES`, `PROJECT`). |
 | `arcade::cartridge(palette, kind, vivid)` | 7×7 provider/worker icon (`arcade::cartridge_for_route(&route)` or `Cartridge::Worker`). |
 | `arcade::marquee(palette, hot, compact)` | Pixel OX cabinet marquee — root headers (`Home`) and the `Pair` hero only; never duplicate on the same screen. |

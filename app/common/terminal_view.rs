@@ -18,23 +18,59 @@ use std::{
     rc::Rc,
 };
 
-struct TerminalFonts;
+struct TerminalFonts {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    mobile_family: &'static str,
+}
 impl gpui::Global for TerminalFonts {}
 
-fn load_terminal_symbols(cx: &mut App) {
-    if !cx.has_global::<TerminalFonts>() {
-        let bytes = include_bytes!("assets/SymbolsNerdFontMono-Regular.ttf");
-        let _ = cx
-            .text_system()
-            .add_fonts(vec![std::borrow::Cow::Borrowed(bytes)]);
-        cx.set_global(TerminalFonts);
+fn load_terminal_fonts(cx: &mut App) {
+    if cx.has_global::<TerminalFonts>() {
+        return;
     }
+    use std::borrow::Cow;
+    let symbols =
+        Cow::Borrowed(include_bytes!("assets/SymbolsNerdFontMono-Regular.ttf").as_slice());
+    let fonts = vec![symbols];
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let (fonts, mobile_family) = {
+        #[cfg(target_os = "ios")]
+        let preferred = ["Menlo", "Courier New"];
+        #[cfg(target_os = "android")]
+        let preferred = [
+            "Droid Sans Mono",
+            "Roboto Mono",
+            "Noto Sans Mono",
+            "DejaVu Sans Mono",
+        ];
+
+        let installed = cx.text_system().all_font_names();
+        match preferred
+            .into_iter()
+            .find(|name| installed.iter().any(|family| family == name))
+        {
+            Some(family) => (fonts, family),
+            None => {
+                let mut fonts = fonts;
+                fonts.push(Cow::Borrowed(include_bytes!(
+                    "assets/LiberationMono-Regular.ttf"
+                )));
+                (fonts, "Liberation Mono")
+            }
+        }
+    };
+    let _ = cx.text_system().add_fonts(fonts);
+    cx.set_global(TerminalFonts {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        mobile_family,
+    });
 }
 
-pub(crate) fn cell_advance(cx: &App, font: &Font, font_size: Pixels) -> Pixels {
-    cx.text_system()
-        .advance(cx.text_system().resolve_font(font), font_size, 'M')
-        .map_or(font_size * 0.6, |advance| advance.width)
+pub(crate) fn cell_advance(window: &gpui::Window, font: &Font, font_size: Pixels) -> Pixels {
+    // Use the same cached native shaper and logical size that paint the glyphs.
+    // In particular CoreText's shaped positions are already in points on Retina.
+    let text = window.text_system();
+    text.layout_width(text.resolve_font(font), font_size, '0')
         .max(px(1.))
 }
 
@@ -242,6 +278,17 @@ impl Display {
         } else {
             (self.zoom + delta).clamp(-5, 8)
         };
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn mobile_font(&self, cx: &mut App) -> Font {
+        load_terminal_fonts(cx);
+        let default = cx.global::<TerminalFonts>().mobile_family;
+        let mut font = self.font(default);
+        if font.family.eq_ignore_ascii_case("monospace") {
+            font.family = default.into();
+        }
+        font
     }
 
     pub(crate) fn font(&self, default: impl Into<SharedString>) -> Font {
@@ -460,7 +507,7 @@ impl Display {
         motion: bool,
         cx: &mut Context<V>,
     ) -> impl IntoElement + use<V> {
-        load_terminal_symbols(cx);
+        load_terminal_fonts(cx);
         let [foreground, background, accent] = colors;
         let colors = [
             color(grid.presentation.foreground, foreground),

@@ -48,13 +48,14 @@ impl TerminalGridSmoke {
     pub(crate) fn new() -> Self {
         let grid = serde_json::from_str(
             r#"{
-            "size":[4,8],
+            "size":[5,8],
             "cursor":[1,6],
             "rows":[
                 {"cells":[{"t":"R","f":[255,0,0],"b":[0,0,255]},{"t":"E"},{"t":"D"},{},{},{},{},{}]},
                 {"cells":[{"t":"界","w":"d"},{"w":"c"},{"t":"é","v":true},{"t":"👩‍💻","w":"d"},{"w":"c"},{"t":"→","b":[0,0,255]},{"t":"X"},{"t":"󰆍"}]},
                 {"cells":[{"t":"┌"},{"t":"─"},{"t":"┬"},{"t":"─"},{"t":"┐"},{},{},{}]},
-                {"cells":[{"t":"└"},{"t":"─"},{"t":"┴"},{"t":"─"},{"t":"┘"},{},{},{}]}
+                {"cells":[{"t":"└"},{"t":"─"},{"t":"┴"},{"t":"─"},{"t":"┘"},{},{},{}]},
+                {"cells":[{"t":"W"},{"t":"i"},{"t":"0"},{"t":"."},{"t":"l"},{"t":"M"},{"t":"W"},{"t":"i"}]}
             ]
         }"#,
         )
@@ -64,11 +65,37 @@ impl TerminalGridSmoke {
 }
 
 impl Render for TerminalGridSmoke {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let font = self.1.font(cx.theme().mono_font_family.clone());
+        let font = self.1.mobile_font(cx);
         let font_size = cx.theme().mono_font_size;
-        let width = terminal_grid_view::cell_advance(cx, &font, font_size);
+        let width = terminal_grid_view::cell_advance(window, &font, font_size);
+        // An untracked run provides independent positions from CoreText or cosmic-text.
+        // A proportional family or an extra device-scale/zoom factor breaks this comparison.
+        let text = window.text_system();
+        let sample = "Wi0.lMWi";
+        for size in [font_size, font_size * 1.1] {
+            let advance = terminal_grid_view::cell_advance(window, &font, size);
+            let line = text.shape_line(
+                sample.into(),
+                size,
+                &[gpui::TextRun {
+                    len: sample.len(),
+                    font: font.clone(),
+                    ..Default::default()
+                }],
+                None,
+            );
+            for column in 0..=sample.len() {
+                let x = line.x_for_index(column);
+                assert!(
+                    (x - advance * column as f32).abs() < px(0.1),
+                    "{} {size:?}, column {column}: shaped x={x:?}, cell={advance:?}",
+                    font.family
+                );
+            }
+        }
+        let family = font.family.clone();
         arcade::mono_well(palette, cx)
             .w_full()
             .gap_0()
@@ -84,12 +111,12 @@ impl Render for TerminalGridSmoke {
             .child(
                 canvas(
                     |_, _, _| {},
-                    |bounds, (), _, _| {
+                    move |bounds, (), _, _| {
                         assert!(bounds.size.width > px(0.));
                         #[cfg(target_os = "ios")]
-                        eprintln!("OX Mobile painted the terminal grid");
+                        eprintln!("OX Mobile painted the terminal grid: {family} {font_size:?}, cell {width:?}");
                         #[cfg(target_os = "android")]
-                        log::info!("OX Mobile painted the terminal grid");
+                        log::info!("OX Mobile painted the terminal grid: {family} {font_size:?}, cell {width:?}");
                     },
                 )
                 .w_full()
