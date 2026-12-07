@@ -38,8 +38,7 @@ enum LoadState {
     Loading,
     Loaded(WorkspaceFile),
     Png {
-        image: Arc<Image>,
-        size: (u32, u32),
+        image: Entity<Arc<RenderImage>>,
         total_bytes: u64,
     },
     OutsideWorkspace {
@@ -64,8 +63,31 @@ pub(super) struct FilePreview {
     _task: Option<Task<()>>,
 }
 
+/// Decode once on the existing reader task. A preview owns its texture so
+/// opening a succession of files cannot fill GPUI's process-wide asset cache.
+struct PreparedFile {
+    file: WorkspaceFile,
+    image: Option<Arc<RenderImage>>,
+}
+
+impl PreparedFile {
+    fn new(mut file: WorkspaceFile, renderer: SvgRenderer) -> Result<Self, String> {
+        let image = file
+            .png
+            .take()
+            .map(|png| {
+                Image::from_bytes(ImageFormat::Png, png.into_bytes())
+                    .to_image_data(renderer)
+                    .map_err(|_| "Could not decode this PNG.".to_owned())
+            })
+            .transpose()?;
+        Ok(Self { file, image })
+    }
+}
+
 impl FilePreview {
-    fn apply_loaded(&mut self, mut file: WorkspaceFile) {
+    fn apply_loaded(&mut self, prepared: PreparedFile, cx: &mut App) {
+        let PreparedFile { file, image } = prepared;
         if file.matched_literal {
             self.link.line = None;
             self.link.path = file.path.clone();
@@ -87,10 +109,15 @@ impl FilePreview {
         };
         self.window_start = start;
         self.window_len = end.saturating_sub(start).max(PAGE_LINES);
-        self.state = if let Some(png) = file.png.take() {
+        self.state = if let Some(image) = image {
             LoadState::Png {
-                size: png.dimensions(),
-                image: Arc::new(Image::from_bytes(ImageFormat::Png, png.into_bytes())),
+                image: cx.new(|cx| {
+                    cx.on_release(|image: &mut Arc<RenderImage>, cx| {
+                        cx.drop_image(image.clone(), None)
+                    })
+                    .detach();
+                    image
+                }),
                 total_bytes: file.total_bytes,
             }
         } else {
@@ -309,9 +336,13 @@ impl Workbench {
                 self.file_preview_generation = self.file_preview_generation.wrapping_add(1);
                 let generation = self.file_preview_generation;
                 let path = existing.clone();
+                let renderer = cx.svg_renderer();
                 let task = cx.spawn_in(window, async move |view, cx| {
                     let result = cx
-                        .background_spawn(async move { read_local_preview(&path, matched_literal) })
+                        .background_spawn(async move {
+                            read_local_preview(&path, matched_literal)
+                                .and_then(|file| PreparedFile::new(file, renderer))
+                        })
                         .await;
                     let _ = view.update(cx, |s, cx| {
                         let Some(preview) = s
@@ -322,7 +353,7 @@ impl Workbench {
                             return;
                         };
                         match result {
-                            Ok(loaded) => preview.apply_loaded(loaded),
+                            Ok(loaded) => preview.apply_loaded(loaded, cx),
                             Err(err) => preview.state = LoadState::Error(err),
                         }
                         cx.notify();
@@ -396,12 +427,18 @@ impl Workbench {
         let generation = preview.generation;
         let host = self.link.clone();
         let project = self.project.clone();
+        let renderer = cx.svg_renderer();
         let path = preview.link.path.clone();
         let literal = preview.link.literal_path.clone();
         preview.state = LoadState::Loading;
         preview._task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = cx
-                .background_spawn(async move { host.read_workspace_file(project, path, literal) })
+                .background_spawn(async move {
+                    let file = host
+                        .read_workspace_file(project, path, literal)
+                        .map_err(|e| e.to_string())?;
+                    PreparedFile::new(file, renderer)
+                })
                 .await;
             let _ = view.update(cx, |s, cx| {
                 let Some(preview) = s
@@ -412,9 +449,8 @@ impl Workbench {
                     return;
                 };
                 match result {
-                    Ok(file) => preview.apply_loaded(file),
-                    Err(err) => {
-                        let message = err.to_string();
+                    Ok(file) => preview.apply_loaded(file, cx),
+                    Err(message) => {
                         preview.state = if workspace_preview::is_outside_workspace(&message) {
                             LoadState::OutsideWorkspace {
                                 message,
@@ -628,12 +664,11 @@ impl Workbench {
                     })
                     .into_any_element()
             }
-            LoadState::Png {
-                image,
-                size: (width, height),
-                total_bytes,
-            } => {
-                let display_height = px(*height as f32).min(max_height * 0.57);
+            LoadState::Png { image, total_bytes } => {
+                let image = image.read(cx);
+                let size = image.size(0);
+                let (width, height) = (u32::from(size.width), u32::from(size.height));
+                let display_height = px(height as f32).min(max_height * 0.57);
                 let image_box = div().relative().w_full().h(display_height).child(
                     img(image.clone())
                         .absolute()
