@@ -443,13 +443,6 @@ impl Store {
                 }
             }
         }
-        let mut parent = r.parent_thread_id.clone();
-        if let Some((nest, extra)) = self.host_annotations.get(id) {
-            if let (Some(target), Some(fields)) = (detail.as_object_mut(), extra.as_object()) {
-                target.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
-            parent = parent.or_else(|| nest.clone());
-        }
         if let Some(attachment) = self.memory_attachments.get(id) {
             detail["memory_attachment"] = json!(attachment);
         }
@@ -459,16 +452,30 @@ impl Store {
         if let Some(result) = t.and_then(|t| t.last_result.as_ref()) {
             detail["last_result"] = json!(result);
         }
-        SessionView {
+        let mut view = SessionView {
             id: r.id.clone(),
             title: r.title().into(),
-            parent,
+            parent: r.parent_thread_id.clone(),
             status: status.into(),
             updated_at: r.updated_at,
             capabilities: caps,
             detail,
+        };
+        self.apply_host_annotation(&mut view);
+        view
+    }
+
+    pub(super) fn apply_host_annotation(&self, view: &mut SessionView) {
+        if let Some((parent, extra)) = self.host_annotations.get(&view.id) {
+            if parent.is_some() || extra["origin"].is_object() {
+                view.parent.clone_from(parent);
+            }
+            if let (Some(target), Some(fields)) = (view.detail.as_object_mut(), extra.as_object()) {
+                target.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
         }
     }
+
     pub fn host_snapshot(&self, scope: &Scope) -> ScopeState {
         ScopeState {
             scope: scope.clone(),

@@ -236,10 +236,12 @@ impl SavedScope {
                 .sessions
                 .iter()
                 .map(|s| {
-                    let worker = s.origin.as_ref().map_or(s.worker, |origin| {
-                        origin.relation != ox_desk_core::origin::Relation::Handoff
-                            && origin.handoff.is_none()
-                    });
+                    let (worker, parent) = s
+                        .origin
+                        .as_ref()
+                        .map_or((s.worker, s.parent.as_deref()), |origin| {
+                            (origin.is_worker(), origin.local_catalog_parent())
+                        });
                     let mut detail = serde_json::json!({
                         "owned": true,
                         "recovered": true,
@@ -269,7 +271,7 @@ impl SavedScope {
                     SessionView {
                         id: s.id.clone(),
                         title: s.title.clone(),
-                        parent: s.parent.clone(),
+                        parent: parent.map(str::to_owned),
                         updated_at: s.updated_at,
                         status: if s.active { "interrupted" } else { "idle" }.into(),
                         // No process is open, so the thread shows Ended and a send reopens it.

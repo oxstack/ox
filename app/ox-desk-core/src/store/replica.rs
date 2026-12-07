@@ -119,7 +119,9 @@ fn bits<T: DeserializeOwned>(value: &Value) -> Option<T> {
 }
 pub fn row(view: &SessionView) -> Option<ThreadRow> {
     let mut row: ThreadRow = bits(&view.detail["row"])?;
-    row.parent_thread_id = view.parent.clone().or(row.parent_thread_id);
+    if view.parent.is_some() || view.detail["origin"].is_object() {
+        row.parent_thread_id.clone_from(&view.parent);
+    }
     row.worker = view.detail["worker"] == true;
     row.generated_title = bits(&view.detail["generated"]);
     row.unread = view.detail["unread"] == true;

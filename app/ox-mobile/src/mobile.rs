@@ -11330,9 +11330,13 @@ impl Mobile {
                             .and_then(|s| s.catalog_row(pid))
                             .map(|t| t.title().to_owned())
                     },
-                    |lookup| {
-                        self.catalog
-                            .resolve_parent(scope, lookup, self.projects_ui.history())
+                    |lookup, local_title| {
+                        self.catalog.resolve_parent(
+                            scope,
+                            lookup,
+                            local_title,
+                            self.projects_ui.history(),
+                        )
                     },
                 )
             });

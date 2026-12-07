@@ -4754,15 +4754,12 @@ fn annotate(
     let mut out: Notes = BTreeMap::new();
     for (id, entry) in workers.in_scope(scope) {
         let o = &entry.origin;
-        let nests = o.relation != Relation::Handoff && o.handoff.is_none();
         let e = out.entry(id.to_owned()).or_default();
-        if nests {
-            e.0 = o.parent.scope.as_ref().and(o.parent.session.clone());
-        }
+        e.0 = o.local_catalog_parent().map(str::to_owned);
         e.1.insert("origin".into(), json!(o));
         e.1.insert("worker_marks".into(), json!(entry.marks));
         e.1.insert("worker_model".into(), crate::workers::model_report(entry));
-        e.1.insert("worker".into(), nests.into());
+        e.1.insert("worker".into(), o.is_worker().into());
     }
     for summary in data
         .worker_notices
@@ -4917,8 +4914,13 @@ fn restore_row(row: &mut wire::SessionView, saved: &wire::SessionView) {
     }
     row.detail["owned"] = true.into();
     row.detail["recovered"] = true.into();
-    if row.parent.is_none() {
-        row.parent.clone_from(&saved.parent);
+    if !row.detail["origin"].is_object() {
+        if saved.detail["origin"].is_object() {
+            row.parent.clone_from(&saved.parent);
+            row.detail["worker"] = saved.detail["worker"].clone();
+        } else if row.parent.is_none() {
+            row.parent.clone_from(&saved.parent);
+        }
     }
     for key in [
         "resume_access",
