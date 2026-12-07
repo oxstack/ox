@@ -13,25 +13,7 @@ pub fn approved_sudo(approval: &CommandApproval) -> Option<(&Path, Vec<String>)>
 /// A paired command handoff deliberately supports literal sudo invocations
 /// only. The execution host resolves and displays the executable before Run.
 fn reviewed_sudo(command: &str) -> Option<Vec<String>> {
-    let words = literal_words(command)?;
-    let argv = match words.as_slice() {
-        [shell, option, script]
-            if matches!(
-                shell.as_str(),
-                "sh" | "bash"
-                    | "zsh"
-                    | "/bin/sh"
-                    | "/bin/bash"
-                    | "/bin/zsh"
-                    | "/usr/bin/sh"
-                    | "/usr/bin/bash"
-                    | "/usr/bin/zsh"
-            ) && matches!(option.as_str(), "-c" | "-lc") =>
-        {
-            literal_words(script)?
-        }
-        _ => words,
-    };
+    let argv = literal_words(command)?;
     if !matches!(
         argv.first()?.as_str(),
         "sudo" | "/usr/bin/sudo" | "/bin/sudo"
@@ -94,7 +76,7 @@ mod tests {
     #[test]
     fn accepts_literal_sudo_and_preserves_argument_boundaries() {
         assert_eq!(
-            reviewed_sudo(r#"/bin/bash -lc "sudo -u root -- printf 'hello world'""#).unwrap(),
+            reviewed_sudo("sudo -u root -- printf 'hello world'").unwrap(),
             ["sudo", "-u", "root", "--", "printf", "hello world"]
         );
         assert_eq!(
@@ -136,6 +118,7 @@ mod tests {
             "sudo cat $HOME/file",
             "sudo cat `pwd`",
             "sudo echo id\n",
+            r#"/bin/bash -lc "sudo id""#,
             r#"/bin/bash -lc "touch x; sudo id""#,
         ] {
             assert!(reviewed_sudo(command).is_none(), "{command}");

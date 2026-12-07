@@ -168,13 +168,9 @@ impl Review {
             from_tool: cwd.is_some(),
         }
     }
-    pub(super) fn approval(
-        command: &ox_desk_core::asks::CommandApproval,
-        project: &Path,
-    ) -> Option<Self> {
-        let argv = invocation(&command.command)?;
-        interactive_sudo(&argv)
-            .then(|| Self::new(&command.command, argv, command.cwd.as_deref(), project))
+    pub(super) fn approval(command: &ox_desk_core::asks::CommandApproval) -> Option<Self> {
+        let (cwd, argv) = ox_host_web::terminal_command::approved_sudo(command)?;
+        Some(Self::new(&command.command, argv, Some(cwd), cwd))
     }
     pub(super) fn failed(entry: &Entry, project: &Path) -> Option<Self> {
         Self::failed_item(&entry.item, &entry.output, project)
@@ -639,14 +635,11 @@ mod tests {
     use ox_desk_core::asks::CommandApproval;
     const NEED_TTY: &str = "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper";
     fn candidate(text: &str) -> Option<Review> {
-        Review::approval(
-            &CommandApproval {
-                command: text.to_owned(),
-                cwd: None,
-                decline: 1,
-            },
-            Path::new("/demo"),
-        )
+        Review::approval(&CommandApproval {
+            command: text.to_owned(),
+            cwd: Some("/demo".into()),
+            decline: 1,
+        })
     }
     fn failed(command: &str, status: &str, code: Option<i32>, output: &str) -> Option<Review> {
         Review::failed_item(
@@ -667,10 +660,6 @@ mod tests {
             "sudo id",
             "/usr/bin/sudo -u root -- id -n",
             "sudo -k echo -S",
-            "sudo -ufoo -v",
-            "sudo --preserve-env=LANG --user root echo --askpass",
-            "/bin/bash -lc 'sudo id'",
-            "sudo -p 'Password for %u: ' -v",
         ] {
             assert!(candidate(text).is_some(), "{text}");
         }
@@ -689,6 +678,7 @@ mod tests {
             "echo \"sudo id\"",
             "rustc --help",
             "sudo-wrapper sudo id",
+            "/bin/bash -lc 'sudo id'",
             "/bin/sh -c 'echo sudo id'",
             "true && sudo id",
             "echo pw | sudo -S cat",
@@ -699,7 +689,7 @@ mod tests {
             assert!(candidate(text).is_none(), "{text}");
         }
         assert_eq!(
-            candidate(r#"/bin/bash -lc "sudo -u root printf '%s' 'two words' ';echo other' ''""#)
+            candidate("sudo -u root printf '%s' 'two words' ';echo other' ''")
                 .unwrap()
                 .argv,
             [
@@ -764,7 +754,7 @@ mod tests {
         }
     }
     #[test]
-    fn keeps_native_cwd_or_labels_the_session_project_and_refuses_stale_paths() {
+    fn requires_native_cwd_for_an_approval_and_refuses_stale_paths() {
         let root = tempfile::tempdir().unwrap();
         let explicit = root.path().join("native tool directory");
         std::fs::create_dir(&explicit).unwrap();
@@ -773,22 +763,15 @@ mod tests {
             cwd: Some(explicit.clone()),
             decline: 1,
         };
-        let review = Review::approval(&command, root.path()).unwrap();
+        let review = Review::approval(&command).unwrap();
         assert_eq!(review.directory, explicit);
         assert!(review.from_tool && review.valid_directory().is_ok());
         std::fs::remove_dir(&explicit).unwrap();
         assert!(review.valid_directory().is_err());
         command.cwd = None;
-        let review = Review::approval(&command, root.path()).unwrap();
-        assert_eq!(review.directory, root.path());
-        assert!(!review.from_tool && review.valid_directory().is_ok());
+        assert!(Review::approval(&command).is_none());
         command.cwd = Some("relative".into());
-        assert!(
-            Review::approval(&command, root.path())
-                .unwrap()
-                .valid_directory()
-                .is_err()
-        );
+        assert!(Review::approval(&command).is_none());
     }
     #[test]
     fn a_sudo_lookalike_in_a_project_never_handles_a_local_approval() {

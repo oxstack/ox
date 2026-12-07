@@ -332,8 +332,7 @@ impl Workbench {
             && let Some(token) = store.command_review_token(&id)
         {
             if self.link.remote().is_none() {
-                if let Some(review) =
-                    super::terminal_review::Review::approval(command, &store.profile().project)
+                if let Some(review) = super::terminal_review::Review::approval(command)
                     && review.local_available()
                 {
                     let source = super::terminal_review::Source::Approval {
