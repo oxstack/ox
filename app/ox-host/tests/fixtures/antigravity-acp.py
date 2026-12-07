@@ -96,6 +96,8 @@ def ask(key):
     tool = {"toolCallId": key, "title": "Review fixture command", "kind": "execute",
             "status": "pending"}
     update("tool_call", **tool)
+    if key == "approve-first":
+        tool["rawInput"] = {"CommandLine": "sudo id", "Cwd": os.getcwd()}
     options = [{"optionId": "allow-once", "kind": "allow_once", "name": "Allow once"},
                {"optionId": "reject-once", "kind": "reject_once", "name": "Reject once"}]
     send(id=key, method="session/request_permission",

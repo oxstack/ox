@@ -485,6 +485,30 @@ impl ToolUpdate {
             .unwrap_or("Tool")
     }
 
+    fn reviewed_command(&self) -> Option<(String, PathBuf)> {
+        if self.field("kind") != "execute" || self.id.starts_with("interaction_") {
+            return None;
+        }
+        let raw = self.field("rawInput");
+        let unambiguous = |fields: &[&str]| {
+            let mut supplied = fields.iter().filter_map(|key| raw.get(*key));
+            let first = supplied.next()?.as_str().filter(|text| !text.is_empty())?;
+            supplied
+                .all(|value| value.as_str() == Some(first))
+                .then_some(first)
+        };
+        let command = unambiguous(&["CommandLine", "command_line", "commandLine", "command"])?;
+        let cwd = unambiguous(&[
+            "Cwd",
+            "WorkingDirectory",
+            "working_dir",
+            "workingDir",
+            "cwd",
+        ])?;
+        let cwd = PathBuf::from(cwd);
+        cwd.is_absolute().then(|| (command.into(), cwd))
+    }
+
     fn command(&self) -> Option<&str> {
         field_text(
             self.field("rawInput"),
@@ -670,30 +694,27 @@ pub(super) struct Permission {
     pub tool_id: String,
     pub title: String,
     pub detail: String,
-    pub command: Option<(String, Option<PathBuf>)>,
+    pub command: Option<crate::asks::CommandApproval>,
     pub choices: Vec<PermissionChoice>,
-    pub is_question: bool,
 }
 
 pub(super) struct PermissionChoice {
     pub id: String,
     pub label: String,
-    pub reject: bool,
+    reject_once: bool,
     pub detail: Option<String>,
 }
 
 pub(super) fn permission(mut params: Value) -> Option<Permission> {
     let session = params["sessionId"].as_str()?.to_owned();
     let tool = ToolUpdate::new(params.get_mut("toolCall")?.take())?;
-    // Antigravity's legacy tool interaction uses the same ACP request for multiple choice questions.
-    let is_question = tool.id.starts_with("interaction_");
     let mut seen = HashSet::new();
-    let choices = params["options"]
-        .as_array()?
+    let options = params["options"].as_array()?;
+    let choices: Vec<_> = options
         .iter()
         .filter_map(|option| {
             let kind = option["kind"].as_str();
-            let reject = matches!(kind, Some("reject_once" | "reject_always"));
+            let reject_once = kind == Some("reject_once");
             let id = option["optionId"].as_str()?.to_owned();
             if id.is_empty() || !seen.insert(id.clone()) {
                 return None;
@@ -708,26 +729,36 @@ pub(super) fn permission(mut params: Value) -> Option<Permission> {
             Some(PermissionChoice {
                 id,
                 label,
-                reject,
+                reject_once,
                 detail,
             })
         })
         .collect();
-    let command = tool
-        .command()
-        .map(|command| (command.to_owned(), tool.cwd()));
+    let mut rejects = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, option)| option.reject_once);
+    let command = match (rejects.next(), rejects.next()) {
+        (Some((decline, _)), None) if choices.len() == options.len() => tool
+            .reviewed_command()
+            .map(|(command, cwd)| crate::asks::CommandApproval {
+                command,
+                cwd: Some(cwd),
+                decline,
+            }),
+        _ => None,
+    };
     Some(Permission {
         session,
         title: tool.title().into(),
-        detail: command
-            .as_ref()
-            .map(|(command, _)| command.clone())
+        detail: tool
+            .command()
+            .map(str::to_owned)
             .or_else(|| tool.output())
             .unwrap_or_default(),
         tool_id: tool.id,
         command,
         choices,
-        is_question,
     })
 }
 
@@ -907,15 +938,68 @@ mod tests {
         assert_eq!(request.tool_id, "shell");
         assert_eq!(request.title, "List files");
         assert_eq!(request.detail, "ls");
-        assert_eq!(request.command, Some(("ls".into(), None)));
-        assert!(!request.is_question);
+        assert_eq!(request.command, None);
         assert_eq!(request.choices[0].id, "once");
         assert_eq!(request.choices[0].label, "Allow this time");
-        assert!(request.choices[1].reject);
+        assert!(request.choices[1].reject_once);
         assert_eq!(
             request.choices[2].detail.as_deref(),
             Some("Apply to later commands too")
         );
+    }
+
+    #[test]
+    fn terminal_permission_uses_exact_execution_input_and_one_shot_reject() {
+        let params = json!({
+            "sessionId": "s",
+            "toolCall": {
+                "toolCallId": "run",
+                "kind": "execute",
+                "title": "Do not use the displayed title",
+                "rawInput": {"CommandLine": "sudo id", "Cwd": "/work/project"},
+            },
+            "options": [
+                {"optionId": "never", "kind": "reject_always"},
+                {"optionId": "run", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+        });
+        let command = permission(params.clone()).unwrap().command.unwrap();
+        assert_eq!(command.command, "sudo id");
+        assert_eq!(
+            command.cwd.as_deref(),
+            Some(std::path::Path::new("/work/project"))
+        );
+        assert_eq!(command.decline, 2);
+
+        for (field, invalid) in [
+            ("/toolCall/kind", json!("read")),
+            ("/toolCall/toolCallId", json!("interaction_run")),
+            (
+                "/toolCall/rawInput",
+                json!({"CommandLine": "sudo id", "Cwd": "relative"}),
+            ),
+            ("/toolCall/rawInput", json!({"CommandLine": "sudo id"})),
+            (
+                "/toolCall/rawInput",
+                json!({"CommandLine": "sudo id", "command": "sudo whoami", "Cwd": "/work/project"}),
+            ),
+            ("/options/2/kind", json!("reject_always")),
+            ("/options/0/kind", json!("reject_once")),
+            ("/options/0/optionId", json!("deny")),
+        ] {
+            let mut request = params.clone();
+            *request.pointer_mut(field).unwrap() = invalid;
+            assert!(permission(request).unwrap().command.is_none(), "{field}");
+        }
+
+        let mut result_only = params;
+        result_only["toolCall"]["rawInput"] = Value::Null;
+        result_only["toolCall"]["rawOutput"] =
+            json!({"commandLine": "sudo id", "workingDir": "/work/project"});
+        let result_only = permission(result_only).unwrap();
+        assert_eq!(result_only.detail, "sudo id");
+        assert!(result_only.command.is_none());
     }
 
     #[test]
