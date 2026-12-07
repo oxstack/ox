@@ -5880,6 +5880,7 @@ dependencies = [
  "ox-host-service",
  "ox-host-web",
  "ox-memory",
+ "ox-worktree",
  "qrcode",
  "reqwest 0.12.28",
  "ring",
@@ -6012,6 +6013,13 @@ name = "ox-terminal-grid"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "ox-worktree"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

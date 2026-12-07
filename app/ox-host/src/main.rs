@@ -31,6 +31,7 @@ mod worker_notices;
 mod worker_placement;
 mod workers;
 mod workspace_files;
+mod worktrees;
 mod yolo;
 
 use engine::{Engine, Message};

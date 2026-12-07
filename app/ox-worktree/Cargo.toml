@@ -1,0 +1,11 @@
+[package]
+name = "ox-worktree"
+version = "0.1.0"
+edition = "2024"
+description = "Git worktrees for OX sessions: create, inspect and remove"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+tempfile = "3"

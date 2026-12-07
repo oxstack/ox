@@ -24,6 +24,7 @@ If something is off
   ox send <id> \"msg\"  Send information to a live session on this OX host
   ox end <id>        End a session (or --idle, --all); ox ps shows the ids
   ox weather [--json]  Weather for your timezone's city (MET Norway; OX_WEATHER=0 turns it off)
+  ox worktree [list] What the repository's Git worktrees hold, and `new`/`rm`
   ox memory <cmd>    Inspect, search, pin, or edit persistent OX memories
   ox routine <cmd>   Schedule, run, and inspect OX routines
 

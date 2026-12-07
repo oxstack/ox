@@ -227,6 +227,32 @@ pub enum Client {
     NewScratch {
         id: String,
     },
+    /// Make a Git worktree for one session of `project`, on a branch `ox/<name>` started
+    /// from the project's committed `HEAD`. Send only to a host that lists `WORKTREES`.
+    /// Answered by `Server::Worktree` or `Server::Error { id: Some(id) }`. The client then
+    /// opens the returned path like any other checkout.
+    NewWorktree {
+        id: String,
+        project: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Every Git worktree of `project`'s repository, with what each one holds. Send only
+    /// to a host that lists `WORKTREES`. Answered by `Server::Worktrees`.
+    Worktrees {
+        id: String,
+        project: PathBuf,
+    },
+    /// Remove one worktree of `project`'s repository, keeping its branch. `force` is the
+    /// acknowledgement that uncommitted or ignored files in it are discarded. Send only
+    /// to a host that lists `WORKTREES`. Answered by `Server::WorktreeRemoved`.
+    RemoveWorktree {
+        id: String,
+        project: PathBuf,
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
+    },
     /// Read a bounded preview of a file or directory inside a known project or one of
     /// its git worktrees. Send only to a host that lists `WORKSPACE_FILES`. Answered by
     /// `Server::WorkspaceFile` or `Server::Error { id: Some(id) }`.
@@ -432,6 +458,10 @@ pub const PROJECTS_REPAIR: &str = "projects_repair";
 /// Hosts that accept `Client::NewScratch`.
 pub const SCRATCH: &str = "scratch_threads";
 
+/// Hosts that accept `Client::NewWorktree`, `Client::Worktrees` and
+/// `Client::RemoveWorktree`, and store `Project::new_session`.
+pub const WORKTREES: &str = "worktrees";
+
 /// Hosts that accept `Client::ReadWorkspaceFile`.
 pub const WORKSPACE_FILES: &str = "workspace_files";
 
@@ -468,12 +498,49 @@ pub struct Project {
     pub pinned_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<ProjectWorkers>,
+    /// Where a new session of this project starts. Absent is `Checkout`, which is what
+    /// stock Codex and Claude Code do: the project's own folder. `Worktree` makes each
+    /// new session run in its own Git worktree under the repository's `.worktrees`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session: Option<SessionStart>,
     /// Reported by the host, never stored: entries of the host's `[workers]
     /// yolo_grant_projects` (in `codeox.toml`) that lie inside this project's folders.
     /// They grant YOLO to sessions working in exactly that folder, whatever
     /// `workers.yolo_grant` says. Read-only; an edit ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub yolo_grant_folders: Vec<PathBuf>,
+}
+
+/// Where a new session of a project starts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStart {
+    /// The project's own checkout. The stock behaviour, and the default.
+    #[default]
+    Checkout,
+    /// A Git worktree of the repository, one per session, under `.worktrees/`.
+    Worktree,
+}
+
+/// One worktree of a project's repository, as the host reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    /// The short branch name; None for a detached checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit it currently holds.
+    pub head: String,
+    /// The repository's own checkout, which OX never removes.
+    pub main: bool,
+    /// The branch is one OX made for a session (`ox/...`).
+    pub ox: bool,
+    /// Staged, modified or untracked entries.
+    pub dirty: usize,
+    /// Ignored entries, such as build output or a local `.env`.
+    pub ignored: usize,
 }
 
 /// Hosts that apply `ProjectWorkers` rules to the OX workers a project's sessions start.
@@ -610,6 +677,9 @@ pub enum ProjectEdit {
         folders: Option<Vec<PathBuf>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workers: Option<ProjectWorkers>,
+        /// Where new sessions start. `checkout` is the same as leaving it unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_session: Option<SessionStart>,
     },
     Pin {
         project: String,
@@ -750,6 +820,24 @@ pub enum Server {
     /// A new empty scratch folder on the host, listed as an unassigned checkout from now
     /// on. Answers `Client::NewScratch`.
     Scratch {
+        id: String,
+        path: PathBuf,
+    },
+    /// A new Git worktree for one session. Answers `Client::NewWorktree`.
+    Worktree {
+        id: String,
+        path: PathBuf,
+        branch: String,
+        /// The commit the worktree was started from.
+        base: String,
+    },
+    /// Every worktree of a repository. Answers `Client::Worktrees`.
+    Worktrees {
+        id: String,
+        worktrees: Vec<WorktreeInfo>,
+    },
+    /// A removed worktree, whose branch is kept. Answers `Client::RemoveWorktree`.
+    WorktreeRemoved {
         id: String,
         path: PathBuf,
     },

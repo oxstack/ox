@@ -1,0 +1,263 @@
+//! `ox worktree`: inspect, create and clean up the Git worktrees sessions run in.
+//!
+//! Creating and removing is explicit. A worktree with uncommitted changes or ignored
+//! files (build output, a local `.env`, a database) is never removed without `--force`,
+//! and its branch is always kept, so committed work stays reachable.
+use crate::provider::RelayError;
+use ox_worktree::Changes;
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn run(args: &[OsString]) -> Result<u8, RelayError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_in(args, &cwd)
+}
+
+fn run_in(args: &[OsString], cwd: &Path) -> Result<u8, RelayError> {
+    let (command, rest) = match args.first().and_then(|a| a.to_str()) {
+        None => ("list", &args[..]),
+        Some("-h" | "--help" | "help") => {
+            usage();
+            return Ok(0);
+        }
+        Some("list" | "ls") => ("list", &args[1..]),
+        Some("new" | "add") => ("new", &args[1..]),
+        Some("rm" | "remove" | "delete") => ("rm", &args[1..]),
+        Some(other) => {
+            return Err(format!(
+                "Unknown worktree subcommand '{other}'. Run `ox worktree --help`."
+            )
+            .into());
+        }
+    };
+    let mut dir = cwd.to_path_buf();
+    let mut json = false;
+    let mut force = false;
+    let mut name: Option<String> = None;
+    let mut path: Option<PathBuf> = None;
+    let mut args = rest.iter().map(|a| a.to_string_lossy().into_owned()).peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-C" => {
+                let Some(next) = args.next() else {
+                    return Err("-C needs a directory.".into());
+                };
+                dir = PathBuf::from(next);
+            }
+            "--json" if command == "list" => json = true,
+            "--force" | "-f" if command == "rm" => force = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("Unknown option {flag} for `ox worktree {command}`.").into());
+            }
+            other if command == "new" && name.is_none() => name = Some(other.to_owned()),
+            other if command == "rm" && path.is_none() => path = Some(PathBuf::from(other)),
+            other => {
+                return Err(format!("Unexpected argument {other} for `ox worktree {command}`.").into());
+            }
+        }
+    }
+    let project = ox_worktree::repo_root(&dir).map_err(RelayError::from)?;
+    match command {
+        "list" => list(&project, json),
+        "new" => new(&project, name.as_deref()),
+        _ => {
+            let Some(path) = path else {
+                return Err("Name the worktree to remove: `ox worktree rm PATH`.".into());
+            };
+            remove(&project, &path, force)
+        }
+    }
+}
+
+fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
+    let worktrees = ox_worktree::list(project).map_err(RelayError::from)?;
+    let rows: Vec<_> = worktrees
+        .iter()
+        .map(|w| {
+            let changes = ox_worktree::changes(&w.path).unwrap_or_default();
+            (w, changes)
+        })
+        .collect();
+    if json {
+        let entries: Vec<_> = rows
+            .iter()
+            .map(|(w, c)| {
+                serde_json::json!({
+                    "path": w.path,
+                    "branch": w.branch,
+                    "head": w.head,
+                    "main": w.main,
+                    "ox": w.ox,
+                    "dirty": c.dirty,
+                    "ignored": c.ignored,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(0);
+    }
+    let branch_width = rows
+        .iter()
+        .map(|(w, _)| w.branch.as_deref().unwrap_or("detached").len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    let state_width = rows
+        .iter()
+        .map(|(_, c)| state(*c).len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    println!(
+        "{:<branch_width$}  {:<state_width$}  PATH",
+        "BRANCH", "STATE"
+    );
+    for (worktree, changes) in &rows {
+        println!(
+            "{:<branch_width$}  {:<state_width$}  {}",
+            worktree.branch.as_deref().unwrap_or("detached"),
+            state(*changes),
+            worktree.path.display()
+        );
+    }
+    let linked: Vec<_> = rows.iter().filter(|(w, _)| !w.main).collect();
+    if !linked.is_empty() {
+        let clean = linked.iter().filter(|(_, c)| c.clean()).count();
+        let dirty = linked.iter().filter(|(_, c)| c.dirty > 0).count();
+        let ignored = linked
+            .iter()
+            .filter(|(_, c)| c.dirty == 0 && c.ignored > 0)
+            .count();
+        println!(
+            "\n{} {}: {} clean, {} with uncommitted work, {} with ignored files only",
+            linked.len(),
+            if linked.len() == 1 {
+                "worktree"
+            } else {
+                "worktrees"
+            },
+            clean,
+            dirty,
+            ignored
+        );
+        if clean > 0 {
+            println!("Clean ones are removed with `ox worktree rm PATH`.");
+        }
+    }
+    Ok(0)
+}
+
+fn state(changes: Changes) -> String {
+    match (changes.dirty, changes.ignored) {
+        (0, 0) => "clean".to_owned(),
+        (dirty, 0) => format!("{dirty} uncommitted"),
+        (0, ignored) => format!("{ignored} ignored"),
+        (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
+    }
+}
+
+fn new(project: &Path, name: Option<&str>) -> Result<u8, RelayError> {
+    let made = ox_worktree::create(project, name).map_err(RelayError::from)?;
+    eprintln!(
+        "Created {} from {}, in {}.",
+        made.branch,
+        &made.base[..made.base.len().min(12)],
+        made.path.display()
+    );
+    println!("{}", made.path.display());
+    Ok(0)
+}
+
+fn remove(project: &Path, path: &Path, force: bool) -> Result<u8, RelayError> {
+    let canonical = path.canonicalize().ok();
+    let branch = ox_worktree::list(project).ok().and_then(|all| {
+        all.into_iter()
+            .find(|w| Some(&w.path) == canonical.as_ref())
+            .and_then(|w| w.branch)
+    });
+    ox_worktree::remove(project, path, force).map_err(RelayError::from)?;
+    match branch {
+        Some(branch) => eprintln!("Removed {}. Branch {branch} is kept.", path.display()),
+        None => eprintln!("Removed {}.", path.display()),
+    }
+    Ok(0)
+}
+
+fn usage() {
+    println!(
+        "ox worktree [list] [--json] [-C DIR]   the worktrees of this repository, and what they hold
+  ox worktree new [NAME] [ -C DIR]      make one from HEAD on branch ox/NAME (dated without a name)
+  ox worktree rm PATH [-C DIR] [--force]
+                                        remove one, keeping its branch; --force discards
+                                        uncommitted and ignored files in it
+
+A worktree with uncommitted changes or ignored files is never removed without
+--force. The branch always stays, so committed work remains reachable."
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-C", dir.to_str().unwrap()])
+            .args(["-c", "user.email=ox@example.com", "-c", "user.name=OX"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        git(&root, &["init", "-q", "."]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        (tmp, root)
+    }
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_folder_outside_git_is_a_sentence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let error = run_in(&args(&["list"]), tmp.path()).unwrap_err();
+        assert!(error.to_string().contains("not inside a Git repository"));
+    }
+
+    #[test]
+    fn new_prints_the_path_and_refuses_a_dirty_removal_then_forces_it() {
+        let (_tmp, root) = repo();
+        assert_eq!(run_in(&args(&["new", "Fix Login"]), &root).unwrap(), 0);
+        let path = root.join(".worktrees/fix-login");
+        assert!(path.is_dir());
+        fs::write(path.join("notes.txt"), "x").unwrap();
+        let error = run_in(
+            &args(&["rm", path.to_str().unwrap()]),
+            &root,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("uncommitted"));
+        assert!(path.is_dir());
+        run_in(
+            &args(&["rm", path.to_str().unwrap(), "--force"]),
+            &root,
+        )
+        .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_unknown_subcommand_names_the_command() {
+        let (_tmp, root) = repo();
+        let error = run_in(&args(&["explode"]), &root).unwrap_err();
+        assert!(error.to_string().contains("ox worktree --help"));
+    }
+}
