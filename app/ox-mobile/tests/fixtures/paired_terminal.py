@@ -164,8 +164,6 @@ class Simulator:
 def check_preview(args, artifacts, root, env, state, origin, port):
     project = root / "project"
     project.mkdir()
-    subprocess.run([args.host.resolve(), "project", "create", "Preview", project],
-                   env=env, check=True, capture_output=True, timeout=15)
     outside = root / "outside.png"
     preview_png.write(outside)
     profile = Path(env["CODEX_HOME"]) / "codeox.toml"

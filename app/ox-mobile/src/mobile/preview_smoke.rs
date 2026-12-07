@@ -12,7 +12,7 @@ use gpui::{
 };
 use ox_desk_core::{
     actions::Action,
-    host_protocol::{Cursor, Scope, ScopeState, Server, SessionView},
+    host_protocol::{Cursor, ProjectEdit, Scope, ScopeState, Server, SessionView},
     links::LinkEvent,
     runtime::Route,
     store::{Profile, Store},
@@ -78,10 +78,20 @@ impl Mobile {
     ) {
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |app, cx| {
+            let folder = fixture.project.clone();
             let client = executor
-                .spawn(async move { config.pair() })
-                .await
-                .expect("pair preview phone");
+                .spawn(async move {
+                    let client = config.pair().expect("pair preview phone");
+                    // Use the connected host. This fixture folder has no Git remote to discover.
+                    let created = crate::remote::edit_project(client.clone(), ProjectEdit::Create {
+                        name: "Preview".into(),
+                        repository: Some("example/preview".into()),
+                        folders: vec![folder.clone()],
+                    }, None).expect("register preview project on the paired host");
+                    assert!(created.projects.iter().any(|p| p.folders.contains(&folder)));
+                    client
+                })
+                .await;
             app.update_in(cx, |app, window, cx| {
                 app.abandon_host(window, cx);
                 let scope = Scope {
