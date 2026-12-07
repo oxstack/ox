@@ -1289,25 +1289,33 @@ mod tests {
     }
 
     #[test]
-    fn all_nine_runtime_pairs_resolve_the_same_lead_in_live_and_saved_mobile_views() {
+    fn all_worker_runtime_pairs_resolve_the_same_lead_in_live_and_saved_mobile_views() {
         use ox_desk_core::{
             host_protocol::{Cursor, ScopeState, Server},
             links::LinkEvent,
             store::Profile,
         };
-        const RUNTIMES: [Runtime; 3] = [Runtime::Codex, Runtime::Claude, Runtime::Antigravity];
+        let runtimes: Vec<_> = Runtime::ALL
+            .into_iter()
+            .filter(|runtime| runtime.supports_workers())
+            .collect();
+        let route = |runtime: Runtime| {
+            let alias = (runtime == Runtime::OpenCode).then(|| "fixture/model".to_owned());
+            runtime.route(alias)
+        };
         let wire = |frame: Server| {
             serde_json::from_slice::<Server>(&serde_json::to_vec(&frame).unwrap()).unwrap()
         };
-        for lead_runtime in RUNTIMES {
-            for worker_runtime in RUNTIMES {
-                let lead = scope("/project", lead_runtime.route(None));
-                let worker = scope("/worktree", worker_runtime.route(None));
-                let wrong_runtime = RUNTIMES
-                    .into_iter()
+        for &lead_runtime in &runtimes {
+            for &worker_runtime in &runtimes {
+                let lead = scope("/project", route(lead_runtime));
+                let worker = scope("/worktree", route(worker_runtime));
+                let wrong_runtime = runtimes
+                    .iter()
+                    .copied()
                     .find(|runtime| *runtime != lead_runtime)
                     .unwrap();
-                let wrong_route = scope("/project", wrong_runtime.route(None));
+                let wrong_route = scope("/project", route(wrong_runtime));
                 for (format, parent_scope, parent_runtime) in [
                     ("hosted", Some(lead.clone()), Some(lead_runtime)),
                     ("terminal", None, Some(lead_runtime)),
