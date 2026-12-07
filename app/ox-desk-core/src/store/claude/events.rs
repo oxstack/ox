@@ -225,6 +225,11 @@ impl Store {
             // The host outbox owns uncertain notices. Only human messages belong in the composer.
             unsent.retain(|(id, _, _)| id != &uuid);
         }
+        if let Some(effort) = p.selected_effort.take() {
+            self.claude_mut()
+                .resume_efforts
+                .insert(owner.into(), effort);
+        }
         if !unsent.is_empty() {
             self.ended_threads.insert(owner.into());
             if p.started_new {
@@ -238,11 +243,6 @@ impl Store {
             }
             if let Some(model) = p.selected_model.take() {
                 self.resume_models.insert(owner.into(), model);
-            }
-            if let Some(effort) = p.selected_effort.take() {
-                self.claude_mut()
-                    .resume_efforts
-                    .insert(owner.into(), effort);
             }
         }
         self.restore_claude_drafts(owner, unsent);
@@ -1968,14 +1968,26 @@ mod tests {
         assert_eq!(efforts, ["low", "medium", "high", "xhigh", "max"]);
         assert!(caps.models["haiku"].efforts.is_empty());
 
-        // Draft effort choice validates against advertised efforts.
+        // Draft effort choice preserves the advertised default model so subsequent effort
+        // changes validate against that model rather than an empty model string.
         s.state = Connection::Ready;
+        assert!(s.next_options.is_none());
+        let default_model = s.options(None).model;
+        assert_eq!(default_model, "default");
         s.choose(
             None,
             crate::store::routes_thread::Choice::Effort("high".into()),
         )
         .unwrap();
+        assert_eq!(s.options(None).model, default_model);
         assert_eq!(s.options(None).effort.as_deref(), Some("high"));
+        s.choose(
+            None,
+            crate::store::routes_thread::Choice::Effort("max".into()),
+        )
+        .unwrap();
+        assert_eq!(s.options(None).model, default_model);
+        assert_eq!(s.options(None).effort.as_deref(), Some("max"));
         assert!(
             s.choose(
                 None,
@@ -2000,6 +2012,113 @@ mod tests {
         assert_eq!(
             s.claude().sessions[&a].selected_effort.as_deref(),
             Some("xhigh")
+        );
+    }
+
+    #[test]
+    fn ending_and_resuming_a_completed_claude_session_preserves_effort_and_forwards_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sub = root.join("sub");
+        let journal_dir = sub.join("projects").join(
+            project
+                .to_string_lossy()
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "-"),
+        );
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        let journal_line = json!({
+            "type": "user",
+            "uuid": "u-1",
+            "cwd": project,
+            "sessionId": A,
+            "entrypoint": "sdk-cli",
+            "message": {"role": "user", "id": "u-1", "content": "hello"}
+        })
+        .to_string()
+            + "\n";
+        std::fs::write(journal_dir.join(format!("{A}.jsonl")), journal_line).unwrap();
+
+        let args_log = root.join("ox-args.json");
+        let args_tmp = root.join("ox-args.json.tmp");
+        let ox = root.join("ox");
+        let ox_tmp = root.join("ox.tmp");
+        let script = format!(
+            "#!/usr/bin/env python3\nimport json, os, sys\nwith open({tmp:?}, 'w') as f:\n    json.dump(sys.argv[1:], f)\nos.replace({tmp:?}, {log:?})\n",
+            tmp = args_tmp.to_str().unwrap(),
+            log = args_log.to_str().unwrap(),
+        );
+        std::fs::write(&ox_tmp, script).unwrap();
+        std::fs::set_permissions(&ox_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&ox_tmp, &ox).unwrap();
+
+        let (mut s, a, _b) = fixture();
+        s.profile.project = project;
+        s.remember_claude(row(&s.profile, a.clone(), "Session".into(), 1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        s.claude_mut().deliver = Arc::new(move |event| {
+            let _ = tx.lock().unwrap().send(event);
+        });
+        s.claude_mut().launcher = Arc::new(Launcher {
+            ox,
+            path: std::env::var_os("PATH").unwrap_or_default(),
+            profiles: Profiles {
+                subscription: sub,
+                api: root.join("api"),
+            },
+            index: root.join("index.json"),
+            aliases: vec![],
+        });
+        s.state = Connection::Ready;
+
+        // Confirm an effort level on a completed session with no unsent input.
+        s.claude_mut()
+            .sessions
+            .get_mut(&a)
+            .unwrap()
+            .controls
+            .insert("ox-effort-1".into(), Control::Effort("xhigh".into()));
+        let effort_reply = wire::Event::ControlReply(wire::ControlReply {
+            request_id: "ox-effort-1".into(),
+            payload: Ok(Value::Null),
+        });
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(effort_reply))).unwrap();
+        assert_eq!(s.transcript(&a).unwrap().effort.as_deref(), Some("xhigh"));
+        assert!(s.claude().sessions[&a].first.is_none());
+
+        // End the completed session: effort must be preserved in resume_efforts even though
+        // there is no unsent input to restore.
+        s.end_session(&a).unwrap();
+        assert_eq!(
+            s.claude().resume_efforts.get(&a).map(String::as_str),
+            Some("xhigh")
+        );
+        assert_eq!(s.transcript(&a).unwrap().effort.as_deref(), Some("xhigh"));
+
+        // Resume with a new send: the spawned Process records selected_effort and forwards
+        // `--effort xhigh` to the relaunched `ox claude` process.
+        s.edit(Some(&a), "continue".into());
+        s.submit(Some(&a)).unwrap();
+        assert_eq!(
+            s.claude().sessions[&a].selected_effort.as_deref(),
+            Some("xhigh")
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !args_log.exists() && std::time::Instant::now() < deadline {
+            if let Ok(event) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                s.apply(event);
+            }
+        }
+        let argv: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&args_log).unwrap()).unwrap();
+        assert!(
+            argv.windows(2).any(|w| w == ["--effort", "xhigh"]),
+            "expected --effort xhigh in relaunch argv: {argv:?}"
         );
     }
 }

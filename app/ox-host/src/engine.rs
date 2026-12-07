@@ -10920,6 +10920,19 @@ for line in sys.stdin:
                 std::path::Path::new("/bin"),
             ])
             .unwrap();
+            let ox_stub = bin.join("ox");
+            let empty_snapshot =
+                serde_json::to_string(&ox_desk_core::settings_protocol::model::Snapshot {
+                    version: ox_desk_core::settings_protocol::VERSION,
+                    ..Default::default()
+                })
+                .unwrap();
+            crate::executable::write(
+                &ox_stub,
+                &format!(
+                    "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint({empty_snapshot:?})\n"
+                ),
+            );
             let mut agy_store = Store::open_antigravity(
                 Profile {
                     project: agy_scope.project.clone(),
@@ -10927,7 +10940,7 @@ for line in sys.stdin:
                     provider: ox_desk_core::store::antigravity::PROVIDER.into(),
                 },
                 agy_path,
-                std::path::PathBuf::from("/usr/bin/false"),
+                ox_stub,
                 root.path().join("agy-index.json"),
                 move |event| {
                     let _ = agy_tx.send(event);

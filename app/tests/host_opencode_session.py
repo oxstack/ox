@@ -387,6 +387,7 @@ def exercise(root, host, ox, stock, provider, network):
                 time.sleep(.08)
             asked = state["asks"][0]
             assert asked["thread"] == yolo and not (project / "allow.txt").exists(), asked
+            assert asked["choices"] == ["Allow once", "Allow always", "Reject"], asked
             client.act(route, "queue-yolo", {"set_access": [yolo, "yolo"]})
             await_result(client, "queue-yolo")
             queued = snapshot(client, route)
@@ -395,7 +396,7 @@ def exercise(root, host, ox, stock, provider, network):
             assert row["detail"]["queued_access"] == "yolo", row
             assert any(ask["id"] == asked["id"] for ask in queued["asks"]), queued["asks"]
 
-            client.act(route, "reject", {"answer_ask": [asked["id"], 1]}, asked["token"])
+            client.act(route, "reject", {"answer_ask": [asked["id"], asked["choices"].index("Reject")]}, asked["token"])
             await_result(client, "reject")
             state_with(client, route, yolo, lambda _, rows:
                        outcome(rows, yolo) is not None and access(rows, yolo) == "yolo")

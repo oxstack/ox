@@ -1572,7 +1572,7 @@ impl Store {
                     ));
                 }
                 let Some(owner) = id else {
-                    let mut next = self.next_options.clone().unwrap_or_default();
+                    let mut next = self.options(None);
                     next.effort = Some(effort);
                     self.next_options = Some(next);
                     return Ok(());

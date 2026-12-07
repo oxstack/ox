@@ -509,10 +509,14 @@ impl Store {
         let generation = self.seq;
         let deliver = Arc::clone(&self.agy().deliver);
         let worker_gateway = WorkerGateway::hosted(&self.agy().ox, &self.profile)?;
+        let managed_keys =
+            crate::ports::ox::managed_credential_env_keys(&self.agy().ox, &self.agy().path)
+                .map_err(io::Error::other)?;
         let link = pipe::Link::spawn(
             &self.agy().path,
             &self.profile.project,
             start_mode == Some(Access::Yolo),
+            &managed_keys,
             move |event| deliver(LinkEvent::Antigravity(Event { generation, event })),
         )?;
         let (session_instructions, session_attachment) =

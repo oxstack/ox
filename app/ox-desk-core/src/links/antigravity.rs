@@ -57,46 +57,6 @@ pub fn executable(path: &OsStr) -> Option<PathBuf> {
 const STDERR_LINES: usize = 12;
 const STDERR_LINE_CHARS: usize = 512;
 
-fn codeox_env_keys() -> Vec<String> {
-    let path = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".codex")))
-        .map(|home| home.join("codeox.toml"));
-    let Some(raw) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
-        return Vec::new();
-    };
-    parse_codeox_env_keys(&raw)
-}
-
-fn parse_codeox_env_keys(toml: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    for line in toml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((lhs, rhs)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if lhs.trim() != "env_key" {
-            continue;
-        }
-        let rhs = rhs.trim();
-        let value = if let Some(rest) = rhs.strip_prefix('"') {
-            rest.split_once('"').map(|(v, _)| v)
-        } else if let Some(rest) = rhs.strip_prefix('\'') {
-            rest.split_once('\'').map(|(v, _)| v)
-        } else {
-            None
-        };
-        if let Some(key) = value.filter(|k| !k.is_empty() && !k.contains(['=', '\0'])) {
-            keys.push(key.to_owned());
-        }
-    }
-    keys
-}
-
 /// Inherit the user's host environment cleanly like stock `agy`, stripping only
 /// OX host IPC/control variables, relay/gateway secrets, and OX-managed provider
 /// API keys so credentials never leak into the stock subprocess.
@@ -129,9 +89,6 @@ fn strip_managed_env(command: &mut Command) {
         "ANTHROPIC_AUTH_TOKEN",
         "OPENROUTER_API_KEY",
     ] {
-        command.env_remove(key);
-    }
-    for key in codeox_env_keys() {
         command.env_remove(key);
     }
 }
@@ -167,9 +124,14 @@ fn command_with(
     Ok(command)
 }
 
-fn command(path: &OsStr, project: &Path, yolo: bool) -> io::Result<Command> {
+fn command(
+    path: &OsStr,
+    project: &Path,
+    yolo: bool,
+    extra_strip: &[String],
+) -> io::Result<Command> {
     let options = crate::stock_options::Options::load("antigravity")?;
-    command_with(path, project, yolo, &options, &[])
+    command_with(path, project, yolo, &options, extra_strip)
 }
 
 impl Link {
@@ -177,9 +139,10 @@ impl Link {
         path: &OsStr,
         project: &Path,
         yolo: bool,
+        extra_strip: &[String],
         deliver: impl Fn(Event) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::from_command(command(path, project, yolo)?, deliver)
+        Self::from_command(command(path, project, yolo, extra_strip)?, deliver)
     }
 
     fn from_command(
@@ -516,16 +479,10 @@ os._exit(7)
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::join_paths([Path::new("."), skipped.path(), trusted.path()]).unwrap();
 
-        let codeox_keys = parse_codeox_env_keys(
-            r#"
-[providers.custom]
-base_url = "https://api.example/v1"
-env_key = "CUSTOM_PROVIDER_SECRET"
-[search]
-env_key = 'SEARCH_SECRET_KEY'
-"#,
-        );
-        assert_eq!(codeox_keys, ["CUSTOM_PROVIDER_SECRET", "SEARCH_SECRET_KEY"]);
+        let managed_keys = vec![
+            "CUSTOM_PROVIDER_SECRET".to_owned(),
+            "SEARCH_SECRET_KEY".to_owned(),
+        ];
 
         let options: crate::stock_options::Options = serde_json::from_value(json!({
             "args": ["--verbose"],
@@ -535,7 +492,7 @@ env_key = 'SEARCH_SECRET_KEY'
             }
         }))
         .unwrap();
-        let cmd = command_with(&path, skipped.path(), false, &options, &codeox_keys).unwrap();
+        let cmd = command_with(&path, skipped.path(), false, &options, &managed_keys).unwrap();
         assert_eq!(cmd.get_program(), binary);
         assert_eq!(cmd.get_current_dir(), Some(skipped.path()));
         assert!(cmd.get_args().eq(["acp", "--verbose"]));
