@@ -144,6 +144,32 @@ impl HostLink {
             )),
         }
     }
+    /// Read or edit this machine's file-preview policy through its settings service.
+    pub(crate) fn workspace_preview_setting(
+        &self,
+        enabled: Option<bool>,
+    ) -> io::Result<ox_desk_core::settings_protocol::workspace_preview::Status> {
+        use ox_desk_core::settings_protocol::{Request, workspace_preview};
+        let reply = if let Some(host) = self.remote() {
+            host.settings(workspace_preview::request(enabled))
+                .map_err(|err| {
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                    ) {
+                        io::Error::other(
+                            "Update OX on this host to change its file preview setting here.",
+                        )
+                    } else {
+                        err
+                    }
+                })?
+        } else {
+            crate::settings::request(Request::WorkspacePreview { enabled })
+                .map_err(io::Error::other)?
+        };
+        workspace_preview::parse_reply(reply)
+    }
     pub(crate) fn read_workspace_file(
         &self,
         project: PathBuf,
@@ -171,6 +197,7 @@ impl HostLink {
                 project,
                 path,
                 literal_path: supports_literals.then_some(literal_path).flatten(),
+                include_png: true,
             },
         )?;
         loop {

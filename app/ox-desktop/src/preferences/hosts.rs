@@ -27,6 +27,7 @@ pub(crate) struct Hosts {
     hosts: Vec<SavedHost>,
     selected: Option<SavedHost>,
     policy: Option<HostPolicy>,
+    file_preview: Option<ox_desk_core::settings_protocol::workspace_preview::Status>,
     push: Option<PushService>,
     pairing: bool,
     pair_policy: Option<HostPolicy>,
@@ -77,6 +78,7 @@ impl Hosts {
             hosts: loaded.unwrap_or_default(),
             selected: None,
             policy: None,
+            file_preview: None,
             push: None,
             pair_policy: None,
             choosing_pair_policy: false,
@@ -139,10 +141,11 @@ impl Hosts {
             cx.notify();
         }
     }
-    pub(super) fn select(&mut self, host: Option<SavedHost>, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, host: Option<SavedHost>, cx: &mut Context<Self>) {
         self.links = None;
         self.selected = host;
         self.policy = None;
+        self.file_preview = None;
         self.push = None;
         self.profile_fields = None;
         self.host_service = None;
@@ -151,6 +154,69 @@ impl Hosts {
         self.review = None;
         self.load_host_overview(cx);
     }
+    fn change_file_preview(&mut self, enabled: Option<bool>, cx: &mut Context<Self>) {
+        let link = self.selected.clone().map_or(
+            crate::platform::HostLink::Local,
+            crate::platform::HostLink::Remote,
+        );
+        let generation = self.selection_gen;
+        self.work(
+            cx,
+            move || link.workspace_preview_setting(enabled),
+            move |s, status, _| {
+                if s.selection_gen == generation {
+                    s.file_preview = Some(status);
+                }
+            },
+        );
+    }
+
+    fn file_preview_controls(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let mut section = col().min_w_0().gap_1().child(overview::setting(
+            p,
+            "host-file-preview-settings",
+            "File previews",
+            if self.file_preview.is_some() {
+                "Close"
+            } else {
+                "Manage"
+            },
+            !self.busy,
+            cx.listener(|s, _, _, cx| {
+                if s.file_preview.take().is_some() {
+                    cx.notify();
+                } else {
+                    s.change_file_preview(None, cx);
+                }
+            }),
+        ));
+        if let Some(status) = self.file_preview {
+            let owner = self
+                .selected
+                .as_ref()
+                .map_or("this computer", |host| &host.name);
+            let choices = [(false, "Workspace only"), (true, "Allow outside workspace")]
+                .into_iter()
+                .map(|(allow, label)| {
+                    kit::choice_button(
+                        p,
+                        ("host-file-preview-option", usize::from(allow)),
+                        label,
+                        status.configured == allow,
+                        !self.busy,
+                        cx.listener(move |s, _, _, cx| s.change_file_preview(Some(allow), cx)),
+                    )
+                });
+            section = section
+                .child(kit::small(p, format!("Saved file preview access for devices paired with {owner}.")))
+                .child(row().flex_wrap().gap_1().children(choices))
+                .when(self.selected.is_some() && status.environment, |v| {
+                    v.child(kit::small(p, "This host's environment also enables outside previews with OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW."))
+                });
+        }
+        section
+    }
+
     fn fetch_host_service(
         host: Option<&SavedHost>,
         enabled: Option<bool>,
@@ -769,7 +835,9 @@ impl Render for Hosts {
                     .child(kit::micro_label(p, "HOST SETTINGS"))
                     .child(super::layout::heading(p, name.to_owned())),
             );
-            list = list.child(self.worker_controls(p, cx));
+            list = list
+                .child(self.worker_controls(p, cx))
+                .child(self.file_preview_controls(p, cx));
         }
         if let Some(host) = self.selected.clone() {
             let revoke = host.clone();
