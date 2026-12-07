@@ -185,7 +185,8 @@ fn native_desktop() {
             "preset": "shell",
             "protocols": {
                 "versions": [1, 2, 3],
-                "capabilities": ["binary-viewport-rich-delta", "future-codec"]
+                "capabilities": ["binary-viewport-rich-delta", "future-codec"],
+                "immediate_start": true
             }
         })
         .to_string();
