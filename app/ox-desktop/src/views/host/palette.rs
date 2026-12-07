@@ -1358,10 +1358,10 @@ impl Host {
                 .filter(|row| row.selectable())
                 .map(|row| row.target.clone())
         } else {
-            self.palette_items(query, cx)
-                .into_iter()
-                .find(Item::selectable)
-                .map(|row| row.target)
+            let rows = self.palette_items(query, cx);
+            rows.get(first_selectable(&rows))
+                .filter(|row| row.selectable())
+                .map(|row| row.target.clone())
         };
         let Some(target) = target else { return };
         match target {
@@ -1921,6 +1921,10 @@ mod tests {
         orphan.parent = Some(Target::Thread(0, "missing".into()));
         orphan.subordinate = true;
         let rows = grouped(vec![(1, worker), (10, orphan)], vec![lead], true, true);
+        assert_eq!(
+            rows[super::first_selectable(&rows)].title,
+            "matching worker"
+        );
         let entries: Vec<_> = rows
             .into_iter()
             .filter(Item::selectable)
