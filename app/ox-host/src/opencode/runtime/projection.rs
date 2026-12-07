@@ -252,6 +252,7 @@ pub(super) fn asks(
                                     command: command.into(),
                                     cwd: ask.reviewed_workdir,
                                     decline: 1,
+                                    codex_execution: None,
                                 });
                     }
                     view.title = format!("Allow {}?", ask.permission);

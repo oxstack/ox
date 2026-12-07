@@ -758,6 +758,7 @@ pub(super) fn permission(mut params: Value) -> Option<Permission> {
                     command,
                     cwd: Some(cwd),
                     decline,
+                    codex_execution: None,
                 })
         }
         _ => None,

@@ -269,6 +269,7 @@ impl Permission {
                     command: command.to_owned(),
                     cwd: self.cwd.clone(),
                     decline: 1,
+                    codex_execution: None,
                 }),
             id: scoped_id,
             thread: Some(display_thread),
