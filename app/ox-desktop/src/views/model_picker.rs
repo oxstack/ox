@@ -1016,7 +1016,17 @@ impl Render for ModelPicker {
             view = view.child(small(p, "Loading the full catalog…"));
         }
         if let Some(notice) = &self.notice {
-            view = view.child(small(p, notice.clone()));
+            view = view.child(crate::kit::banner_tone_dismiss(
+                p,
+                "model-picker-notice",
+                "model-picker-notice-dismiss",
+                p.accent,
+                notice.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.notice = None;
+                    cx.notify();
+                }),
+            ));
         }
         if models.is_empty() {
             let text = if self.entries.is_empty() {

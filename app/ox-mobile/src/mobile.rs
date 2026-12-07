@@ -634,6 +634,10 @@ pub(crate) struct Mobile {
     /// displayed.
     damaged_pairing: Option<remote::DamagedPairing>,
     pub(crate) notice: Option<String>,
+    /// Connection error text already dismissed on this screen; resets on reconnect.
+    dismissed_connection_error: Option<String>,
+    /// Whether the sign-in banner was dismissed; resets on reconnect.
+    dismissed_sign_in: bool,
     /// A pairing invitation or pasted session link could not open a conversation.
     /// Kept separate from a host error because the host and its pairing are fine.
     open_note: Option<String>,
@@ -1133,6 +1137,8 @@ impl Mobile {
             unreadable_storage: false,
             damaged_pairing: None,
             notice: None,
+            dismissed_connection_error: None,
+            dismissed_sign_in: false,
             open_note: None,
             invitation_pending: Default::default(),
             invitation_opening: false,
@@ -6556,7 +6562,27 @@ impl Render for Mobile {
                     .pb(body_bottom)
                     .pl(insets.left + padding)
                     .when_some(tap_notice, |root, notice| {
-                        root.child(arcade::banner(palette, Tone::Warning, "ALERT", notice, cx))
+                        root.child(arcade::banner_dismiss(
+                            palette,
+                            Tone::Warning,
+                            "ALERT",
+                            notice,
+                            "dismiss-tap-notice",
+                            cx.listener(|app, _, _, cx| {
+                                #[cfg(any(
+                                    target_os = "ios",
+                                    all(target_os = "android", feature = "android-fcm")
+                                ))]
+                                app.tap.clear_notice();
+                                #[cfg(not(any(
+                                    target_os = "ios",
+                                    all(target_os = "android", feature = "android-fcm")
+                                )))]
+                                let _ = app;
+                                cx.notify();
+                            }),
+                            cx,
+                        ))
                     })
                     .when_some(self.open_note.as_ref(), |root, note| {
                         root.child(
@@ -9971,7 +9997,18 @@ impl Mobile {
                     })),
             )
             .when_some(account_error, |view, error| {
-                view.child(arcade::banner(palette, Tone::Error, "ACCOUNT", error, cx))
+                view.child(arcade::banner_dismiss(
+                    palette,
+                    Tone::Error,
+                    "ACCOUNT",
+                    error,
+                    "dismiss-account-error",
+                    cx.listener(|app, _, _, cx| {
+                        app.clear_account_error();
+                        cx.notify();
+                    }),
+                    cx,
+                ))
             })
             .child(providers)
             .child(starred_models)
@@ -10184,11 +10221,18 @@ impl Mobile {
             ));
         }
         if let Some(status) = form.status.clone() {
-            view = view.child(arcade::banner(
+            view = view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Success,
                 "HANDOFF",
                 status,
+                "dismiss-handoff-status",
+                cx.listener(|app, _, _, cx| {
+                    if let Some(form) = app.handoff.as_mut() {
+                        form.status = None;
+                    }
+                    cx.notify();
+                }),
                 cx,
             ));
         }
@@ -10604,11 +10648,16 @@ impl Mobile {
             );
 
         if let Some(error) = &self.key_transfer.pair_error {
-            view = view.child(arcade::banner(
+            view = view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Error,
                 "DESTINATION PAIRING",
                 error.clone(),
+                "dismiss-key-transfer-pair-error",
+                cx.listener(|app, _, _, cx| {
+                    app.key_transfer.pair_error = None;
+                    cx.notify();
+                }),
                 cx,
             ));
         }
@@ -10684,22 +10733,32 @@ impl Mobile {
                     view = view.child(card);
                 }
                 if let Some(error) = error {
-                    view = view.child(arcade::banner(
+                    view = view.child(arcade::banner_dismiss(
                         palette,
                         Tone::Error,
                         "DESTINATION ERROR",
                         error.clone(),
+                        "dismiss-key-transfer-dest-error",
+                        cx.listener(|app, _, _, cx| {
+                            app.key_transfer.destinations_error = None;
+                            cx.notify();
+                        }),
                         cx,
                     ));
                 }
             }
             (None, Some(error)) => {
                 view = view
-                    .child(arcade::banner(
+                    .child(arcade::banner_dismiss(
                         palette,
                         Tone::Error,
                         "DESTINATIONS UNAVAILABLE",
                         error.clone(),
+                        "dismiss-key-transfer-dest-unavailable",
+                        cx.listener(|app, _, _, cx| {
+                            app.key_transfer.destinations_error = None;
+                            cx.notify();
+                        }),
                         cx,
                     ))
                     .child(
@@ -10743,11 +10802,16 @@ impl Mobile {
                     ),
                 );
             if let Some(error) = &self.key_transfer.review_error {
-                view = view.child(arcade::banner(
+                view = view.child(arcade::banner_dismiss(
                     palette,
                     Tone::Error,
                     "REVIEW ERROR",
                     error.clone(),
+                    "dismiss-key-transfer-review-error",
+                    cx.listener(|app, _, _, cx| {
+                        app.key_transfer.review_error = None;
+                        cx.notify();
+                    }),
                     cx,
                 ));
             }
@@ -10796,17 +10860,22 @@ impl Mobile {
             }
 
             if let Some(error) = &self.key_transfer.send_error {
-                view = view.child(arcade::banner(
+                view = view.child(arcade::banner_dismiss(
                     palette,
                     Tone::Error,
                     "TRANSFER ERROR",
                     error.clone(),
+                    "dismiss-key-transfer-send-error",
+                    cx.listener(|app, _, _, cx| {
+                        app.key_transfer.send_error = None;
+                        cx.notify();
+                    }),
                     cx,
                 ));
             }
             if let Some((receipt, requested)) = &self.key_transfer.receipt {
                 let (message, partial) = receipt.summary(*requested);
-                view = view.child(arcade::banner(
+                view = view.child(arcade::banner_dismiss(
                     palette,
                     if partial {
                         Tone::Warning
@@ -10819,14 +10888,24 @@ impl Mobile {
                         "TRANSFER COMPLETE"
                     },
                     message,
+                    "dismiss-key-transfer-receipt",
+                    cx.listener(|app, _, _, cx| {
+                        app.key_transfer.receipt = None;
+                        cx.notify();
+                    }),
                     cx,
                 ));
                 if partial {
-                    view = view.child(arcade::banner(
+                    view = view.child(arcade::banner_dismiss(
                         palette,
                         Tone::Error,
                         "CHECK DESTINATION",
                         "The destination confirmed fewer keys than the review sent. Refresh the review before sending again.",
+                        "dismiss-key-transfer-partial-warning",
+                        cx.listener(|app, _, _, cx| {
+                            app.key_transfer.receipt = None;
+                            cx.notify();
+                        }),
                         cx,
                     ));
                 }
@@ -10900,17 +10979,42 @@ impl Mobile {
                 )
                 .into_any_element();
             }
-            Some(Connection::SignInRequired) => {
-                arcade::banner(palette, Tone::Warning, "SIGN IN", SIGN_IN_TO_RUNTIME, cx)
-            }
+            Some(Connection::SignInRequired) => (!self.dismissed_sign_in).then(|| {
+                arcade::banner_dismiss(
+                    palette,
+                    Tone::Warning,
+                    "SIGN IN",
+                    SIGN_IN_TO_RUNTIME,
+                    "dismiss-connection-sign-in",
+                    window.listener_for(entity, |app, _, _, cx| {
+                        app.dismissed_sign_in = true;
+                        cx.notify();
+                    }),
+                    cx,
+                )
+            }),
             Some(Connection::Closed(reason)) => {
-                arcade::banner(palette, Tone::Error, "DISCONNECTED", reason.clone(), cx)
+                (self.dismissed_connection_error.as_deref() != Some(reason.as_str())).then(|| {
+                    let dismissed = reason.clone();
+                    arcade::banner_dismiss(
+                        palette,
+                        Tone::Error,
+                        "DISCONNECTED",
+                        reason.clone(),
+                        "dismiss-connection-closed",
+                        window.listener_for(entity, move |app, _, _, cx| {
+                            app.dismissed_connection_error = Some(dismissed.clone());
+                            cx.notify();
+                        }),
+                        cx,
+                    )
+                })
             }
             _ => return div().into_any_element(),
         };
         column()
             .flex_shrink_0()
-            .child(banner)
+            .children(banner)
             .child(
                 button(
                     "reconnect",
@@ -10924,6 +11028,8 @@ impl Mobile {
                 .disabled(self.busy)
                 .on_click(window.listener_for(entity, |app, _, window, cx| {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.dismissed_connection_error = None;
+                    app.dismissed_sign_in = false;
                     app.interrupt_tap();
                     if let Some(scope) = app.scope.clone() {
                         app.connect_scope(scope, window, cx);
@@ -11778,20 +11884,25 @@ impl Mobile {
             .when_some(self.file_preview_sheet(cx), |view, sheet| view.child(sheet))
             .when_some(
                 store
-                    .and_then(Store::notice)
+                    .and_then(|store| {
+                        owner
+                            .and_then(|id| store.transcript(id))
+                            .and_then(Transcript::command_notice)
+                            .or_else(|| store.notice())
+                    })
                     .filter(|notice| Some(*notice) != transcript.and_then(Transcript::error)),
                 |view, notice| {
-                    view.child(
-                        arcade::banner(palette, Tone::Accent, "HOST NOTICE", notice.to_owned(), cx)
-                            .child(div().flex().items_center().pr(px(8.)).child(
-                                button("dismiss-host-notice", "Dismiss").ghost().on_click(
-                                    cx.listener(|app, _, window, cx| {
-                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                        app.action(Action::DismissNotice, window, cx);
-                                    }),
-                                ),
-                            )),
-                    )
+                    view.child(arcade::banner_dismiss(
+                        palette,
+                        Tone::Accent,
+                        "HOST NOTICE",
+                        notice.to_owned(),
+                        "dismiss-host-notice",
+                        cx.listener(|app, _, window, cx| {
+                            app.action(Action::DismissNotice, window, cx);
+                        }),
+                        cx,
+                    ))
                 },
             )
             .when_some(
@@ -13806,12 +13917,20 @@ impl Mobile {
                         .map(|target| Self::review_line_controls(state, target, &page, cx)),
                 )
                 .when(state.copy_failed(), |block| {
-                    block.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().warning)
-                            .child("Could not copy the patch. Try again."),
-                    )
+                    block.child(arcade::banner_dismiss(
+                        palette,
+                        Tone::Warning,
+                        "COPY FAILED",
+                        "Could not copy the patch. Try again.",
+                        "dismiss-review-copy-failed",
+                        cx.listener(|app, _, _, cx| {
+                            if let Some(review) = app.turn_review.as_mut() {
+                                review.clear_copy_feedback();
+                            }
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
                 })
                 .child(Self::review_patch_block(
                     scroll_id,

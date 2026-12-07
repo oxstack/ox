@@ -324,6 +324,14 @@ pub struct Workbench {
     /// A non-error outcome to report ("Paste the command…"), kept apart from
     /// `launch_error` so a success never turns the header into a failure.
     pub(super) launch_notice: Option<String>,
+    /// Connection error text the user already dismissed; clears on reconnect or new error.
+    dismissed_connection_error: Option<String>,
+    /// Whether the user dismissed the sign-in banner; resets on reconnect or ready state.
+    dismissed_sign_in: bool,
+    /// Failed handoff attempt IDs dismissed from the transcript banner.
+    pub(super) dismissed_handoff_attempts: std::collections::HashSet<String>,
+    /// Mention search error the user already dismissed; clears when a different error arrives.
+    pub(super) dismissed_mention_error: Option<String>,
     pub(super) mention_index: usize,
     pub(super) mention_task: Option<Task<()>>,
     pub(super) file_hover: Option<(Option<String>, Vec<PathBuf>)>,
@@ -541,6 +549,10 @@ impl Workbench {
             store: None,
             launch_error: None,
             launch_notice: None,
+            dismissed_connection_error: None,
+            dismissed_sign_in: false,
+            dismissed_handoff_attempts: std::collections::HashSet::new(),
+            dismissed_mention_error: None,
             pending_local_command: None,
             inline_terminals: HashMap::new(),
             visible_inline_terminal: None,
@@ -890,6 +902,8 @@ impl Workbench {
         }
         self.connecting = true;
         self.launch_error = None;
+        self.dismissed_connection_error = None;
+        self.dismissed_sign_in = false;
         (self.wake, self._pump) = Self::connection(
             self.link.clone(),
             self.project.clone(),
@@ -908,6 +922,8 @@ impl Workbench {
         };
         self.connecting = true;
         self.launch_error = None;
+        self.dismissed_connection_error = None;
+        self.dismissed_sign_in = false;
         let timer = cx.background_executor().timer(delay);
         self.retry_timer = Some(cx.spawn_in(window, async move |view, cx| {
             timer.await;
@@ -1949,9 +1965,14 @@ impl Workbench {
         }
         if let Some(store) = &self.store {
             match store.state() {
-                Connection::Closed(message) if !self.connecting && self.launch_error.is_none() => {
+                Connection::Closed(message)
+                    if !self.connecting
+                        && self.launch_error.is_none()
+                        && self.dismissed_connection_error.as_deref() != Some(message.as_str()) =>
+                {
+                    let dismissed = message.clone();
                     notices.push(
-                        crate::kit::error_banner(
+                        crate::kit::error_banner_dismiss(
                             p,
                             ("workbench-connection-error", "Copy"),
                             &if unsafe_folder.is_some() {
@@ -1961,20 +1982,32 @@ impl Workbench {
                             },
                             ("Desktop → Session connection", None),
                             |_, report, _, cx| cx.emit(report),
+                            "workbench-connection-error-dismiss",
+                            cx.listener(move |s, _, _, cx| {
+                                s.dismissed_connection_error = Some(dismissed.clone());
+                                cx.notify();
+                            }),
                             cx,
                         )
                         .into_any_element(),
                     )
                 }
-                Connection::SignInRequired if !self.connecting => notices.push(
-                    crate::kit::banner_tone(
-                        p,
-                        "workbench-sign-in",
-                        p.warning,
-                        format!("Sign in to {}.", self.route.runtime.account()),
+                Connection::SignInRequired if !self.connecting && !self.dismissed_sign_in => {
+                    notices.push(
+                        crate::kit::banner_tone_dismiss(
+                            p,
+                            "workbench-sign-in",
+                            "workbench-sign-in-dismiss",
+                            p.warning,
+                            format!("Sign in to {}.", self.route.runtime.account()),
+                            cx.listener(|s, _, _, cx| {
+                                s.dismissed_sign_in = true;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
                     )
-                    .into_any_element(),
-                ),
+                }
                 _ => {}
             }
             if let Some((id, error)) = store
@@ -2094,7 +2127,15 @@ impl Workbench {
                     })
                 })
                 .when_some(
-                    self.store.as_ref().and_then(Store::command_notice),
+                    self.store.as_ref().and_then(|store| {
+                        let transcript_error = store
+                            .selected()
+                            .and_then(|id| store.transcript(id))
+                            .and_then(|transcript| transcript.error());
+                        store
+                            .command_notice()
+                            .filter(|notice| Some(*notice) != transcript_error)
+                    }),
                     |d, message| {
                         d.child(
                             crate::kit::banner_tone(

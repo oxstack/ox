@@ -1515,7 +1515,18 @@ impl Render for Terminal {
                 )
             })
             .when_some(self.notice.clone(), |view, notice| {
-                view.child(div().text_sm().child(notice))
+                view.child(arcade::banner_dismiss(
+                    palette,
+                    Tone::Accent,
+                    "NOTICE",
+                    notice,
+                    "dismiss-terminal-notice",
+                    cx.listener(|view, _, _, cx| {
+                        view.notice = None;
+                        cx.notify();
+                    }),
+                    cx,
+                ))
             })
             .when(running && self.clipboard_request.is_some(), |view| {
                 view.child(

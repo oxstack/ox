@@ -197,8 +197,10 @@ mod native {
                 return div().into_any_element();
             }
             let discover = screen.downgrade();
+            let dismiss_error = screen.downgrade();
             let loading = self.request.is_some();
             let palette = Palette::get(cx);
+            let failed = matches!(self.result, Some(ResultView::Failed));
             let status = match &self.result {
                 Some(ResultView::Empty) => Some("No models reported.".to_owned()),
                 Some(ResultView::Ids(ids)) => Some(format!("Model IDs reported: {}", ids.len())),
@@ -235,15 +237,29 @@ mod native {
                     }),
                 )
                 .children(status.map(|text| {
-                    div()
-                        .text_sm()
-                        .whitespace_normal()
-                        .text_color(if matches!(self.result, Some(ResultView::Failed)) {
-                            rgb(palette.error)
-                        } else {
-                            rgb(palette.muted)
-                        })
-                        .child(text)
+                    if failed {
+                        arcade::banner_dismiss(
+                            palette,
+                            crate::arcade::Tone::Error,
+                            "DISCOVERY ERROR",
+                            text,
+                            "dismiss-provider-catalog-error",
+                            move |_, _, cx| {
+                                let _ = dismiss_error.update(cx, |view, cx| {
+                                    view.result = None;
+                                    view.list.reset(1);
+                                    cx.notify();
+                                });
+                            },
+                            cx,
+                        )
+                    } else {
+                        div()
+                            .text_sm()
+                            .whitespace_normal()
+                            .text_color(rgb(palette.muted))
+                            .child(text)
+                    }
                 }))
                 .into_any_element()
         }

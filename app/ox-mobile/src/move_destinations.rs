@@ -363,6 +363,25 @@ impl Review {
         self.refusal.as_deref()
     }
 
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn clear_refusal(&mut self) {
+        self.refusal = None;
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn clear_error(&mut self) {
+        if matches!(self.result, Some(Err(_))) {
+            self.result = None;
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn clear_warning(&mut self) {
+        if let Some(Ok(inventory)) = self.result.as_mut() {
+            inventory.warning = None;
+        }
+    }
+
     /// A request is out and has not answered yet.
     pub(crate) fn loading(&self) -> bool {
         self.loading

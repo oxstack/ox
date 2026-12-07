@@ -235,33 +235,50 @@ impl Store {
             .or(self.notice())
     }
     pub fn dismiss_notice(&mut self) {
-        if self.remote().is_some() {
-            let _ = self.dispatch_remote(crate::actions::Action::DismissNotice);
-            return;
+        let cleared_notice = self.notice.take().is_some();
+        let cleared_threads: Vec<String> = self
+            .transcripts
+            .iter_mut()
+            .filter_map(|(id, t)| t.command_notice.take().map(|_| id.clone()))
+            .collect();
+        if cleared_notice {
+            self.changed.mark(Changed::NOTICE);
         }
-        self.notice = None;
-        if let Some(t) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.transcripts.get_mut(id))
-        {
-            t.command_notice = None;
+        for id in cleared_threads {
+            self.changed.transcript(&id);
+        }
+        if self.remote().is_some() {
+            let _ = self.forward(crate::actions::Action::DismissNotice);
         }
     }
     /// Clears a session's turn error after the user has read it. The next failed turn sets
     /// a new one. A session the sidebar lists as failed returns to idle.
     pub fn dismiss_error(&mut self, id: &str) {
-        let cleared = self
-            .transcripts
-            .get_mut(id)
-            .and_then(|t| t.error.take())
-            .is_some();
+        let dismissed = self.transcripts.get_mut(id).and_then(|t| t.error.take());
+        let cleared = dismissed.is_some();
+        if dismissed
+            .as_deref()
+            .is_some_and(|error| self.notice.as_deref() == Some(error))
+        {
+            self.notice = None;
+            self.changed.mark(Changed::NOTICE);
+        }
         if self.remote().is_some() {
+            if let Some(row) = self.catalog.get_mut(id)
+                && let Some(status) = row.status.as_mut()
+                && status.kind == "systemError"
+            {
+                status.kind = "idle".into();
+                self.catalog_revision += 1;
+                self.changed.mark(Changed::THREADS);
+            }
             let _ = self.forward(crate::actions::Action::DismissError(id.to_owned()));
         } else if matches!(self.link, crate::links::Link::Claude(_)) {
             if self.claude_row_failed(id) {
                 self.claude_status(id, "idle");
             }
+        } else if self.is_opencode() {
+            self.opencode_dismiss_error(id, dismissed);
         } else if let Some(row) = self.catalog.get_mut(id)
             && let Some(status) = row.status.as_mut()
             && status.kind == "systemError"
@@ -398,10 +415,14 @@ impl Store {
         if palette_text.is_none() {
             self.edit(id, String::new());
         }
-        if let Some(t) = id.and_then(|id| self.transcripts.get_mut(id)) {
+        if let Some(id) = id
+            && let Some(t) = self.transcripts.get_mut(id)
+        {
             t.command_notice = Some(message);
+            self.changed.transcript(id);
         } else {
             self.notice = Some(message);
+            self.changed.mark(Changed::NOTICE);
         }
         Ok(Effect::Applied)
     }

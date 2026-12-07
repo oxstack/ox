@@ -353,17 +353,28 @@ impl Mobile {
                     .child("Get a notification when this host needs your approval."),
             )
             .when(needs_banner, |card| {
-                card.child(arcade::banner(
-                    p,
-                    pill_tone,
-                    if alerts.error.is_some() {
-                        "ALERT ERROR"
-                    } else {
-                        "ANDROID PERMISSION"
-                    },
-                    status_text,
-                    cx,
-                ))
+                if alerts.error.is_some() {
+                    card.child(arcade::banner_dismiss(
+                        p,
+                        pill_tone,
+                        "ALERT ERROR",
+                        status_text,
+                        "dismiss-android-alert-error",
+                        cx.listener(|app, _, _, cx| {
+                            app.alerts.error = None;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                } else {
+                    card.child(arcade::banner(
+                        p,
+                        pill_tone,
+                        "ANDROID PERMISSION",
+                        status_text,
+                        cx,
+                    ))
+                }
             })
             .when(!needs_banner, |card| {
                 card.child(div().text_sm().text_color(rgb(p.fg)).child(status_text))
@@ -484,7 +495,18 @@ impl Mobile {
                     )
             })
             .when_some(alerts.session_alerts_error, |card, error| {
-                card.child(div().text_xs().text_color(rgb(p.error)).child(error))
+                card.child(arcade::banner_dismiss(
+                    p,
+                    Tone::Error,
+                    "ALERT ERROR",
+                    error,
+                    "dismiss-android-session-alerts-error",
+                    cx.listener(|app, _, _, cx| {
+                        app.alerts.session_alerts_error = None;
+                        cx.notify();
+                    }),
+                    cx,
+                ))
             })
     }
 

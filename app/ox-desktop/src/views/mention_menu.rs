@@ -670,6 +670,7 @@ fn image_thumb_icon(p: Palette) -> impl IntoElement {
         .child(div().size(px(8.)).rounded(px(1.)).bg(rgb(p.accent)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn composer_input(
     editor: Entity<TextareaState>,
     owner: Option<String>,
@@ -677,6 +678,7 @@ pub(super) fn composer_input(
     encoding: bool,
     can_attach: bool,
     current_match: usize,
+    dismissed_mention_error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     if !can_attach && store.profile().route.runtime == Runtime::OpenCode {
@@ -723,8 +725,19 @@ pub(super) fn composer_input(
     if let Some(range) = token(&value, editor.read(cx).cursor()) {
         let query = value[range.start + 1..range.end].to_owned();
         let (files, error) = store.mention_matches(owner.as_deref(), &query);
-        if let Some(error) = error {
-            panel = panel.child(small(p, error.to_owned()));
+        if let Some(error) = error.filter(|error| dismissed_mention_error != Some(*error)) {
+            let dismissed = error.to_owned();
+            panel = panel.child(crate::kit::banner_tone_dismiss(
+                p,
+                "mention-error",
+                "mention-error-dismiss",
+                p.error,
+                error.to_owned(),
+                cx.listener(move |s, _, _, cx| {
+                    s.dismissed_mention_error = Some(dismissed.clone());
+                    cx.notify();
+                }),
+            ));
         }
         let mut matches = col()
             .id("mention-results")

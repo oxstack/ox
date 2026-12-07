@@ -471,7 +471,17 @@ impl Render for Panel {
                 }
             }));
         if !self.status.is_empty() {
-            content = content.child(small(p, self.status.clone()));
+            content = content.child(crate::kit::banner_tone_dismiss(
+                p,
+                "remote-terminal-status",
+                "remote-terminal-status-dismiss",
+                p.accent,
+                self.status.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.status.clear();
+                    cx.notify();
+                }),
+            ));
         }
         if let Some(preview) = self.preview.clone() {
             content = content

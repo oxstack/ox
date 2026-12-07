@@ -1842,11 +1842,18 @@ impl Preferences {
                     )
                     .into_any_element()
                 } else {
-                    div()
-                        .text_size(p.text(Step::Ui))
-                        .text_color(rgb(p.muted))
-                        .child(self.message.clone())
-                        .into_any_element()
+                    crate::kit::banner_tone_dismiss(
+                        p,
+                        "settings-notice",
+                        "settings-notice-dismiss",
+                        p.accent,
+                        self.message.clone(),
+                        cx.listener(|s, _, _, cx| {
+                            s.message.clear();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
                 })
         }
         let filter = self.rail_filter.read(cx).value().to_lowercase();

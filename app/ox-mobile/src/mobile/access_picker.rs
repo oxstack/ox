@@ -158,6 +158,9 @@ impl AccessPicker {
     pub(crate) fn feedback(&self) -> Option<&str> {
         self.feedback.as_deref()
     }
+    pub(crate) fn clear_feedback(&mut self) {
+        self.feedback = None;
+    }
     /// Leaving a screen drops the sheet and every wait that belonged to it.
     pub(crate) fn navigate(&mut self) {
         self.open = None;
@@ -222,6 +225,11 @@ impl AccessPicker {
     }
     fn problem(&self) -> Option<&str> {
         self.open.as_ref()?.problem.as_deref()
+    }
+    fn clear_problem(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            open.problem = None;
+        }
     }
     fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -648,20 +656,30 @@ impl Mobile {
             ));
         }
         if let Some(problem) = self.access_picker.problem() {
-            card = card.child(arcade::banner(
+            card = card.child(arcade::banner_dismiss(
                 p,
                 Tone::Error,
                 "PERMISSION ERROR",
                 problem.to_owned(),
+                "dismiss-permission-error",
+                cx.listener(|app, _, _, cx| {
+                    app.access_picker.clear_problem();
+                    cx.notify();
+                }),
                 cx,
             ));
         }
         if let Some(feedback) = self.access_picker.feedback() {
-            card = card.child(arcade::banner(
+            card = card.child(arcade::banner_dismiss(
                 p,
                 Tone::Success,
                 "UPDATED",
                 feedback.to_owned(),
+                "dismiss-permission-feedback",
+                cx.listener(|app, _, _, cx| {
+                    app.access_picker.clear_feedback();
+                    cx.notify();
+                }),
                 cx,
             ));
         }

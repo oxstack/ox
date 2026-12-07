@@ -526,20 +526,30 @@ impl Mobile {
             view = view.child(draft_card);
         }
         if self.project_memory.saved {
-            view = view.child(arcade::banner(
+            view = view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Success,
                 "SAVED",
                 "Note saved on the host.",
+                "dismiss-memory-saved",
+                cx.listener(|app, _, _, cx| {
+                    app.project_memory.saved = false;
+                    cx.notify();
+                }),
                 cx,
             ));
         }
         if let Some(error) = &self.project_memory.error {
-            view = view.child(arcade::banner(
+            view = view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Error,
                 "MEMORY ERROR",
                 error.clone(),
+                "dismiss-memory-error",
+                cx.listener(|app, _, _, cx| {
+                    app.project_memory.error = None;
+                    cx.notify();
+                }),
                 cx,
             ));
         }

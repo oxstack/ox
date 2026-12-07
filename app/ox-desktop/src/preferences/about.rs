@@ -116,15 +116,30 @@ impl About {
                     |_, _, cx| crate::updates::schedule_idle(cx),
                 ))
             })
-            .children(
-                (if crate::updates::supported(cx) {
-                    Some(crate::updates::about(cx))
-                } else {
-                    self.notice.clone()
+            .children(if crate::updates::supported(cx) {
+                let text = crate::updates::about(cx);
+                (!text.is_empty()).then(|| {
+                    div()
+                        .text_size(p.text(Step::Ui))
+                        .child(text)
+                        .into_any_element()
                 })
-                .filter(|s| !s.is_empty())
-                .map(|text| div().text_size(p.text(Step::Ui)).child(text)),
-            )
+            } else {
+                self.notice.clone().filter(|s| !s.is_empty()).map(|text| {
+                    kit::banner_tone_dismiss(
+                        p,
+                        "about-update-notice",
+                        "about-update-notice-dismiss",
+                        p.accent,
+                        text,
+                        cx.listener(|s, _, _, cx| {
+                            s.notice = None;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                })
+            })
             .child(
                 div()
                     .pt_2()

@@ -202,7 +202,18 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
     }
     let mut card = arcade::card(p);
     if let Some(notice) = state.notice {
-        card = card.child(arcade::banner(p, Tone::Warning, "PAIRING CODE", notice, cx));
+        card = card.child(arcade::banner_dismiss(
+            p,
+            Tone::Warning,
+            "PAIRING CODE",
+            notice,
+            "dismiss-pairing-code-notice",
+            cx.listener(|app, _, _, cx| {
+                app.devices.invitation.notice = None;
+                cx.notify();
+            }),
+            cx,
+        ));
     }
     if let Some(client) = &app.client {
         let owner = Owner {

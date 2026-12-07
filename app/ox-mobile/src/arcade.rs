@@ -826,6 +826,30 @@ mod gpui_impl {
             )
     }
 
+    /// Semantic arcade banner with a trailing `Dismiss` control, light haptic feedback,
+    /// and consistent touch spacing.
+    pub(crate) fn banner_dismiss(
+        p: Palette,
+        tone: Tone,
+        label: &'static str,
+        message: impl Into<SharedString>,
+        dismiss_id: impl Into<gpui::ElementId>,
+        on_dismiss: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+        cx: &App,
+    ) -> Div {
+        use gpui_component::button::ButtonVariants as _;
+        banner(p, tone, label, message, cx).child(
+            div().flex().items_center().pr(px(8.)).child(
+                crate::mobile::button(dismiss_id, "Dismiss")
+                    .ghost()
+                    .on_click(move |event, window, cx| {
+                        haptics::trigger(haptics::Haptic::Light);
+                        on_dismiss(event, window, cx);
+                    }),
+            ),
+        )
+    }
+
     struct ErrorCopy {
         key: u64,
         until: std::time::Instant,
@@ -1041,9 +1065,9 @@ mod gpui_impl {
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
-    apply_font_size, apply_theme, banner, card, cartridge, error_banner_dismiss, eyebrow, flame,
-    marquee, mono_well, ox, primary_keycap, refresh_motion, section_rule, selectable_card,
-    status_pill, tab_icon, tappable_card,
+    apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, error_banner_dismiss,
+    eyebrow, flame, marquee, mono_well, ox, primary_keycap, refresh_motion, section_rule,
+    selectable_card, status_pill, tab_icon, tappable_card,
 };
 
 #[cfg(test)]

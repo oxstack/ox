@@ -150,6 +150,7 @@ impl Preferences {
                 error.clone(),
                 cx.listener(|s, _, _, cx| {
                     s.new_threads.error = None;
+                    s.new_threads.failed_route = None;
                     cx.notify();
                 }),
             ));

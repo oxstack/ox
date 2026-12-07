@@ -275,7 +275,19 @@ impl Render for Viewport {
                             ))
                         }),
                 )
-                .children(self.error.as_ref().map(|error| small(p, error.clone())));
+                .children(self.error.as_ref().map(|error| {
+                    crate::kit::banner_tone_dismiss(
+                        p,
+                        "browser-preview-live-error",
+                        "browser-preview-live-error-dismiss",
+                        p.error,
+                        error.clone(),
+                        cx.listener(|s, _, _, cx| {
+                            s.error = None;
+                            cx.notify();
+                        }),
+                    )
+                }));
             return crate::platform::layout_probe::mark_element(
                 panel,
                 &"browser-preview-live".into(),
@@ -296,7 +308,19 @@ impl Render for Viewport {
                     p,
                     "OX installs agent-browser and uses Chrome or Chromium if available.",
                 ))
-                .children(self.error.as_ref().map(|error| small(p, error.clone())))
+                .children(self.error.as_ref().map(|error| {
+                    crate::kit::banner_tone_dismiss(
+                        p,
+                        "browser-preview-install-error",
+                        "browser-preview-install-error-dismiss",
+                        p.error,
+                        error.clone(),
+                        cx.listener(|s, _, _, cx| {
+                            s.error = None;
+                            cx.notify();
+                        }),
+                    )
+                }))
                 .child(row().child(button(
                     p,
                     "browser-preview-install",
@@ -311,12 +335,23 @@ impl Render for Viewport {
                 )))
                 .into_any_element();
         }
-        let tip = if self.stopping.is_some() {
-            small(p, "Stopping browser…")
+        let tip: AnyElement = if self.stopping.is_some() {
+            small(p, "Stopping browser…").into_any_element()
         } else if let Some(error) = &self.error {
-            small(p, error.clone())
+            crate::kit::banner_tone_dismiss(
+                p,
+                "browser-preview-error",
+                "browser-preview-error-dismiss",
+                p.error,
+                error.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.error = None;
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
         } else {
-            small(p, "Connecting to this session’s browser…")
+            small(p, "Connecting to this session’s browser…").into_any_element()
         };
         let address = self.address.read(cx).value();
         let busy = self.reader.is_some() || self.stopping.is_some();

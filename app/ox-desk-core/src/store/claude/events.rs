@@ -1237,6 +1237,65 @@ mod tests {
         assert_eq!(host.transcript(&a).unwrap().error(), None);
     }
 
+    #[test]
+    fn dismissing_a_notice_marks_changes_clears_command_notice_and_works_offline() {
+        use crate::actions::Action;
+        use crate::changed::Changed;
+        use crate::host_protocol::{Cursor, Scope, Server};
+        let (mut host, a, b) = fixture();
+        let scope = Scope {
+            project: host.profile.project.clone(),
+            route: host.profile.route.clone(),
+        };
+        let _ = host.drain(vec![], std::time::Instant::now());
+        host.post_notice("Scope warning");
+        let posted = host.drain(vec![], std::time::Instant::now());
+        assert_ne!(posted.surfaces() & Changed::NOTICE, 0);
+
+        // Set a command_notice on thread `b` while host selection is `a` (different thread).
+        host.selected = Some(a.clone());
+        host.transcripts
+            .entry(b.clone())
+            .or_default()
+            .command_notice = Some("Thread command notice".into());
+
+        let state = host.host_snapshot(&scope);
+        // Offline replica: forward fails, yet local dismiss clears both notices without error.
+        let mut replica = Store::remote_client(host.profile.clone(), |_, _| {
+            Err(io::Error::new(io::ErrorKind::NotConnected, "offline"))
+        });
+        replica
+            .apply_host(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "notice".into(),
+                    seq: 1,
+                },
+                scopes: vec![state],
+            })
+            .unwrap();
+        let _ = replica.drain(vec![], std::time::Instant::now());
+        replica.selected = Some(b.clone());
+        assert_eq!(replica.command_notice(), Some("Thread command notice"));
+        assert_eq!(replica.notice(), Some("Scope warning"));
+
+        replica.dispatch(Action::DismissNotice).unwrap();
+        assert_eq!(replica.notice(), None);
+        assert_eq!(replica.command_notice(), None);
+        let replica_dirty = replica.drain(vec![], std::time::Instant::now());
+        assert_ne!(replica_dirty.surfaces() & Changed::NOTICE, 0);
+        assert!(replica_dirty.dirty_threads().iter().any(|id| id == &b));
+
+        // On host, DismissNotice clears both scope notice and thread `b`'s command_notice
+        // even though host.selected is `a`, and marks both dirty for projection.
+        let _ = host.drain(vec![], std::time::Instant::now());
+        host.dispatch(Action::DismissNotice).unwrap();
+        assert_eq!(host.notice(), None);
+        assert_eq!(host.transcript(&b).unwrap().command_notice, None);
+        let host_dirty = host.drain(vec![], std::time::Instant::now());
+        assert_ne!(host_dirty.surfaces() & Changed::NOTICE, 0);
+        assert!(host_dirty.dirty_threads().iter().any(|id| id == &b));
+    }
+
     /// The replica clears its composer when the host acknowledges a resume send. When the
     /// native startup then fails, the host restores the text; that restore must reach
     /// the replica (by delta and by a later full snapshot) instead of leaving it empty.

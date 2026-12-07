@@ -138,16 +138,27 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             )
         })
         .when_some(load_error, |view, error| {
-            view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
-                .child(
-                    arcade::primary_keycap(button("retry-host-updates", "Try again"), palette)
-                        .w_full()
-                        .disabled(busy)
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            refresh(app, window, cx);
-                        })),
-                )
+            view.child(arcade::banner_dismiss(
+                palette,
+                Tone::Error,
+                "ERROR",
+                error,
+                "dismiss-updates-error",
+                cx.listener(|app, _, _, cx| {
+                    app.updates.load_error = None;
+                    cx.notify();
+                }),
+                cx,
+            ))
+            .child(
+                arcade::primary_keycap(button("retry-host-updates", "Try again"), palette)
+                    .w_full()
+                    .disabled(busy)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        refresh(app, window, cx);
+                    })),
+            )
         })
         .when(status.is_none() && busy && !failed, |view| {
             view.child(arcade::banner(

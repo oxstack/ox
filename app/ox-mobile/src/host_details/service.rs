@@ -226,11 +226,16 @@ pub(crate) fn settings_card(app: &Mobile, cx: &mut Context<Mobile>) -> impl Into
     );
     if let Some(error) = state.error.clone() {
         card = card
-            .child(arcade::banner(
+            .child(arcade::banner_dismiss(
                 palette,
                 Tone::Error,
                 "SERVICE ERROR",
                 error,
+                "dismiss-settings-host-service-error",
+                cx.listener(|app, _, _, cx| {
+                    app.details.service.error = None;
+                    cx.notify();
+                }),
                 cx,
             ))
             .child(
@@ -254,7 +259,7 @@ pub(crate) fn settings_card(app: &Mobile, cx: &mut Context<Mobile>) -> impl Into
     } else if state.saved
         && let Some(status) = &current
     {
-        card = card.child(arcade::banner(
+        card = card.child(arcade::banner_dismiss(
             palette,
             Tone::Success,
             "SAVED",
@@ -265,6 +270,11 @@ pub(crate) fn settings_card(app: &Mobile, cx: &mut Context<Mobile>) -> impl Into
             } else {
                 "Background host disabled. It will start on demand when OX Desktop opens."
             },
+            "dismiss-settings-host-service-saved",
+            cx.listener(|app, _, _, cx| {
+                app.details.service.saved = false;
+                cx.notify();
+            }),
             cx,
         ));
     }
@@ -342,20 +352,30 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             ))
         })
         .when(state.saved, |view| {
-            view.child(arcade::banner(
+            view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Success,
                 "SAVED",
                 "Updated on the host.",
+                "dismiss-host-service-saved",
+                cx.listener(|app, _, _, cx| {
+                    app.details.service.saved = false;
+                    cx.notify();
+                }),
                 cx,
             ))
         })
         .when_some(state.error.clone(), |view, error| {
-            view.child(arcade::banner(
+            view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Error,
                 "SERVICE ERROR",
                 error,
+                "dismiss-host-service-error",
+                cx.listener(|app, _, _, cx| {
+                    app.details.service.error = None;
+                    cx.notify();
+                }),
                 cx,
             ))
         })

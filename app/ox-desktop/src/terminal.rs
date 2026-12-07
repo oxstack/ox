@@ -736,13 +736,31 @@ impl Render for Panel {
         if let Some(screen) = &self.screen {
             let (font, font_size, cells) = terminal_metrics(&self.display, p, window, cx);
             let grid = screen.lock().unwrap().grid().ok();
-            let status = self
-                .status
-                .clone()
-                .unwrap_or_else(|| self.project.display().to_string());
             let header = if self.inline {
-                small(p, status).px_3().py_1().into_any_element()
+                if let Some(status) = self.status.clone() {
+                    crate::kit::banner_tone_dismiss(
+                        p,
+                        "inline-terminal-status",
+                        "inline-terminal-status-dismiss",
+                        p.accent,
+                        status,
+                        cx.listener(|s, _, _, cx| {
+                            s.status = None;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                } else {
+                    small(p, self.project.display().to_string())
+                        .px_3()
+                        .py_1()
+                        .into_any_element()
+                }
             } else {
+                let status = self
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| self.project.display().to_string());
                 crate::chrome::secondary_titlebar(
                     p,
                     "terminal-live-titlebar",
@@ -939,15 +957,21 @@ impl Render for Panel {
                         ),
                 );
         } else if self.inline {
-            body = body.child(
-                small(
+            if let Some(status) = self.status.clone() {
+                body = body.child(crate::kit::banner_tone_dismiss(
                     p,
-                    self.status
-                        .clone()
-                        .unwrap_or_else(|| "Terminal closed".into()),
-                )
-                .p_3(),
-            );
+                    "inline-terminal-closed-status",
+                    "inline-terminal-closed-status-dismiss",
+                    p.accent,
+                    status,
+                    cx.listener(|s, _, _, cx| {
+                        s.status = None;
+                        cx.notify();
+                    }),
+                ));
+            } else {
+                body = body.child(small(p, "Terminal closed").p_3());
+            }
         } else {
             body = body.child(crate::chrome::secondary_titlebar(
                 p,

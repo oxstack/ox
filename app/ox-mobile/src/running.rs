@@ -387,7 +387,18 @@ fn header(app: &Mobile, entity: &Entity<Mobile>, window: &Window, cx: &App) -> g
             )
         })
         .when_some(note, |view, note| {
-            view.child(arcade::banner(palette, Tone::Accent, "STATUS", note, cx))
+            view.child(arcade::banner_dismiss(
+                palette,
+                Tone::Accent,
+                "STATUS",
+                note,
+                "dismiss-running-note",
+                window.listener_for(entity, |app, _, _, cx| {
+                    app.running.note = None;
+                    cx.notify();
+                }),
+                cx,
+            ))
         })
         .when(app.running.has_idle, |view| {
             view.child(

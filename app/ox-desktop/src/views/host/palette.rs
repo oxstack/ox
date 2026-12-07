@@ -471,6 +471,7 @@ pub(super) struct State {
     cursor: usize,
     scroll: UniformListScrollHandle,
     debounce: Option<Task<()>>,
+    dismissed_error: Option<String>,
     _input_events: Subscription,
     _command_updates: Subscription,
 }
@@ -653,6 +654,7 @@ impl Host {
             cursor: 0,
             scroll: Default::default(),
             debounce: None,
+            dismissed_error: None,
             _input_events: events,
             _command_updates: updates,
         });
@@ -1656,6 +1658,9 @@ impl Host {
             .filter_map(|p| p.read(cx).store.as_ref()?.palette_search_error())
             .collect::<Vec<_>>()
             .join(" · ");
+        let shown_errors = (!errors.is_empty()
+            && state.dismissed_error.as_deref() != Some(errors.as_str()))
+        .then_some(errors);
         Some(
             div()
                 .absolute()
@@ -1694,7 +1699,22 @@ impl Host {
                                 .child(small(p, "↑ ↓   Select     Enter   Open     Esc   Close")),
                         )
                         .child(Input::new(&state.input))
-                        .when(!errors.is_empty(), |d| d.child(small(p, errors)))
+                        .when_some(shown_errors, |d, errors| {
+                            let dismissed = errors.clone();
+                            d.child(crate::kit::banner_tone_dismiss(
+                                p,
+                                "palette-search-error",
+                                "palette-search-error-dismiss",
+                                p.error,
+                                errors,
+                                cx.listener(move |s, _, _, cx| {
+                                    if let Some(state) = s.palette.as_mut() {
+                                        state.dismissed_error = Some(dismissed.clone());
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        })
                         .when(count == 0, |d| {
                             d.child(small(
                                 p,

@@ -560,6 +560,7 @@ impl Workspace {
         let notice = crate::defined::notice(inv.defined.as_ref()?, &inv.repair)?;
         let name = self.host_name(host, cx);
         let target = host.clone();
+        let sentence = notice.sentence.clone();
         Some(crate::views::project_editor::repair_notice(
             p,
             &index.to_string(),
@@ -567,8 +568,9 @@ impl Workspace {
             Some(&name),
             cx.listener(move |s, _, _, cx| s.repair_projects(target.clone(), cx)),
             move |_, _, cx| {
+                let sentence = sentence.clone();
                 entry.update(cx, |inv, cx| {
-                    inv.repair.dismiss();
+                    inv.repair.dismiss_notice(sentence);
                     cx.notify();
                 })
             },
@@ -904,7 +906,19 @@ impl Workspace {
             panel = panel.child("Opening checkout…");
         }
         if let Some(error) = &picker.error {
-            panel = panel.child(kit::small(p, error.clone()));
+            panel = panel.child(kit::banner_tone_dismiss(
+                p,
+                "project-chooser-error",
+                "project-chooser-error-dismiss",
+                p.error,
+                error.clone(),
+                cx.listener(|s, _, _, cx| {
+                    if let Some(picker) = s.chooser.as_mut() {
+                        picker.error = None;
+                        cx.notify();
+                    }
+                }),
+            ));
         }
         panel.child(kit::button(
             p,

@@ -1179,7 +1179,7 @@ impl Store {
             self.post_notice(
                 "Sign in on this host with `agy acp --login`, then check the connection.",
             );
-        } else {
+        } else if closed_owner.is_none() {
             self.post_notice(&why);
         }
         self.changed.mark(Changed::THREADS);
@@ -1649,7 +1649,11 @@ impl Store {
                 }
                 prompt.input.restore(self, Some(id));
             }
-            self.post_notice(error);
+            if !self.agy().sessions[&generation].prompts.is_empty()
+                || !self.transcripts.contains_key(id)
+            {
+                self.post_notice(error);
+            }
         }
         self.changed.mark(Changed::THREADS);
         let session = self

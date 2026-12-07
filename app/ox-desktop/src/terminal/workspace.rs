@@ -489,7 +489,19 @@ impl Render for Workspace {
                 ))
             })
             .when(self.persisted(), |view| view.child(self.navigation(p, cx)))
-            .children(self.status.as_ref().map(|status| small(p, status.clone())))
+            .children(self.status.as_ref().map(|status| {
+                crate::kit::banner_tone_dismiss(
+                    p,
+                    "remote-workspace-status",
+                    "remote-workspace-status-dismiss",
+                    p.error,
+                    status.clone(),
+                    cx.listener(|s, _, _, cx| {
+                        s.status = None;
+                        cx.notify();
+                    }),
+                )
+            }))
             .when(self.loading, |view| {
                 view.child(small(p, "Finding terminals…"))
             })

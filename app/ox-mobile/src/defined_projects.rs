@@ -560,6 +560,9 @@ pub(crate) fn save_workers(project: &str, workers: ProjectWorkers) -> ProjectEdi
 pub(crate) struct FileHealth {
     /// The host's sentence when it cannot read the file.
     pub error: Option<String>,
+    /// An unreadable-file sentence the person already dismissed, hidden until a
+    /// different error arrives.
+    pub dismissed_error: Option<String>,
     /// What the last repair kept, dropped and where it put the backup copy.
     pub notes: Vec<String>,
 }
@@ -568,16 +571,30 @@ impl FileHealth {
     /// A project listing arrived. A later listing never hides repair notes.
     pub(crate) fn listed(&mut self, error: Option<String>) {
         self.error = error.filter(|e| !e.trim().is_empty());
+        if self.error.as_deref() != self.dismissed_error.as_deref() {
+            self.dismissed_error = None;
+        }
+    }
+
+    pub(crate) fn shown_error(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .filter(|error| self.dismissed_error.as_deref() != Some(*error))
     }
 
     /// The host repaired the file and said what it did.
     pub(crate) fn repaired(&mut self, notes: Vec<String>) {
         self.error = None;
+        self.dismissed_error = None;
         self.notes = notes;
     }
 
     pub(crate) fn dismiss(&mut self) {
         self.notes.clear();
+    }
+
+    pub(crate) fn dismiss_error(&mut self) {
+        self.dismissed_error = self.error.clone();
     }
 }
 
@@ -1177,6 +1194,14 @@ mod tests {
         assert_eq!(health.notes.len(), 2);
         health.dismiss();
         assert_eq!(health, FileHealth::default());
+        health.listed(Some("unreadable".into()));
+        assert_eq!(health.shown_error(), Some("unreadable"));
+        health.dismiss_error();
+        assert_eq!(health.shown_error(), None);
+        health.listed(Some("unreadable".into()));
+        assert_eq!(health.shown_error(), None);
+        health.listed(Some("different error".into()));
+        assert_eq!(health.shown_error(), Some("different error"));
     }
 
     #[test]

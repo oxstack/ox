@@ -303,11 +303,15 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 }),
         )
         .when_some(store.command_notice(), |view, notice| {
-            view.child(arcade::banner(
+            view.child(arcade::banner_dismiss(
                 p,
                 Tone::Warning,
                 "HOST NOTICE",
                 notice.to_owned(),
+                "dismiss-model-picker-notice",
+                cx.listener(|app, _, window, cx| {
+                    app.action(ox_desk_core::actions::Action::DismissNotice, window, cx);
+                }),
                 cx,
             ))
         });

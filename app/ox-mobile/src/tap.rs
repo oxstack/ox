@@ -427,6 +427,11 @@ impl<T: Clone> Taps<T> {
         self.pending.as_ref().map(|pending| pending.phase)
     }
 
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
     /// Whether the current tap was captured under this paired host.
     pub(crate) fn bound_to(&self, generation: u64, pairing: &str) -> bool {
         self.pending

@@ -286,7 +286,18 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
         )
         .when_some(load_error, |view, error| {
-            view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
+            view.child(arcade::banner_dismiss(
+                palette,
+                Tone::Error,
+                "ERROR",
+                error,
+                "dismiss-host-details-load-error",
+                cx.listener(|app, _, _, cx| {
+                    app.details.load_error = None;
+                    cx.notify();
+                }),
+                cx,
+            ))
         })
         .when(loaded, |view| {
             view.child(arcade::section_rule(palette, "HOST IDENTITY", cx))
@@ -320,7 +331,18 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                                 .child("Use commas between single-word labels."),
                         )
                         .when_some(save_error, |card, error| {
-                            card.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
+                            card.child(arcade::banner_dismiss(
+                                palette,
+                                Tone::Error,
+                                "ERROR",
+                                error,
+                                "dismiss-host-details-save-error",
+                                cx.listener(|app, _, _, cx| {
+                                    app.details.save_error = None;
+                                    cx.notify();
+                                }),
+                                cx,
+                            ))
                         })
                         .child(
                             arcade::primary_keycap(
@@ -338,7 +360,18 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                             .on_click(cx.listener(|app, _, window, cx| save(app, window, cx))),
                         )
                         .when_some(notice, |card, notice| {
-                            card.child(arcade::banner(palette, Tone::Success, "SAVED", notice, cx))
+                            card.child(arcade::banner_dismiss(
+                                palette,
+                                Tone::Success,
+                                "SAVED",
+                                notice,
+                                "dismiss-host-details-notice",
+                                cx.listener(|app, _, _, cx| {
+                                    app.details.notice = None;
+                                    cx.notify();
+                                }),
+                                cx,
+                            ))
                         }),
                 )
         })

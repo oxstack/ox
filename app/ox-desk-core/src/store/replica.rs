@@ -525,10 +525,7 @@ impl Store {
                 let text = self.draft(owner.as_deref()).to_owned();
                 self.forward(Action::TerminalText(owner, text))?;
             }
-            Action::DismissNotice => {
-                self.notice = None;
-                self.forward(action)?;
-            }
+            Action::DismissNotice => self.dismiss_notice(),
             Action::DismissError(id) => self.dismiss_error(&id),
             Action::InjectHandoff(..) => {
                 let id = self.forward_id(action)?;

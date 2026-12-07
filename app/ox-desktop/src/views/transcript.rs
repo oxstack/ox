@@ -358,7 +358,7 @@ impl Workbench {
                 )
             });
         let find_bar = tools::find_bar(view, &id, p, cx);
-        let banner = handoff_banner(store, &id, p, cx);
+        let banner = handoff_banner(store, &id, &self.dismissed_handoff_attempts, p, cx);
         col()
             .flex_1()
             .min_h_0()
@@ -976,6 +976,7 @@ fn session_title(store: &ox_desk_core::store::Store, session: &str, fallback: St
 fn handoff_banner(
     store: &ox_desk_core::store::Store,
     id: &str,
+    dismissed_attempts: &std::collections::HashSet<String>,
     p: Palette,
     cx: &mut Context<Workbench>,
 ) -> Option<Div> {
@@ -1052,6 +1053,24 @@ fn handoff_banner(
         let label = attempt["label"].as_str().unwrap_or("another route");
         let title = format!("Continue in {label}");
         let card = if attempt["status"].as_str() == Some("failed") {
+            let attempt_id = attempt["id"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("failed-{i}-{label}"));
+            if dismissed_attempts.contains(&attempt_id) {
+                continue;
+            }
+            let dismiss = button(
+                p,
+                ("handoff-attempt-dismiss", i),
+                "Dismiss",
+                false,
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    s.dismissed_handoff_attempts.insert(attempt_id.clone());
+                    cx.notify();
+                }),
+            );
             handoff_card(
                 p,
                 ("handoff-attempt", i),
@@ -1062,7 +1081,7 @@ fn handoff_banner(
                     .unwrap_or("unknown error")
                     .to_owned(),
                 p.error,
-                None,
+                Some(dismiss),
             )
         } else {
             handoff_card(

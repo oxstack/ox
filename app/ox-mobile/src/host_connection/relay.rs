@@ -177,11 +177,16 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             ))
         })
         .when_some(state.error.clone(), |view, error| {
-            view.child(arcade::banner(
+            view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Error,
                 "RELAY ERROR",
                 error,
+                "dismiss-host-relay-error",
+                cx.listener(|app, _, _, cx| {
+                    app.host_connection.relay.error = None;
+                    cx.notify();
+                }),
                 cx,
             ))
         })
