@@ -9,6 +9,7 @@ use crate::catalog_rows::Sort;
 use ox_desk_core::{
     host_protocol::{Scope, SessionView},
     origin::{Origin, Relation},
+    runtime::Runtime,
     store::{Store, ThreadRow},
 };
 use std::{
@@ -48,10 +49,62 @@ impl Role {
 pub(crate) enum ParentLookup {
     /// Recorded host scope + session id on the same paired host.
     HostScope { scope: Scope, id: String },
-    /// Project folder + session id on the same paired host (native subagent or terminal lead).
+    /// A native parent shares the child's runtime, and can live in a different checkout.
+    NativeSession { runtime: Runtime, id: String },
+    /// Project folder + session id recorded in an OX launch origin.
     ProjectSession { project: PathBuf, id: String },
     /// Lead lives on another linked host; never resolves in the local catalog.
     LinkedHost { host: String },
+}
+
+impl ParentLookup {
+    pub(crate) fn id(&self) -> Option<&str> {
+        match self {
+            Self::NativeSession { id, .. }
+            | Self::HostScope { id, .. }
+            | Self::ProjectSession { id, .. } => Some(id),
+            Self::LinkedHost { .. } => None,
+        }
+    }
+
+    fn permits(&self, candidate: &Scope) -> bool {
+        match self {
+            Self::NativeSession { runtime, .. } => candidate.route.runtime == *runtime,
+            Self::ProjectSession { project, .. } => candidate.project == *project,
+            Self::HostScope { scope, .. } => candidate == scope,
+            Self::LinkedHost { .. } => false,
+        }
+    }
+
+    /// All candidates carry the requested ID on the currently paired host.
+    /// Prefer the child's scope. A reference without an exact scope must
+    /// identify just one other eligible scope, even across live/history copies.
+    pub(crate) fn resolve<'a, T>(
+        &self,
+        child: &Scope,
+        candidates: impl IntoIterator<Item = (&'a Scope, T)>,
+    ) -> Option<T> {
+        let mut first = None;
+        let mut ambiguous = false;
+        for (scope, item) in candidates {
+            if !self.permits(scope) {
+                continue;
+            }
+            if scope == child || matches!(self, Self::HostScope { .. }) {
+                return Some(item);
+            }
+            match &first {
+                None => first = Some((scope, item)),
+                Some((previous, _)) if *previous != scope => ambiguous = true,
+                _ => (),
+            }
+        }
+        if ambiguous {
+            None
+        } else {
+            first.map(|(_, item)| item)
+        }
+    }
 }
 
 /// Where "Back to lead" navigates from an open worker/subagent conversation.
@@ -118,10 +171,31 @@ pub(crate) fn classify(
     Role::Lead
 }
 
+/// The promoted host field and its older signed row representation describe the same parent.
+pub(crate) fn session_parent_id(session: &SessionView) -> Option<&str> {
+    session
+        .parent
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            session.detail["row"]["parentThreadId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+        })
+}
+
+fn session_worker_flag(session: &SessionView) -> bool {
+    session.detail["worker"].as_bool() == Some(true)
+        || session.detail["row"]["worker"].as_bool() == Some(true)
+}
+
 pub(crate) fn classify_session(session: &SessionView) -> (Role, Option<Origin>) {
     let origin = session_origin(session);
-    let worker_flag = session.detail.get("worker").and_then(|v| v.as_bool()) == Some(true);
-    let role = classify(origin.as_ref(), worker_flag, session.parent.as_deref());
+    let role = classify(
+        origin.as_ref(),
+        session_worker_flag(session),
+        session_parent_id(session),
+    );
     (role, origin)
 }
 
@@ -156,61 +230,40 @@ pub(crate) fn parent_lookup(
         });
     }
     let parent_id = parent_id?;
-    Some(ParentLookup::ProjectSession {
-        project: own_scope.project.clone(),
+    Some(ParentLookup::NativeSession {
+        runtime: own_scope.route.runtime,
         id: parent_id.to_owned(),
     })
 }
 
 /// Resolve where "Back to lead" should jump for an open conversation.
-pub(crate) fn parent_destination(
+pub(crate) fn parent_destination_for(
     current_scope: &Scope,
-    origin: Option<&Origin>,
-    parent_thread_id: Option<&str>,
+    lookup: &ParentLookup,
     same_scope_title: impl Fn(&str) -> Option<String>,
-    host_scope_title: impl Fn(&Scope, &str) -> Option<String>,
+    host_parent: impl Fn(&ParentLookup) -> Option<(Scope, Option<String>)>,
 ) -> Option<ParentDestination> {
-    if let Some(origin) = origin {
-        if origin.relation == Relation::Handoff || origin.handoff.is_some() {
-            return None;
-        }
-        if let Some(linked) = &origin.linked {
-            return Some(ParentDestination::LinkedHost {
-                host: linked.host.clone(),
-            });
-        }
-        let parent_id = origin.parent.session.as_deref()?;
-        if let Some(parent_scope) = &origin.parent.scope {
-            if parent_scope == current_scope {
-                let title = same_scope_title(parent_id)
-                    .or_else(|| host_scope_title(parent_scope, parent_id));
-                return Some(ParentDestination::SameScope {
-                    id: parent_id.to_owned(),
-                    title,
-                });
-            }
-            let title = host_scope_title(parent_scope, parent_id);
-            return Some(ParentDestination::HostScope {
-                scope: parent_scope.clone(),
-                id: parent_id.to_owned(),
-                title,
-            });
-        }
-        // Terminal parent without a recorded host scope: link only if it exists in this scope.
-        if origin.parent.project == current_scope.project
-            && let Some(title) = same_scope_title(parent_id)
-        {
-            return Some(ParentDestination::SameScope {
-                id: parent_id.to_owned(),
-                title: Some(title),
-            });
-        }
-        return None;
+    if let ParentLookup::LinkedHost { host } = lookup {
+        return Some(ParentDestination::LinkedHost { host: host.clone() });
     }
-    let parent_id = parent_thread_id?;
-    Some(ParentDestination::SameScope {
-        id: parent_id.to_owned(),
-        title: same_scope_title(parent_id),
+    let id = lookup.id()?.to_owned();
+    if lookup.permits(current_scope)
+        && let Some(title) = same_scope_title(&id)
+    {
+        return Some(ParentDestination::SameScope {
+            id,
+            title: Some(title),
+        });
+    }
+    let (scope, title) = host_parent(lookup).or_else(|| match lookup {
+        // Exact signed coordinates can still open an older, unlisted lead.
+        ParentLookup::HostScope { scope, .. } => Some((scope.clone(), None)),
+        _ => None,
+    })?;
+    Some(if scope == *current_scope {
+        ParentDestination::SameScope { id, title }
+    } else {
+        ParentDestination::HostScope { scope, id, title }
     })
 }
 
@@ -247,6 +300,48 @@ pub(crate) fn discovered_thread(
     })
 }
 
+/// A handoff remains human-facing. Otherwise prefer the strongest signed
+/// lineage and let the live record break ties, as on Home and project views.
+pub(crate) fn child_record<'a>(
+    scope: &Scope,
+    live: Option<&'a SessionView>,
+    saved: &'a SessionView,
+) -> &'a SessionView {
+    let Some(live) = live else {
+        return saved;
+    };
+    if std::ptr::eq(live, saved) {
+        return live;
+    }
+    let rank = |session: &SessionView| {
+        let (role, origin) = classify_session(session);
+        let parent = parent_lookup(scope, origin.as_ref(), session_parent_id(session));
+        crate::defined_projects::lineage_priority(
+            role,
+            parent.as_ref(),
+            role == Role::Lead && origin.is_some(),
+        )
+    };
+    if rank(saved) > rank(live) {
+        saved
+    } else {
+        live
+    }
+}
+
+/// Discovery can deliver live and disk copies of the same scoped session.
+pub(crate) fn saved_sessions(
+    history: &[(Scope, SessionView)],
+) -> HashMap<(&Scope, &str), &SessionView> {
+    let mut rows: HashMap<_, &SessionView> = HashMap::with_capacity(history.len());
+    for (scope, row) in history {
+        rows.entry((scope, row.id.as_str()))
+            .and_modify(|previous| *previous = child_record(scope, Some(previous), row))
+            .or_insert(row);
+    }
+    rows
+}
+
 /// Whether `session` (in `child_scope`) is a host-local worker or subagent of
 /// `(parent_scope, parent_id)`.
 pub(crate) fn is_host_child_of(
@@ -254,26 +349,28 @@ pub(crate) fn is_host_child_of(
     session: &SessionView,
     parent_scope: &Scope,
     parent_id: &str,
+    parent_candidates: &HashSet<&Scope>,
 ) -> bool {
     if parent_id.is_empty() || (child_scope == parent_scope && session.id == parent_id) {
         return false;
     }
-    if let Some(origin) = session_origin(session) {
-        if origin.relation == Relation::Handoff
-            || origin.handoff.is_some()
-            || origin.linked.is_some()
-        {
-            return false;
-        }
-        if origin.parent.session.as_deref() != Some(parent_id) {
-            return false;
-        }
-        return match &origin.parent.scope {
-            Some(scope) => scope == parent_scope,
-            None => origin.parent.project == parent_scope.project,
-        };
+    let origin = session_origin(session);
+    let native_parent = session_parent_id(session);
+    // Only build a lookup for workers that could actually belong to this lead.
+    if origin
+        .as_ref()
+        .and_then(|origin| origin.parent.session.as_deref())
+        .or(native_parent)
+        != Some(parent_id)
+    {
+        return false;
     }
-    child_scope == parent_scope && session.parent.as_deref() == Some(parent_id)
+    parent_lookup(child_scope, origin.as_ref(), native_parent).and_then(|lookup| {
+        lookup.resolve(
+            child_scope,
+            parent_candidates.iter().map(|&scope| (scope, scope)),
+        )
+    }) == Some(parent_scope)
 }
 
 /// Descendant rollup attached to a parent row.
@@ -369,6 +466,10 @@ pub(crate) struct TreeRow<T> {
 pub(crate) struct TreeCounts {
     pub(crate) leads: usize,
     pub(crate) workers: usize,
+    /// First visible row in the section for workers with an unavailable lead.
+    pub(crate) first_unattached: Option<usize>,
+    /// Includes descendants folded under an unattached worker.
+    pub(crate) unattached: usize,
     /// Rows that matched the current filter/search directly (excludes non-matching parent anchors).
     pub(crate) matched: usize,
 }
@@ -404,12 +505,126 @@ fn orphan_parent_label(lookup: Option<&ParentLookup>) -> Option<String> {
             Some(format!("Lead on {host}"))
         }
         ParentLookup::LinkedHost { .. } => Some("Lead on another host".into()),
+        ParentLookup::NativeSession { .. } => Some("Lead unavailable".into()),
         ParentLookup::HostScope { scope, .. } => {
             Some(format!("Lead in {}", folder_leaf(&scope.project)))
         }
         ParentLookup::ProjectSession { project, .. } => {
             Some(format!("Lead in {}", folder_leaf(project)))
         }
+    }
+}
+
+/// Index each session ID without allocating a separate list for the common
+/// case of a single scope. Collisions use offsets into the same backing array.
+struct SessionIndex<'a> {
+    by_id: HashMap<&'a str, usize>,
+    scopes: Vec<(&'a Scope, Option<usize>)>,
+}
+
+impl<'a> SessionIndex<'a> {
+    fn new(keys: impl Iterator<Item = (&'a Scope, &'a str)>) -> Self {
+        let mut by_id = HashMap::with_capacity(keys.size_hint().0);
+        let scopes = keys
+            .enumerate()
+            .map(|(i, (scope, id))| (scope, by_id.insert(id, i)))
+            .collect();
+        Self { by_id, scopes }
+    }
+
+    fn resolve(&self, scope: &Scope, lookup: &ParentLookup) -> Option<usize> {
+        let head = self.by_id.get(lookup.id()?).copied();
+        let nodes = std::iter::successors(head, |&i| self.scopes[i].1);
+        lookup.resolve(scope, nodes.map(|i| (self.scopes[i].0, i)))
+    }
+}
+
+/// Add just the available saved ancestors of a live/scoped session list.
+/// Search still sees only direct live matches. The existing tree keeps their
+/// saved ancestors as context, even when the lead itself is outside the page.
+pub(crate) fn attach_saved_ancestors<T>(
+    inputs: &mut Vec<TreeInput<T>>,
+    history: &[(Scope, SessionView)],
+    available: impl Fn(&Scope, &SessionView) -> bool,
+    make_anchor: impl FnMut(&Scope, &SessionView) -> Option<TreeInput<T>>,
+) {
+    add_anchors(inputs, saved_sessions(history), available, make_anchor);
+}
+
+pub(crate) fn add_anchors<T>(
+    inputs: &mut Vec<TreeInput<T>>,
+    saved: HashMap<(&Scope, &str), &SessionView>,
+    available: impl Fn(&Scope, &SessionView) -> bool,
+    mut make_anchor: impl FnMut(&Scope, &SessionView) -> Option<TreeInput<T>>,
+) {
+    if saved.is_empty()
+        || !inputs
+            .iter()
+            .any(|node| node.parent.as_ref().and_then(ParentLookup::id).is_some())
+    {
+        return;
+    }
+    let listed: HashSet<_> = inputs
+        .iter()
+        .map(|node| (&node.key.0, node.key.1.as_str()))
+        .collect();
+    let saved: Vec<_> = saved
+        .into_iter()
+        .filter(|(key, row)| !listed.contains(key) && available(key.0, row))
+        .map(|((scope, _), row)| (scope, row))
+        .collect();
+    let live_len = inputs.len();
+    let keys = inputs.iter().map(|node| (&node.key.0, node.key.1.as_str()));
+    let index =
+        SessionIndex::new(keys.chain(saved.iter().map(|&(scope, row)| (scope, row.id.as_str()))));
+    let mut added = Vec::new();
+    let mut visited = HashMap::new();
+    let mut unresolved = Vec::new();
+    let mut cursor = 0;
+    while cursor < live_len + added.len() {
+        let node = if cursor < live_len {
+            &inputs[cursor]
+        } else {
+            &added[cursor - live_len]
+        };
+        let position = cursor;
+        cursor += 1;
+        let Some(lookup) = &node.parent else {
+            continue;
+        };
+        let Some(id) = lookup.id() else {
+            continue;
+        };
+        match index.resolve(&node.key.0, lookup) {
+            Some(i) if i >= live_len => {
+                let openable = *visited.entry(i).or_insert_with(|| {
+                    let (scope, row) = saved[i - live_len];
+                    let Some(mut ancestor) = make_anchor(scope, row) else {
+                        return false;
+                    };
+                    ancestor.matched = false;
+                    added.push(ancestor);
+                    true
+                });
+                if !openable {
+                    unresolved.push(position);
+                }
+            }
+            None if index.by_id.contains_key(id)
+                && matches!(
+                    lookup,
+                    ParentLookup::NativeSession { .. } | ParentLookup::ProjectSession { .. }
+                ) =>
+            {
+                // Ambiguity in the complete catalog must survive trimming unrelated history.
+                unresolved.push(position);
+            }
+            _ => (),
+        }
+    }
+    inputs.append(&mut added);
+    for i in unresolved {
+        inputs[i].parent = None;
     }
 }
 
@@ -433,47 +648,32 @@ pub(crate) fn build_tree<T>(
         return (Vec::new(), TreeCounts::default());
     }
     let count = inputs.len();
-    let mut by_scope: HashMap<(Scope, String), usize> = HashMap::with_capacity(count);
-    let mut by_project: HashMap<(PathBuf, String), usize> = HashMap::with_capacity(count);
-    for (idx, input) in inputs.iter().enumerate() {
-        by_scope.entry(input.key.clone()).or_insert(idx);
-        by_project
-            .entry((input.key.0.project.clone(), input.key.1.clone()))
-            .or_insert(idx);
-    }
+    let index = SessionIndex::new(inputs.iter().map(|node| (&node.key.0, node.key.1.as_str())));
+    let mut parent_of: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            index
+                .resolve(&node.key.0, node.parent.as_ref()?)
+                .filter(|i| *i != idx)
+        })
+        .collect();
 
-    // Resolve each node's parent index (ignoring self-links and linked-host parents).
-    let mut parent_of: Vec<Option<usize>> = vec![None; count];
-    for (idx, input) in inputs.iter().enumerate() {
-        let resolved = match &input.parent {
-            Some(ParentLookup::HostScope { scope, id }) => by_scope
-                .get(&(scope.clone(), id.clone()))
-                .or_else(|| by_project.get(&(scope.project.clone(), id.clone())))
-                .copied(),
-            Some(ParentLookup::ProjectSession { project, id }) => by_scope
-                .get(&(input.key.0.clone(), id.clone()))
-                .or_else(|| by_project.get(&(project.clone(), id.clone())))
-                .copied(),
-            Some(ParentLookup::LinkedHost { .. }) | None => None,
-        };
-        if let Some(parent_idx) = resolved
-            && parent_idx != idx
-        {
-            parent_of[idx] = Some(parent_idx);
-        }
-    }
-
-    // Break any malformed cycle by detaching the back-edge node as a root.
+    // Each node is visited once. Re-entering this walk identifies a cycle;
+    // entering a previous walk reaches a chain already made acyclic.
+    let mut visit = vec![None; count];
     for start in 0..count {
-        let mut seen = HashSet::new();
-        let mut cursor = start;
-        seen.insert(cursor);
-        while let Some(parent_idx) = parent_of[cursor] {
-            if !seen.insert(parent_idx) {
-                parent_of[cursor] = None;
+        let mut current = start;
+        while visit[current].is_none() {
+            visit[current] = Some(start);
+            let Some(parent) = parent_of[current] else {
+                break;
+            };
+            if visit[parent] == Some(start) {
+                parent_of[current] = None;
                 break;
             }
-            cursor = parent_idx;
+            current = parent;
         }
     }
 
@@ -518,49 +718,51 @@ pub(crate) fn build_tree<T>(
         }
     }
 
-    // Compute subtree rollups bottom-up.
-    let mut rollups = vec![TreeRollup::default(); count];
-    fn compute_rollup<T>(
-        idx: usize,
-        inputs: &[TreeInput<T>],
-        children: &[Vec<usize>],
-        rollups: &mut [TreeRollup],
-    ) -> TreeRollup {
-        let mut total = TreeRollup {
-            children: 0,
-            descendants: 0,
-            running: 0,
-            waiting: 0,
-            latest_activity: inputs[idx].updated_at,
-        };
-        for &child in &children[idx] {
-            let below = compute_rollup(child, inputs, children, rollups);
+    // Visit children before their parent without using the phone's call stack.
+    let mut order = roots.clone();
+    let mut cursor = 0;
+    while cursor < order.len() {
+        order.extend(&children[order[cursor]]);
+        cursor += 1;
+    }
+    let mut rollups: Vec<_> = inputs
+        .iter()
+        .map(|node| TreeRollup {
+            latest_activity: node.updated_at,
+            ..TreeRollup::default()
+        })
+        .collect();
+    for child in order.into_iter().rev() {
+        if let Some(parent) = parent_of[child] {
+            let below = rollups[child];
+            let total = &mut rollups[parent];
             total.children += 1;
             total.descendants += 1 + below.descendants;
             total.running += below.running + usize::from(inputs[child].running);
             total.waiting += below.waiting + usize::from(inputs[child].waiting);
             total.latest_activity = total.latest_activity.max(below.latest_activity);
         }
-        rollups[idx] = total;
-        total
-    }
-    for &root in &roots {
-        compute_rollup(root, &inputs, &children, &mut rollups);
     }
 
     // Order roots by the selected sort (using rolled-up latest_activity for Recent).
-    roots.sort_by(|&a, &b| match sort {
-        Sort::Recent => rollups[b]
-            .latest_activity
-            .cmp(&rollups[a].latest_activity)
-            .then_with(|| inputs[a].title.cmp(&inputs[b].title))
-            .then_with(|| inputs[a].key.1.cmp(&inputs[b].key.1)),
-        Sort::Title => inputs[a]
-            .title
-            .to_lowercase()
-            .cmp(&inputs[b].title.to_lowercase())
-            .then_with(|| inputs[a].title.cmp(&inputs[b].title))
-            .then_with(|| inputs[a].key.1.cmp(&inputs[b].key.1)),
+    roots.sort_by(|&a, &b| {
+        inputs[a]
+            .role
+            .is_subordinate()
+            .cmp(&inputs[b].role.is_subordinate())
+            .then_with(|| match sort {
+                Sort::Recent => rollups[b]
+                    .latest_activity
+                    .cmp(&rollups[a].latest_activity)
+                    .then_with(|| inputs[a].title.cmp(&inputs[b].title))
+                    .then_with(|| inputs[a].key.1.cmp(&inputs[b].key.1)),
+                Sort::Title => inputs[a]
+                    .title
+                    .to_lowercase()
+                    .cmp(&inputs[b].title.to_lowercase())
+                    .then_with(|| inputs[a].title.cmp(&inputs[b].title))
+                    .then_with(|| inputs[a].key.1.cmp(&inputs[b].key.1)),
+            })
     });
 
     // Order direct children by urgency (waiting -> running -> newest activity -> title).
@@ -580,6 +782,13 @@ pub(crate) fn build_tree<T>(
     let mut slots: Vec<Option<TreeInput<T>>> = inputs.into_iter().map(Some).collect();
     let mut rows = Vec::new();
     for root in roots {
+        if slots[root]
+            .as_ref()
+            .is_some_and(|node| node.role.is_subordinate())
+        {
+            counts.first_unattached.get_or_insert(rows.len());
+            counts.unattached += 1 + rollups[root].descendants;
+        }
         let mut stack = vec![(root, 0usize, true)];
         while let Some((idx, depth, is_last_sibling)) = stack.pop() {
             let Some(input) = slots[idx].take() else {
@@ -627,6 +836,16 @@ mod tests {
             project: PathBuf::from(project),
             route,
         }
+    }
+
+    fn parent_destination(
+        current: &Scope,
+        origin: Option<&Origin>,
+        id: Option<&str>,
+        local: impl Fn(&str) -> Option<String>,
+        host: impl Fn(&ParentLookup) -> Option<(Scope, Option<String>)>,
+    ) -> Option<ParentDestination> {
+        parent_destination_for(current, &parent_lookup(current, origin, id)?, local, host)
     }
 
     fn worker_origin(
@@ -765,6 +984,7 @@ mod tests {
                 leads: 2,
                 workers: 1,
                 matched: 3,
+                ..Default::default()
             }
         );
         let ids: Vec<&str> = rows.iter().map(|r| r.key.1.as_str()).collect();
@@ -876,13 +1096,309 @@ mod tests {
                 leads: 1,
                 workers: 1,
                 matched: 2,
+                first_unattached: Some(1),
+                unattached: 1,
             }
         );
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].key.1, "remote-w");
-        assert_eq!(rows[0].depth, 0);
-        assert_eq!(rows[0].parent_label.as_deref(), Some("Lead on mac-studio"));
-        assert_eq!(rows[1].key.1, "lead");
+        assert_eq!(rows[0].key.1, "lead");
+        assert_eq!(rows[1].key.1, "remote-w");
+        assert_eq!(rows[1].depth, 0);
+        assert_eq!(rows[1].parent_label.as_deref(), Some("Lead on mac-studio"));
+    }
+
+    #[test]
+    fn partial_catalog_rows_keep_signed_lineage_and_handoffs_from_history() {
+        let lead_scope = scope("/ox", Route::CODEX_SUBSCRIPTION);
+        let view = |detail| SessionView {
+            id: "guardian".into(),
+            title: "Guardian review".into(),
+            parent: None,
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail,
+        };
+        let live = view(serde_json::json!({}));
+        let saved = view(serde_json::json!({"row": {"parentThreadId":"lead"}}));
+        let flagged = view(serde_json::json!({"row": {"worker":true}}));
+        let candidates = HashSet::from([&lead_scope]);
+        // The human can use the same title. The signed parent identifies the subagent.
+        assert_eq!(classify_session(&live).0, Role::Lead);
+        for current in [None, Some(&live), Some(&flagged)] {
+            let source = child_record(&lead_scope, current, &saved);
+            assert_eq!(classify_session(source).0, Role::Subagent);
+            assert!(is_host_child_of(
+                &lead_scope,
+                source,
+                &lead_scope,
+                "lead",
+                &candidates
+            ));
+        }
+        assert_eq!(
+            classify_session(child_record(&lead_scope, Some(&flagged), &live)).0,
+            Role::Worker { job_id: None }
+        );
+        let stamp = worker_origin(
+            Some(lead_scope.clone()),
+            "/ox",
+            "lead",
+            3,
+            Relation::Handoff,
+            None,
+        );
+        let handoff = view(serde_json::json!({"origin":stamp,"row":{"worker":true}}));
+        for (current, older) in [(&handoff, &saved), (&saved, &handoff)] {
+            let source = child_record(&lead_scope, Some(current), older);
+            assert_eq!(classify_session(source).0, Role::Lead);
+            assert!(!is_host_child_of(
+                &lead_scope,
+                source,
+                &lead_scope,
+                "lead",
+                &candidates
+            ));
+        }
+        for records in [
+            vec![
+                (lead_scope.clone(), handoff.clone()),
+                (lead_scope.clone(), saved.clone()),
+            ],
+            vec![
+                (lead_scope.clone(), saved.clone()),
+                (lead_scope.clone(), handoff.clone()),
+            ],
+        ] {
+            let unique = saved_sessions(&records);
+            assert_eq!(unique.len(), 1);
+            assert_eq!(
+                classify_session(unique[&(&lead_scope, "guardian")]).0,
+                Role::Lead
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_workers_follow_conversations_and_search_preserves_their_branch() {
+        let sc = scope("/ox", Route::CODEX_SUBSCRIPTION);
+        let other = scope("/ox", Runtime::Claude.route(None));
+        let remote = scope("/checkout", Route::CODEX_SUBSCRIPTION);
+        let missing = scope("/ox", Runtime::Antigravity.route(None));
+        let worker = |id, parent| TreeInput {
+            role: Role::Subagent,
+            parent,
+            ..lead_input(&remote, id, id, 100)
+        };
+        for sort in [Sort::Recent, Sort::Title] {
+            for filtering in [false, true] {
+                let inputs = vec![
+                    lead_input(&sc, "same", "Z lead", 1),
+                    lead_input(&other, "same", "Y lead", 2),
+                    worker("a-unknown", None),
+                    worker(
+                        "b-ambiguous",
+                        Some(ParentLookup::ProjectSession {
+                            project: sc.project.clone(),
+                            id: "same".into(),
+                        }),
+                    ),
+                    worker(
+                        "c-missing-scope",
+                        Some(ParentLookup::HostScope {
+                            scope: missing.clone(),
+                            id: "same".into(),
+                        }),
+                    ),
+                    worker(
+                        "d-grandchild",
+                        parent_lookup(&remote, None, Some("c-missing-scope")),
+                    ),
+                ];
+                let (rows, counts) = build_tree(inputs, sort, filtering, &FoldState::default());
+                assert_eq!(counts.first_unattached, Some(2));
+                assert_eq!(counts.unattached, 4);
+                assert!(
+                    rows[..2]
+                        .iter()
+                        .all(|node| node.role == Role::Lead && node.rollup.children == 0)
+                );
+                let parent = rows
+                    .iter()
+                    .find(|node| node.key.1 == "c-missing-scope")
+                    .unwrap();
+                assert_eq!(parent.rollup.descendants, 1);
+                assert_eq!(
+                    rows.iter()
+                        .find(|node| node.key.1 == "d-grandchild")
+                        .map(|node| node.depth),
+                    filtering.then_some(1)
+                );
+            }
+        }
+
+        let stamp = worker_origin(None, "/ox", "same", 3, Relation::Worker, None);
+        let child = SessionView {
+            id: "child".into(),
+            title: "Build".into(),
+            parent: None,
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({"origin":stamp}),
+        };
+        let candidates = HashSet::from([&sc, &other]);
+        assert!(!is_host_child_of(&remote, &child, &sc, "same", &candidates));
+        assert!(!is_host_child_of(&other, &child, &sc, "same", &candidates));
+        assert!(is_host_child_of(&sc, &child, &sc, "same", &candidates));
+        assert!(is_host_child_of(
+            &remote,
+            &child,
+            &sc,
+            "same",
+            &HashSet::from([&sc])
+        ));
+    }
+
+    #[test]
+    fn native_worker_tree_back_link_and_roster_resolve_the_same_checkout() {
+        let child_scope = scope("/work/fix", Route::CODEX_SUBSCRIPTION);
+        let lead = scope("/work/main", Runtime::Codex.route(Some("openai".into())));
+        let collision = scope("/work/other", Route::CODEX_SUBSCRIPTION);
+        let foreign = scope("/work/fix", Runtime::Claude.route(None));
+        let view = SessionView {
+            id: "guardian".into(),
+            title: "Review".into(),
+            parent: Some("lead".into()),
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({}),
+        };
+        let lookup = parent_lookup(&child_scope, None, session_parent_id(&view)).unwrap();
+        for (scopes, expected) in [
+            (vec![&foreign], None),
+            (vec![&foreign, &lead], Some(&lead)),
+            (vec![&lead, &foreign, &collision], None),
+            (
+                vec![&foreign, &collision, &child_scope, &lead],
+                Some(&child_scope),
+            ),
+        ] {
+            let candidates: HashSet<_> = scopes.iter().copied().collect();
+            let mut inputs = scopes
+                .iter()
+                .map(|scope| lead_input(scope, "lead", "Lead", 1))
+                .collect::<Vec<_>>();
+            inputs.push(TreeInput {
+                role: Role::Subagent,
+                parent: Some(lookup.clone()),
+                waiting: true,
+                ..lead_input(&child_scope, "guardian", "Guardian review", 10)
+            });
+            let (rows, counts) = build_tree(inputs, Sort::Recent, true, &FoldState::default());
+            let idx = rows.iter().position(|r| r.key.1 == "guardian").unwrap();
+            let nested = (rows[idx].depth == 1).then(|| &rows[idx - 1].key.0);
+            assert_eq!(nested, expected);
+            assert_eq!(counts.first_unattached, expected.is_none().then_some(idx));
+            let dest = parent_destination_for(
+                &child_scope,
+                &lookup,
+                |_| None,
+                |lookup| {
+                    lookup.resolve(
+                        &child_scope,
+                        scopes
+                            .iter()
+                            .map(|scope| (*scope, ((*scope).clone(), None))),
+                    )
+                },
+            );
+            let destination = dest.as_ref().map(|dest| match dest {
+                ParentDestination::SameScope { .. } => &child_scope,
+                ParentDestination::HostScope { scope, .. } => scope,
+                ParentDestination::LinkedHost { .. } => unreachable!(),
+            });
+            assert_eq!(destination, expected);
+            for scope in scopes {
+                assert_eq!(
+                    is_host_child_of(&child_scope, &view, scope, "lead", &candidates),
+                    Some(scope) == expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_filter_includes_only_needed_saved_ancestors_and_preserves_ambiguity() {
+        let child = scope("/fix", Route::CODEX_SUBSCRIPTION);
+        let lead = scope("/project", Route::CODEX_SUBSCRIPTION);
+        let other = scope("/other", Route::CODEX_SUBSCRIPTION);
+        let saved = |id: &str, parent: Option<&str>| SessionView {
+            id: id.into(),
+            title: id.into(),
+            parent: parent.map(str::to_owned),
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({}),
+        };
+        let input = |sc: &Scope, row: &SessionView| TreeInput {
+            role: classify_session(row).0,
+            parent: parent_lookup(sc, None, session_parent_id(row)),
+            ..lead_input(sc, &row.id, &row.title, 1)
+        };
+        let history = vec![
+            (lead.clone(), saved("human", None)),
+            (lead.clone(), saved("worker", Some("human"))),
+            (lead.clone(), saved("unrelated", None)),
+            (other.clone(), saved("ambiguous", None)),
+        ];
+        let mut inputs = vec![
+            input(&child, &saved("guardian", Some("worker"))),
+            input(&child, &saved("orphan", Some("ambiguous"))),
+            input(&lead, &saved("ambiguous", None)),
+        ];
+        attach_saved_ancestors(
+            &mut inputs,
+            &history,
+            |_, _| true,
+            |scope, row| Some(input(scope, row)),
+        );
+        let (rows, counts) = build_tree(inputs, Sort::Recent, true, &FoldState::default());
+        let get = |id: &str| rows.iter().find(|node| node.key.1 == id);
+        assert_eq!(counts.matched, 3);
+        assert_eq!(counts.unattached, 1);
+        assert_eq!(get("guardian").unwrap().depth, 2);
+        assert_eq!(get("worker").unwrap().depth, 1);
+        assert!(!get("worker").unwrap().matched);
+        assert!(!get("human").unwrap().matched);
+        assert!(get("unrelated").is_none());
+        assert_eq!(get("orphan").unwrap().depth, 0);
+        assert_eq!(rows.last().unwrap().key.1, "orphan");
+    }
+
+    #[test]
+    fn deep_historical_tree_rolls_up_and_filters_on_the_phone_stack() {
+        let scope = scope("/work/ox", Route::CODEX_SUBSCRIPTION);
+        let depth = 5000;
+        let inputs = (0..depth)
+            .map(|i| {
+                let mut node = lead_input(&scope, &i.to_string(), "Session", i as i64);
+                node.matched = i == depth - 1;
+                if i > 0 {
+                    node.role = Role::Subagent;
+                    node.parent = parent_lookup(&scope, None, Some(&(i - 1).to_string()));
+                }
+                node
+            })
+            .collect();
+        let (rows, counts) = build_tree(inputs, Sort::Recent, true, &FoldState::default());
+        assert_eq!(rows.len(), depth);
+        assert_eq!(counts.matched, 1);
+        assert_eq!(counts.first_unattached, None);
+        assert_eq!(rows[0].rollup.descendants, depth - 1);
+        assert_eq!(rows.last().unwrap().depth, depth - 1);
     }
 
     #[test]
@@ -1026,7 +1542,10 @@ mod tests {
             Some(&cross),
             None,
             |_| None,
-            |sc, id| (sc == &lead_scope && id == "lead-1").then(|| "Fix hierarchy".into()),
+            |lookup| {
+                (lookup.id() == Some("lead-1"))
+                    .then(|| (lead_scope.clone(), Some("Fix hierarchy".into())))
+            },
         );
         assert_eq!(
             dest,
@@ -1047,7 +1566,7 @@ mod tests {
             None,
             Some("lead-1"),
             |id| (id == "lead-1").then(|| "Codex lead".into()),
-            |_, _| None,
+            |_| None,
         );
         assert_eq!(
             sub,
@@ -1067,7 +1586,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            parent_destination(&worker_scope, Some(&handoff), None, |_| None, |_, _| None),
+            parent_destination(&worker_scope, Some(&handoff), None, |_| None, |_| None),
             None
         );
 
@@ -1080,7 +1599,7 @@ mod tests {
             Relation::Worker,
             Some("studio"),
         );
-        let remote = parent_destination(&worker_scope, Some(&linked), None, |_| None, |_, _| None);
+        let remote = parent_destination(&worker_scope, Some(&linked), None, |_| None, |_| None);
         assert_eq!(
             remote,
             Some(ParentDestination::LinkedHost {
@@ -1125,13 +1644,15 @@ mod tests {
             &worker_scope,
             &view,
             &lead_scope,
-            "lead-1"
+            "lead-1",
+            &HashSet::from([&lead_scope]),
         ));
         assert!(!is_host_child_of(
             &worker_scope,
             &view,
             &lead_scope,
-            "other"
+            "other",
+            &HashSet::from([&lead_scope]),
         ));
 
         let subagent_view = SessionView {
@@ -1147,13 +1668,15 @@ mod tests {
             &lead_scope,
             &subagent_view,
             &lead_scope,
-            "lead-1"
+            "lead-1",
+            &HashSet::from([&lead_scope]),
         ));
         assert!(!is_host_child_of(
             &worker_scope,
             &subagent_view,
             &lead_scope,
-            "lead-1"
+            "lead-1",
+            &HashSet::from([&lead_scope]),
         ));
 
         let row = ThreadRow {
