@@ -879,13 +879,17 @@ impl Preferences {
         if env_key.is_empty() {
             return false;
         }
-        let base_url = provider.fields.value(Key::BaseUrl, cx);
+        let base_url = url::Url::parse(&provider.fields.value(Key::BaseUrl, cx)).ok();
         let private_url = provider.fields.is_private(Key::BaseUrl);
         self.keys.iter().any(|k| {
             let c = &k.credential;
             c.name == env_key
                 && (c.saved || c.environment)
-                && (private_url || c.environment || c.scope == base_url)
+                && (private_url
+                    || c.environment
+                    || base_url.as_ref().is_some_and(|base| {
+                        url::Url::parse(&c.scope).is_ok_and(|scope| &scope == base)
+                    }))
         })
     }
     fn provider_uses_env_credential(&self, provider: &Provider, cx: &App) -> bool {
@@ -1878,11 +1882,11 @@ impl Preferences {
                                             )
                                         },
                                     ));
-                                    if models.len() > 8 {
+                                    let filter = self.model_filter.read(cx).value().to_lowercase();
+                                    if models.len() > 8 || !filter.is_empty() {
                                         available = available
                                             .child(crate::kit::input(&self.model_filter).w_full());
                                     }
-                                    let filter = self.model_filter.read(cx).value().to_lowercase();
                                     let matching: Vec<(usize, &String)> = models
                                         .iter()
                                         .enumerate()
