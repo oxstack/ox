@@ -833,19 +833,9 @@ impl Engine {
                         )?;
                     }
                 }
-                Some(Message::Discovered(id, frame)) => {
-                    if let Server::Discovered { scope, rows, .. } = frame.as_ref() {
-                        for entry in rows {
-                            if let Ok(mut row) =
-                                serde_json::from_value::<ox_desk_core::store::ThreadRow>(
-                                    entry.detail["row"].clone(),
-                                )
-                            {
-                                row.worker = entry.detail["worker"].as_bool().unwrap_or(false);
-                                self.discovered
-                                    .insert((scope.clone(), entry.id.clone()), row);
-                            }
-                        }
+                Some(Message::Discovered(id, mut frame)) => {
+                    if let Server::Discovered { scope, rows, .. } = frame.as_mut() {
+                        self.index_discovered(scope, rows);
                     }
                     self.reply(id, *frame)?;
                 }
@@ -854,6 +844,22 @@ impl Engine {
         self.running.clear();
         Ok(())
     }
+    /// The runtime's native record reopens the session. Paired catalog clients
+    /// also need the immutable OX launch origin, even when its scope is cold.
+    fn index_discovered(&mut self, scope: &Scope, rows: &mut [wire::SessionView]) {
+        for entry in rows {
+            if let Some(row) = ox_desk_core::store::replica::row(entry) {
+                self.discovered
+                    .insert((scope.clone(), entry.id.clone()), row);
+            }
+            if let Some(worker) = self.workers.get(scope, &entry.id) {
+                entry.parent = worker.origin.local_catalog_parent().map(str::to_owned);
+                entry.detail["worker"] = worker.origin.is_worker().into();
+                entry.detail["origin"] = json!(worker.origin);
+            }
+        }
+    }
+
     /// The stamp for a person's send on connection `id`: its declared surface, or an
     /// unknown OX client when it declared none.
     fn sender(&self, id: u64) -> Sender {
@@ -4754,15 +4760,12 @@ fn annotate(
     let mut out: Notes = BTreeMap::new();
     for (id, entry) in workers.in_scope(scope) {
         let o = &entry.origin;
-        let nests = o.relation != Relation::Handoff && o.handoff.is_none();
         let e = out.entry(id.to_owned()).or_default();
-        if nests {
-            e.0 = o.parent.scope.as_ref().and(o.parent.session.clone());
-        }
+        e.0 = o.local_catalog_parent().map(str::to_owned);
         e.1.insert("origin".into(), json!(o));
         e.1.insert("worker_marks".into(), json!(entry.marks));
         e.1.insert("worker_model".into(), crate::workers::model_report(entry));
-        e.1.insert("worker".into(), nests.into());
+        e.1.insert("worker".into(), o.is_worker().into());
     }
     for summary in data
         .worker_notices
@@ -4917,8 +4920,17 @@ fn restore_row(row: &mut wire::SessionView, saved: &wire::SessionView) {
     }
     row.detail["owned"] = true.into();
     row.detail["recovered"] = true.into();
+    if !row.detail["origin"].is_object() {
+        if saved.detail["origin"].is_object() {
+            row.parent.clone_from(&saved.parent);
+            row.detail["worker"] = saved.detail["worker"].clone();
+        } else if row.parent.is_none() {
+            row.parent.clone_from(&saved.parent);
+        }
+    }
     for key in [
         "resume_access",
+        "worker",
         "worker_marks",
         "origin",
         "worker_notice",
@@ -4930,6 +4942,9 @@ fn restore_row(row: &mut wire::SessionView, saved: &wire::SessionView) {
         if row.detail[key].is_null() && !saved.detail[key].is_null() {
             row.detail[key] = saved.detail[key].clone();
         }
+    }
+    if row.detail["origin"].is_null() && saved.detail["worker"] == true {
+        row.detail["worker"] = true.into();
     }
 }
 
@@ -6028,6 +6043,8 @@ mod tests {
     }
 
     mod workers {
+        mod lineage;
+
         use super::*;
         use ox_desk_core::{
             host_protocol::{AskView, Timeline},
@@ -6136,26 +6153,27 @@ mod tests {
                 }],
             })));
             let _ = store.drain(vec![], Instant::now());
-            (
-                Live {
-                    state: store.host_snapshot(scope),
-                    store,
-                    launching: None,
-                    fork_origin: None,
-                    confirming: None,
-                    opening: None,
-                    awaiting_input: Default::default(),
-                    terminal: None,
-                    schema_started: true,
-                    recovered: vec![],
-                    inbox: Inbox::new(|| {}),
-                    generation: 1,
-                    tokens: HashMap::new(),
-                    tracker: Tracker::new(),
-                    held_handoff: None,
-                },
-                log,
-            )
+            (live_store(scope, store), log)
+        }
+
+        fn live_store(scope: &Scope, store: Store) -> Live {
+            Live {
+                state: store.host_snapshot(scope),
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            }
         }
         fn origin(parent: ParentRef, ceiling: Ceiling) -> Origin {
             Origin {

@@ -10,6 +10,7 @@ mod keymap;
 mod kit;
 mod platform;
 mod preferences;
+mod session_forest;
 mod settings;
 mod sidebar_state;
 mod sky;

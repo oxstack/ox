@@ -164,6 +164,20 @@ pub struct Origin {
 }
 
 impl Origin {
+    pub fn is_worker(&self) -> bool {
+        self.relation != Relation::Handoff && self.handoff.is_none()
+    }
+
+    /// This unqualified wire ID is meaningful only for a hosted parent on the same host.
+    /// Project-only and linked parents carry their coordinates in the full origin.
+    pub fn local_catalog_parent(&self) -> Option<&str> {
+        if self.is_worker() && self.linked.is_none() && self.parent.scope.is_some() {
+            self.parent.session.as_deref()
+        } else {
+            None
+        }
+    }
+
     /// Whether this is a direct worker of an open conversation in the same
     /// paired host scope. Native forks, handoffs and linked hosts have their
     /// own navigation contracts.

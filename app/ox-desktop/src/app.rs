@@ -160,7 +160,11 @@ impl Workspace {
                         .page
                         .filter(|_| !s.searching)
                         .unwrap_or(fleet::Page::Sessions);
-                    if let Some(row) = s.page_rows(page, cx).into_iter().find(|r| r.online) {
+                    if let Some(row) = s
+                        .page_rows(page, cx)
+                        .into_iter()
+                        .find(|r| r.online && r.eligible)
+                    {
                         s.open_destination(&row.target, w, cx);
                     }
                 }

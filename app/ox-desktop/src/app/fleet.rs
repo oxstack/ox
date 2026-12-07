@@ -1,7 +1,7 @@
 //! Live navigation metadata for a single host, including unopened sessions.
 mod cache;
 pub(crate) mod tree;
-use crate::platform::{CatalogEvent, CatalogWatch, HostLink};
+use crate::platform::{CatalogEvent, CatalogWatch, DiscoveredSession, HostLink};
 use gpui::*;
 use ox_desk_core::{
     host_protocol::{Scope, SessionView},
@@ -27,17 +27,20 @@ struct CatalogRow {
     native: Option<ThreadRow>,
     /// The host reported an active turn (`SessionView::status == "running"`).
     running: bool,
+    origin: Option<Box<ox_desk_core::origin::Origin>>,
 }
 impl CatalogRow {
     fn live(view: SessionView) -> (String, Self) {
         let running = view.status == "running";
         let native = replica::row(&view);
+        let origin = serde_json::from_value(view.detail["origin"].clone()).ok();
         (
             view.id,
             Self {
                 title: view.title,
                 native,
                 running,
+                origin,
             },
         )
     }
@@ -58,6 +61,7 @@ pub(super) struct Inventory {
     projects: HashMap<Scope, Project>,
     saved: Library,
     previous: Vec<(Scope, Option<String>, String)>,
+    previous_lineage: HashMap<(Scope, String), Lineage>,
     received_catalog: bool,
     complete_library: bool,
     cache_scheduled: bool,
@@ -248,18 +252,7 @@ impl Inventory {
                 s.scanning = false;
                 match result {
                     Ok((rows, errors)) => {
-                        let mut saved = Library::new();
-                        for (scope, row) in rows {
-                            saved.entry(scope).or_default().insert(
-                                row.id.clone(),
-                                CatalogRow {
-                                    title: row.title().to_owned(),
-                                    native: Some(row),
-                                    running: false,
-                                },
-                            );
-                        }
-                        s.apply_saved(saved, errors.is_empty());
+                        s.apply_discovered(rows, errors.is_empty());
                         s.scan_error = errors.first().cloned();
                         s.schedule_cache(cx);
                     }
@@ -271,6 +264,22 @@ impl Inventory {
         .detach();
         cx.notify();
     }
+    fn apply_discovered(&mut self, rows: Vec<DiscoveredSession>, complete: bool) {
+        let mut saved = Library::new();
+        for session in rows {
+            saved.entry(session.scope).or_default().insert(
+                session.row.id.clone(),
+                CatalogRow {
+                    title: session.row.title().to_owned(),
+                    native: Some(session.row),
+                    origin: session.origin,
+                    running: false,
+                },
+            );
+        }
+        self.apply_saved(saved, complete);
+    }
+
     fn apply_saved(&mut self, rows: Library, complete: bool) {
         if complete {
             self.complete_library = true;
@@ -288,6 +297,65 @@ impl Inventory {
             .and_then(|r| r.native.as_ref())
             .or_else(|| self.saved.get(scope)?.get(id)?.native.as_ref())
     }
+    fn lineage(&self, scope: &Scope, id: &str) -> Lineage {
+        let origin = self
+            .projects
+            .get(scope)
+            .and_then(|p| p.titles.get(id))
+            .and_then(|row| row.origin.as_ref())
+            .or_else(|| self.saved.get(scope)?.get(id)?.origin.as_ref());
+        if let Some(origin) = origin {
+            use ox_desk_core::origin::Relation;
+            if origin.relation == Relation::Handoff || origin.handoff.is_some() {
+                return Lineage::default();
+            }
+            let (host, parent) = origin
+                .linked
+                .as_ref()
+                .map_or((None, &origin.parent), |linked| {
+                    (Some(linked.host.clone()), &linked.parent)
+                });
+            return Lineage {
+                worker: true,
+                subagent: false,
+                parent: parent.session.as_ref().map(|id| Parent {
+                    host,
+                    scope: parent.scope.clone(),
+                    project: parent.project.clone(),
+                    runtime: parent.runtime,
+                    native_fallback: false,
+                    id: id.clone(),
+                }),
+            };
+        }
+        // An older host can omit launch details on a native history row. Its bare parent
+        // id must not replace a previously verified worker's checkout and route.
+        let cached = self.previous_lineage.get(&(scope.clone(), id.to_owned()));
+        if let Some(stamped) = cached.filter(|lineage| {
+            lineage
+                .parent
+                .as_ref()
+                .is_some_and(|parent| !parent.native_fallback)
+        }) {
+            return stamped.clone();
+        }
+        if let Some(row) = self.native_row(scope, id) {
+            return Lineage {
+                worker: row.worker,
+                subagent: !row.worker && row.parent_thread_id.is_some(),
+                parent: row.parent_thread_id.as_ref().map(|id| Parent {
+                    host: None,
+                    scope: Some(scope.clone()),
+                    project: scope.project.clone(),
+                    runtime: Some(scope.route.runtime),
+                    native_fallback: true,
+                    id: id.clone(),
+                }),
+            };
+        }
+        cached.cloned().unwrap_or_default()
+    }
+
     pub fn display_name(&self) -> &str {
         self.info
             .as_ref()
@@ -482,6 +550,36 @@ pub(crate) struct Destination {
     pub scope: Option<Scope>,
     pub thread: Option<String>,
 }
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+struct Lineage {
+    worker: bool,
+    subagent: bool,
+    parent: Option<Parent>,
+}
+
+impl Lineage {
+    fn role(&self) -> Option<&'static str> {
+        if self.worker {
+            Some("Worker")
+        } else if self.subagent {
+            Some("Subagent")
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct Parent {
+    host: Option<String>,
+    scope: Option<Scope>,
+    project: std::path::PathBuf,
+    runtime: Option<ox_desk_core::runtime::Runtime>,
+    #[serde(default)]
+    native_fallback: bool,
+    id: String,
+}
+
 pub(crate) struct PaletteRow {
     pub title: String,
     pub context: String,
@@ -490,7 +588,69 @@ pub(crate) struct PaletteRow {
     /// The row is waiting for an approval, so the palette files it under
     /// NEEDS YOU even when a running token is also in the query.
     pub needs_you: bool,
+    pub eligible: bool,
+    pub parent: Option<Destination>,
+    pub role: Option<&'static str>,
+    pub depth: usize,
+    detached: bool,
 }
+/// Resolve the full unfiltered inventory before Fleet and quick-open project their matches.
+fn resolve_palette_parents(
+    rows: &mut [PaletteRow],
+    pending_parents: Vec<(usize, Parent)>,
+    aliases: &HashMap<String, EntityId>,
+) {
+    let mut exact = HashMap::new();
+    let mut by_project = HashMap::new();
+    let mut by_runtime = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let (Some(scope), Some(id)) = (&row.target.scope, &row.target.thread) {
+            let reg = row.target.registration;
+            exact.insert((reg, scope.clone(), id.clone()), index);
+            crate::session_forest::record_candidate(
+                &mut by_runtime,
+                (reg, scope.route.runtime, id.clone()),
+                index,
+            );
+            for runtime in [Some(scope.route.runtime), None] {
+                crate::session_forest::record_candidate(
+                    &mut by_project,
+                    (reg, scope.project.clone(), id.clone(), runtime),
+                    index,
+                );
+            }
+        }
+    }
+    for (index, parent) in pending_parents {
+        let reg = if let Some(host) = parent.host {
+            let Some(&reg) = aliases.get(&host) else {
+                continue;
+            };
+            reg
+        } else {
+            rows[index].target.registration
+        };
+        let resolved = parent
+            .scope
+            .as_ref()
+            .and_then(|scope| exact.get(&(reg, scope.clone(), parent.id.clone())))
+            .or_else(|| {
+                if parent.native_fallback {
+                    by_runtime.get(&(reg, parent.runtime?, parent.id))?.as_ref()
+                } else if parent.scope.is_none() {
+                    by_project
+                        .get(&(reg, parent.project, parent.id, parent.runtime))?
+                        .as_ref()
+                } else {
+                    None
+                }
+            });
+        rows[index].parent = resolved
+            .filter(|&&parent| parent != index)
+            .map(|&parent| rows[parent].target.clone());
+    }
+}
+
 /// A slash command carries its own arguments, including worker and handoff destinations.
 pub(crate) struct Query<'a> {
     hosts: Vec<&'a str>,
@@ -619,18 +779,22 @@ impl super::Workspace {
     ) -> Vec<PaletteRow> {
         let mut rows = Vec::new();
         let mut counts = HashMap::new();
+        let mut pending_parents = Vec::new();
+        let mut aliases = HashMap::new();
         for entry in self.inventory.values() {
             *counts
                 .entry(entry.read(cx).display_name().to_lowercase())
                 .or_insert(0usize) += 1;
         }
         for (id, entry) in &self.inventory {
-            if !query.scoped() && current.is_some_and(|(active, _)| id.as_deref() == active) {
-                continue;
-            }
             let catalog = entry.read(cx);
-            if !query.accepts(catalog, id) {
-                continue;
+            let accepts = query.accepts(catalog, id)
+                && (query.scoped() || current.is_none_or(|(active, _)| id.as_deref() != active));
+            if let Some(id) = catalog.info.as_ref().and_then(|info| info.id.as_ref()) {
+                aliases.insert(id.clone(), entry.entity_id());
+            }
+            if let Some(id) = id {
+                aliases.insert(id.clone(), entry.entity_id());
             }
             let name = catalog.display_name();
             let identity = catalog.link.remote().map_or("This computer".into(), |h| {
@@ -642,7 +806,7 @@ impl super::Workspace {
             } else {
                 name.to_owned()
             };
-            if !query.waiting && !query.running {
+            if accepts && !query.waiting && !query.running {
                 rows.push(PaletteRow {
                     title: name.to_owned(),
                     context: format!("Host · {identity} · {}", catalog.status()),
@@ -654,6 +818,11 @@ impl super::Workspace {
                     },
                     online,
                     needs_you: false,
+                    eligible: true,
+                    parent: None,
+                    role: None,
+                    depth: 0,
+                    detached: false,
                 });
             }
             let view = match id {
@@ -667,36 +836,36 @@ impl super::Workspace {
             } else {
                 view.map_or(&catalog.saved_sidebar, |v| v.read(cx).sidebar_state())
             };
-            // Both tokens may be present: `is:waiting is:running` then lists
-            // every session that needs a response or is running a turn, with
-            // each row keeping its own section instead of all reading NEEDS YOU.
-            let mut listed: Vec<(Scope, Option<String>, String, bool)> = Vec::new();
-            let mut seen: HashSet<(Scope, Option<String>)> = HashSet::new();
-            let mut push = |row: (Scope, Option<String>, String), needs_you: bool| {
-                if seen.insert((row.0.clone(), row.1.clone())) {
-                    listed.push((row.0, row.1, row.2, needs_you));
-                }
-            };
-            match (query.waiting, query.running) {
-                (false, false) => {
-                    for row in catalog.rows(false) {
-                        push(row, false);
-                    }
-                }
-                (waiting, running) => {
-                    if waiting {
-                        for row in catalog.rows(true) {
-                            push(row, true);
-                        }
-                    }
-                    if running {
-                        for row in catalog.running_rows() {
-                            push(row, false);
-                        }
-                    }
-                }
+            let waiting: HashSet<_> = (accepts && query.waiting)
+                .then(|| catalog.rows(true))
+                .into_iter()
+                .flatten()
+                .map(|(scope, id, _)| (scope, id))
+                .collect();
+            let running: HashSet<_> = (accepts && query.running)
+                .then(|| catalog.running_rows())
+                .into_iter()
+                .flatten()
+                .map(|(scope, id, _)| (scope, id))
+                .collect();
+            let mut listed = catalog.rows(false);
+            if accepts && query.waiting {
+                let existing: HashSet<_> = listed
+                    .iter()
+                    .map(|(scope, id, _)| (scope.clone(), id.clone()))
+                    .collect();
+                listed.extend(
+                    catalog
+                        .rows(true)
+                        .into_iter()
+                        .filter(|(scope, id, _)| !existing.contains(&(scope.clone(), id.clone()))),
+                );
             }
-            for (scope, thread, mut title, needs_you) in listed {
+            for (scope, thread, mut title) in listed {
+                let key = (scope.clone(), thread.clone());
+                let needs_you = waiting.contains(&key);
+                let eligible = accepts
+                    && ((!query.waiting && !query.running) || needs_you || running.contains(&key));
                 if let Some(meta) = thread.as_ref().and_then(|sid| {
                     sidebar.thread(&crate::sidebar_state::ThreadMetaKey::new(
                         scope.project.clone(),
@@ -704,7 +873,7 @@ impl super::Workspace {
                         sid.clone(),
                     ))
                 }) {
-                    if meta.hidden && !query.waiting {
+                    if meta.hidden && !needs_you {
                         continue;
                     }
                     if let Some(custom) = &meta.custom_title {
@@ -717,6 +886,14 @@ impl super::Workspace {
                     scope.route.label(),
                     if online { "" } else { " · Offline" }
                 );
+                let lineage = thread
+                    .as_deref()
+                    .map(|id| catalog.lineage(&scope, id))
+                    .unwrap_or_default();
+                let role = lineage.role();
+                if let Some(parent) = lineage.parent {
+                    pending_parents.push((rows.len(), parent));
+                }
                 rows.push(PaletteRow {
                     title,
                     context,
@@ -728,9 +905,15 @@ impl super::Workspace {
                     },
                     online,
                     needs_you,
+                    eligible,
+                    parent: None,
+                    role,
+                    depth: 0,
+                    detached: false,
                 });
             }
         }
+        resolve_palette_parents(&mut rows, pending_parents, &aliases);
         rows.sort_by(|a, b| {
             a.target
                 .scope
@@ -961,13 +1144,6 @@ impl super::Workspace {
         let mut query = Query::parse(&value);
         query.waiting |= page == Page::Inbox;
         let mut rows = self.palette_rows(&query, None, cx);
-        rows.retain(|row| {
-            let text = format!("{} {}", row.title, row.context).to_lowercase();
-            query
-                .text
-                .split_whitespace()
-                .all(|term| text.contains(term))
-        });
         rows.sort_by(|a, b| {
             (
                 &a.target.host,
@@ -980,7 +1156,44 @@ impl super::Workspace {
                     &b.title,
                 ))
         });
-        rows
+        let forest: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let text = format!("{} {}", row.title, row.context).to_lowercase();
+                let matched = row.eligible
+                    && query
+                        .text
+                        .split_whitespace()
+                        .all(|term| text.contains(term));
+                (
+                    &row.target,
+                    row.parent.as_ref(),
+                    row.role.is_some(),
+                    matched,
+                )
+            })
+            .collect();
+        let projection = crate::session_forest::project(&forest);
+        let matched: Vec<_> = forest.iter().map(|row| row.3).collect();
+        let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
+        projection
+            .into_iter()
+            .map(|node| {
+                let mut row = rows[node.index].take().expect("forest rows are unique");
+                row.depth = node.depth;
+                row.detached = node.detached;
+                row.eligible = matched[node.index];
+                if let Some(role) = row.role {
+                    let label = if node.detached && node.index == node.root {
+                        format!("{role} without a visible lead")
+                    } else {
+                        role.to_owned()
+                    };
+                    row.context = format!("{label} · {}", row.context);
+                }
+                row
+            })
+            .collect()
     }
     pub(super) fn fleet_view(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::{
@@ -1018,15 +1231,24 @@ impl super::Workspace {
         } else {
             // Keep the search input stationary. Only visible entries allocate controls or
             // register hit targets, including for a large fleet on a tiled display.
+            let detached = rows.iter().position(|row| row.detached);
             let row_height = f32::from(p.text(Step::Ui)) + f32::from(p.text(Step::Meta)) + 24.;
             panel = panel.child(
                 uniform_list(
                     "fleet-session-results",
-                    rows.len(),
+                    rows.len() + usize::from(detached.is_some()),
                     cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                         range
                             .map(|index| {
-                                let row = &rows[index];
+                                if detached == Some(index) {
+                                    return kit::row()
+                                        .h(px(row_height))
+                                        .px_3()
+                                        .child(kit::small(p, "Workers without a visible lead"))
+                                        .into_any_element();
+                                }
+                                let row = &rows[index
+                                    - usize::from(detached.is_some_and(|start| index > start))];
                                 let target = row.target.clone();
                                 kit::nav_row(
                                     ("fleet-result", index),
@@ -1039,6 +1261,7 @@ impl super::Workspace {
                                 )
                                 .child(
                                     kit::col()
+                                        .pl(px(12. * row.depth.min(8) as f32))
                                         .min_w_0()
                                         .w_full()
                                         .overflow_hidden()
@@ -1052,6 +1275,7 @@ impl super::Workspace {
                                         )
                                         .child(kit::small(p, row.context.clone()).truncate()),
                                 )
+                                .into_any_element()
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -1068,6 +1292,184 @@ impl super::Workspace {
 mod tests {
     use super::*;
     use ox_desk_core::store::Route;
+    fn palette_row(scope: Scope, id: &str) -> PaletteRow {
+        PaletteRow {
+            title: id.into(),
+            context: String::new(),
+            online: true,
+            needs_you: false,
+            eligible: true,
+            parent: None,
+            role: None,
+            depth: 0,
+            detached: false,
+            target: Destination {
+                host: None,
+                registration: 1_u64.into(),
+                scope: Some(scope),
+                thread: Some(id.into()),
+            },
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn fleet_and_quick_open_resolve_all_worker_harness_pairs_with_colliding_lead_ids() {
+        use ox_desk_core::runtime::Runtime;
+
+        for parent in crate::session_forest::worker_runtimes() {
+            for child in crate::session_forest::worker_runtimes() {
+                let stamp = crate::session_forest::worker_stamp(parent, child);
+                let scope = stamp.parent.scope.clone().unwrap();
+                let other = if parent == Runtime::Codex {
+                    Runtime::Claude
+                } else {
+                    Runtime::Codex
+                };
+                let wrong = Scope {
+                    project: scope.project.clone(),
+                    route: other.route(None),
+                };
+                let worker = Scope {
+                    project: "/review".into(),
+                    route: stamp.route.clone(),
+                };
+                for (has_scope, parent_runtime, include_right, expected) in [
+                    (true, Some(parent), true, Some(1)),
+                    (true, Some(parent), false, None),
+                    (false, Some(parent), true, Some(1)),
+                    (false, Some(parent), false, None),
+                    (false, None, true, None),
+                    (false, None, false, Some(0)),
+                ] {
+                    let mut origin = stamp.clone();
+                    origin.parent.scope = has_scope.then(|| scope.clone());
+                    origin.parent.runtime = parent_runtime;
+                    let view = SessionView {
+                        id: "worker".into(),
+                        title: "Review".into(),
+                        parent: Some("lead".into()),
+                        status: "saved".into(),
+                        updated_at: 1,
+                        capabilities: vec!["open".into()],
+                        detail: serde_json::json!({"origin":origin, "worker":true,
+                            "row":{"id":"worker","cwd":worker.project,"modelProvider":"fixture"}}),
+                    };
+                    let mut published = Inventory::default();
+                    published.receive(CatalogEvent::Update(worker.clone(), view.clone()));
+                    let mut historical = Inventory::default();
+                    historical.apply_discovered(
+                        vec![DiscoveredSession::from_view(&worker, view).unwrap()],
+                        true,
+                    );
+                    for inv in [&published, &historical] {
+                        let lineage = inv.lineage(&worker, "worker");
+                        assert_eq!(lineage.role(), Some("Worker"));
+                        let mut rows = vec![palette_row(wrong.clone(), "lead")];
+                        if include_right {
+                            rows.push(palette_row(scope.clone(), "lead"));
+                        }
+                        let index = rows.len();
+                        rows.push(palette_row(worker.clone(), "worker"));
+                        resolve_palette_parents(
+                            &mut rows,
+                            vec![(index, lineage.parent.unwrap())],
+                            &HashMap::new(),
+                        );
+                        assert_eq!(
+                            rows[index].parent.as_ref(),
+                            expected.map(|i| &rows[i].target),
+                            "{parent:?} → {child:?}: scoped={has_scope}, runtime={parent_runtime:?}, included={include_right}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn cold_codex_worker_uses_its_recorded_claude_alias_before_native_history() {
+        use ox_desk_core::runtime::Runtime;
+        let mut stamp = crate::session_forest::worker_stamp(Runtime::Claude, Runtime::Codex);
+        let lead = stamp.parent.scope.as_mut().unwrap();
+        lead.route = Runtime::Claude.route(Some("vendor/review".into()));
+        let lead = lead.clone();
+        let worker = Scope {
+            project: "/review".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let collision = Scope {
+            route: Runtime::Claude.route(Some("vendor/other".into())),
+            ..lead.clone()
+        };
+        let view = |scope: &Scope, id: &str| SessionView {
+            id: id.into(),
+            title: id.into(),
+            parent: None,
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({"row":{"id":id,"cwd":scope.project,"modelProvider":"fixture"}}),
+        };
+        let mut worker_view = view(&worker, "w");
+        worker_view.parent = Some("lead".into());
+        worker_view.detail["origin"] = serde_json::json!(stamp);
+        let mut inv = Inventory::default();
+        let rows = [
+            (&worker, worker_view.clone()),
+            (&collision, view(&collision, "lead")),
+            (&lead, view(&lead, "lead")),
+        ];
+        inv.apply_discovered(
+            rows.into_iter()
+                .map(|(s, v)| DiscoveredSession::from_view(s, v).unwrap())
+                .collect(),
+            true,
+        );
+        assert!(inv.projects.is_empty());
+        assert_eq!(inv.rows(false).len(), 3);
+        let verify = |inv: &Inventory| {
+            let lineage = inv.lineage(&worker, "w");
+            assert_eq!(lineage.role(), Some("Worker"));
+            let parent = lineage.parent.as_ref().unwrap();
+            assert_eq!(parent.scope.as_ref(), Some(&lead));
+            assert!(!parent.native_fallback);
+            lineage
+        };
+        let cached = verify(&inv);
+        let mut palette: Vec<_> = inv
+            .rows(false)
+            .into_iter()
+            .map(|(scope, id, _)| palette_row(scope, &id.unwrap()))
+            .collect();
+        let at = palette
+            .iter()
+            .position(|r| r.target.scope.as_ref() == Some(&worker))
+            .unwrap();
+        resolve_palette_parents(
+            &mut palette,
+            vec![(at, cached.parent.clone().unwrap())],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            palette[at].parent.as_ref().and_then(|p| p.scope.as_ref()),
+            Some(&lead)
+        );
+        // An unstamped live snapshot must not hide the saved origin.
+        worker_view.detail.as_object_mut().unwrap().remove("origin");
+        inv.receive(CatalogEvent::Update(worker.clone(), worker_view.clone()));
+        verify(&inv);
+        // After a restart, an older host may return only the child's native parent id.
+        let mut older = Inventory::default();
+        older
+            .previous_lineage
+            .insert((worker.clone(), "w".into()), cached);
+        older.apply_discovered(
+            vec![DiscoveredSession::from_view(&worker, worker_view).unwrap()],
+            true,
+        );
+        verify(&older);
+    }
+
     #[::core::prelude::v1::test]
     fn short_reconnect_keeps_last_known_metadata_without_admitting_cached_sessions() {
         use ox_desk_core::host_protocol::{ProjectCheckout, ProjectDirectory};
@@ -1149,8 +1551,7 @@ mod tests {
                 "same".into(),
                 CatalogRow {
                     title: title.into(),
-                    native: None,
-                    running: false,
+                    ..CatalogRow::default()
                 },
             )])
         };

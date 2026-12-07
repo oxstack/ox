@@ -97,6 +97,10 @@ pub struct ThreadMeta {
     pub cached_model: Option<String>,
     pub cached_api: Option<bool>,
     pub cached_updated_at: Option<i64>,
+    pub cached_parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub cached_worker: bool,
+    pub cached_origin: Option<ox_desk_core::origin::Origin>,
 }
 
 impl ThreadMeta {
@@ -122,6 +126,11 @@ impl ThreadMeta {
             self.cached_model.clone_from(&row.model);
         }
         self.cached_api = Some(api);
+        self.cached_worker |= row.worker;
+        if row.parent_thread_id.is_some() {
+            self.cached_parent_thread_id
+                .clone_from(&row.parent_thread_id);
+        }
         if row.updated_at > 0 {
             self.cached_updated_at = Some(row.updated_at);
         }
@@ -141,7 +150,7 @@ impl ThreadMeta {
                 }),
             cwd: key.project.clone(),
             model: self.cached_model.clone(),
-            parent_thread_id: None,
+            parent_thread_id: self.cached_parent_thread_id.clone(),
             agent_nickname: None,
             name: self
                 .custom_title
@@ -154,7 +163,7 @@ impl ThreadMeta {
                 .or(self.pinned_at)
                 .unwrap_or_default(),
             status: None,
-            worker: false,
+            worker: self.cached_worker,
             unread: self.unread_override.unwrap_or(false),
             activity_order: 0,
         }
@@ -717,6 +726,21 @@ mod tests {
         assert_eq!(cached.title(), "Offline pinned thread");
         assert_eq!(cached.cwd, PathBuf::from("/work/oxa"));
         assert_eq!(meta.cached_api, Some(true));
+    }
+
+    #[test]
+    fn a_cached_worker_pin_keeps_its_role_and_parent_after_restart() {
+        let key = ThreadMetaKey::new("/work/worker", Runtime::Codex, "child");
+        let mut row = sample_row("child", "Review");
+        row.worker = true;
+        row.parent_thread_id = Some("lead".into());
+        let mut state = SidebarState::default();
+        assert!(state.toggle_pin(&key, &row, false, 100));
+        let saved = serde_json::to_vec(&state).unwrap();
+        let restored: SidebarState = serde_json::from_slice(&saved).unwrap();
+        let cached = restored.thread(&key).unwrap().cached_row(&key);
+        assert!(cached.worker);
+        assert_eq!(cached.parent_thread_id.as_deref(), Some("lead"));
     }
 
     #[test]
