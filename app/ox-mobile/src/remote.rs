@@ -474,12 +474,20 @@ pub(crate) fn folders_with_hidden(
     after: Option<String>,
     show_hidden: bool,
 ) -> io::Result<Folders> {
-    let request = serde_json::json!({
-        "action": "browse_folders",
-        "path": path,
-        "after": after,
-        "show_hidden": show_hidden,
-    });
+    let request = if show_hidden {
+        serde_json::json!({
+            "action": "browse_folders",
+            "path": path,
+            "after": after,
+            "show_hidden": true,
+        })
+    } else {
+        serde_json::json!({
+            "action": "browse_folders",
+            "path": path,
+            "after": after,
+        })
+    };
     let reply = client::runtime()?.block_on(client.settings(request))?;
     serde_json::from_value(reply).map_err(io::Error::other)
 }

@@ -234,7 +234,7 @@ async fn project(app: &App, requested: Option<&Path>, local: bool) -> Option<Pat
     .then_some(path)
 }
 async fn operator(app: App, id: String, mut ws: WebSocket) {
-    let Ok(Some(Ok(Message::Text(raw)))) = timeout(Duration::from_secs(20), ws.recv()).await else {
+    let Ok(Some(Ok(Message::Text(raw)))) = timeout(Duration::from_secs(5), ws.recv()).await else {
         return;
     };
     let Ok(open) = serde_json::from_str::<Open>(&raw) else {
@@ -481,7 +481,8 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         return;
     }
     let confirm_terminal_start = app.state.lock().unwrap().confirm_terminal_start();
-    let review_required = approval.is_some() || (grant.is_some() && confirm_terminal_start);
+    let review_required = approval.is_some()
+        || (grant.is_some() && (confirm_terminal_start || !request.protocols.immediate_start));
     if review_required {
         let Ok(preview) = cmd.preview() else {
             ws.send_error("The host could not prepare a terminal preview.")
@@ -1366,16 +1367,13 @@ mod tests {
         assert!(list(&app).await.is_empty());
     }
 
-    async fn connect_paired(
+    async fn connect_paired_with_offers(
         app: &App,
         request: OpenTerminal,
+        protocols: Offers,
     ) -> (Socket, tokio::task::JoinHandle<()>) {
         let (client, server) = UnixStream::pair().unwrap();
-        let open = serde_json::to_string(&VersionedOpenTerminal {
-            protocols: Offers::local(),
-            request,
-        })
-        .unwrap();
+        let open = serde_json::to_string(&VersionedOpenTerminal { protocols, request }).unwrap();
         let grant = signed_grant(app, &open);
         let ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let task = tokio::spawn(serve(
@@ -1390,6 +1388,13 @@ mod tests {
             ),
             task,
         )
+    }
+
+    async fn connect_paired(
+        app: &App,
+        request: OpenTerminal,
+    ) -> (Socket, tokio::task::JoinHandle<()>) {
+        connect_paired_with_offers(app, request, Offers::local()).await
     }
 
     #[tokio::test]
@@ -1473,6 +1478,86 @@ mod tests {
         reviewed.0.send_async(Input::Close).await.unwrap();
         while !matches!(event(&mut reviewed).await, Event::Exit { .. }) {}
         let _ = reviewed_task.await;
+        host_task.abort();
+    }
+
+    #[tokio::test]
+    async fn older_client_without_immediate_start_still_receives_review_when_confirmation_is_off() {
+        let (_directory, path, app) = app();
+        assert!(!app.state.lock().unwrap().confirm_terminal_start());
+        let listener = tokio::net::UnixListener::bind(app.host.as_ref()).unwrap();
+        let project_for_hello = path.clone();
+        let host_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let project = project_for_hello.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = Vec::new();
+                    if bridge::line(&mut reader, &mut line).await.is_ok() {
+                        let hello = Server::Hello {
+                            version: VERSION,
+                            projects: vec![project],
+                            routes: vec![],
+                            capabilities: vec![],
+                            host: None,
+                        };
+                        let _ = bridge::write(&mut stream, &hello).await;
+                    }
+                });
+            }
+        });
+
+        // An older paired client omits `immediate_start` (`false`) and must still
+        // receive `Event::Review` before `Event::Running` even when host confirmation is off.
+        let older_offers = Offers {
+            immediate_start: false,
+            ..Offers::local()
+        };
+        let (mut older, older_task) = connect_paired_with_offers(
+            &app,
+            OpenTerminal::Shell {
+                project: path.clone(),
+            },
+            older_offers,
+        )
+        .await;
+        let first = event(&mut older).await;
+        assert!(
+            matches!(first, Event::Review { .. }),
+            "older client without immediate_start must still receive Event::Review"
+        );
+        older.0.send_async(Input::Run).await.unwrap();
+        loop {
+            if matches!(event(&mut older).await, Event::Running { running: true }) {
+                break;
+            }
+        }
+        older.0.send_async(Input::Close).await.unwrap();
+        while !matches!(event(&mut older).await, Event::Exit { .. }) {}
+        let _ = older_task.await;
+
+        // A new paired client advertises `immediate_start: true` and skips `Event::Review`.
+        let (mut newer, newer_task) = connect_paired_with_offers(
+            &app,
+            OpenTerminal::Shell { project: path },
+            Offers::local(),
+        )
+        .await;
+        loop {
+            match event(&mut newer).await {
+                Event::Review { .. } => {
+                    panic!("new client with immediate_start=true must not block on Event::Review")
+                }
+                Event::Running { running: true } => break,
+                _ => {}
+            }
+        }
+        newer.0.send_async(Input::Close).await.unwrap();
+        while !matches!(event(&mut newer).await, Event::Exit { .. }) {}
+        let _ = newer_task.await;
         host_task.abort();
     }
 

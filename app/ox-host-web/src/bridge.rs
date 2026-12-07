@@ -504,7 +504,7 @@ impl Access {
     }
 }
 pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, history_blocks: bool) {
-    let Ok(Some(Ok(Message::Text(frame)))) = timeout(Duration::from_secs(20), ws.recv()).await
+    let Ok(Some(Ok(Message::Text(frame)))) = timeout(Duration::from_secs(5), ws.recv()).await
     else {
         return;
     };

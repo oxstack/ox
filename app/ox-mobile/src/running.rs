@@ -52,8 +52,6 @@ pub(crate) struct Running {
     /// Only a bulk end sets this, so its control says "Ending" for itself and
     /// not for a single card's end.
     bulk_ending: bool,
-    /// Process awaiting a second tap before sending `Action::ForceEndSession`.
-    confirm_force: Option<ProcessKey>,
     /// Bumped when the paired host or this screen changes, so a reply that
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
@@ -103,7 +101,6 @@ impl Running {
         self.end_request = None;
         self.ending = false;
         self.bulk_ending = false;
-        self.confirm_force = None;
         self.processes = None;
         self.list.replace(Vec::new());
         self.list.scroll_to_start();
@@ -169,7 +166,6 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, target: 
         return;
     }
     app.running.ending = true;
-    app.running.confirm_force = None;
     app.running.note = None;
     app.clear_error();
     let host_generation = app.running.host_generation;
@@ -225,7 +221,6 @@ fn end_process(
     };
     let shown = targets.len();
     app.running.ending = true;
-    app.running.confirm_force = None;
     app.running.note = None;
     app.clear_error();
     let origin = app.origin.clone();
@@ -572,59 +567,23 @@ fn card(
     }
     let active_targets = Target::all_for_process(process);
     if !active_targets.is_empty() && process.running {
-        let key: ProcessKey = (
-            process.scope.clone(),
-            process.kind.clone(),
-            process.started_at,
-            process.threads.first().cloned(),
-        );
-        let confirming = app.running.confirm_force.as_ref() == Some(&key);
         let count = active_targets.len();
-        let label = if confirming {
-            if count > 1 {
-                format!("Confirm force end ({count} sessions)")
-            } else {
-                "Confirm force end".to_owned()
-            }
-        } else if count > 1 {
+        let label = if count > 1 {
             format!("Force end {count} sessions")
         } else {
             "Force end".to_owned()
         };
-        let mut actions = div().flex().flex_wrap().gap_2().child(
+        return card.child(
             button(("force-end-session", index), label)
                 .danger()
                 .disabled(app.running.ending || app.running.busy)
                 .on_click(window.listener_for(entity, move |app, _, window, cx| {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                    if app.running.host_generation != host_generation {
-                        return;
-                    }
-                    if app.running.confirm_force.as_ref() == Some(&key) {
+                    if app.running.host_generation == host_generation {
                         end_process(app, window, cx, active_targets.clone(), true);
-                    } else {
-                        app.running.confirm_force = Some(key.clone());
-                        cx.notify();
                     }
                 })),
         );
-        if confirming {
-            actions = actions.child(
-                button(("cancel-force-end", index), "Cancel")
-                    .disabled(app.running.ending || app.running.busy)
-                    .on_click(window.listener_for(entity, |app, _, _, cx| {
-                        app.running.confirm_force = None;
-                        cx.notify();
-                    })),
-            );
-        }
-        return card
-            .when(confirming, |card| {
-                card.child(div().text_xs().text_color(rgb(palette.error)).child(
-                    "Stops the active turn and terminates the process. Transcript history is kept.",
-                ))
-            })
-            .child(actions);
     }
     card
 }

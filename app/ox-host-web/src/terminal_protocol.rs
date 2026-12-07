@@ -37,6 +37,10 @@ pub(crate) struct Offers {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<ClientTheme>,
+    /// Client handles immediate `Control::Running` without an intervening
+    /// `Control::Review` on launch presets when host confirmation is off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immediate_start: bool,
 }
 
 impl Offers {
@@ -48,6 +52,7 @@ impl Offers {
     pub fn with_theme(theme: Option<ClientTheme>) -> Self {
         Self {
             theme,
+            immediate_start: true,
             versions: TERMINAL_PROTOCOLS
                 .iter()
                 .map(|protocol| protocol.version)
@@ -1029,7 +1034,14 @@ Paste code here if prompted > ";
         };
         assert_eq!(
             serde_json::to_value(request).unwrap(),
-            json!({"protocols": {"versions": [2], "capabilities": ["binary-viewport-rich-delta"]}, "preset": "shell"})
+            json!({
+                "protocols": {
+                    "versions": [2],
+                    "capabilities": ["binary-viewport-rich-delta"],
+                    "immediate_start": true
+                },
+                "preset": "shell"
+            })
         );
     }
 

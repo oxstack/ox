@@ -60,9 +60,9 @@ pub struct ProjectEditReply {
 }
 
 /// How long after the upgrade a socket's first message may still be sent on
-/// it. The host closes a socket whose first message has not come in 20
+/// it. The host closes a socket whose first message has not come in 5
 /// seconds (`bridge::session`); the margin is for the message's own journey.
-const FIRST_MESSAGE: Duration = Duration::from_secs(15);
+const FIRST_MESSAGE: Duration = Duration::from_secs(3);
 
 pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
