@@ -8,9 +8,11 @@ use crate::{
 };
 use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::{
+    actions::Action,
     host_protocol::{Scope, Server},
     links::LinkEvent,
     runtime::RequestId,
+    store::Store,
     transcript::{Entry, ItemKey, item::Item},
 };
 use ox_host_web::terminal_protocol::OpenTerminal;
@@ -359,6 +361,7 @@ impl Workbench {
                 }
                 Source::Approval { id, token, thread } => self
                     .check_local_approval(&thread, &id, &token)
+                    .and_then(|()| self.select_approval_owner(&thread, cx))
                     .and_then(|()| {
                         let owner = thread.clone();
                         let workbench = cx.weak_entity();
@@ -377,6 +380,25 @@ impl Workbench {
             self.launch_error = Some(e);
         }
         cx.notify();
+    }
+
+    fn select_approval_owner(
+        &mut self,
+        thread: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let is_selected = |store: &Store| store.selected() == Some(thread);
+        if !self.store.as_ref().is_some_and(is_selected) {
+            self.action(cx, Action::SelectThread(thread.to_owned()));
+        }
+        if self.store.as_ref().is_some_and(is_selected) {
+            Ok(())
+        } else {
+            Err(self
+                .launch_error
+                .clone()
+                .unwrap_or_else(|| "Could not open the approval's conversation.".into()))
+        }
     }
 
     fn check_local_approval(
@@ -481,6 +503,11 @@ impl Workbench {
             ask: id,
             token,
         };
+        if let Err(error) = self.select_approval_owner(&thread, cx) {
+            self.launch_error = Some(error);
+            cx.notify();
+            return;
+        }
         let name = host.name.clone();
         let panel = terminal::inline_paired(host, request, window, cx);
         cx.observe(&panel, |_, _, cx| cx.notify()).detach();
