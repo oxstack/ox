@@ -6092,7 +6092,7 @@ impl Render for Mobile {
                 })
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or("New conversation"),
-            Screen::TurnReview => "Turn review",
+            Screen::TurnReview => "Changes & plan",
             Screen::StarredModels => "Starred models",
             Screen::Terminal => self
                 .host_terminal
@@ -11549,6 +11549,21 @@ impl Mobile {
                     );
             let edit_rows = self.session_edit_rows(cx);
             let terminal_row = self.session_terminal_row(cx);
+            if let Some((scope, thread)) = self.scope.as_ref().zip(owner) {
+                let binding = turn_review::Binding {
+                    scope: scope.clone(),
+                    thread: thread.to_owned(),
+                    origin: self.origin.clone(),
+                    turn: None,
+                };
+                drawer = drawer.child(
+                    button("conversation-changes-plan", "Changes & plan")
+                        .w_full()
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_turn_review(&binding, window, cx);
+                        })),
+                );
+            }
             if has_transcript {
                 drawer = drawer.child(button("find-transcript", "Find").w_full().on_click(
                     cx.listener(|app, _, window, cx| {
@@ -11783,15 +11798,7 @@ impl Mobile {
                 )
             })
             .when_some(
-                guardian.and_then(|t| {
-                    if t.empty_guardian_history() {
-                        Some("This review has no recorded decision.")
-                    } else if t.is_empty() && t.is_loading() {
-                        Some("Loading review history…")
-                    } else {
-                        None
-                    }
-                }),
+                guardian.and_then(Transcript::guardian_history_notice),
                 |view, status| {
                     view.child(arcade::banner(
                         palette,
@@ -13092,7 +13099,7 @@ impl Mobile {
                     scope,
                     thread,
                     origin: self.origin.clone(),
-                    turn: key.turn.clone(),
+                    turn: Some(key.turn.clone()),
                 })
         {
             card = card.child(
@@ -13105,9 +13112,7 @@ impl Mobile {
                 .on_click(window.listener_for(
                     entity,
                     move |app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.turn_review = Some(turn_review::State::new(binding.clone()));
-                        app.navigate(Screen::TurnReview, window, cx);
+                        app.open_turn_review(&binding, window, cx);
                     },
                 )),
             );
@@ -13440,19 +13445,25 @@ impl Mobile {
             })
     }
 
-    /// A review of the changed files already projected for the turn the
-    /// person opened. Copy is local and requires an explicit tap.
-    fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn open_turn_review(
+        &mut self,
+        binding: &turn_review::Binding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if binding.is_current(self.scope.as_ref(), self.owner(), &self.origin) {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            self.conversation_tools_open = false;
+            self.turn_review = Some(turn_review::State::new(binding.clone()));
+            self.navigate(Screen::TurnReview, window, cx);
+        }
+    }
+
+    fn turn_review_screen(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let view = scroll("turn-review");
+        let mut view = scroll("turn-review");
         let Some(state) = self.turn_review.as_ref() else {
-            return view.child(arcade::banner(
-                palette,
-                Tone::Muted,
-                "TURN REVIEW",
-                "Open a turn review from a file edit in the conversation.",
-                cx,
-            ));
+            return view;
         };
         if !state
             .binding
@@ -13462,44 +13473,177 @@ impl Mobile {
                 palette,
                 Tone::Warning,
                 "CONVERSATION CHANGED",
-                "This review belongs to a conversation that is no longer selected. Go back and open Review this turn again.",
+                "Go back and open Changes & plan in the current conversation.",
                 cx,
             ));
         }
-        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+        // Pin the first substantive turn as soon as it arrives. Live updates and
+        // older pages must never replace the turn someone is reading or copying.
+        let thread = state.binding.thread.clone();
+        if let Some(latest) = self
+            .store()
+            .and_then(|s| s.transcript(&thread))
+            .and_then(|t| state.initial_turn(&t.reviews))
+            .map(str::to_owned)
+        {
+            self.turn_review.as_mut().unwrap().select_turn(&latest);
+        }
+        let state = self.turn_review.as_ref().unwrap();
+        let Some(transcript) = self.store().and_then(|s| s.transcript(&thread)) else {
             return view.child(arcade::banner(
                 palette,
                 Tone::Muted,
-                "UNAVAILABLE",
-                "The transcript is not available yet. Go back and try again.",
+                "LOADING",
+                "Waiting for conversation history…",
                 cx,
             ));
         };
-        let Some(files) = turn_review::changed_files(&transcript.reviews, &state.binding.turn)
+        let turn = state.binding.turn.as_deref();
+        let neighbors = turn.and_then(|turn| turn_review::neighbors(&transcript.reviews, turn));
+        if let Some(error) = transcript.error() {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "HISTORY",
+                error.to_owned(),
+                cx,
+            ));
+        }
+        if let Some(nav) = neighbors.as_ref() {
+            view = view.child(arcade::section_rule(
+                palette,
+                format!("TURN {}", nav.ordinal),
+                cx,
+            ));
+        }
+        let mut controls = div().flex().flex_wrap().gap_2();
+        let latest = if neighbors.is_none() && turn.is_some() {
+            transcript
+                .reviews
+                .content_turns()
+                .next()
+                .map(|(_, id, _)| id)
+        } else {
+            None
+        };
+        for (id, label, dest) in [
+            ("review-latest", "Latest review", latest),
+            (
+                "review-older",
+                "Older review",
+                neighbors.as_ref().and_then(|n| n.older),
+            ),
+            (
+                "review-newer",
+                "Newer review",
+                neighbors.as_ref().and_then(|n| n.newer),
+            ),
+        ] {
+            if let Some(dest) = dest {
+                let dest = dest.to_owned();
+                let binding = state.binding.clone();
+                controls = controls.child(button(id, label).on_click(cx.listener(
+                    move |app, _, _, cx| {
+                        if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
+                            && let Some(state) =
+                                app.turn_review.as_mut().filter(|s| s.binding == binding)
+                        {
+                            state.select_turn(&dest);
+                            cx.notify();
+                        }
+                    },
+                )));
+            }
+        }
+        if transcript.has_older() && neighbors.as_ref().is_none_or(|n| n.older.is_none()) {
+            let binding = state.binding.clone();
+            controls = controls.child(
+                button(
+                    "review-load-older",
+                    if transcript.is_loading() {
+                        "Loading history…"
+                    } else {
+                        "Load older turns"
+                    },
+                )
+                .disabled(transcript.is_loading())
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin) {
+                        app.action(Action::LoadOlder(binding.thread.clone()), window, cx);
+                    }
+                })),
+            );
+        }
+        view = view.child(controls);
+        let Some(review) = turn
+            .and_then(|id| transcript.reviews.get(id))
+            .filter(|r| r.has_content())
         else {
-            return view.child(arcade::banner(
-                palette,
-                Tone::Accent,
-                "WAITING",
-                "No changed files reported for this turn yet. This page updates when the host sends the patch.",
-                cx,
-            ));
-        };
-        if files.is_empty() {
+            if transcript.error().is_some() {
+                return view;
+            }
+            let message = if transcript.is_loading() || !transcript.is_ready() {
+                "Loading conversation history…"
+            } else if turn.is_some() {
+                "This turn has no reported changes or plan yet."
+            } else if transcript.has_older() {
+                "No changes or plans in the loaded turns."
+            } else {
+                "This conversation has no reported changes or plans."
+            };
             return view.child(arcade::banner(
                 palette,
                 Tone::Muted,
-                "NO FILES",
-                "No changed files in this turn.",
+                "CHANGES & PLAN",
+                message,
+                cx,
+            ));
+        };
+        if review.has_plan() {
+            view = view.child(arcade::section_rule(palette, "PLAN", cx));
+            let mut plan = arcade::card(palette)
+                .flex_col()
+                .gap_2()
+                .text_color(rgb(palette.fg));
+            if let Some(text) = review.explanation.as_ref().filter(|s| !s.trim().is_empty()) {
+                plan = plan.child(text.clone());
+            }
+            for step in review
+                .steps
+                .iter()
+                .filter(|step| !step.text.trim().is_empty())
+            {
+                let (label, tone) = match step.status.as_str() {
+                    "completed" => ("Done", Tone::Success),
+                    "inProgress" | "in_progress" => ("In progress", Tone::Accent),
+                    "pending" => ("Pending", Tone::Muted),
+                    status => (status, Tone::Muted),
+                };
+                plan = plan.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1()
+                        .when(!label.is_empty(), |row| {
+                            row.child(arcade::status_pill(palette, tone, label.to_owned(), cx))
+                        })
+                        .child(step.text.clone()),
+                );
+            }
+            if !review.plan_text.trim().is_empty() {
+                plan = plan.child(review.plan_text.clone());
+            }
+            view = view.child(plan);
+        }
+        let files = review.file_groups();
+        if !files.is_empty() {
+            view = view.child(arcade::section_rule(
+                palette,
+                format!("CHANGED FILES · {}", files.len()),
                 cx,
             ));
         }
-
-        let mut view = view.child(arcade::section_rule(
-            palette,
-            format!("CHANGED FILES · {}", files.len()),
-            cx,
-        ));
 
         for (index, (path, patches)) in files.into_iter().enumerate() {
             let label = if path.is_empty() {
@@ -13538,6 +13682,7 @@ impl Mobile {
 
             let open = shown.is_some();
             let toggle_path = path.to_owned();
+            let binding = state.binding.clone();
             view = view.child(
                 arcade::tappable_card(
                     SharedString::from(format!("review-file-{index}")),
@@ -13591,7 +13736,10 @@ impl Mobile {
                 )
                 .on_click(cx.listener(move |app, _, _, cx| {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    if let Some(state) = app.turn_review.as_mut() {
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
+                        && let Some(state) =
+                            app.turn_review.as_mut().filter(|s| s.binding == binding)
+                    {
                         state.toggle(&toggle_path);
                     }
                     cx.notify();
