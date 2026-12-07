@@ -8,7 +8,10 @@ mod remote;
 #[path = "../../common/terminal_theme.rs"]
 mod theme;
 use ox_pty as pty;
-pub(crate) use remote::{Workspace, open as open_remote, open_local as open_host_shell};
+pub(crate) use remote::{
+    Panel as PairedPanel, Workspace, inline as inline_paired, open as open_remote,
+    open_local as open_host_shell,
+};
 
 use crate::{
     appearance::Palette,

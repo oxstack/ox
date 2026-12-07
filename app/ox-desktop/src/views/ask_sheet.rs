@@ -327,29 +327,54 @@ impl Workbench {
             }
         }
         body = body.child(grants);
-        if self.link.remote().is_none()
-            && let Some(command) = &ask.command
-            && let Some(review) =
-                super::terminal_review::Review::approval(command, &store.profile().project)
+        if let Some(command) = &ask.command
             && let Some(thread) = &ask.thread
             && let Some(token) = store.command_review_token(&id)
         {
-            let source = super::terminal_review::Source::Approval {
-                id: id.clone(),
-                token: token.to_owned(),
-                thread: thread.clone(),
-            };
-            body = body.child(small(p, review.directory_label()));
-            footer = footer.child(button(
-                p,
-                "terminal-approval",
-                "Decline and review in OX terminal…",
-                false,
-                self.pending_local_command.is_none() && self.inline_terminal_available(thread),
-                cx.listener(move |s, _, _, cx| {
-                    s.review_tool_command(source.clone(), review.clone(), cx);
-                }),
-            ));
+            if self.link.remote().is_none() {
+                if let Some(review) =
+                    super::terminal_review::Review::approval(command, &store.profile().project)
+                {
+                    let source = super::terminal_review::Source::Approval {
+                        id: id.clone(),
+                        token: token.to_owned(),
+                        thread: thread.clone(),
+                    };
+                    body = body.child(small(p, review.directory_label()));
+                    footer = footer.child(button(
+                        p,
+                        "terminal-approval",
+                        "Decline and review in OX terminal…",
+                        false,
+                        self.pending_local_command.is_none()
+                            && self.inline_terminal_available(thread),
+                        cx.listener(move |s, _, _, cx| {
+                            s.review_tool_command(source.clone(), review.clone(), cx);
+                        }),
+                    ));
+                }
+            } else if super::terminal_review::paired_approval_candidate(
+                store.profile().route.runtime,
+                command,
+            ) {
+                let (thread, id, token) = (thread.clone(), id.clone(), token.to_owned());
+                footer = footer.child(button(
+                    p,
+                    "paired-terminal-approval",
+                    "Review in OX terminal…",
+                    false,
+                    self.inline_terminal_available(&thread),
+                    cx.listener(move |s, _, window, cx| {
+                        s.review_paired_approval(
+                            thread.clone(),
+                            id.clone(),
+                            token.clone(),
+                            window,
+                            cx,
+                        );
+                    }),
+                ));
+            }
         }
         if !ask.questions.is_empty() {
             let structured = store.profile().route.runtime == Runtime::OpenCode;

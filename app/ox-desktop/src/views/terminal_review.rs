@@ -1,5 +1,5 @@
-//! A reviewed tool command runs in a local terminal only after the user chooses Run.
-//! The host can confirm a denial, but cannot supply an executable or terminal input.
+//! A reviewed tool command runs in an inline terminal only after the user chooses Run.
+//! A paired approval is reviewed and claimed by the host that owns it.
 use super::workbench::Workbench;
 use crate::{
     appearance::Palette,
@@ -8,11 +8,12 @@ use crate::{
 };
 use gpui::*;
 use ox_desk_core::{
-    host_protocol::Server,
+    host_protocol::{Scope, Server},
     links::LinkEvent,
-    runtime::RequestId,
+    runtime::{RequestId, Runtime},
     transcript::{Entry, ItemKey, item::Item},
 };
+use ox_host_web::terminal_protocol::OpenTerminal;
 use std::path::{Path, PathBuf};
 
 /// Accept one literal argv invocation. Leave shell expansions, pipelines and multi-step
@@ -251,9 +252,24 @@ pub(super) enum Source {
     },
 }
 
+enum InlinePanel {
+    Local(Entity<terminal::Panel>),
+    Paired(Entity<terminal::PairedPanel>),
+}
+
 pub(super) struct InlineTerminal {
-    panel: Entity<terminal::Panel>,
+    panel: InlinePanel,
+    host: String,
     expanded: bool,
+}
+
+pub(super) fn paired_approval_candidate(
+    runtime: Runtime,
+    command: &ox_desk_core::asks::CommandApproval,
+) -> bool {
+    runtime == Runtime::Codex
+        && command.cwd.as_ref().is_some_and(|cwd| cwd.is_absolute())
+        && ox_desk_core::terminal_command::reviewed_sudo(&command.command).is_some()
 }
 
 pub(super) struct Pending {
@@ -355,12 +371,62 @@ impl Workbench {
         self.inline_terminals.insert(
             thread,
             InlineTerminal {
-                panel,
+                panel: InlinePanel::Local(panel),
+                host: "This computer".into(),
                 expanded: false,
             },
         );
         cx.notify();
         Ok(())
+    }
+
+    pub(super) fn review_paired_approval(
+        &mut self,
+        thread: String,
+        id: RequestId,
+        token: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(store), Some(host)) = (self.store.as_ref(), self.link.remote().cloned()) else {
+            return;
+        };
+        if !self.inline_terminal_available(&thread) {
+            return;
+        }
+        let valid = store.command_review_token(&id) == Some(token.as_str())
+            && store.asks().iter().any(|ask| {
+                ask.id == id
+                    && ask.thread.as_ref() == Some(&thread)
+                    && ask.command.as_ref().is_some_and(|command| {
+                        paired_approval_candidate(store.profile().route.runtime, command)
+                    })
+            });
+        if !valid {
+            self.launch_error = Some("This command approval has changed.".into());
+            cx.notify();
+            return;
+        }
+        let request = OpenTerminal::ReviewedApproval {
+            scope: Scope {
+                project: store.profile().project.clone(),
+                route: store.profile().route.clone(),
+            },
+            thread: thread.clone(),
+            ask: id,
+            token,
+        };
+        let name = host.name.clone();
+        let panel = terminal::inline_paired(host, request, window, cx);
+        self.inline_terminals.insert(
+            thread,
+            InlineTerminal {
+                panel: InlinePanel::Paired(panel),
+                host: name,
+                expanded: false,
+            },
+        );
+        cx.notify();
     }
 
     pub(super) fn finish_local_command(&mut self, outcome: Option<bool>, cx: &mut Context<Self>) {
@@ -396,7 +462,14 @@ impl Workbench {
         let thread = self.store.as_ref()?.selected()?.to_owned();
         let panel = self.inline_terminals.get(&thread)?;
         let p = Palette::get(cx);
-        let running = panel.panel.read(cx).is_running();
+        let (running, element) = match &panel.panel {
+            InlinePanel::Local(view) => {
+                (view.read(cx).is_running(), view.clone().into_any_element())
+            }
+            InlinePanel::Paired(view) => {
+                (view.read(cx).is_running(), view.clone().into_any_element())
+            }
+        };
         let expanded = panel.expanded;
         let expand_thread = thread.clone();
         let close = cx.listener(move |view, _, _, cx| {
@@ -432,7 +505,11 @@ impl Workbench {
                         .px_3()
                         .py_1()
                         .gap_2()
-                        .child(small(p, "Terminal · This computer").flex_1())
+                        .child(
+                            small(p, format!("Terminal · {}", panel.host))
+                                .flex_1()
+                                .truncate(),
+                        )
                         .child(button(
                             p,
                             "inline-terminal-expand",
@@ -448,7 +525,7 @@ impl Workbench {
                         ))
                         .child(close),
                 )
-                .child(div().h(height).overflow_hidden().child(panel.panel.clone())),
+                .child(div().h(height).overflow_hidden().child(element)),
         )
     }
 

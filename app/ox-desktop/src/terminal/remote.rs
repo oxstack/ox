@@ -1,7 +1,7 @@
 //! The same signed PTY review and screen stream used by paired phones.
 use super::{
     DisplayAction, client_theme, display, input, measure_terminal, paste_confirmation,
-    terminal_metrics, terminal_shortcut, terminal_toolbar,
+    terminal_font, terminal_metrics, terminal_shortcut, terminal_toolbar,
 };
 use crate::{
     appearance::Palette,
@@ -51,7 +51,17 @@ type Channels = (flume::Sender<Input>, flume::Receiver<Event>);
 mod workspace;
 pub(crate) use workspace::{Workspace, open, open_local};
 
-struct Panel {
+pub(crate) fn inline(
+    host: SavedHost,
+    request: OpenTerminal,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Panel> {
+    cx.new(|cx| Panel::new(Host::Paired(host), request, false, true, window, cx))
+}
+
+pub(crate) struct Panel {
+    inline: bool,
     focus: FocusHandle,
     session: Option<String>,
     finished: bool,
@@ -76,6 +86,51 @@ struct Panel {
     pointer: Pointer,
 }
 impl Panel {
+    fn new(
+        host: Host,
+        request: OpenTerminal,
+        managed: bool,
+        inline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session = match &request {
+            OpenTerminal::Attach { session } => Some(session.clone()),
+            _ => None,
+        };
+        let mut panel = Self {
+            inline,
+            focus: cx.focus_handle(),
+            input: None,
+            session,
+            finished: false,
+            preview: None,
+            running: false,
+            grid: None,
+            grid_sequence: 0,
+            display: display::Display::default(),
+            scroll_remainder: 0.,
+            status: "Connecting…".into(),
+            size: None,
+            pending_paste: None,
+            clipboard_request: None,
+            allow_clipboard_reads: false,
+            theme: None,
+            focused: None,
+            reporting_focus: None,
+            title: None,
+            pointer: Default::default(),
+            split: false,
+            managed,
+        };
+        panel.connect(host, request, window, cx);
+        panel
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.running
+    }
+
     fn connect(
         &mut self,
         host: Host,
@@ -331,14 +386,19 @@ impl Panel {
 }
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::platform::layout_probe::begin_frame(w, "OX Terminal", || {
+        let probe = || {
             serde_json::json!({
                 "reviewing": self.preview.is_some(),
                 "running": self.running,
                 "exited": self.finished,
                 "status": self.status,
             })
-        });
+        };
+        if self.inline {
+            crate::platform::layout_probe::embedded_state(w, "inline_terminal", probe);
+        } else {
+            crate::platform::layout_probe::begin_frame(w, "OX Terminal", probe);
+        }
         let p = Palette::get(cx);
         if self.running {
             let theme = client_theme(p);
@@ -392,21 +452,29 @@ impl Render for Panel {
             content = content.child(small(p, self.status.clone()));
         }
         if let Some(preview) = self.preview.clone() {
-            content = content.child(preview).child(button(
-                p,
-                "start-remote-terminal",
-                "Run",
-                true,
-                true,
-                cx.listener(|s, _, w, cx| {
-                    if s.send(Input::Run) {
-                        s.preview = None;
-                        s.status = "Starting…".into();
-                    }
-                    s.focus.focus(w, cx);
-                    cx.notify()
-                }),
-            ));
+            content = content
+                .child(
+                    div()
+                        .bg(rgb(p.panel))
+                        .p_3()
+                        .font_family(terminal_font(&self.display, cx).family)
+                        .child(preview),
+                )
+                .child(button(
+                    p,
+                    "start-remote-terminal",
+                    "Run",
+                    true,
+                    true,
+                    cx.listener(|s, _, w, cx| {
+                        if s.send(Input::Run) {
+                            s.preview = None;
+                            s.status = "Starting…".into();
+                        }
+                        s.focus.focus(w, cx);
+                        cx.notify()
+                    }),
+                ));
         }
         let close = (self.managed && self.running).then(|| {
             danger_button(
