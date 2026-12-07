@@ -6,9 +6,13 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
+
+import preview_png
 
 HERE = Path(__file__).resolve().parent
 APP = HERE.parents[2]
@@ -43,17 +47,19 @@ def check_grid(grid, label):
 
 
 class Simulator:
-    def __init__(self, args, artifacts, config):
+    def __init__(self, args, artifacts, config, container=None):
         self.args = args
         self.artifacts = artifacts
         self.ios = args.device is not None
         self.adb = [os.environ.get("ADB", "adb")]
         self.simctl = ["xcrun", "simctl", "--set", args.device_set] if self.ios else None
         self.stderr = artifacts / "app-stderr.log"
+        self.container = Path(container) if container is not None else None
         if self.ios:
-            self.container = Path(self.command(
-                self.simctl, "get_app_container", args.device, args.bundle, "data"
-            ).strip())
+            if self.container is None:
+                self.container = Path(self.command(
+                    self.simctl, "get_app_container", args.device, args.bundle, "data"
+                ).strip())
             for index in range(2):
                 self.input_file(index).unlink(missing_ok=True)
             self.stderr.write_bytes(b"")
@@ -101,6 +107,8 @@ class Simulator:
                 message = line.split(MARKER, 1)[1]
                 if message.startswith("failed"):
                     raise AssertionError(message)
+                if label in ("preview image", "preview disabled") and message == label:
+                    return True
                 if label == "exit" and message == "exit 0":
                     return True
                 if message.startswith("grid "):
@@ -156,6 +164,37 @@ class Simulator:
             print("Timed out stopping the paired terminal app", file=sys.stderr)
 
 
+def check_preview(args, artifacts, root, env, state, origin, port, container=None):
+    project = root / "project"
+    project.mkdir()
+    outside = root / "outside.png"
+    preview_png.write(outside)
+    profile = Path(env["CODEX_HOME"]) / "codeox.toml"
+
+    def configured():
+        return (profile.exists() and tomllib.loads(profile.read_text())
+                .get("host", {}).get("allow_outside_workspace_preview", False))
+
+    assert not configured()
+    pairing = invite(state)
+    config = json.dumps(dict(origin=origin, port=port, code=pairing["short_code"],
+                             preview=dict(project=str(project), path=str(outside))), separators=(",", ":"))
+    directory = artifacts / "file-preview"
+    directory.mkdir()
+    screen = Simulator(args, directory, config, container=container)
+    try:
+        screen.checkpoint("preview image")
+        assert configured(), "Enable did not persist on the paired host"
+        wait(lambda: preview_png.visible(screen), seconds=15)
+        screen.input(0)  # Now open Settings and tap the host switch off.
+        screen.checkpoint("preview disabled")
+        assert not configured(), "Settings Off did not persist on the paired host"
+        screen.screenshot("disabled")
+        print("PASS signed phone opened and displayed the outside PNG, then disabled the paired host setting.")
+    finally:
+        screen.diagnostics()
+
+
 def run(args):
     artifacts = args.artifacts.resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -175,10 +214,21 @@ def run(args):
             "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
             "OX_NO_BACKGROUND_UPDATE": "1",
         }
+        def save_host_errors():
+            state_dir = env.get("OX_HOST_STATE_DIR")
+            if state_dir:
+                errors = Path(state_dir) / "errors.log"
+                if errors.is_file():
+                    shutil.copy2(errors, artifacts / "host-errors.log")
+
+        stack.callback(save_host_errors)
         host_log = stack.enter_context((artifacts / "host.log").open("wb"))
         process = stack.enter_context(session_host(args.host.resolve(), root, env, host_log))
         state = Path(env["OX_HOST_STATE_DIR"])
-        wait(lambda: admin_socket(state).exists())
+        # Wait for the admin listener to answer before enabling iroh; bind()
+        # exposes the socket path before accept() runs.
+        wait(lambda: admin_socket(state).exists() and admin(state, {"type": "status"}, timeout=4),
+             seconds=20)
         origin, address = key_on(state)
         sockets = address.split("@", 1)[1].split(",")
         loopback = next((sock for sock in sockets if sock.startswith("127.0.0.1:")), None)
@@ -188,6 +238,10 @@ def run(args):
         config = json.dumps(dict(origin=origin, port=port, code=invitation["short_code"]),
                             separators=(",", ":"))
         simulator = Simulator(args, artifacts, config)
+        # Keep the app lifecycle owned by run() so check_preview replaces it
+        # atomically with --terminate-running-process / am start -S instead of
+        # racing a separate simctl terminate against CoreSimulator IPC.
+        stack.callback(simulator.close)
         try:
             for index, (label, name) in enumerate([("READY", "ready"), ("INPUT OK", "input-ok")]):
                 grid = simulator.checkpoint(label)
@@ -202,10 +256,9 @@ def run(args):
             assert device["class"] == "phone", device["class"]
             admin(state, {"type": "revoke", "id": device["id"]})
         finally:
-            try:
-                simulator.diagnostics()
-            finally:
-                simulator.close()
+            simulator.diagnostics()
+        check_preview(args, artifacts, root, env, state, origin, port,
+                      container=simulator.container)
     print("PASS signed mobile pairing, live terminal grids, native view input and PTY exit 0")
 
 

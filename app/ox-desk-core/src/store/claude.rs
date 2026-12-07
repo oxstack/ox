@@ -64,6 +64,7 @@ pub struct Project {
     history_loads: HashMap<String, u64>,
     /// Source stock session ID when a forked session's history lives in its parent's `.jsonl`.
     history_sources: HashMap<String, String>,
+    resume_efforts: HashMap<String, String>,
 }
 #[derive(Default)]
 struct Process {
@@ -81,6 +82,7 @@ struct Process {
     mode: Option<Access>,
     controls: HashMap<String, Control>,
     first: Option<(String, String)>,
+    first_images: Vec<crate::mentions::ImageInput>,
     deferred_command: Option<DeferredCommand>,
     /// The sender statement of `first`, fixed when the host accepted that message. It
     /// waits with the message while the process starts, and goes out with it.
@@ -92,6 +94,8 @@ struct Process {
     launch_mode: Option<String>,
     /// The explicit subscription model to reuse if a turn needs to be retried.
     selected_model: Option<String>,
+    /// The explicit reasoning effort to reuse if a turn needs to be retried.
+    selected_effort: Option<String>,
     started_new: bool,
     memory_brief_pending: bool,
     /// Reading a saved journal, optionally following a live external client.
@@ -106,6 +110,7 @@ struct DeferredCommand {
 enum Control {
     Mode(Access),
     Model(String),
+    Effort(String),
     Interrupt,
 }
 
@@ -337,11 +342,15 @@ impl Access {
             Self::Auto => Some("auto"),
             Self::Plan => Some("plan"),
             Self::AcceptEdits => Some("acceptEdits"),
+            Self::DontAsk => Some("dontAsk"),
             Self::BypassPermissions => Some("bypassPermissions"),
             _ => None,
         }
     }
     fn from_mode(name: &str) -> Option<Self> {
+        if name == "dontAsk" {
+            return Some(Self::DontAsk);
+        }
         Self::choices(Runtime::Claude)
             .iter()
             .copied()
@@ -684,6 +693,7 @@ impl Store {
             children: Default::default(),
             history_loads: Default::default(),
             history_sources: Default::default(),
+            resume_efforts: Default::default(),
         };
         let mut store = Self::with_link(profile, links::Link::Claude(Box::new(project)));
         store.claude_list();
@@ -901,13 +911,25 @@ impl Store {
         .or_else(|| contract.map(|c| c.permission_mode().to_owned()));
         // With no chosen mode, Claude Code starts in its own configured default,
         // as `claude` does in a terminal, and reports that mode on connect.
+        let taken_next = match &session {
+            Session::New(_) if contract.is_none() => self.next_options.take(),
+            _ => None,
+        };
         let model = model.or_else(|| match &session {
-            Session::New(_) if contract.is_none() => {
-                self.next_options.take().map(|options| options.model)
-            }
+            Session::New(_) if contract.is_none() => taken_next
+                .as_ref()
+                .map(|options| options.model.clone())
+                .filter(|m| !m.is_empty()),
             Session::Resume(_) => self.resume_models.get(&owner).cloned(),
             _ => None,
         });
+        let effort = match &session {
+            Session::New(_) if contract.is_none() => taken_next
+                .as_ref()
+                .and_then(|options| options.effort.clone()),
+            Session::Resume(_) => self.claude().resume_efforts.get(&owner).cloned(),
+            _ => None,
+        };
         let model = if let Billing::Api(alias) = &profile.route.billing {
             let source = match &session {
                 Session::Resume(id) | Session::Fork { source: id, .. } => Some(id),
@@ -973,6 +995,7 @@ impl Store {
                 worker_notice,
                 launch_mode: mode.clone(),
                 selected_model: model.clone(),
+                selected_effort: effort.clone(),
                 started_new: is_new,
                 memory_brief_pending,
                 ..Default::default()
@@ -1027,6 +1050,7 @@ impl Store {
                         permission_mode: mode,
                         contract,
                         model,
+                        effort,
                     },
                     move |event| output(Data::Stock(event)),
                 )?;
@@ -1183,13 +1207,25 @@ impl Store {
             self.claude_mut().sessions.remove(id);
         }
         let text = command.unwrap_or_else(|| self.draft(Some(id))).to_owned();
+        let images = if command.is_some() {
+            Vec::new()
+        } else {
+            self.draft_images(Some(id)).to_vec()
+        };
+        if !images.is_empty() {
+            claude_content(&text, &images)?;
+        }
         self.restored_drafts.remove(id);
         let raw = stock_id(id)?.to_owned();
         // A send continues the conversation the user was having, so its first turn runs
         // in the access mode they had chosen, also after the host reaped the idle route
         // behind their back. History selection leaves that choice untouched.
         let mode = self.resume_access.get(id).copied();
-        self.spawn_claude_in(Session::Resume(raw), Some((new_id()?, text)), false, mode)?;
+        let owner =
+            self.spawn_claude_in(Session::Resume(raw), Some((new_id()?, text)), false, mode)?;
+        if let Some(process) = self.claude_mut().sessions.get_mut(&owner) {
+            process.first_images = images;
+        }
         self.ended_threads.remove(id);
         let t = self.transcripts.entry(id.into()).or_default();
         t.loading = true;
@@ -1199,7 +1235,7 @@ impl Store {
             self.selection += 1;
         }
         if command.is_none() {
-            self.edit(Some(id), String::new());
+            self.drafts.insert(Some(id.to_owned()), Default::default());
         }
         self.changed.transcript(id);
         self.changed.mark(Changed::THREADS | Changed::CONNECTION);
@@ -1221,13 +1257,16 @@ impl Store {
             ));
         }
         let text = command.unwrap_or_else(|| self.draft(id)).to_owned();
-        if text.trim().is_empty() {
-            return Err(io::Error::other("Enter a message"));
+        let images = if command.is_some() {
+            Vec::new()
+        } else {
+            self.draft_images(id).to_vec()
+        };
+        if text.trim().is_empty() && images.is_empty() {
+            return Err(io::Error::other("Enter a message or attach an image"));
         }
-        if !self.draft_images(id).is_empty() {
-            return Err(io::Error::other(
-                "Remove the attachment before submitting to Claude Code",
-            ));
+        if !images.is_empty() {
+            claude_content(&text, &images)?;
         }
         if let Some(id) = id {
             self.restored_drafts.remove(id);
@@ -1255,9 +1294,9 @@ impl Store {
             self.first_title_prompt(&owner, &visible);
         }
         if !self.claude().catalog.contains_key(&owner) {
-            let new = row(
-                &self.profile,
-                owner.clone(),
+            let preview = if visible.trim().is_empty() && !images.is_empty() {
+                images[0].label()
+            } else {
                 visible
                     .trim()
                     .lines()
@@ -1265,9 +1304,9 @@ impl Store {
                     .unwrap_or("")
                     .chars()
                     .take(120)
-                    .collect(),
-                now_secs(),
-            );
+                    .collect()
+            };
+            let new = row(&self.profile, owner.clone(), preview, now_secs());
             self.remember_claude(new);
         }
         if !self.routine_input() {
@@ -1301,13 +1340,15 @@ impl Store {
             process.worker_notice = Some((message.clone(), id));
         }
         process.first = Some((message, text));
+        process.first_images = images;
         process.first_context = context;
         self.flush_claude(&owner)?;
         if id.is_none() {
             self.host_opened = Some(owner.clone());
         }
         if command.is_none() {
-            self.edit(id, String::new());
+            self.drafts
+                .insert(id.map(str::to_owned), Default::default());
         }
         Ok(())
     }
@@ -1427,32 +1468,22 @@ impl Store {
         let Some((id, text)) = process.first.as_ref() else {
             return Ok(());
         };
+        let content = claude_content(text, &process.first_images)?;
         let link = process.link.as_ref().unwrap();
-        let content = vec![json!({"type":"text","text":text})];
         match process.first_context.as_deref() {
             Some(context) => link.send_user_with_context(id, content, context),
             None => link.send_user(id, content),
         }?;
         let (id, text) = process.first.take().unwrap();
+        let images = std::mem::take(&mut process.first_images);
         process.first_context = None;
-        process.events.sent(&id, &text);
+        process.events.sent(&id, &text, images.clone());
         let transcript = self.transcripts.get_mut(owner).unwrap();
         let turn = transcript
             .active_turn
             .get_or_insert_with(|| id.clone())
             .clone();
-        transcript.observe_item(
-            turn,
-            id,
-            Item::UserMessage {
-                content: vec![Content {
-                    text: Some(text),
-                    path: None,
-                }],
-            },
-            true,
-            None,
-        );
+        transcript.observe_item(turn, id, claude_user_item(text, &images), true, None);
         self.changed.transcript(owner);
         self.changed.mark(Changed::THREADS);
         Ok(())
@@ -1597,50 +1628,101 @@ impl Store {
         id: Option<&str>,
         choice: super::routes_thread::Choice,
     ) -> io::Result<()> {
-        let super::routes_thread::Choice::Model(model) = choice else {
-            return Err(io::Error::other("Unsupported Claude session setting"));
-        };
-        match &self.profile.route.billing {
-            Billing::Api(_)
-                if !self.same_model_route(&model)
-                    || !self.claude().launcher.aliases.contains(&model) =>
-            {
-                return Err(io::Error::other(
-                    "Choose a configured model on this API provider.",
-                ));
+        match choice {
+            super::routes_thread::Choice::Model(model) => {
+                match &self.profile.route.billing {
+                    Billing::Api(_)
+                        if !self.same_model_route(&model)
+                            || !self.claude().launcher.aliases.contains(&model) =>
+                    {
+                        return Err(io::Error::other(
+                            "Choose a configured model on this API provider.",
+                        ));
+                    }
+                    Billing::Subscription if !crate::claude_models::valid_model(&model) => {
+                        return Err(io::Error::other(
+                            "Enter a Claude model name, such as sonnet.",
+                        ));
+                    }
+                    _ => {}
+                }
+                let Some(owner) = id else {
+                    let effort = self.next_options.as_ref().and_then(|o| o.effort.clone());
+                    self.next_options = Some(super::routes_thread::Options {
+                        model,
+                        effort,
+                        ..Default::default()
+                    });
+                    return Ok(());
+                };
+                if self.can_configure_saved_claude(owner) {
+                    self.record_claude_model(owner, &model)?;
+                    self.resume_models.insert(owner.to_owned(), model);
+                    self.changed.transcript(owner);
+                    return Ok(());
+                }
+                let p = self
+                    .claude_mut()
+                    .sessions
+                    .get_mut(owner)
+                    .ok_or_else(|| io::Error::other("Claude session has closed"))?;
+                let link = p
+                    .link
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Waiting for Claude Code"))?;
+                let request = link.set_model(&model)?;
+                p.controls.insert(request, Control::Model(model));
+                Ok(())
             }
-            Billing::Subscription if !crate::claude_models::valid_model(&model) => {
-                return Err(io::Error::other(
-                    "Enter a Claude model name, such as sonnet.",
-                ));
+            super::routes_thread::Choice::Effort(effort) => {
+                let caps = self.command_caps(id);
+                let active_model = self.options(id).model;
+                let advertised = caps
+                    .models
+                    .get(&active_model)
+                    .or_else(|| {
+                        caps.models
+                            .values()
+                            .find(|info| info.resolved.as_deref() == Some(active_model.as_str()))
+                    })
+                    .map(|info| info.efforts.as_slice())
+                    .unwrap_or(&[]);
+                if !advertised.iter().any(|e| e.reasoning_effort == effort) {
+                    return Err(io::Error::other(
+                        "This model does not advertise that reasoning effort.",
+                    ));
+                }
+                let Some(owner) = id else {
+                    let mut next = self.options(None);
+                    next.effort = Some(effort);
+                    self.next_options = Some(next);
+                    return Ok(());
+                };
+                if self.can_configure_saved_claude(owner) {
+                    self.claude_mut()
+                        .resume_efforts
+                        .insert(owner.to_owned(), effort.clone());
+                    self.transcripts.entry(owner.to_owned()).or_default().effort = Some(effort);
+                    self.changed.transcript(owner);
+                    return Ok(());
+                }
+                let p = self
+                    .claude_mut()
+                    .sessions
+                    .get_mut(owner)
+                    .ok_or_else(|| io::Error::other("Claude session has closed"))?;
+                let link = p
+                    .link
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Waiting for Claude Code"))?;
+                let request = link.set_effort(&effort)?;
+                p.controls.insert(request, Control::Effort(effort));
+                Ok(())
             }
-            _ => {}
+            super::routes_thread::Choice::Speed(_) => {
+                Err(io::Error::other("Unsupported Claude session setting"))
+            }
         }
-        let Some(owner) = id else {
-            self.next_options = Some(super::routes_thread::Options {
-                model,
-                ..Default::default()
-            });
-            return Ok(());
-        };
-        if self.can_configure_saved_claude(owner) {
-            self.record_claude_model(owner, &model)?;
-            self.resume_models.insert(owner.to_owned(), model);
-            self.changed.transcript(owner);
-            return Ok(());
-        }
-        let p = self
-            .claude_mut()
-            .sessions
-            .get_mut(owner)
-            .ok_or_else(|| io::Error::other("Claude session has closed"))?;
-        let link = p
-            .link
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Waiting for Claude Code"))?;
-        let request = link.set_model(&model)?;
-        p.controls.insert(request, Control::Model(model));
-        Ok(())
     }
     pub(super) fn claude_fork(&mut self, id: &str) -> io::Result<()> {
         let source = stock_id(id)?.to_owned();
@@ -1732,4 +1814,44 @@ impl Store {
             _ => Ok(id),
         }
     }
+}
+
+pub(super) fn claude_content(
+    text: &str,
+    images: &[crate::mentions::ImageInput],
+) -> io::Result<Vec<Value>> {
+    let mut blocks = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+    if !text.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    for image in images {
+        let (media_type, data) = image.read_base64()?;
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            }
+        }));
+    }
+    Ok(blocks)
+}
+
+fn claude_user_item(text: String, images: &[crate::mentions::ImageInput]) -> Item {
+    let mut content = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+    if !text.is_empty() {
+        content.push(Content {
+            text: Some(text),
+            path: None,
+        });
+    }
+    for image in images {
+        let path = match image {
+            crate::mentions::ImageInput::File(path) => Some(path.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        content.push(Content { text: None, path });
+    }
+    Item::UserMessage { content }
 }

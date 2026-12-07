@@ -302,8 +302,13 @@ pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
     if runtime == Runtime::OpenCode && alias.is_none() {
         return Err("OpenCode runs on OX API models. Use opencode:ALIAS.".into());
     }
-    if alias.as_deref().is_some_and(str::is_empty) {
-        return Err(format!("{text:?} names no API model alias."));
+    if let Some(alias) = alias.as_deref() {
+        if alias.is_empty() {
+            return Err(format!("{text:?} names no API model alias."));
+        }
+        if alias.len() > 256 || alias.starts_with('-') || alias.chars().any(char::is_control) {
+            return Err("An API route needs an ox model alias of up to 256 bytes.".into());
+        }
     }
     Ok(runtime.route(alias))
 }
@@ -421,12 +426,18 @@ mod tests {
         }
         assert!(validate_thread_route(&Runtime::Codex.route(Some("a\nb".into()))).is_err());
         assert!(validate_thread_route(&Runtime::Codex.route(Some(" a".into()))).is_err());
-        // OpenCode is never a worker route, while Antigravity is.
+        // Antigravity uses its Google account, and OpenCode requires an OX API alias.
         assert_eq!(
             parse_route("antigravity"),
             Ok(Runtime::Antigravity.route(None))
         );
+        assert_eq!(
+            parse_route("opencode:sonnet"),
+            Ok(Runtime::OpenCode.route(Some("sonnet".into())))
+        );
         assert!(parse_route("opencode").is_err());
+        assert!(parse_route("opencode:-bad").is_err());
+        assert!(parse_route("opencode:a\nb").is_err());
     }
 
     fn project(id: &str, folders: &[&str]) -> Project {

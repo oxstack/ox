@@ -524,6 +524,7 @@ mod tests {
             children: Default::default(),
             history_loads: Default::default(),
             history_sources: Default::default(),
+            resume_efforts: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
         store.state = Connection::Ready;
@@ -654,6 +655,7 @@ mod tests {
             children: Default::default(),
             history_loads: Default::default(),
             history_sources: Default::default(),
+            resume_efforts: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
         store.state = Connection::Ready;
@@ -1294,6 +1296,7 @@ mod tests {
             children: Default::default(),
             history_loads: Default::default(),
             history_sources: Default::default(),
+            resume_efforts: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
         store.state = Connection::Ready;

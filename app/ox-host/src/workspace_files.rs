@@ -6,7 +6,10 @@
 //! = true` in `codeox.toml` or `OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW=1`. OX
 //! credential/state files and special filesystem nodes (FIFOs, sockets,
 //! devices) are never readable remotely.
-use ox_desk_core::{file_links::percent_decode_utf8, host_protocol::WorkspaceFile};
+use ox_desk_core::{
+    file_links::percent_decode_utf8, host_protocol::WorkspaceFile,
+    settings_protocol::workspace_preview,
+};
 use std::{
     collections::BinaryHeap,
     fs::{self, File},
@@ -23,13 +26,7 @@ const MAX_DIRECTORY_ENTRIES: usize = 200;
 /// workspace (via `OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW=1` or `[host]
 /// allow_outside_workspace_preview = true` in `codeox.toml`).
 pub(crate) fn allow_outside_workspace(codex_home: Option<&Path>) -> bool {
-    if std::env::var("OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-    {
-        return true;
-    }
-    allow_outside_in_config(codex_home)
+    workspace_preview::environment_enabled() || allow_outside_in_config(codex_home)
 }
 
 fn allow_outside_in_config(codex_home: Option<&Path>) -> bool {
@@ -40,9 +37,15 @@ fn allow_outside_in_config(codex_home: Option<&Path>) -> bool {
         return false;
     };
     doc.get("host")
-        .and_then(|host| host.get("allow_outside_workspace_preview"))
+        .and_then(|host| host.get(workspace_preview::KEY))
         .and_then(toml_edit::Item::as_bool)
         .unwrap_or(false)
+}
+
+#[derive(Default)]
+pub(crate) struct PreviewOptions {
+    pub(crate) allow_outside: bool,
+    pub(crate) include_png: bool,
 }
 
 /// Read a bounded preview of `path` within `project` (or one of its linked Git
@@ -57,7 +60,7 @@ pub(crate) fn read(
     state_dir: &Path,
     codex_home: Option<&Path>,
     home: Option<&Path>,
-    allow_outside: bool,
+    options: PreviewOptions,
 ) -> Result<WorkspaceFile, String> {
     if !project.is_absolute() {
         return Err("Workspace root must be an absolute path.".into());
@@ -77,26 +80,22 @@ pub(crate) fn read(
         (canonical, false)
     };
 
-    if !allow_outside && !within_workspace(&canonical_project, &canonical) {
-        return Err(
-            "This path is outside the thread's workspace. Set [host] allow_outside_workspace_preview = true in codeox.toml (or OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW=1 on the host) to preview files outside the workspace, or copy the path."
-                .into(),
-        );
-    }
     if is_protected_ox_secret(&canonical, state_dir, codex_home) {
         return Err("OX credential and host state files cannot be read remotely.".into());
     }
-
     let meta = fs::metadata(&canonical)
         .map_err(|e| format!("Could not inspect this workspace path: {e}"))?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err("Only regular files and folders can be previewed.".into());
+    }
+    if !options.allow_outside && !within_workspace(&canonical_project, &canonical) {
+        return Err(workspace_preview::OUTSIDE_WORKSPACE_MESSAGE.into());
+    }
     if meta.is_dir() {
         return read_directory(&canonical, matched_literal);
     }
-    if !meta.is_file() {
-        return Err("Only regular files and folders can be previewed.".into());
-    }
 
-    let file =
+    let mut file =
         File::open(&canonical).map_err(|e| format!("Could not open this workspace file: {e}"))?;
     let opened_meta = file
         .metadata()
@@ -107,11 +106,17 @@ pub(crate) fn read(
     let total_bytes = opened_meta.len();
 
     let mut buf = Vec::with_capacity((total_bytes as usize).min(MAX_PREVIEW_BYTES + 1));
-    let mut handle = file.take((MAX_PREVIEW_BYTES + 1) as u64);
+    let mut handle = file.by_ref().take((MAX_PREVIEW_BYTES + 1) as u64);
     handle
         .read_to_end(&mut buf)
         .map_err(|e| format!("Could not read this workspace file: {e}"))?;
 
+    let png = if options.include_png {
+        ox_desk_core::host_protocol::WorkspacePng::read_after_prefix(&buf, file, total_bytes)
+            .map_err(|e| format!("Could not read this workspace image: {e}"))?
+    } else {
+        None
+    };
     let truncated = buf.len() > MAX_PREVIEW_BYTES;
     if truncated {
         buf.truncate(MAX_PREVIEW_BYTES);
@@ -121,6 +126,7 @@ pub(crate) fn read(
         return Ok(WorkspaceFile {
             path: canonical,
             content: None,
+            png,
             truncated: false,
             total_bytes,
             is_directory: false,
@@ -143,6 +149,7 @@ pub(crate) fn read(
                 return Ok(WorkspaceFile {
                     path: canonical,
                     content: None,
+                    png: None,
                     truncated: false,
                     total_bytes,
                     is_directory: false,
@@ -155,6 +162,7 @@ pub(crate) fn read(
             return Ok(WorkspaceFile {
                 path: canonical,
                 content: None,
+                png: None,
                 truncated: false,
                 total_bytes,
                 is_directory: false,
@@ -167,6 +175,7 @@ pub(crate) fn read(
     Ok(WorkspaceFile {
         path: canonical,
         content: Some(text),
+        png: None,
         truncated,
         total_bytes,
         is_directory: false,
@@ -248,6 +257,7 @@ fn read_directory(dir: &Path, matched_literal: bool) -> Result<WorkspaceFile, St
     Ok(WorkspaceFile {
         path: dir.to_path_buf(),
         content: Some(names.join("\n")),
+        png: None,
         truncated,
         total_bytes: total,
         is_directory: true,
@@ -370,6 +380,13 @@ fn is_protected_ox_secret(
 
 #[cfg(test)]
 mod tests {
+    fn options(allow_outside: bool) -> PreviewOptions {
+        PreviewOptions {
+            allow_outside,
+            include_png: true,
+        }
+    }
+
     use super::*;
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
@@ -383,7 +400,16 @@ mod tests {
         let plan = docs.join("routines.md");
         fs::write(&plan, "# Routines\nHello\n").unwrap();
 
-        let file = read(root.path(), &plan, None, state.path(), None, None, false).unwrap();
+        let file = read(
+            root.path(),
+            &plan,
+            None,
+            state.path(),
+            None,
+            None,
+            options(false),
+        )
+        .unwrap();
         assert_eq!(file.content.as_deref(), Some("# Routines\nHello\n"));
         assert!(!file.truncated);
         assert!(!file.is_binary);
@@ -397,12 +423,21 @@ mod tests {
             state.path(),
             None,
             None,
-            false,
+            options(false),
         )
         .unwrap();
         assert_eq!(rel.path, file.path);
 
-        let dir = read(root.path(), &docs, None, state.path(), None, None, false).unwrap();
+        let dir = read(
+            root.path(),
+            &docs,
+            None,
+            state.path(),
+            None,
+            None,
+            options(false),
+        )
+        .unwrap();
         assert!(dir.is_directory);
         assert_eq!(dir.content.as_deref(), Some("routines.md"));
     }
@@ -430,7 +465,7 @@ mod tests {
             state.path(),
             None,
             None,
-            false,
+            options(false),
         )
         .unwrap();
         assert!(got.matched_literal);
@@ -450,7 +485,7 @@ mod tests {
             state.path(),
             None,
             None,
-            false,
+            options(false),
         )
         .unwrap();
         assert!(!fallback.matched_literal);
@@ -475,7 +510,7 @@ mod tests {
                 state.path(),
                 None,
                 None,
-                false,
+                options(false),
             )
             .is_err()
         );
@@ -497,7 +532,7 @@ mod tests {
             state.path(),
             None,
             Some(home.path()),
-            false,
+            options(false),
         )
         .unwrap();
         assert_eq!(got.path, notes.canonicalize().unwrap());
@@ -528,7 +563,7 @@ mod tests {
             state.path(),
             None,
             None,
-            false,
+            options(false),
         )
         .unwrap();
         assert_eq!(got.path, target.canonicalize().unwrap());
@@ -557,7 +592,7 @@ mod tests {
                 &state,
                 Some(&codex),
                 None,
-                false
+                options(false)
             )
             .is_err()
         );
@@ -569,7 +604,7 @@ mod tests {
                 &state,
                 Some(&codex),
                 None,
-                false
+                options(false)
             )
             .is_err()
         );
@@ -587,7 +622,7 @@ mod tests {
             &state,
             Some(&codex),
             None,
-            allow_outside_in_config(Some(&codex)),
+            options(allow_outside_in_config(Some(&codex))),
         )
         .unwrap();
         assert_eq!(allowed.content.as_deref(), Some("top secret"));
@@ -602,7 +637,7 @@ mod tests {
                 &state,
                 Some(&codex),
                 None,
-                true
+                options(true)
             )
             .is_err()
         );
@@ -617,7 +652,7 @@ mod tests {
                 &state,
                 Some(&codex),
                 None,
-                true
+                options(true)
             )
             .is_err()
         );
@@ -647,7 +682,16 @@ mod tests {
         fs::write(&target, "Worktree plan\n").unwrap();
 
         // Reading a file in the linked worktree from the main repo project succeeds.
-        let from_main = read(&main_repo, &target, None, state.path(), None, None, false).unwrap();
+        let from_main = read(
+            &main_repo,
+            &target,
+            None,
+            state.path(),
+            None,
+            None,
+            options(false),
+        )
+        .unwrap();
         assert_eq!(from_main.content.as_deref(), Some("Worktree plan\n"));
 
         // And reading a file in the main repo from the linked worktree succeeds.
@@ -660,7 +704,7 @@ mod tests {
             state.path(),
             None,
             None,
-            false,
+            options(false),
         )
         .unwrap();
         assert_eq!(from_wt.content.as_deref(), Some("Main readme\n"));
@@ -670,7 +714,51 @@ mod tests {
         let sibling = main_repo.join("sibling.txt");
         fs::create_dir_all(&nested).unwrap();
         fs::write(&sibling, "sibling\n").unwrap();
-        assert!(read(&nested, &sibling, None, state.path(), None, None, false).is_err());
+        assert!(
+            read(
+                &nested,
+                &sibling,
+                None,
+                state.path(),
+                None,
+                None,
+                options(false)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn returns_complete_image_only_to_clients_that_display_pngs() {
+        // Exercise the host reader on a real, packaged image without relying on the extension.
+        let image = include_bytes!("../../packaging/ox-desktop.png");
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let path = project.path().join("artifact");
+        fs::write(&path, image).unwrap();
+        let file = read(
+            project.path(),
+            &path,
+            None,
+            state.path(),
+            None,
+            None,
+            options(false),
+        )
+        .unwrap();
+        assert_eq!(file.png.unwrap().into_bytes(), image.as_slice());
+        assert!(file.is_binary && file.content.is_none());
+        let legacy = read(
+            project.path(),
+            &path,
+            None,
+            state.path(),
+            None,
+            None,
+            PreviewOptions::default(),
+        )
+        .unwrap();
+        assert!(legacy.is_binary && legacy.png.is_none());
     }
 
     #[test]
@@ -679,7 +767,16 @@ mod tests {
         let state = TempDir::new().unwrap();
         let bin = root.path().join("image.bin");
         fs::write(&bin, b"\x89PNG\r\n\x1a\n\0\0\0").unwrap();
-        let got = read(root.path(), &bin, None, state.path(), None, None, false).unwrap();
+        let got = read(
+            root.path(),
+            &bin,
+            None,
+            state.path(),
+            None,
+            None,
+            options(false),
+        )
+        .unwrap();
         assert!(got.is_binary);
         assert!(got.content.is_none());
 
@@ -688,7 +785,16 @@ mod tests {
         let mut data = vec![b'a'; MAX_PREVIEW_BYTES - 1];
         data.extend_from_slice("étail".as_bytes());
         fs::write(&big, &data).unwrap();
-        let got = read(root.path(), &big, None, state.path(), None, None, false).unwrap();
+        let got = read(
+            root.path(),
+            &big,
+            None,
+            state.path(),
+            None,
+            None,
+            options(false),
+        )
+        .unwrap();
         assert!(!got.is_binary);
         assert!(got.truncated);
         assert_eq!(got.content.as_ref().unwrap().len(), MAX_PREVIEW_BYTES - 1);
@@ -727,7 +833,16 @@ mod tests {
         let total_expected = expected.len() as u64;
         expected.truncate(MAX_DIRECTORY_ENTRIES);
 
-        let got = read(root.path(), &big_dir, None, state.path(), None, None, false).unwrap();
+        let got = read(
+            root.path(),
+            &big_dir,
+            None,
+            state.path(),
+            None,
+            None,
+            options(false),
+        )
+        .unwrap();
         assert!(got.is_directory);
         assert!(got.truncated);
         assert_eq!(got.total_bytes, total_expected);

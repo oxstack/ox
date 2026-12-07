@@ -31,10 +31,13 @@ impl Store {
         if row.id == id
             && row.model_provider == self.profile.provider
             && row.cwd.starts_with(&self.profile.project)
-            && row.parent_thread_id.as_deref().is_some_and(|parent| {
-                self.transcripts.get(parent).is_some_and(|t| t.verified)
-                    || self.child_threads.contains_key(parent)
-            })
+            && match row.parent_thread_id.as_deref() {
+                Some(parent) => {
+                    self.transcripts.get(parent).is_some_and(|t| t.verified)
+                        || self.child_threads.contains_key(parent)
+                }
+                None => row.worker && row.cwd == self.profile.project,
+            }
         {
             self.observed_row(row);
         }
@@ -83,6 +86,11 @@ impl Store {
         for row in discovery.rows {
             if let Some(parent) = &row.parent_thread_id {
                 children.entry(parent.clone()).or_default().push(row);
+            } else if row.worker
+                && row.cwd == self.profile.project
+                && row.model_provider == self.profile.provider
+            {
+                self.observed_row(row);
             }
         }
         let mut pending = vec![discovery.root];

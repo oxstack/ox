@@ -407,14 +407,18 @@ pub(super) fn apply(home: &Path, revision: &str, edit: Edit) -> Result<Outcome, 
             if empty
                 && raw
                     .iter()
-                    .any(|(k, _)| !matches!(k, "providers" | "search"))
+                    .any(|(k, _)| !matches!(k, "providers" | "search" | "host"))
             {
                 return Err("Removing the last provider would also remove other configuration. Keep a provider or move those settings first.".into());
+            }
+            if empty {
+                raw.remove("providers");
+                raw.remove("search");
             }
             save_document(
                 home,
                 REGISTRY,
-                &if empty {
+                &if raw.is_empty() {
                     String::new()
                 } else {
                     raw.to_string()

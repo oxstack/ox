@@ -40,10 +40,9 @@ struct Gateway {
 
 async fn load(home: &Path) -> Result<Gateway, RelayError> {
     let config_path = CodeoxConfig::path(home);
-    if !config_path.try_exists()? {
+    let Some(config) = crate::load_config(&config_path)? else {
         return Err("no ox API provider configured for OpenCode\n  fix: ox setup".into());
-    }
-    let config = crate::load_config(&config_path)?;
+    };
     let saved = SavedKeys::for_config(home, &config)?;
     let env = |name: &str| saved.get(name);
     let env_refs = config.env_refs();

@@ -89,27 +89,54 @@ impl Ask {
                     stock_pair(offered),
                 )
             }
-            ServerMethod::Permissions if p["permissions"].is_object() => (
-                vec![
-                    Decision::new(
-                        "Allow for this turn",
-                        json!({"permissions":p["permissions"],"scope":"turn"}),
-                    ),
-                    Decision::new("Decline", json!({"permissions":{},"scope":"turn"})),
-                ],
-                None,
-            ),
+            ServerMethod::Permissions if p["permissions"].is_object() => {
+                let mut session = Decision::new(
+                    "Allow for this session",
+                    json!({"permissions":p["permissions"],"scope":"session"}),
+                );
+                session.detail =
+                    Some("Grant these permissions for the rest of this session".into());
+                (
+                    vec![
+                        Decision::new(
+                            "Allow for this turn",
+                            json!({"permissions":p["permissions"],"scope":"turn"}),
+                        ),
+                        session,
+                        Decision::new("Decline", json!({"permissions":{},"scope":"turn"})),
+                    ],
+                    None,
+                )
+            }
             ServerMethod::Elicit
                 if p["mode"] == "form"
-                    && p["_meta"]["codex_approval_kind"] == "mcp_tool_call"
                     && p["requestedSchema"]["properties"]
                         .as_object()
                         .is_some_and(|fields| fields.is_empty()) =>
             {
+                let accept_label = if p["_meta"]["codex_approval_kind"] == "mcp_tool_call" {
+                    "Allow tool call"
+                } else {
+                    "Accept"
+                };
                 (
                     vec![
-                        Decision::new("Allow tool call", json!({"action":"accept","content":{}})),
+                        Decision::new(accept_label, json!({"action":"accept","content":{}})),
                         Decision::new("Decline", json!({"action":"decline","content":null})),
+                    ],
+                    None,
+                )
+            }
+            ServerMethod::Elicit
+                if p["mode"] == "form"
+                    && p["requestedSchema"]["properties"]
+                        .as_object()
+                        .is_some_and(|fields| !fields.is_empty()) =>
+            {
+                (
+                    vec![
+                        Decision::new("Decline", json!({"action":"decline","content":null})),
+                        Decision::new("Cancel", json!({"action":"cancel","content":null})),
                     ],
                     None,
                 )
@@ -117,6 +144,7 @@ impl Ask {
             _ => (vec![], None),
         };
         let mut questions = Vec::new();
+        let mut elicit_fields = Vec::new();
         if method == ServerMethod::Question
             && let Ok(parsed) = Vec::<Question>::deserialize(&p["questions"])
         {
@@ -124,6 +152,13 @@ impl Ask {
             if parsed.iter().all(|q| !q.id.is_empty() && ids.insert(&q.id)) {
                 questions = parsed;
             }
+        } else if method == ServerMethod::Elicit
+            && p["mode"] == "form"
+            && let Some((parsed_questions, parsed_fields)) =
+                decode_elicit_form(&p["requestedSchema"])
+        {
+            questions = parsed_questions;
+            elicit_fields = parsed_fields;
         }
         let lock_screen =
             lock_screen.and_then(|pair| pair.validate(decisions.len(), questions.len()));
@@ -158,6 +193,7 @@ impl Ask {
             .flatten();
         Self {
             reply_as_message: false,
+            elicit_fields,
             command,
             id,
             thread: string("threadId"),
@@ -168,7 +204,14 @@ impl Ask {
                 ServerMethod::Files => "Apply file changes",
                 ServerMethod::Permissions => "Grant permissions",
                 ServerMethod::Question => "Codex has a question",
-                ServerMethod::Elicit => "Allow tool call",
+                ServerMethod::Elicit => {
+                    if !questions.is_empty() && p["_meta"]["codex_approval_kind"] != "mcp_tool_call"
+                    {
+                        "MCP tool input"
+                    } else {
+                        "Allow tool call"
+                    }
+                }
             }
             .into(),
             detail: lines.join("\n"),
@@ -177,6 +220,104 @@ impl Ask {
             lock_screen,
         }
     }
+}
+
+fn decode_elicit_form(schema: &Value) -> Option<(Vec<Question>, Vec<ElicitField>)> {
+    let properties = schema["properties"].as_object()?;
+    if properties.is_empty() {
+        return None;
+    }
+    let required: HashSet<&str> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut questions = Vec::new();
+    let mut fields = Vec::new();
+    for (key, prop) in properties {
+        if key.is_empty() {
+            return None;
+        }
+        let is_required = required.contains(key.as_str());
+        let header = prop["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key)
+            .to_owned();
+        let prompt = prop["description"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&header)
+            .to_owned();
+        let (kind, options, is_other, is_secret) = match prop["type"].as_str() {
+            Some("string") => {
+                let enum_vals: Vec<String> = prop["enum"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                if !enum_vals.is_empty() {
+                    let enum_names = prop["enumNames"].as_array();
+                    let choices = enum_vals
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, label)| {
+                            let description = enum_names
+                                .and_then(|names| names.get(idx))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            Choice { label, description }
+                        })
+                        .collect();
+                    (ElicitKind::String, Some(choices), false, false)
+                } else {
+                    let secret = prop["format"].as_str() == Some("password");
+                    (ElicitKind::String, None, true, secret)
+                }
+            }
+            Some("boolean") => (
+                ElicitKind::Boolean,
+                Some(vec![
+                    Choice {
+                        label: "true".into(),
+                        description: String::new(),
+                    },
+                    Choice {
+                        label: "false".into(),
+                        description: String::new(),
+                    },
+                ]),
+                false,
+                false,
+            ),
+            Some("integer") => (ElicitKind::Integer, None, true, false),
+            Some("number") => (ElicitKind::Number, None, true, false),
+            _ => {
+                if is_required {
+                    return None;
+                }
+                continue;
+            }
+        };
+        questions.push(Question {
+            id: key.clone(),
+            question: prompt,
+            header,
+            is_other,
+            is_secret,
+            multi_select: false,
+            options,
+        });
+        fields.push(ElicitField {
+            id: key.clone(),
+            kind,
+            required: is_required,
+        });
+    }
+    (!questions.is_empty()).then_some((questions, fields))
 }
 
 /// The exact stock two-decision form: one literal `"accept"` and one literal
@@ -380,5 +521,113 @@ mod decision_tests {
                 "{method:?} never gets a lock-screen pair"
             );
         }
+    }
+
+    #[test]
+    fn permissions_offers_turn_and_session_scopes_with_decline() {
+        let perms = json!({"network": {"hosts": ["example.com"]}});
+        let ask = Ask::decode(
+            RequestId::Number(7),
+            ServerMethod::Permissions,
+            json!({"permissions": perms}),
+        );
+        assert_eq!(ask.decisions().len(), 3);
+        assert_eq!(ask.decisions()[0].label, "Allow for this turn");
+        assert!(ask.decisions()[0].detail.is_none());
+        assert_eq!(
+            ask.decisions()[0].answer.0,
+            json!({"permissions": perms, "scope": "turn"})
+        );
+        assert_eq!(ask.decisions()[1].label, "Allow for this session");
+        assert!(ask.decisions()[1].detail.is_some());
+        assert_eq!(
+            ask.decisions()[1].answer.0,
+            json!({"permissions": perms, "scope": "session"})
+        );
+        assert_eq!(ask.decisions()[2].label, "Decline");
+        assert_eq!(
+            ask.decisions()[2].answer.0,
+            json!({"permissions": {}, "scope": "turn"})
+        );
+    }
+
+    #[test]
+    fn mcp_elicit_schema_maps_fields_to_questions_and_encodes_typed_accept_content() {
+        let ask = Ask::decode(
+            RequestId::Number(9),
+            ServerMethod::Elicit,
+            json!({
+                "mode": "form",
+                "message": "Configure deployment",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "dryRun": {
+                            "type": "boolean",
+                            "title": "Dry run",
+                            "description": "Preview changes only"
+                        },
+                        "env": {
+                            "type": "string",
+                            "title": "Environment",
+                            "enum": ["staging", "prod"],
+                            "enumNames": ["Staging", "Production"]
+                        },
+                        "replicas": {
+                            "type": "integer",
+                            "title": "Replicas"
+                        },
+                        "token": {
+                            "type": "string",
+                            "title": "Token",
+                            "format": "password"
+                        }
+                    },
+                    "required": ["dryRun", "env", "replicas"]
+                }
+            }),
+        );
+        assert_eq!(ask.title(), "MCP tool input");
+        assert_eq!(ask.questions.len(), 4);
+        assert_eq!(ask.decisions()[0].label, "Decline");
+        assert_eq!(
+            ask.decisions()[0].answer.0,
+            json!({"action": "decline", "content": null})
+        );
+        // serde_json Map is BTreeMap-ordered by default: dryRun, env, replicas, token.
+        assert_eq!(ask.questions[0].id, "dryRun");
+        assert_eq!(ask.questions[1].id, "env");
+        assert_eq!(ask.questions[2].id, "replicas");
+        assert_eq!(ask.questions[3].id, "token");
+        assert!(ask.questions[3].is_secret);
+
+        // Optional empty field is omitted; typed fields convert to bool/int/string.
+        let answer = ask
+            .form_answer(&["true".into(), "staging".into(), "3".into(), "".into()])
+            .unwrap();
+        assert_eq!(
+            answer.0,
+            json!({
+                "action": "accept",
+                "content": {
+                    "dryRun": true,
+                    "env": "staging",
+                    "replicas": 3
+                }
+            })
+        );
+        // Missing required field or invalid integer/enum is rejected.
+        assert!(
+            ask.form_answer(&["".into(), "staging".into(), "3".into(), "".into()])
+                .is_err()
+        );
+        assert!(
+            ask.form_answer(&["true".into(), "invalid".into(), "3".into(), "".into()])
+                .is_err()
+        );
+        assert!(
+            ask.form_answer(&["true".into(), "staging".into(), "abc".into(), "".into()])
+                .is_err()
+        );
     }
 }

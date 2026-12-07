@@ -1,0 +1,59 @@
+"""A two-colour PNG and a check of the pixels the phone actually displayed."""
+import struct
+import subprocess
+import zlib
+
+
+def write(path):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", 120, 80, 8, 2, 0, 0, 0)
+    row = b"\0" + bytes((255, 0, 216)) * 60 + bytes((0, 255, 87)) * 60
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                     + chunk(b"IDAT", zlib.compress(row * 80)) + chunk(b"IEND", b""))
+
+
+def visible(simulator):
+    simulator.screenshot("outside-preview")
+    if simulator.ios:
+        png = simulator.artifacts / "outside-preview.png"
+        bmp = simulator.artifacts / "outside-preview.bmp"
+        subprocess.run(["sips", "--resampleHeightWidthMax", "600", "-s", "format", "bmp",
+                        str(png), "--out", str(bmp)], check=True, timeout=15, stdout=subprocess.DEVNULL)
+        raw = bmp.read_bytes()
+        bmp.unlink()
+        offset, = struct.unpack_from("<I", raw, 10)
+        width, height = struct.unpack_from("<ii", raw, 18)
+        bits, = struct.unpack_from("<H", raw, 28)
+        assert bits in (24, 32), bits
+        size = bits // 8
+        stride = (width * size + 3) & ~3
+        data = memoryview(raw)[offset:]
+        red, blue = 2, 0
+    else:
+        raw = subprocess.check_output([*simulator.adb, "exec-out", "screencap"], timeout=15)
+        width, height, pixel_format = struct.unpack_from("<III", raw)
+        assert pixel_format in (1, 2), pixel_format  # Android RGBA/RGBX 8888
+        size, stride = 4, width * 4
+        data = memoryview(raw)[-height * stride:]
+        red, blue = 0, 2
+    # Accept colour-space conversion by the compositor; require two adjacent
+    # wide runs of the fixture colours on the same scanline.
+    for y in range(0, abs(height), 3):
+        left = right = gap = 0
+        for x in range(0, width, 3):
+            i = y * stride + x * size
+            r, g, b = data[i+red], data[i+1], data[i+blue]
+            if r > 200 and g < 85 and b > 150:
+                left += 1
+                right = gap = 0
+            elif left >= 5 and r < 100 and g > 200 and b < 150:
+                right += 1
+                if right >= 5:
+                    return True
+            elif left >= 5 and right == 0 and gap < 2:
+                gap += 1
+            else:
+                left = right = gap = 0
+    return False

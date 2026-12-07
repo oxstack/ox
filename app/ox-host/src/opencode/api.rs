@@ -107,6 +107,13 @@ pub(super) fn text_part(message: &str, ordinal: u64) -> String {
     format!("prt_{}_{ordinal}", message.trim_start_matches("msg_"))
 }
 
+fn reasoning_part(message: &str, ordinal: u64) -> String {
+    format!(
+        "prt_{}_reasoning_{ordinal}",
+        message.trim_start_matches("msg_")
+    )
+}
+
 impl Adapter {
     /// OpenCode 2 answers the OpenCode 1 health path with its web page. Its own
     /// server description decides whether this contract is present.
@@ -423,6 +430,7 @@ impl Adapter {
     pub(super) fn api_reply(&self, session: &str, request: &str, decision: Decision) -> Result<()> {
         let decision = match decision {
             Decision::AllowOnce => "once",
+            Decision::AllowAlways => "always",
             Decision::Reject => "reject",
         };
         self.request(
@@ -659,10 +667,15 @@ fn entries(
                         Some(name) => name,
                         None => "UnknownError",
                     };
-                    info["error"] =
-                        json!({ "name": name, "data": { "message": error["message"] } });
+                    let detail = error["message"]
+                        .as_str()
+                        .or_else(|| error.as_str())
+                        .map(|m| json!(m))
+                        .unwrap_or(Value::Null);
+                    info["error"] = json!({ "name": name, "data": { "message": detail } });
                 }
                 let mut texts = 0;
+                let mut reasonings = 0;
                 let parts = message["content"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -674,6 +687,19 @@ fn entries(
                             Some(part(
                                 &text_part(id, texts - 1),
                                 json!({ "type": "text", "text": content["text"] }),
+                            ))
+                        }
+                        "reasoning" | "thinking" => {
+                            let text = content["text"]
+                                .as_str()
+                                .or_else(|| content["thinking"].as_str())?;
+                            if text.is_empty() {
+                                return None;
+                            }
+                            reasonings += 1;
+                            Some(part(
+                                &reasoning_part(id, reasonings - 1),
+                                json!({ "type": "reasoning", "text": text }),
                             ))
                         }
                         "tool" => {
@@ -751,6 +777,19 @@ pub(super) fn event(raw: &Value) -> Option<super::Event> {
                     "sessionID": session()?, "messageID": message, "partID": part,
                     "field": "text", "delta": data["delta"],
                 }),
+            )
+        }
+        "session.reasoning.started" | "session.reasoning.ended" => {
+            let message = data["assistantMessageID"].as_str()?;
+            let part = reasoning_part(message, data["ordinal"].as_u64()?);
+            let ended = raw["type"] == "session.reasoning.ended";
+            (
+                "message.part.updated",
+                json!({ "sessionID": session()?, "part": {
+                    "id": part, "sessionID": session()?, "messageID": message, "type": "reasoning",
+                    "text": if ended { data["text"].clone() } else { json!("") },
+                    "time": if ended { json!({ "end": raw["created"] }) } else { json!({}) },
+                }}),
             )
         }
         "permission.asked" => ("permission.asked", data.clone()),
@@ -960,5 +999,47 @@ mod tests {
         );
         assert_eq!(ended.unwrap().name, "session.idle");
         assert!(translated("session.tool.called", text).is_none());
+
+        let thinking = translated(
+            "session.reasoning.ended",
+            json!({"sessionID": "ses_1", "assistantMessageID": "msg_4", "ordinal": 0, "text": "Checking files"}),
+        )
+        .unwrap();
+        assert_eq!(thinking.name, "message.part.updated");
+        assert_eq!(thinking.properties["part"]["type"], "reasoning");
+        assert_eq!(thinking.properties["part"]["text"], "Checking files");
+    }
+
+    #[test]
+    fn api_entries_preserve_reasoning_parts_and_error_messages() {
+        let raw = vec![
+            json!({
+                "id": "msg_2",
+                "type": "assistant",
+                "finish": "error",
+                "time": {"created": 2, "completed": 3},
+                "error": {"type": "provider_error", "message": "Rate limit exceeded (429)"},
+                "content": [
+                    {"type": "reasoning", "text": "Inspecting retry headers"},
+                    {"type": "thinking", "thinking": "Preparing error summary"},
+                    {"type": "text", "text": "Could not complete request."}
+                ]
+            }),
+            json!({"id": "msg_1", "type": "user", "text": "Run check", "time": {"created": 1}}),
+        ];
+        let translated = entries("ses_1", raw, None).unwrap();
+        assert_eq!(translated.len(), 2);
+        let assistant = &translated[1];
+        assert_eq!(assistant.info["error"]["name"], "provider_error");
+        assert_eq!(
+            assistant.info["error"]["data"]["message"],
+            "Rate limit exceeded (429)"
+        );
+        assert_eq!(assistant.parts.len(), 3);
+        assert_eq!(assistant.parts[0]["type"], "reasoning");
+        assert_eq!(assistant.parts[0]["text"], "Inspecting retry headers");
+        assert_eq!(assistant.parts[1]["type"], "reasoning");
+        assert_eq!(assistant.parts[1]["text"], "Preparing error summary");
+        assert_eq!(assistant.parts[2]["type"], "text");
     }
 }

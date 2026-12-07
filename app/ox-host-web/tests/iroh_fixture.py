@@ -39,9 +39,9 @@ def admin_socket(directory):
     return Path("/tmp") / f"ox-remote-{os.geteuid()}-{state_hash:016x}" / path.name
 
 
-def admin(directory, action):
+def admin(directory, action, timeout=8):
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(8)
+        client.settimeout(timeout)
         client.connect(str(admin_socket(directory)))
         client.sendall(json.dumps(action).encode() + b"\n")
         reply = json.loads(client.makefile("rb").readline())
@@ -52,7 +52,10 @@ def admin(directory, action):
 def key_on(directory):
     """Turn the host key on. Returns the host's iroh:// origin and the value
     the Rust harness reads from OX_TEST_IROH_ADDR."""
-    reply = admin(directory, {"type": "iroh", "enabled": True})
+    # First enable persists iroh-key.json and remote.json with full fsyncs and
+    # binds the iroh endpoint; loaded macOS simulator runners have exceeded 8 s
+    # on that first call when cold ox-host startup took 9-22 s.
+    reply = admin(directory, {"type": "iroh", "enabled": True}, timeout=20)
     origin = reply["iroh"]
     sockets = reply.get("iroh_sockets") or []
     assert origin and origin.startswith("iroh://"), reply

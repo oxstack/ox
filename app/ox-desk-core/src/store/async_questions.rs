@@ -49,6 +49,7 @@ impl Store {
         }
         self.asks.push(Ask {
             reply_as_message: true,
+            elicit_fields: Vec::new(),
             id: RequestId::Text(format!(
                 "ox-question:{}",
                 serde_json::json!([activity.thread, activity.turn, row.id])

@@ -1,12 +1,12 @@
 //! The permission picker for the open conversation and for the next one.
 //!
 //! The host is the only authority for which modes exist. The phone lists the
-//! runtime's own `Access::choices`, hides modes above a worker's inherited
-//! ceiling, and shows the mode the host last confirmed. The live session uses
-//! `SetAccess`; a new conversation uses `SetNextAccess`, and only where the
-//! connected host advertised the matching capability. Applying is one explicit
-//! action, and the host keeps every server check, worker ceiling and YOLO rule.
-//! A standing YOLO grant for workers is deliberately not offered in this slice.
+//! runtime's own `Access::choices` and shows the mode the host last confirmed.
+//! The live session uses `SetAccess`; a new conversation uses `SetNextAccess`,
+//! and only where the connected host advertised the matching capability.
+//! Applying is one explicit action, and the host keeps every server check,
+//! worker ceiling and YOLO rule. Standing session YOLO grants for workers and
+//! handoffs use `Action::YoloGrant`.
 use super::{Mobile, Screen, button};
 use crate::arcade::{self, Palette, Tone};
 use gpui::{
@@ -18,7 +18,6 @@ use gpui_component::{Disableable as _, Selectable as _, button::ButtonVariants a
 use ox_desk_core::{
     actions::Action,
     host_protocol::Scope,
-    modes::Level,
     runtime::{Access, Runtime},
     store::{Connection, Store},
 };
@@ -126,27 +125,25 @@ fn current(store: &Store, target: Target, thread: Option<&str>) -> Option<Access
     }
 }
 
-/// Apply any fixed host starting policy to a new conversation.
-fn allowed(runtime: Runtime, ceiling: Option<Level>) -> Vec<Access> {
-    bounded(runtime, Access::choices(runtime).iter().copied(), ceiling)
-}
-
-fn bounded(
-    runtime: Runtime,
-    modes: impl IntoIterator<Item = Access>,
-    ceiling: Option<Level>,
-) -> Vec<Access> {
-    modes
-        .into_iter()
-        .filter(|&mode| ceiling.is_none_or(|level| level.allows(runtime, mode)))
-        .collect()
-}
-
 fn choices(store: &Store, target: Target, thread: Option<&str>) -> Vec<Access> {
     match target {
         Target::Session => thread.map_or_else(Vec::new, |id| store.session_access_choices(id)),
-        Target::Next => allowed(store.profile().route.runtime, store.starting_ceiling()),
+        Target::Next => Access::choices(store.profile().route.runtime).to_vec(),
     }
+}
+
+/// Whether the standing session YOLO grant control should appear for this target,
+/// and whether the grant is currently active (`Some(true)` = granted, `Some(false)` = not yet granted).
+fn yolo_grant_state(store: &Store, target: Target, thread: Option<&str>) -> Option<bool> {
+    if target != Target::Session {
+        return None;
+    }
+    let id = thread?;
+    let granted = store
+        .session_mark(id, "yolo_grant")
+        .is_some_and(|v| v == true);
+    let effective = store.applied_access(Some(id));
+    (granted || effective.is_some_and(Access::bypasses_permissions)).then_some(granted)
 }
 
 impl AccessPicker {
@@ -342,9 +339,12 @@ impl Mobile {
         let target = conversation_target(store, owner)?;
         let open = self.access_picker.belongs_to(owner);
         let active_mode = current(store, target, owner);
-        let is_yolo = active_mode.is_some_and(Access::bypasses_permissions);
+        let granted = yolo_grant_state(store, target, owner) == Some(true);
+        let is_yolo = granted || active_mode.is_some_and(Access::bypasses_permissions);
         let label = if open {
             "Close"
+        } else if granted && active_mode.is_some_and(Access::bypasses_permissions) {
+            "YOLO + workers"
         } else {
             active_mode.map_or("Permissions", Access::label)
         };
@@ -385,9 +385,7 @@ impl Mobile {
         let queued = session_target.and_then(|id| store.queued_access(id));
         let after_turn = session_target.is_some_and(|id| store.can_queue_access(id));
         let modes = choices(store, target, thread.as_deref());
-        let host_bound = target == Target::Next
-            && store.starting_ceiling().is_some()
-            && modes.len() < Access::choices(store.profile().route.runtime).len();
+        let grant_state = yolo_grant_state(store, target, thread.as_deref());
         let waiting = self.access_picker.has_pending();
         let configured = queued.or(current);
         let selected = choice
@@ -599,15 +597,6 @@ impl Mobile {
                 cx,
             ));
         }
-        if host_bound {
-            card = card.child(arcade::banner(
-                p,
-                Tone::Muted,
-                "HOST START MODE",
-                "The host’s starting mode limits the choices for new conversations.",
-                cx,
-            ));
-        }
         card = card.child(
             arcade::primary_keycap(
                 button(
@@ -624,6 +613,53 @@ impl Mobile {
             .disabled(!can_apply)
             .on_click(cx.listener(|app, _, window, cx| app.apply_access(window, cx))),
         );
+        if let (Some(granted), Some(thread_id)) = (grant_state, thread.clone()) {
+            let next_grant = !granted;
+            card =
+                card.child(arcade::section_rule(p, "WORKERS AND HANDOFFS", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .when(granted, |box_view| {
+                                box_view.child(arcade::banner(
+                                    p,
+                                    Tone::Warning,
+                                    "YOLO ALLOWED",
+                                    "YOLO is allowed for workers and handoffs started here.",
+                                    cx,
+                                ))
+                            })
+                            .when(!granted, |box_view| {
+                                box_view.child(div().text_xs().text_color(rgb(p.muted)).child(
+                                    "Lets workers and handoffs start in YOLO without asking.",
+                                ))
+                            })
+                            .child(
+                                button(
+                                    "permission-yolo-grant",
+                                    if granted {
+                                        "Revoke YOLO for workers and handoffs"
+                                    } else {
+                                        "Allow YOLO for workers and handoffs"
+                                    },
+                                )
+                                .w_full()
+                                .disabled(waiting || store.state() != &Connection::Ready)
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        app.toggle_session_yolo_grant(
+                                            thread_id.clone(),
+                                            next_grant,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            ),
+                    );
+        }
         if waiting {
             card = card
                 .child(arcade::banner(
@@ -816,6 +852,43 @@ impl Mobile {
         self.access_picker.stop_waiting();
         cx.notify();
     }
+
+    fn toggle_session_yolo_grant(
+        &mut self,
+        thread: String,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.access_picker.has_pending() {
+            return;
+        }
+        let Some((scope, open_thread, target, _, _)) = self.access_picker.info() else {
+            return;
+        };
+        if self.scope.as_ref() != Some(&scope)
+            || target != Target::Session
+            || open_thread.as_deref() != Some(thread.as_str())
+            || self.owner() != Some(thread.as_str())
+        {
+            self.access_picker.close();
+            cx.notify();
+            return;
+        }
+        if self.action(Action::YoloGrant(thread, allow), window, cx) {
+            arcade::haptics::trigger(if allow {
+                arcade::haptics::Haptic::Warning
+            } else {
+                arcade::haptics::Haptic::Light
+            });
+            self.access_picker.feedback = Some(if allow {
+                "Allowed YOLO for workers and handoffs started from this session.".into()
+            } else {
+                "Revoked YOLO for workers and handoffs started from this session.".into()
+            });
+        }
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
@@ -890,28 +963,59 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_host_start_limits_the_modes_the_phone_lists() {
-        assert_eq!(
-            allowed(Runtime::Codex, Some(Level::Write)),
-            vec![Access::ReadOnly, Access::Workspace]
-        );
-        assert_eq!(
-            allowed(Runtime::Claude, Some(Level::Classifier)),
-            vec![
-                Access::Default,
-                Access::Auto,
-                Access::AcceptEdits,
-                Access::Plan
-            ]
-        );
-        assert_eq!(allowed(Runtime::Antigravity, None).len(), 5);
+    fn host_default_start_mode_never_hides_yolo_or_any_runtime_preset() {
+        use ox_desk_core::modes::Level;
+        for runtime in Runtime::ALL {
+            let mut store = remote(runtime);
+            for default_level in [Level::Read, Level::Write, Level::Classifier] {
+                store.set_host_start(Some(default_level));
+                assert_eq!(
+                    choices(&store, Target::Next, None),
+                    Access::choices(runtime).to_vec(),
+                    "all choices including YOLO must remain available for {runtime:?} under {default_level:?}"
+                );
+                assert!(
+                    choices(&store, Target::Next, None)
+                        .iter()
+                        .any(|mode| mode.bypasses_permissions()),
+                    "YOLO must be selectable for {runtime:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn an_unverified_mode_is_never_above_a_ceiling() {
-        assert!(!Level::Read.allows(Runtime::Claude, Access::BypassPermissions));
-        assert!(Level::Yolo.allows(Runtime::Claude, Access::BypassPermissions));
-        assert!(!Level::Write.allows(Runtime::Antigravity, Access::Yolo));
+    fn standing_yolo_grant_is_offered_for_yolo_sessions_and_stays_revocable() {
+        let mut store = remote(Runtime::Codex);
+        apply(
+            &mut store,
+            Runtime::Codex,
+            vec![
+                session(
+                    "write",
+                    json!({"row": {"id": "write"}, "access": "workspace"}),
+                ),
+                session("yolo", json!({"row": {"id": "yolo"}, "access": "yolo"})),
+                session(
+                    "granted",
+                    json!({"row": {"id": "granted"}, "access": "workspace", "yolo_grant": true}),
+                ),
+            ],
+        );
+        assert_eq!(
+            yolo_grant_state(&store, Target::Session, Some("write")),
+            None
+        );
+        assert_eq!(
+            yolo_grant_state(&store, Target::Session, Some("yolo")),
+            Some(false)
+        );
+        assert_eq!(
+            yolo_grant_state(&store, Target::Session, Some("granted")),
+            Some(true),
+            "a live grant remains visible and revocable even after dropping below YOLO"
+        );
+        assert_eq!(yolo_grant_state(&store, Target::Next, Some("yolo")), None);
     }
 
     #[test]
@@ -1087,27 +1191,35 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_host_start_bounds_the_next_mode_and_its_choices() {
+    fn a_host_default_sets_the_next_mode_without_hiding_yolo_choices() {
+        use ox_desk_core::modes::Level;
         let mut store = remote(Runtime::Codex);
         store.set_host_start(Some(Level::Write));
         assert_eq!(
             current(&store, Target::Next, None),
             Some(Access::Workspace),
-            "the host would clamp YOLO to Workspace"
+            "the host default applies when no mode was chosen"
         );
         assert_eq!(
             choices(&store, Target::Next, None),
-            vec![Access::ReadOnly, Access::Workspace],
-            "YOLO cannot be requested above the host's starting bound"
+            Access::choices(Runtime::Codex).to_vec(),
+            "YOLO remains selectable even when the host default is Write"
         );
     }
 
     #[test]
-    fn a_live_host_policy_moves_the_next_mode_and_clears_when_selected() {
+    fn a_live_host_policy_moves_the_next_default_while_keeping_all_choices_selectable() {
+        use ox_desk_core::modes::Level;
         let mut store = remote(Runtime::Codex);
         // The signed Hello said AlwaysRead before the first scope state.
         store.set_host_start(Some(Level::Read));
-        let state = |bound: serde_json::Value, next: serde_json::Value| json!({"starting_ceiling": bound, "next_access": next});
+        let state = |default_level: serde_json::Value, next: serde_json::Value| {
+            json!({
+                "starting_ceiling": serde_json::Value::Null,
+                "starting_default": default_level,
+                "next_access": next
+            })
+        };
 
         apply_with_detail(
             &mut store,
@@ -1116,24 +1228,26 @@ mod tests {
             vec![],
         );
         assert_eq!(current(&store, Target::Next, None), Some(Access::ReadOnly));
-        assert_eq!(choices(&store, Target::Next, None), vec![Access::ReadOnly]);
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            Access::choices(Runtime::Codex).to_vec()
+        );
 
-        // The host moves to AlwaysWrite while its chosen draft stays lower.
+        // The host moves to AlwaysWrite while an explicit YOLO draft stays chosen.
         apply_with_detail(
             &mut store,
             Runtime::Codex,
-            state(json!("write"), json!("read_only")),
+            state(json!("write"), json!("yolo")),
             vec![],
         );
         assert_eq!(
             current(&store, Target::Next, None),
-            Some(Access::ReadOnly),
-            "the host's effective mode wins over the wider ceiling"
+            Some(Access::Yolo),
+            "the host's explicit next mode wins over the default"
         );
         assert_eq!(
             choices(&store, Target::Next, None),
-            vec![Access::ReadOnly, Access::Workspace],
-            "the Apply recheck sees the new policy's available modes"
+            Access::choices(Runtime::Codex).to_vec()
         );
 
         apply_with_detail(
@@ -1144,7 +1258,7 @@ mod tests {
         );
         assert_eq!(current(&store, Target::Next, None), Some(Access::Workspace));
 
-        // Follow interface is an explicit null: clear the ceiling and use the
+        // Follow interface is an explicit null: clear the default and use the
         // mode the operator selected.
         apply_with_detail(
             &mut store,
@@ -1152,6 +1266,7 @@ mod tests {
             state(serde_json::Value::Null, json!("auto_review")),
             vec![],
         );
+        assert_eq!(store.starting_default(), None);
         assert_eq!(store.starting_ceiling(), None);
         assert_eq!(
             current(&store, Target::Next, None),
@@ -1164,7 +1279,8 @@ mod tests {
     }
 
     #[test]
-    fn an_old_host_detail_keeps_the_signed_hello_ceiling() {
+    fn an_old_host_detail_keeps_the_signed_hello_default_without_hiding_choices() {
+        use ox_desk_core::modes::Level;
         let mut store = remote(Runtime::Codex);
         store.set_host_start(Some(Level::Read));
         apply_with_detail(
@@ -1173,7 +1289,8 @@ mod tests {
             json!({"next_access": "yolo"}),
             vec![],
         );
-        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(store.starting_default(), Some(Level::Read));
+        assert_eq!(store.starting_ceiling(), None);
         assert_eq!(
             current(&store, Target::Next, None),
             Some(Access::Yolo),
@@ -1181,8 +1298,7 @@ mod tests {
         );
         assert_eq!(
             choices(&store, Target::Next, None),
-            vec![Access::ReadOnly],
-            "a host without the optional field keeps its Hello bound"
+            Access::choices(Runtime::Codex).to_vec()
         );
     }
 

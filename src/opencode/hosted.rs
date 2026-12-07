@@ -96,7 +96,11 @@ pub(crate) async fn run(home: &Path) -> Result<u8, RelayError> {
     let password = crate::random_token()?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let args = ["serve", "--hostname", "127.0.0.1", "--port", "0"].map(Into::into);
+    let mut args: Vec<std::ffi::OsString> = ["serve", "--hostname", "127.0.0.1", "--port", "0"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    args.extend(launch.args.iter().map(Into::into));
     let mut child = command(&args, &launch.profile, env_refs, None, &config)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -67,7 +67,8 @@ if obsolete:
 core = next(p for p in metadata["packages"] if p["name"] == "ox-desk-core")
 # tempfile provides private scratch directories and atomic title-cache writes.
 # regex redacts credentials in diagnostic prompts shared by Desktop and Mobile.
-allowed = {"serde", "serde_json", "libc", "notify", "tempfile", "schemars", "ox-memory", "regex"}
+# base64 carries bounded PNG bytes on the JSON wire for image-capable clients.
+allowed = {"serde", "serde_json", "libc", "notify", "tempfile", "schemars", "ox-memory", "regex", "base64"}
 bad = {d["name"] for d in core["dependencies"] if d["kind"] is None} - allowed
 if bad:
     raise SystemExit(f"Unexpected production dependencies in ox-desk-core: {sorted(bad)}")
