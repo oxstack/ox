@@ -11673,10 +11673,7 @@ impl Mobile {
                 },
             )
             .when_some(
-                store.and_then(|store| {
-                    let id = store.selected()?;
-                    Some((id.to_owned(), store.transcript(id)?.error()?))
-                }),
+                owner.and_then(|id| Some((id.to_owned(), store?.transcript(id)?.error()?))),
                 |view, (id, error)| {
                     view.child(arcade::error_banner_dismiss(
                         palette,

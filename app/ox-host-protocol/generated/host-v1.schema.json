@@ -395,6 +395,18 @@
         {
           "additionalProperties": false,
           "properties": {
+            "dismiss_error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "dismiss_error"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "terminal_text": {
               "maxItems": 2,
               "minItems": 2,
