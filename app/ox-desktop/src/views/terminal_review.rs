@@ -6,7 +6,7 @@ use crate::{
     kit::{button, col, danger_button, row, small},
     terminal::{self, TerminalCommand},
 };
-use gpui::*;
+use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::{
     host_protocol::{Scope, Server},
     links::LinkEvent,
