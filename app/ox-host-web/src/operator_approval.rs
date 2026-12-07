@@ -237,7 +237,10 @@ fn unavailable() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ox_desk_core::runtime::Route;
+    use ox_desk_core::{
+        host_protocol::{AskView, Cursor, ScopeState},
+        runtime::Route,
+    };
 
     fn scope() -> Scope {
         Scope {
@@ -259,16 +262,40 @@ mod tests {
             project: "/elsewhere".into(),
             ..scope.clone()
         };
-        let mut live = vec![ScopeAsks {
-            scope: scope.clone(),
-            asks: vec![LiveAsk {
-                command: Some(command.clone()),
-                id: ask.clone(),
-                token: "live-incarnation".into(),
-                thread: Some("tool-owner".into()),
-                questions: Vec::new(),
+        let snapshot = Server::Snapshot {
+            cursor: Cursor {
+                epoch: "host".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: Vec::new(),
+                sessions: Vec::new(),
+                asks: vec![AskView {
+                    command: Some(command.clone()),
+                    id: ask.clone(),
+                    token: "live-incarnation".into(),
+                    thread: Some("tool-owner".into()),
+                    turn: Some("turn".into()),
+                    item: Some("item".into()),
+                    choice_details: Vec::new(),
+                    title: "Run command".into(),
+                    detail: "sudo id".into(),
+                    choices: vec!["Run".into(), "Run always".into(), "Decline".into()],
+                    questions: Vec::new(),
+                    held_for_parent: false,
+                    lock_screen: None,
+                }],
+                transcripts: Default::default(),
+                detail: serde_json::Value::Null,
             }],
-        }];
+        };
+        let HostReply::Snapshot { scopes: mut live } =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap()
+        else {
+            panic!("expected a live-approval projection");
+        };
         assert_eq!(
             find_command(&live, &scope, "tool-owner", &ask, "live-incarnation"),
             Some(&command)
