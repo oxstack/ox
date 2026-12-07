@@ -1562,6 +1562,7 @@ impl Host {
         self.close_drawer(window, cx);
         if self.preferences.take().is_some() {
             self.before_settings = None;
+            self.route_refresh = Self::refresh_routes(self.link.clone(), window, cx);
             self.panes[self.active].update(cx, |p, cx| p.set_front_in(true, window, cx));
             cx.notify();
         }

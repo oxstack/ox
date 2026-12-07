@@ -495,7 +495,7 @@ pub struct ModelEntry {
     pub reasoning_mandatory: Option<bool>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Vendor {
     pub key: String,
     pub name: String,
@@ -1980,7 +1980,7 @@ fn bearer_from_key(key: String) -> Option<HeaderValue> {
     Some(value)
 }
 
-fn default_models_url(base: &Url) -> Url {
+pub(crate) fn default_models_url(base: &Url) -> Url {
     let mut url = base.clone();
     url.set_path(&format!("{}/models", base.path().trim_end_matches('/')));
     url
@@ -2000,7 +2000,7 @@ pub(crate) fn alibaba_chat_catalog_path(host: &str) -> Option<&'static str> {
 
 /// The Anthropic-compatible path has no catalog. Use the OpenAI-compatible
 /// catalog on the very same documented Model Studio origin and plan.
-fn alibaba_messages_catalog(base: &Url) -> Option<Url> {
+pub(crate) fn alibaba_messages_catalog(base: &Url) -> Option<Url> {
     if base.scheme() != "https"
         || base.port_or_known_default() != Some(443)
         || !matches!(

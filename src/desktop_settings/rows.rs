@@ -451,6 +451,232 @@ pub(super) async fn discover_provider_models(
     )
 }
 
+pub(super) async fn probe_provider(
+    home: &Path,
+    id: &str,
+    revision: &str,
+    expected_base_url: &str,
+) -> Result<ProbeResult, RelayError> {
+    const MAX_DISCOVERED_MODEL_IDS: usize = 1024;
+    const MAX_FALLBACK_PROBES: usize = 5;
+
+    let (vendor, key, has_explicit_models_url) = {
+        let _lock = setup::lock_config(home)?;
+        let current = document(home, REGISTRY)?;
+        if revision.is_empty() || current.revision != revision {
+            return Err("Provider settings changed on disk. Reload before testing.".into());
+        }
+        let doc = parse(&current.text)?;
+        let has_explicit_models_url = doc
+            .get("providers")
+            .and_then(Item::as_table)
+            .and_then(|providers| providers.get(id))
+            .and_then(Item::as_table)
+            .is_some_and(|table| table.get("models_url").is_some());
+        let mut config = CodeoxConfig::load_from_str(&current.text)?;
+        let index = config
+            .vendors
+            .iter()
+            .position(|vendor| vendor.key == id)
+            .ok_or("Save this provider before testing.")?;
+        let vendor = &config.vendors[index];
+        if looks_like_credential(&vendor.key)
+            || private(Key::BaseUrl, vendor.base_url.as_str())
+            || private(Key::ModelsUrl, vendor.models_url.as_str())
+            || vendor.base_url.as_str() != expected_base_url
+        {
+            return Err("Provider settings changed. Reload before testing.".into());
+        }
+        let keys = SavedKeys::for_config(home, &config)?;
+        let key = vendor
+            .api_key(&|name| keys.get(name))
+            .ok_or("This provider needs a configured API key.")?;
+        (
+            config.vendors.swap_remove(index),
+            key,
+            has_explicit_models_url,
+        )
+    };
+
+    let client = upstream_client()?;
+    let deadline = tokio::time::Instant::now() + crate::CATALOG_TIMEOUT;
+    let sanitize = |mut catalog: crate::catalog::ProviderModels, wire: crate::provider::Wire, openrouter: bool| {
+        if openrouter {
+            catalog.retain_wire(wire);
+        }
+        catalog.retain_ids(|model_id| {
+            alias_for(id, model_id, None).is_ok()
+                && !looks_like_credential(model_id)
+                && !model_id.contains(key.expose())
+        });
+        crate::catalog::merge_models(Some(catalog), &[])
+            .into_iter()
+            .map(|model| model.id)
+            .take(MAX_DISCOVERED_MODEL_IDS)
+            .collect::<Vec<_>>()
+    };
+
+    let first_result = crate::discover(&client, &vendor, &key, deadline, None).await;
+    let first_err = match first_result {
+        Ok(catalog) => {
+            let models = sanitize(catalog, vendor.wire, vendor.is_openrouter());
+            return Ok(ProbeResult {
+                matched_saved: true,
+                base_url: vendor.base_url.to_string(),
+                wire_api: vendor.wire.as_str().to_owned(),
+                models,
+            });
+        }
+        Err(err) => err,
+    };
+
+    if has_explicit_models_url
+        || matches!(
+            first_err.as_str(),
+            "startup deadline reached" | "catalog deadline reached" | "request failed"
+        )
+    {
+        return Err(first_err.into());
+    }
+
+    let original_origin = vendor.base_url.origin();
+    let probe_signature = |candidate: &Vendor| -> (String, bool) {
+        let uses_x_api_key = candidate
+            .discovery_headers(&key)
+            .is_ok_and(|headers| headers.contains_key("x-api-key"));
+        (
+            crate::discovery_url(candidate, None).to_string(),
+            uses_x_api_key,
+        )
+    };
+    let mut tried = std::collections::BTreeSet::new();
+    tried.insert(probe_signature(&vendor));
+
+    let candidates = same_origin_probe_candidates(&vendor);
+    for candidate in candidates.into_iter().take(MAX_FALLBACK_PROBES) {
+        if candidate.base_url.origin() != original_origin
+            || candidate.models_url.origin() != original_origin
+        {
+            continue;
+        }
+        if !tried.insert(probe_signature(&candidate)) {
+            continue;
+        }
+        if let Ok(catalog) = crate::discover(&client, &candidate, &key, deadline, None).await {
+            let models = sanitize(catalog, candidate.wire, candidate.is_openrouter());
+            return Ok(ProbeResult {
+                matched_saved: false,
+                base_url: candidate.base_url.to_string(),
+                wire_api: candidate.wire.as_str().to_owned(),
+                models,
+            });
+        }
+    }
+
+    Err(first_err.into())
+}
+
+fn candidate_vendor(template: &Vendor, base_url: reqwest::Url, wire: crate::provider::Wire) -> Option<Vendor> {
+    if base_url.origin() != template.base_url.origin() {
+        return None;
+    }
+    let models_url = if base_url.scheme() == "https"
+        && base_url.host_str() == Some("opencode.ai")
+        && base_url.port_or_known_default() == Some(443)
+        && matches!(
+            base_url.path().trim_end_matches('/'),
+            "/inference/go/openai/v1" | "/inference/go/anthropic/v1"
+        ) {
+        reqwest::Url::parse("https://opencode.ai/inference/go/v1/models").ok()?
+    } else if wire == crate::provider::Wire::AnthropicMessages
+        && let Some(catalog) = crate::provider::alibaba_messages_catalog(&base_url)
+    {
+        catalog
+    } else if crate::provider::is_openrouter_url(&base_url) {
+        crate::provider::openrouter_models_url(&base_url)
+    } else {
+        crate::provider::default_models_url(&base_url)
+    };
+    if models_url.origin() != template.base_url.origin() {
+        return None;
+    }
+    let mut next = template.clone();
+    next.base_url = base_url;
+    next.models_url = models_url;
+    next.wire = wire;
+    Some(next)
+}
+
+fn same_origin_probe_candidates(vendor: &Vendor) -> Vec<Vendor> {
+    use crate::provider::Wire;
+    use crate::settings_protocol::endpoint::{alibaba_chat_base_path, toggle_v1_url};
+
+    let mut out = Vec::new();
+    let toggled = toggle_v1_url(vendor.base_url.as_str())
+        .and_then(|raw| reqwest::Url::parse(&raw).ok());
+
+    // 1. Same wire with toggled `/v1` (adds `/v1` when missing, or removes `/v1` when extra).
+    if let Some(url) = &toggled
+        && let Some(candidate) = candidate_vendor(vendor, url.clone(), vendor.wire)
+    {
+        out.push(candidate);
+    }
+
+    // 2. Known same-origin hosted paths (OpenRouter, Alibaba, OpenCode Go).
+    if vendor.base_url.scheme() == "https"
+        && vendor.base_url.port_or_known_default() == Some(443)
+        && let Some(host) = vendor.base_url.host_str()
+    {
+        if host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+            let mut url = vendor.base_url.clone();
+            url.set_path("/api/v1");
+            if let Some(candidate) = candidate_vendor(vendor, url, vendor.wire) {
+                out.push(candidate);
+            }
+        } else if host.ends_with(".aliyuncs.com") {
+            if let Some(chat_path) = alibaba_chat_base_path(host) {
+                let mut url = vendor.base_url.clone();
+                url.set_path(chat_path);
+                if let Some(candidate) = candidate_vendor(vendor, url, Wire::ChatCompletions) {
+                    out.push(candidate);
+                }
+            }
+            let mut anth = vendor.base_url.clone();
+            anth.set_path("/apps/anthropic/v1");
+            if let Some(candidate) = candidate_vendor(vendor, anth, Wire::AnthropicMessages) {
+                out.push(candidate);
+            }
+        } else if host == "opencode.ai" {
+            let mut openai = vendor.base_url.clone();
+            openai.set_path("/inference/go/openai/v1");
+            if let Some(candidate) = candidate_vendor(vendor, openai, Wire::ChatCompletions) {
+                out.push(candidate);
+            }
+            let mut anth = vendor.base_url.clone();
+            anth.set_path("/inference/go/anthropic/v1");
+            if let Some(candidate) = candidate_vendor(vendor, anth, Wire::AnthropicMessages) {
+                out.push(candidate);
+            }
+        }
+    }
+
+    // 3. Alternate wire auth (Bearer vs Anthropic x-api-key) on saved URL and toggled `/v1`.
+    let alt_wire = match vendor.wire {
+        Wire::AnthropicMessages => Wire::ChatCompletions,
+        Wire::Responses | Wire::ChatCompletions => Wire::AnthropicMessages,
+    };
+    if let Some(candidate) = candidate_vendor(vendor, vendor.base_url.clone(), alt_wire) {
+        out.push(candidate);
+    }
+    if let Some(url) = toggled
+        && let Some(candidate) = candidate_vendor(vendor, url, alt_wire)
+    {
+        out.push(candidate);
+    }
+
+    out
+}
+
 async fn saved_provider_catalog(
     home: &Path,
     id: &str,

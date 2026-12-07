@@ -179,7 +179,7 @@ pub(crate) fn desktop_presets() -> Vec<(String, String)> {
             (preset.name.into(), text)
         })
         .collect();
-    templates.push(("Custom".into(),"[providers.custom]\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"chat_completions\"\nenv_key = \"CUSTOM_API_KEY\"\ndiscovery = false\n\n[[providers.custom.models]]\nid = \"my-model\"\n".into()));
+    templates.push(("Custom".into(),"[providers.custom]\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"chat_completions\"\nenv_key = \"CUSTOM_API_KEY\"\ndiscovery = true\n".into()));
     templates.push(("Brave Search".into(),"[search]\nenabled = true\nenv_key = \"BRAVE_SEARCH_API_KEY\"\nmax_results = 8\ntimeout_seconds = 30\n".into()));
     templates
 }

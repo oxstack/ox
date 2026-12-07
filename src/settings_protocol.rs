@@ -1,5 +1,7 @@
 //! Local stdin/stdout protocol between the desktop and its matching ox executable.
 use serde::{Deserialize, Serialize};
+#[path = "settings_protocol/endpoint.rs"]
+pub mod endpoint;
 #[path = "settings_protocol/model.rs"]
 pub mod model;
 
@@ -80,6 +82,11 @@ pub enum Request {
         id: String,
         revision: String,
         expected_catalog_endpoint: String,
+    },
+    ProbeProvider {
+        id: String,
+        revision: String,
+        expected_base_url: String,
     },
     EditKey {
         revision: String,
