@@ -61,6 +61,7 @@ fn list_and_restored_identity_can_arrive_in_either_order() {
             result: Ok(Reply::Threads(ThreadPage {
                 data: vec![native],
                 next_cursor: None,
+                unlinked_subagents: vec![],
             })),
         }));
         if !restore_first {

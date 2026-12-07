@@ -2636,6 +2636,10 @@ impl Engine {
             }
         }
         live.tracker.sync(&processes);
+        // Older host ledgers may have saved a native subagent as a lead.
+        // Once Codex identifies it, keep the restore overlay from reviving it.
+        live.recovered
+            .retain(|row| !live.store.is_unlinked_subagent(&row.id));
         let mut changes = live
             .store
             .host_project_rows(&dirty, &mut live.state, |row| {

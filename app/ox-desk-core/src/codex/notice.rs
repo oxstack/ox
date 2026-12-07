@@ -59,6 +59,7 @@ impl EffectiveSettings {
 #[derive(Debug)]
 pub enum Notification {
     Started(Box<ThreadRow>),
+    UnlinkedSubagent(String),
     Closed(String),
     Archived(String),
     Renamed {
@@ -123,7 +124,16 @@ fn take<T: DeserializeOwned>(p: &mut Value, key: &str) -> io::Result<T> {
 impl Notification {
     pub(super) fn decode(method: Notice, mut p: Value) -> io::Result<Self> {
         Ok(match method {
-            Notice::ThreadStarted => Self::Started(take(&mut p, "thread")?),
+            Notice::ThreadStarted => {
+                let thread: Value = take(&mut p, "thread")?;
+                let id = thread["id"].as_str().map(str::to_owned);
+                match super::history::catalog_row(thread)? {
+                    Some(row) => Self::Started(Box::new(row)),
+                    None => Self::UnlinkedSubagent(id.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "Missing Codex subagent id")
+                    })?),
+                }
+            }
             Notice::ThreadClosed => Self::Closed(take(&mut p, "threadId")?),
             Notice::ThreadArchived => Self::Archived(take(&mut p, "threadId")?),
             Notice::ThreadName => Self::Renamed {

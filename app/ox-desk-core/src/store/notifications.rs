@@ -400,6 +400,7 @@ impl Store {
     pub(super) fn notification(&mut self, notice: Notification) -> io::Result<()> {
         match notice {
             Notification::Started(row) => self.observed_row(*row),
+            Notification::UnlinkedSubagent(id) => self.suppress_unlinked_subagent(id),
             Notification::Status { thread, status } => self.activity_status(&thread, status),
             Notification::Goal {
                 thread,

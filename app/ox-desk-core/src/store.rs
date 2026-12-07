@@ -115,6 +115,7 @@ pub struct Store {
     next_options: Option<routes_thread::Options>,
     pub usage: crate::usage::Usage,
     archived_threads: HashSet<String>,
+    unlinked_subagents: HashSet<String>,
     commands: commands::Catalog,
     handoff_ready: Option<commands::Handoff>,
     /// The target of a handoff the host just confirmed, until a window takes it.
@@ -305,6 +306,7 @@ impl Store {
             seq: 0,
             state: Connection::Connecting,
             catalog: Default::default(),
+            unlinked_subagents: Default::default(),
             palette_search: Default::default(),
             mention: Default::default(),
             front: true,
@@ -937,6 +939,9 @@ impl Store {
                         self.palette_search.add(&self.profile.project, page)
                     }
                     (Pending::List { cursor, .. }, Reply::Threads(page)) => {
+                        for id in page.unlinked_subagents {
+                            self.suppress_unlinked_subagent(id);
+                        }
                         self.listing = false;
                         self.catalog_revision += 1;
                         if cursor.is_none() {
@@ -958,7 +963,10 @@ impl Store {
                         }
                         self.created_while_listing.clear();
                         for row in page.data {
-                            if row.cwd == self.profile.project {
+                            if row.cwd == self.profile.project
+                                && (row.parent_thread_id.is_some()
+                                    || !self.is_unlinked_subagent(&row.id))
+                            {
                                 if self.catalog.get(&row.id).is_some() {
                                     self.sync_title(&row);
                                 } else {
