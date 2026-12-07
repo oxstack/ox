@@ -273,6 +273,63 @@ fn interrupts_slash_commands_and_legacy_sends_never_borrow_a_label() {
 }
 
 #[test]
+fn native_bash_hook_supplies_live_directory_and_keeps_approval_separate() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let cwd = root.canonicalize().unwrap().join("changed-directory");
+    fs::create_dir(&cwd).unwrap();
+    let (link, rx) = spawn(root, false);
+    let init = &wire(root, 1)[0]["request"];
+    let callback = &init["hooks"]["PermissionRequest"][0]["hookCallbackIds"][0];
+    let command = "sudo apt update";
+    after(
+        root,
+        "u1",
+        &[
+            &json!({"type":"control_request","request_id":"native-hook","request":{
+                "subtype":"hook_callback","callback_id":callback,"tool_use_id":"toolu_1",
+                "input":{"session_id":SESSION,"cwd":cwd,"hook_event_name":"PermissionRequest",
+                    "tool_name":"Bash","tool_input":{"command":command}}
+            }}),
+            &json!({"type":"control_request","request_id":"native-ask","request":{
+                "subtype":"can_use_tool","tool_use_id":"toolu_1","tool_name":"Bash",
+                "input":{"command":command}
+            }}),
+        ],
+    );
+    link.send_user("u1", vec![json!({"type":"text","text":"update packages"})])
+        .unwrap();
+    let Event::Frame(Frame::Ask(ask)) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        panic!("expected the native approval");
+    };
+    let preview = ask.as_ask(
+        ox_desk_core::runtime::RequestId::Text("scoped-id".into()),
+        "session".into(),
+    );
+    let preview = preview.command.unwrap();
+    assert_eq!(preview.cwd.as_ref(), Some(&cwd));
+    assert_eq!(preview.command, command);
+    assert_eq!(preview.decline, 1);
+    let wire = answered(root, 1);
+    assert_eq!(
+        wire[2],
+        json!({"type":"control_response","response":{
+            "subtype":"success","request_id":"native-hook","response":{}
+        }})
+    );
+    link.respond(&ask.request_id, ask.deny("Denied by user"))
+        .unwrap();
+    let wire = answered(root, 2);
+    assert_eq!(
+        wire[3],
+        json!({"type":"control_response","response":{
+            "subtype":"success","request_id":"native-ask",
+            "response":{"behavior":"deny","message":"Denied by user"}
+        }})
+    );
+}
+
+#[test]
 fn foreign_hook_callbacks_still_reach_the_store() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

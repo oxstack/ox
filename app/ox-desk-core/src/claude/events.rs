@@ -148,6 +148,8 @@ pub struct Permission {
     pub description: Option<String>,
     pub input: Box<Value>,
     pub questions: Vec<Question>,
+    // Set only from the transport's matching native PermissionRequest hook.
+    pub(crate) cwd: Option<std::path::PathBuf>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,6 +204,7 @@ impl Permission {
                 .map(str::to_owned),
             input: Box::new(input),
             questions,
+            cwd: None,
         })
     }
     pub fn allow(&self) -> Value {
@@ -258,7 +261,7 @@ impl Permission {
                 .flatten()
                 .map(|command| crate::asks::CommandApproval {
                     command: command.to_owned(),
-                    cwd: None,
+                    cwd: self.cwd.clone(),
                     decline: 1,
                 }),
             id: scoped_id,

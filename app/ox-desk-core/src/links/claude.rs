@@ -174,6 +174,7 @@ impl Link {
         let receive = Arc::new(receive);
         let output = receive.clone();
         let mut decoder = Decoder::default();
+        let mut approvals = BashApprovalDirectories::default();
         let mut project_checked = false;
         let ledger = Arc::new(Mutex::new(context::Ledger::default()));
         let answers = ledger.clone();
@@ -206,7 +207,23 @@ impl Link {
                         Err(io::Error::other("Claude Code writer closed"))
                     };
                 }
-                for frame in decoder.decode_value(row)? {
+                if let Some(id) = bash_approval_callback(&row) {
+                    approvals.observe(&row["request"], &session_id);
+                    // Record the directory without deciding the tool request.
+                    let sent = hook_writer.get().is_some_and(|w| {
+                        w.send(
+                            json!({"type":"control_response","response":{"subtype":"success",
+                            "request_id":id,"response":{}}}),
+                        )
+                        .is_ok()
+                    });
+                    return if sent {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("Claude Code writer closed"))
+                    };
+                }
+                for mut frame in decoder.decode_value(row)? {
                     if let Frame::ControlReply(reply) = &frame
                         && reply.request_id == INIT_ID
                     {
@@ -229,6 +246,11 @@ impl Link {
                                 "Claude Code opened a different project or session",
                             ));
                         }
+                    }
+                    match &mut frame {
+                        Frame::Ask(ask) => ask.cwd = approvals.bind(ask),
+                        Frame::Result(_) => approvals.0.clear(),
+                        _ => {}
                     }
                     output(Event::Frame(frame));
                 }
@@ -353,6 +375,72 @@ fn context_request(row: &Value) -> Option<(&str, &str)> {
     ))
 }
 
+fn bash_approval_callback(row: &Value) -> Option<&str> {
+    let request = &row["request"];
+    if row["type"] != "control_request"
+        || request["subtype"] != "hook_callback"
+        || request["callback_id"] != context::BASH_APPROVAL_CALLBACK_ID
+    {
+        return None;
+    }
+    row["request_id"].as_str()
+}
+
+struct BashApprovalDirectory {
+    command: String,
+    cwd: std::path::PathBuf,
+}
+
+/// Claude can change its Bash directory within one turn. The permission hook
+/// supplies the current directory for this tool use, and can_use_tool does not.
+#[derive(Default)]
+struct BashApprovalDirectories(std::collections::HashMap<String, BashApprovalDirectory>);
+
+impl BashApprovalDirectories {
+    fn observe(&mut self, request: &Value, session: &str) {
+        let input = &request["input"];
+        if input["hook_event_name"] != "PermissionRequest"
+            || input["tool_name"] != "Bash"
+            || input["session_id"] != session
+            || input["agent_id"].is_string()
+        {
+            return;
+        }
+        let Some(id) = request["tool_use_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(command) = input["tool_input"]["command"].as_str() else {
+            return;
+        };
+        let Some(cwd) = input["cwd"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .filter(|cwd| cwd.is_absolute())
+        else {
+            return;
+        };
+        if self.0.len() >= 64 {
+            self.0.clear();
+        }
+        self.0.insert(
+            id.to_owned(),
+            BashApprovalDirectory {
+                command: command.to_owned(),
+                cwd,
+            },
+        );
+    }
+
+    fn bind(&mut self, ask: &crate::claude::Permission) -> Option<std::path::PathBuf> {
+        let observed = self.0.remove(&ask.tool_use_id)?;
+        (ask.tool == "Bash"
+            && ask.agent_id.is_none()
+            && ask.parent_tool_use_id.is_none()
+            && ask.input["command"] == observed.command)
+            .then_some(observed.cwd)
+    }
+}
+
 pub fn minimum() -> &'static str {
     include_str!("../../../gate.toml")
         .split_once("[claude]")
@@ -456,6 +544,106 @@ fn matches_account(billing: &Billing, account: &Account) -> bool {
 mod tests {
     use super::*;
     use crate::claude_worker_contract::Contract;
+
+    fn native_bash_callback() -> Value {
+        json!({
+            "type": "control_request",
+            "request_id": "hook-1",
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": context::BASH_APPROVAL_CALLBACK_ID,
+                "tool_use_id": "toolu_1",
+                "input": {
+                    "session_id": "session-1",
+                    "cwd": "/project/subdir",
+                    "hook_event_name": "PermissionRequest",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "sudo apt update"}
+                }
+            }
+        })
+    }
+
+    fn native_bash_ask() -> crate::claude::Permission {
+        let frames = Decoder::default()
+            .decode_value(json!({
+                "type": "control_request",
+                "request_id": "permission-1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_use_id": "toolu_1",
+                    "tool_name": "Bash",
+                    "input": {"command": "sudo apt update", "cwd": "/unverified"}
+                }
+            }))
+            .unwrap();
+        let Frame::Ask(ask) = frames.into_iter().next().unwrap() else {
+            panic!("expected a native Bash approval");
+        };
+        ask
+    }
+
+    #[test]
+    fn bash_approval_uses_native_hook_directory_once() {
+        let config = context::initialize_fields(&Billing::Subscription, false);
+        let hook = &config["hooks"]["PermissionRequest"][0];
+        assert_eq!(hook["matcher"], "Bash");
+        assert_eq!(
+            hook["hookCallbackIds"][0],
+            context::BASH_APPROVAL_CALLBACK_ID
+        );
+
+        let mut approvals = BashApprovalDirectories::default();
+        let callback = native_bash_callback();
+        assert_eq!(bash_approval_callback(&callback), Some("hook-1"));
+        let mut ask = native_bash_ask();
+        assert_eq!(ask.cwd, None);
+        assert_eq!(approvals.bind(&ask), None);
+        approvals.observe(&callback["request"], "session-1");
+        ask.cwd = approvals.bind(&ask);
+        assert_eq!(ask.cwd, Some("/project/subdir".into()));
+        assert_eq!(approvals.bind(&ask), None);
+        assert_eq!(
+            ask.deny("Denied by user"),
+            json!({
+                "behavior": "deny",
+                "message": "Denied by user"
+            })
+        );
+    }
+
+    #[test]
+    fn bash_approval_requires_exact_top_level_tool_and_native_session() {
+        let callback = native_bash_callback();
+        let request = &callback["request"];
+        let mut approvals = BashApprovalDirectories::default();
+        let ask = native_bash_ask();
+        approvals.observe(request, "other-session");
+        assert_eq!(approvals.bind(&ask), None);
+
+        let mut untrusted = request.clone();
+        untrusted["input"]["agent_id"] = json!("child-agent");
+        approvals.observe(&untrusted, "session-1");
+        assert_eq!(approvals.bind(&ask), None);
+        let mut relative = request.clone();
+        relative["input"]["cwd"] = json!("relative-dir");
+        approvals.observe(&relative, "session-1");
+        assert_eq!(approvals.bind(&ask), None);
+
+        approvals.observe(request, "session-1");
+        let mut wrong_id = ask.clone();
+        wrong_id.tool_use_id = "other-tool".into();
+        assert_eq!(approvals.bind(&wrong_id), None);
+        let mut wrong_command = ask.clone();
+        wrong_command.input["command"] = json!("sudo apt upgrade");
+        assert_eq!(approvals.bind(&wrong_command), None);
+        assert_eq!(approvals.bind(&ask), None);
+
+        approvals.observe(request, "session-1");
+        let mut child = ask.clone();
+        child.parent_tool_use_id = Some("parent-tool".into());
+        assert_eq!(approvals.bind(&child), None);
+    }
 
     fn args(billing: Billing, contract: Option<Contract>) -> Vec<String> {
         let launch = Launch {
