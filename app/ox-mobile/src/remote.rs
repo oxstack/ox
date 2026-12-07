@@ -951,7 +951,14 @@ pub(crate) struct Session {
     socket: UnixStream,
 }
 
-#[cfg(all(target_os = "ios", target_abi = "sim"))]
+#[cfg(any(
+    all(target_os = "ios", target_abi = "sim"),
+    all(
+        target_os = "android",
+        debug_assertions,
+        feature = "paired-terminal-smoke"
+    )
+))]
 impl Session {
     pub(crate) fn scroll_fixture(store: Store) -> Self {
         let (socket, _) = UnixStream::pair().expect("create socket for Sessions fixture");

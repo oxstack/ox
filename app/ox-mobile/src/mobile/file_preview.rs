@@ -261,24 +261,31 @@ impl Mobile {
                         cx,
                     ));
                 }
-                card.child(
-                    restricted.child(
-                        button(
-                            "file-preview-enable",
-                            if busy {
-                                "Updating host setting…"
-                            } else {
-                                "Allow on this host and open"
-                            },
-                        )
-                        .disabled(busy)
-                        .on_click(cx.listener(
-                            move |app, _, window, cx| {
-                                app.enable_for_preview(generation, window, cx)
-                            },
-                        )),
-                    ),
+                let enable = button(
+                    "file-preview-enable",
+                    if busy {
+                        "Updating host setting…"
+                    } else {
+                        "Allow on this host and open"
+                    },
                 )
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.enable_for_preview(generation, window, cx)
+                }));
+                #[cfg(all(
+                    feature = "paired-terminal-smoke",
+                    any(
+                        all(target_os = "ios", target_abi = "sim"),
+                        all(target_os = "android", debug_assertions)
+                    )
+                ))]
+                let enable = super::preview_smoke::tap_when_ready(
+                    enable,
+                    super::preview_smoke::Stage::Enable,
+                    !busy,
+                );
+                card.child(restricted.child(enable))
             }
             LoadState::Error(message) => card.child(arcade::banner(
                 p,

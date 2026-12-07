@@ -9,12 +9,12 @@ use gpui::{
     AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task,
     Window, div, px, rgb,
 };
-use gpui_component::{Disableable as _, Selectable as _, switch::Switch};
+use gpui_component::{Disableable as _, switch::Switch};
 use ox_desk_core::settings_protocol::workspace_preview::{self, Status};
 
 #[derive(Default)]
 pub(super) struct Access {
-    status: Option<Status>,
+    pub(super) status: Option<Status>,
     error: Option<String>,
     request: Option<Task<()>>,
     saved: bool,
@@ -152,26 +152,37 @@ impl Mobile {
         let busy = state.busy();
         let mut card = arcade::card(p).gap_2();
         if let Some(status) = state.status {
+            let toggle = Switch::new("outside-workspace-previews")
+                .label("Allow previews outside workspaces")
+                .checked(status.configured)
+                .disabled(busy || host.is_none())
+                .on_change(cx.listener(move |app, enabled: &bool, window, cx| {
+                    if host.is_some()
+                        && app.preview_host() == host
+                        && app.screen == Screen::Settings
+                    {
+                        app.send_preview_access(Some(*enabled), None, window, cx);
+                    }
+                }));
+            #[cfg(all(
+                feature = "paired-terminal-smoke",
+                any(
+                    all(target_os = "ios", target_abi = "sim"),
+                    all(target_os = "android", debug_assertions)
+                )
+            ))]
+            let toggle = super::preview_smoke::tap_when_ready(
+                toggle,
+                super::preview_smoke::Stage::Disable,
+                status.configured && !busy,
+            );
             card = card
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .min_h(px(arcade::TOUCH_TARGET))
-                        .child(
-                            Switch::new("outside-workspace-previews")
-                                .label("Allow previews outside workspaces")
-                                .checked(status.configured)
-                                .disabled(busy || host.is_none())
-                                .on_change(cx.listener(move |app, enabled: &bool, window, cx| {
-                                    if host.is_some()
-                                        && app.preview_host() == host
-                                        && app.screen == Screen::Settings
-                                    {
-                                        app.send_preview_access(Some(*enabled), None, window, cx);
-                                    }
-                                })),
-                        ),
+                        .child(toggle),
                 )
                 .child(
                     div()

@@ -9,6 +9,9 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
+
+import preview_png
 
 HERE = Path(__file__).resolve().parent
 APP = HERE.parents[2]
@@ -101,6 +104,8 @@ class Simulator:
                 message = line.split(MARKER, 1)[1]
                 if message.startswith("failed"):
                     raise AssertionError(message)
+                if label in ("preview image", "preview disabled") and message == label:
+                    return True
                 if label == "exit" and message == "exit 0":
                     return True
                 if message.startswith("grid "):
@@ -156,6 +161,42 @@ class Simulator:
             print("Timed out stopping the paired terminal app", file=sys.stderr)
 
 
+def check_preview(args, artifacts, root, env, state, origin, port):
+    project = root / "project"
+    project.mkdir()
+    subprocess.run([args.host.resolve(), "project", "create", "Preview", project],
+                   env=env, check=True, capture_output=True, timeout=15)
+    outside = root / "outside.png"
+    preview_png.write(outside)
+    profile = Path(env["CODEX_HOME"]) / "codeox.toml"
+
+    def configured():
+        return (profile.exists() and tomllib.loads(profile.read_text())
+                .get("host", {}).get("allow_outside_workspace_preview", False))
+
+    assert not configured()
+    pairing = invite(state)
+    config = json.dumps(dict(origin=origin, port=port, code=pairing["short_code"],
+                             preview=dict(project=str(project), path=str(outside))), separators=(",", ":"))
+    directory = artifacts / "file-preview"
+    directory.mkdir()
+    screen = Simulator(args, directory, config)
+    try:
+        screen.checkpoint("preview image")
+        assert configured(), "Enable did not persist on the paired host"
+        wait(lambda: preview_png.visible(screen), seconds=15)
+        screen.input(0)  # Now open Settings and tap the host switch off.
+        screen.checkpoint("preview disabled")
+        assert not configured(), "Settings Off did not persist on the paired host"
+        screen.screenshot("disabled")
+        print("PASS signed phone opened and displayed the outside PNG, then disabled the paired host setting.")
+    finally:
+        try:
+            screen.diagnostics()
+        finally:
+            screen.close()
+
+
 def run(args):
     artifacts = args.artifacts.resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -206,6 +247,7 @@ def run(args):
                 simulator.diagnostics()
             finally:
                 simulator.close()
+        check_preview(args, artifacts, root, env, state, origin, port)
     print("PASS signed mobile pairing, live terminal grids, native view input and PTY exit 0")
 
 

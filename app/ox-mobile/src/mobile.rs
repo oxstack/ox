@@ -9852,6 +9852,7 @@ impl Mobile {
         scroll("host-settings")
             .child(switch_host)
             .child(arcade::section_rule(palette, "HOST & FLEET", cx))
+            .child(self.outside_preview_setting(cx))
             .child(host_details::service::settings_card(self, cx))
             .child(host_details_row)
             .child(host_connection_row)
@@ -9881,7 +9882,6 @@ impl Mobile {
             .child(api_keys)
             .child(key_transfer)
             .child(arcade::section_rule(palette, "WORKSPACE", cx))
-            .child(self.outside_preview_setting(cx))
             .children(self.new_threads_setting(cx))
             .child(app_card)
             .children(android_alert_controls)
@@ -13820,6 +13820,14 @@ mod access_picker;
 mod file_preview;
 mod model_picker;
 mod preview_access;
+#[cfg(all(
+    feature = "paired-terminal-smoke",
+    any(
+        all(target_os = "ios", target_abi = "sim"),
+        all(target_os = "android", debug_assertions)
+    )
+))]
+pub(crate) mod preview_smoke;
 mod session_actions;
 mod session_details;
 mod usage;
