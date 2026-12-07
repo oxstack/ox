@@ -110,6 +110,8 @@ impl FilePreview {
         self.window_start = start;
         self.window_len = end.saturating_sub(start).max(PAGE_LINES);
         self.state = if let Some(image) = image {
+            #[cfg(test)]
+            crate::platform::layout_probe::observe_preview_pixels(&image);
             LoadState::Png {
                 image: cx.new(|cx| {
                     cx.on_release(|image: &mut Arc<RenderImage>, cx| {
