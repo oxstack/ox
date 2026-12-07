@@ -569,6 +569,10 @@ impl Mobile {
         self.init_project_forms(&project, window, cx);
         self.projects_ui.project_list.scroll_to_start();
         let worktrees_for = id.clone();
+        self.projects_ui.worktrees.clear();
+        self.projects_ui.worktrees_for = None;
+        self.projects_ui.worktree_error = None;
+        self.projects_ui.confirming_worktree = None;
         self.projects_ui.open = Some(id);
         self.projects_ui.rules_picker = None;
         self.projects_ui.show_settings = false;
@@ -683,9 +687,10 @@ impl Mobile {
                 (0, ignored) => format!("{ignored} ignored files"),
                 (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
             };
-            let clean = worktree.dirty == 0 && worktree.ignored == 0;
+            let needs_confirmation = worktree.dirty > 0 || worktree.ignored > 0 || !worktree.ox;
             let confirming =
                 self.projects_ui.confirming_worktree.as_deref() == Some(worktree.path.as_path());
+            let confirm_setting = crate::preferences::load_confirm_worktree_removal().confirms();
             let path = worktree.path.clone();
             let for_remove = path.clone();
             let for_force = path.clone();
@@ -710,11 +715,16 @@ impl Mobile {
                         .accessibility_label("Remove this worktree")
                         .on_click(cx.listener(
                             move |app, _, window, cx| {
-                                if clean {
-                                    app.remove_worktree(for_remove.clone(), false, window, cx);
-                                } else {
+                                if needs_confirmation && confirm_setting {
                                     app.projects_ui.confirming_worktree = Some(for_remove.clone());
                                     cx.notify();
+                                } else {
+                                    app.remove_worktree(
+                                        for_remove.clone(),
+                                        needs_confirmation,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             },
                         )),
@@ -1032,13 +1042,21 @@ impl Mobile {
             return;
         };
         // "New thread with…" started from a project follows the same policy as "+".
+        // "New thread with…" follows the project's policy too, but a checkout this
+        // flow already made is not replaced by a second one.
+        let already_isolated = project
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == ".worktrees");
         if self.route_pick == RoutePick::NewThread
             && self.directory.support.worktrees
+            && !already_isolated
             && self.defined_owner(&project).is_some_and(|owner| {
                 owner.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
             })
         {
-            self.start_worktree_thread(project, Some(route), window, cx);
+            let report = self.error_report_route.take();
+            self.start_worktree_thread(project, Some(route), report, window, cx);
             return;
         }
         if let Some(report) = self.error_report_route.take() {
@@ -2235,7 +2253,7 @@ impl Mobile {
             && self.directory.support.worktrees
             && let Some(source) = project.folders.first().cloned()
         {
-            self.start_worktree_thread(source, None, window, cx);
+            self.start_worktree_thread(source, None, None, window, cx);
             return;
         }
         let Some(folder) = project.folders.first().cloned() else {
@@ -2254,6 +2272,7 @@ impl Mobile {
         &mut self,
         source: PathBuf,
         chosen: Option<Route>,
+        report: Option<ox_desk_core::error_report::ErrorReport>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2291,8 +2310,11 @@ impl Mobile {
                                 Start::Ask { .. } => None,
                             },
                         };
-                        match route {
-                            Some(route) => app.connect_scope(
+                        match (route, report) {
+                            (Some(route), Some(report)) => {
+                                app.open_error_report(path, route, report, window, cx)
+                            }
+                            (Some(route), None) => app.connect_scope(
                                 Scope {
                                     project: path,
                                     route,
@@ -2300,7 +2322,10 @@ impl Mobile {
                                 window,
                                 cx,
                             ),
-                            None => app.navigate(Screen::Routes, window, cx),
+                            (None, report) => {
+                                app.error_report_route = report;
+                                app.navigate(Screen::Routes, window, cx)
+                            }
                         }
                     }
                     Err(error) => app.failure(error, cx),

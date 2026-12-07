@@ -26,6 +26,11 @@ pub(crate) fn create(
 pub(crate) fn list(project: &Path) -> Result<Vec<WorktreeInfo>, String> {
     let mut rows = Vec::new();
     for worktree in ox_worktree::list(project)? {
+        // A registration whose directory was deleted outside OX has nothing to show
+        // or remove; it must not take the rest of the listing down with it.
+        if !worktree.path.is_dir() {
+            continue;
+        }
         let changes = ox_worktree::changes(&worktree.path)?;
         rows.push(WorktreeInfo {
             path: worktree.path,

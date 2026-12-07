@@ -94,8 +94,10 @@ struct Editor {
     /// The repository's worktrees, and what each holds.
     worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
     worktrees_error: Option<String>,
-    /// A worktree the person asked to remove that holds uncommitted or ignored files.
+    /// A worktree the person asked to remove that holds files Git would delete with it.
     confirming: Option<PathBuf>,
+    /// Ask before such a removal; the setting that turns this off is in Settings.
+    confirm_worktree_removal: bool,
     /// The rules as the editor opened them, to tell what this person changed.
     opened: Form,
     fields: Fields,
@@ -194,6 +196,7 @@ impl Editor {
             worktrees: Vec::new(),
             worktrees_error: None,
             confirming: None,
+            confirm_worktree_removal: crate::workspace_state::confirm_worktree_removal(),
             saved,
         };
         editor.reload_worktrees(w, cx);
@@ -699,8 +702,11 @@ impl Render for Editor {
                     (0, ignored) => format!("{ignored} ignored files"),
                     (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
                 };
-                let clean = worktree.dirty == 0 && worktree.ignored == 0;
+                // A worktree OX did not make needs force, and so does one holding
+                // files Git status reports or ignores.
+                let needs_confirmation = worktree.dirty > 0 || worktree.ignored > 0 || !worktree.ox;
                 let confirming = self.confirming.as_deref() == Some(worktree.path.as_path());
+                let confirm_setting = self.confirm_worktree_removal;
                 let path = worktree.path.clone();
                 let for_remove = path.clone();
                 let for_force = path.clone();
@@ -721,11 +727,16 @@ impl Render for Editor {
                             false,
                             true,
                             cx.listener(move |s, _, w, cx| {
-                                if clean {
-                                    s.remove_worktree(for_remove.clone(), false, w, cx);
-                                } else {
+                                if needs_confirmation && confirm_setting {
                                     s.confirming = Some(for_remove.clone());
                                     cx.notify();
+                                } else {
+                                    s.remove_worktree(
+                                        for_remove.clone(),
+                                        needs_confirmation,
+                                        w,
+                                        cx,
+                                    );
                                 }
                             }),
                         ))

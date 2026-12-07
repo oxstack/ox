@@ -137,6 +137,8 @@ pub struct Preferences {
     credential_provider: Option<String>,
     tested_provider: Option<(String, Option<String>)>,
     new_threads: new_threads::NewThreads,
+    /// Ask before removing a worktree that holds files Git would delete with it.
+    confirm_worktree_removal: bool,
 }
 
 impl Preferences {
@@ -231,6 +233,7 @@ impl Preferences {
             credential_provider: None,
             tested_provider: None,
             new_threads: Default::default(),
+            confirm_worktree_removal: crate::workspace_state::confirm_worktree_removal(),
         };
         // All operations sharing `saving` notify the view on completion.
         // Drain a queued star edit once, even after a provider test or reload.

@@ -670,7 +670,12 @@ pub(crate) fn changes_with_sessions(
             .then_some(repository),
         folders: (folders != current.folders).then_some(folders),
         workers: workers.filter(|w| *w != stored),
-        new_session: new_session.filter(|start| *start != current.new_session.unwrap_or_default()),
+        // Only a change this person made: equal to what the editor opened is not
+        // theirs to resend after another device changed it.
+        new_session: new_session.filter(|start| {
+            *start != opened.new_session.unwrap_or_default()
+                && *start != current.new_session.unwrap_or_default()
+        }),
     };
     Ok(match &edit {
         ProjectEdit::Update {
@@ -768,6 +773,22 @@ mod tests {
             changes_with_sessions(
                 &current,
                 &current,
+                "ox",
+                "",
+                current.folders.clone(),
+                None,
+                Some(SessionStart::Worktree),
+            )
+            .unwrap()
+            .is_none()
+        );
+        // A value this editor opened with is not resent when another device moved it.
+        let mut moved = current.clone();
+        moved.new_session = None;
+        assert!(
+            changes_with_sessions(
+                &current,
+                &moved,
                 "ox",
                 "",
                 current.folders.clone(),

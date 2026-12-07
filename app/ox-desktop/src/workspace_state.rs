@@ -25,6 +25,21 @@ fn path() -> Option<PathBuf> {
     ox_desk_core::desktop_behavior::directory().map(|p| p.join("workspace.json"))
 }
 
+/// Whether removing a worktree that holds uncommitted or ignored files asks first.
+/// On by default; the setting that turns it off is in Settings, under Workspace.
+pub const CONFIRM_WORKTREE_REMOVAL: &str = "confirm-worktree-removal.json";
+
+pub fn confirm_worktree_removal() -> bool {
+    read_preference::<bool>(CONFIRM_WORKTREE_REMOVAL).unwrap_or(true)
+}
+
+pub fn set_confirm_worktree_removal(confirm: bool) -> io::Result<()> {
+    let Some(dir) = ox_desk_core::desktop_behavior::directory() else {
+        return Err(io::Error::other("Desktop state directory unavailable"));
+    };
+    write_json(&dir.join(CONFIRM_WORKTREE_REMOVAL), &confirm)
+}
+
 pub fn read_preference<T: serde::de::DeserializeOwned>(name: &str) -> io::Result<T> {
     let path = path()
         .ok_or_else(|| io::Error::other("Desktop state directory unavailable"))?

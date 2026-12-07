@@ -291,6 +291,50 @@ impl ConfirmHostRemoval {
     }
 }
 
+/// Whether removing a worktree that holds uncommitted or ignored files asks for a
+/// second tap. The files are gone either way; this is the setting that turns the
+/// question off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ConfirmWorktreeRemoval {
+    #[default]
+    Confirm,
+    Immediate,
+}
+
+impl ConfirmWorktreeRemoval {
+    pub(crate) const fn confirms(self) -> bool {
+        matches!(self, Self::Confirm)
+    }
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Immediate => "immediate",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "confirm" => Some(Self::Confirm),
+            "immediate" => Some(Self::Immediate),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn load_confirm_worktree_removal() -> ConfirmWorktreeRemoval {
+    store::load_confirm_worktree_removal()
+        .ok()
+        .and_then(|value| ConfirmWorktreeRemoval::parse(&value))
+        .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_confirm_worktree_removal(choice: ConfirmWorktreeRemoval) -> std::io::Result<()> {
+    store::save_confirm_worktree_removal(choice)
+}
+
 #[allow(dead_code)]
 pub(crate) fn load_confirm_host_removal() -> ConfirmHostRemoval {
     store::load_confirm_host_removal()
@@ -343,13 +387,16 @@ pub(crate) fn save_terminal_font(font: &str) -> std::io::Result<()> {
 
 #[cfg(target_os = "ios")]
 mod store {
-    use super::{Appearance, ConfirmHostRemoval, EnterKey, ReduceMotion, TextSize};
+    use super::{
+        Appearance, ConfirmHostRemoval, ConfirmWorktreeRemoval, EnterKey, ReduceMotion, TextSize,
+    };
     use std::{
         ffi::{CString, c_char},
         io,
     };
 
     const TEXT_SIZE_KEY: &str = "OXPhoneTextSize";
+    const CONFIRM_WORKTREE_REMOVAL_KEY: &str = "OXPhoneConfirmWorktreeRemoval";
     const APPEARANCE_KEY: &str = "OXPhoneAppearance";
     const REDUCE_MOTION_KEY: &str = "OXPhoneReduceMotion";
     const ENTER_KEY: &str = "OXPhoneEnterKey";
@@ -432,6 +479,14 @@ mod store {
         )
     }
 
+    pub(super) fn load_confirm_worktree_removal() -> io::Result<String> {
+        read(CONFIRM_WORKTREE_REMOVAL_KEY)
+    }
+
+    pub(super) fn save_confirm_worktree_removal(choice: ConfirmWorktreeRemoval) -> io::Result<()> {
+        write(CONFIRM_WORKTREE_REMOVAL_KEY, choice.key())
+    }
+
     pub(super) fn load_confirm_host_removal() -> io::Result<String> {
         read(CONFIRM_HOST_REMOVAL_KEY)
     }
@@ -456,7 +511,9 @@ pub(crate) fn initialize_android_storage(directory: Option<std::path::PathBuf>) 
 
 #[cfg(target_os = "android")]
 mod store {
-    use super::{Appearance, ConfirmHostRemoval, EnterKey, ReduceMotion, TextSize};
+    use super::{
+        Appearance, ConfirmHostRemoval, ConfirmWorktreeRemoval, EnterKey, ReduceMotion, TextSize,
+    };
     use std::{fs, io, path::PathBuf, sync::OnceLock};
 
     /// The text size keeps the file name and JSON string it has always used,
@@ -466,6 +523,7 @@ mod store {
     const REDUCE_MOTION_FILE: &str = "phone-reduce-motion.json";
     const ENTER_KEY_FILE: &str = "phone-enter-key.json";
     const CONFIRM_HOST_REMOVAL_FILE: &str = "phone-confirm-host-removal.json";
+    const CONFIRM_WORKTREE_REMOVAL_FILE: &str = "phone-confirm-worktree-removal.json";
     const ARCADE_BEST_FILE: &str = "phone-arcade-best.json";
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
@@ -539,6 +597,14 @@ mod store {
             &path("phone-confirm-terminal-paste.json")?,
             &enabled.to_string(),
         )
+    }
+
+    pub(super) fn load_confirm_worktree_removal() -> io::Result<String> {
+        read(CONFIRM_WORKTREE_REMOVAL_FILE)
+    }
+
+    pub(super) fn save_confirm_worktree_removal(choice: ConfirmWorktreeRemoval) -> io::Result<()> {
+        ox_desk_core::state_file::write_json(&path(CONFIRM_WORKTREE_REMOVAL_FILE)?, &choice.key())
     }
 
     pub(super) fn load_confirm_host_removal() -> io::Result<String> {
@@ -615,7 +681,20 @@ mod store {
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, ConfirmHostRemoval, EnterKey, ReduceMotion, TextSize};
+    use super::{
+        Appearance, ConfirmHostRemoval, ConfirmWorktreeRemoval, EnterKey, ReduceMotion, TextSize,
+    };
+
+    #[test]
+    fn worktree_removal_confirmation_defaults_to_confirm() {
+        assert!(ConfirmWorktreeRemoval::default().confirms());
+        assert_eq!(
+            ConfirmWorktreeRemoval::parse(ConfirmWorktreeRemoval::Immediate.key()),
+            Some(ConfirmWorktreeRemoval::Immediate)
+        );
+        assert!(!ConfirmWorktreeRemoval::Immediate.confirms());
+        assert_eq!(ConfirmWorktreeRemoval::parse("nonsense"), None);
+    }
 
     #[test]
     fn host_removal_confirmation_defaults_to_confirm_and_round_trips() {

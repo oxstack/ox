@@ -325,19 +325,22 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
         ));
     }
     if worktree.branch.is_none() {
-        // A detached checkout has no branch to keep its commits; keep them under refs.
-        let slug = path
+        // A detached checkout has no branch to keep its commits. Keep them under a
+        // ref named after the checkout and its full path, so two checkouts with the
+        // same directory name never overwrite each other's.
+        let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| slug(&n.to_string_lossy()).unwrap_or_else(|_| "detached".into()))
             .unwrap_or_else(|| "detached".to_owned());
-        let _ = run(
-            &repo,
-            &[
-                "update-ref",
-                &format!("refs/ox/worktrees/{slug}"),
-                &worktree.head,
-            ],
+        let reference = format!(
+            "refs/ox/worktrees/{name}-{:08x}",
+            fingerprint(path.as_os_str().as_bytes())
         );
+        run(&repo, &["update-ref", &reference, &worktree.head]).map_err(|e| {
+            format!(
+                "OX could not keep this worktree's commit under {reference} before removing it: {e}"
+            )
+        })?;
     }
     let mut command = git(&repo);
     command.args(["worktree", "remove"]);
@@ -531,6 +534,17 @@ fn records(raw: &[u8]) -> Vec<Vec<&[u8]>> {
     }
     records.retain(|record| !record.is_empty());
     records
+}
+
+/// FNV-1a over a path's bytes: short, stable, and enough to keep two checkouts
+/// with the same directory name apart.
+fn fingerprint(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in bytes {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
 fn first_line(stderr: &[u8]) -> String {
@@ -852,9 +866,63 @@ mod tests {
         remove(&repo, &path, true).unwrap();
         assert!(!path.exists());
         assert_eq!(
-            git_ok(&repo, &["rev-parse", "refs/ox/worktrees/detached"]).trim(),
+            git_ok(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/ox/worktrees"
+                ]
+            )
+            .trim(),
             head
         );
+    }
+
+    #[test]
+    fn two_detached_checkouts_with_one_name_keep_both_commits() {
+        let (_tmp, repo) = repo();
+        let mut heads = Vec::new();
+        for (dirname, message) in [("a", "first"), ("b", "second")] {
+            let parent = repo.join(dirname);
+            fs::create_dir_all(&parent).unwrap();
+            let path = parent.join("same");
+            git_ok(
+                &repo,
+                &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+            );
+            fs::write(path.join("work.txt"), message).unwrap();
+            git_ok(&path, &["add", "work.txt"]);
+            git_ok(
+                &path,
+                &[
+                    "-c",
+                    "user.email=ox@example.com",
+                    "-c",
+                    "user.name=OX",
+                    "commit",
+                    "-q",
+                    "-m",
+                    message,
+                ],
+            );
+            heads.push(git_ok(&path, &["rev-parse", "HEAD"]).trim().to_owned());
+            remove(&repo, &path, true).unwrap();
+            assert!(!path.exists());
+        }
+        let kept = git_ok(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/ox/worktrees",
+            ],
+        );
+        let kept: Vec<&str> = kept.lines().map(str::trim).collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        for head in heads {
+            assert!(kept.contains(&head.as_str()), "{head}");
+        }
     }
 
     #[test]

@@ -124,7 +124,7 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
         "{:<branch_width$}  {:<state_width$}  PATH",
         "BRANCH", "STATE"
     );
-    for (worktree, changes) in &rows {
+    for (worktree, changes) in rows.iter().filter(|(w, _)| w.path.is_dir()) {
         println!(
             "{:<branch_width$}  {:<state_width$}  {}",
             worktree.branch.as_deref().unwrap_or("detached"),
@@ -181,6 +181,13 @@ fn new(project: &Path, name: Option<&str>) -> Result<u8, RelayError> {
 }
 
 fn remove(project: &Path, path: &Path, force: bool) -> Result<u8, RelayError> {
+    // The registered list is absolute; a path typed in the shell may not be.
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| project.join(path))
+    };
+    let path = path.as_path();
     let canonical = path.canonicalize().ok();
     let branch = ox_worktree::list(project).ok().and_then(|all| {
         all.into_iter()
@@ -258,6 +265,20 @@ mod tests {
         assert!(path.is_dir());
         run_in(&args(&["rm", path.to_str().unwrap(), "--force"]), &root).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_relative_path_removes_the_worktree_it_names() {
+        let (_tmp, root) = repo();
+        run_in(&args(&["new", "Rel"]), &root).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        // The shell path is relative to the process directory, as `ox worktree rm`
+        // is typed there, so run from the repository for this one.
+        std::env::set_current_dir(&root).unwrap();
+        let result = run_in(&args(&["rm", ".worktrees/rel"]), &root);
+        std::env::set_current_dir(cwd).unwrap();
+        result.unwrap();
+        assert!(!root.join(".worktrees/rel").exists());
     }
 
     #[test]
