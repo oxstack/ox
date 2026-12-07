@@ -572,3 +572,35 @@ fn keeps_the_route_closed_when_the_server_offers_neither_contract() {
     ));
     server.join().unwrap();
 }
+
+#[test]
+fn v1_shell_approval_resolves_the_directory_from_its_own_tool_input() {
+    let ask: PermissionRequest = serde_json::from_value(json!({
+        "id": "per_1", "sessionID": "ses_1", "permission": "bash", "patterns": ["sudo -k"],
+        "metadata": {"command": "sudo -k", "workdir": "/unverified"},
+        "tool": {"messageID": "msg_1", "callID": "toolu_1"}
+    }))
+    .unwrap();
+    let mut found: HistoryEntry = serde_json::from_value(json!({
+        "info": {"id": "msg_1", "sessionID": "ses_1"},
+        "parts": [{
+            "id": "prt_1", "type": "tool", "tool": "bash", "callID": "toolu_1",
+            "messageID": "msg_1", "sessionID": "ses_1",
+            "state": {"status": "running", "input": {"command": "sudo -k"}}
+        }]
+    }))
+    .unwrap();
+    let project = std::path::Path::new("/project");
+    let workdir = |found| v1_shell_directory(&ask, "msg_1", "toolu_1", found, project);
+    assert_eq!(workdir(&found), Some("/project".into()));
+    found.parts[0]["state"]["input"]["workdir"] = json!("/work");
+    assert_eq!(workdir(&found), Some("/work".into()));
+    found.parts[0]["state"]["input"]["workdir"] = json!("other");
+    assert_eq!(workdir(&found), None);
+    found.parts[0]["state"]["input"] = json!({"command": "sudo -v", "workdir": "/work"});
+    assert_eq!(workdir(&found), None);
+    assert_eq!(
+        v1_shell_directory(&ask, "msg_1", "other", &found, project),
+        None
+    );
+}
