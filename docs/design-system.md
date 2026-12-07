@@ -134,3 +134,9 @@ Home, project hubs, Activity, desktop sidebars and host overviews all use the sa
 Keep ordinary worker branches collapsed by default. Show their count on the lead. A waiting worker surfaces its lead and a needs-attention indicator. Searching or filtering for a child reveals its ancestor chain and keeps the child directly openable. Paging, reconnecting, restoring saved sessions and merging live updates with history must preserve that relationship. If the parent is unavailable or belongs to another host, keep the worker discoverable in a clearly labeled, separate workers group. If any worker in that group needs approval, make the count and disclosure visible on the first page of Home and the project hub.
 
 Apply this hierarchy on desktop, iOS and Android for every ordered pair of worker-capable harnesses. Codex, Claude Code, Antigravity and hosted OpenCode can each lead or work for each other, including another session of the same harness. An OX launch records the lead’s host, checkout, route and session independently of the worker’s. **Back to lead** opens that recorded conversation even when it uses a different harness or provider profile.
+
+### Changes, plans and automated reviews
+
+**Changes & plan** opens on the latest loaded turn in the selected conversation with a recorded file edit or plan. Show the turn and its files or plan together. Earlier and later move between turns with reviewable content. Offer older history when the host has more. Keep recorded paths visible when the harness saved a change without patch text. Copy uses the selected file and turn.
+
+The lead’s Workers control opens its worker roster. Opening a Guardian review shows its recorded approval decisions and rationales when available. Distinguish loading, a history error, and a review that finished loading with no recorded decision. Apply these rules on desktop, iOS and Android.

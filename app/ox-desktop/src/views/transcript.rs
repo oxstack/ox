@@ -372,6 +372,13 @@ impl Workbench {
                         .child(small(p, "Loading history…")),
                 )
             })
+            .when(transcript.empty_guardian_history(), |d| {
+                d.child(
+                    col()
+                        .p_3()
+                        .child(small(p, "This review has no recorded decision.")),
+                )
+            })
             .when(transcript.has_older() && !transcript.is_loading(), |d| {
                 let id = id.clone();
                 d.child(button(

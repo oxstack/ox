@@ -11393,6 +11393,7 @@ impl Mobile {
             || self.can_start_worker();
         let tools_open = self.conversation_tools_open && has_tools;
         let has_transcript = transcript.is_some_and(|transcript| !transcript.is_empty());
+        let guardian = transcript.filter(|t| t.is_guardian_review());
         let route_control = self.route_control(model_btn.is_some(), cx);
         let project_label = self.scope.as_ref().map(|scope| {
             let path = std::path::Path::new(&scope.project);
@@ -11781,7 +11782,27 @@ impl Mobile {
                         })),
                 )
             })
-            .when(!has_transcript, |view| {
+            .when_some(
+                guardian.and_then(|t| {
+                    if t.empty_guardian_history() {
+                        Some("This review has no recorded decision.")
+                    } else if t.is_empty() && t.is_loading() {
+                        Some("Loading review history…")
+                    } else {
+                        None
+                    }
+                }),
+                |view, status| {
+                    view.child(arcade::banner(
+                        palette,
+                        Tone::Muted,
+                        "GUARDIAN REVIEW",
+                        status,
+                        cx,
+                    ))
+                },
+            )
+            .when(!has_transcript && guardian.is_none(), |view| {
                 let player = if owner.is_none() {
                     self.catalog.next_player()
                 } else {

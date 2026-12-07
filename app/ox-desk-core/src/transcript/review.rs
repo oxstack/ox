@@ -76,6 +76,15 @@ impl Reviews {
         self.order.iter().map(|id| (id.as_str(), &self.turns[id]))
     }
 
+    /// Newest first. The ordinal is the turn's position in the loaded conversation,
+    /// including turns between reviews.
+    pub fn content_turns(&self) -> impl Iterator<Item = (usize, &str, &TurnReview)> {
+        self.turns()
+            .enumerate()
+            .filter(|(_, (_, review))| review.has_content())
+            .map(|(index, (id, review))| (self.order.len() - index, id, review))
+    }
+
     pub(super) fn changed_file_turns<'a>(&'a self, next: &'a Self) -> HashSet<&'a str> {
         self.turns
             .keys()
@@ -107,14 +116,19 @@ impl Reviews {
 }
 
 impl TurnReview {
+    pub fn has_plan(&self) -> bool {
+        self.explanation
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self.steps.iter().any(|step| !step.text.trim().is_empty())
+            || !self.plan_text.trim().is_empty()
+    }
+
     pub fn has_content(&self) -> bool {
-        self.explanation.is_some()
-            || !self.steps.is_empty()
-            || !self.plan_text.is_empty()
-            || self.aggregate.as_ref().map_or_else(
-                || self.items.iter().any(|(_, files)| !files.is_empty()),
-                |files| !files.is_empty(),
-            )
+        self.has_plan()
+            || self
+                .file_patches()
+                .any(|patch| !patch.path.trim().is_empty() || !patch.diff.trim().is_empty())
     }
 
     pub(crate) fn diff(&mut self, diff: String) {
@@ -237,7 +251,7 @@ fn hunk_size(line: &str) -> Option<(usize, usize)> {
 }
 
 fn split_patch(diff: &str) -> Vec<FileChange> {
-    if diff.is_empty() {
+    if diff.trim().is_empty() {
         return vec![];
     }
     let mut boundaries = Vec::new();
@@ -295,6 +309,37 @@ mod tests {
     use super::*;
     use crate::transcript::Transcript;
     use serde_json::json;
+
+    #[test]
+    fn review_navigation_preserves_conversation_ordinals_and_ignores_empty_turns() {
+        let mut reviews = Reviews::default();
+        reviews.turn("intro", false);
+        let edited = reviews.turn("edit", false);
+        edited.files(
+            "rename",
+            &[FileChange {
+                path: "main.rs".into(),
+                diff: "".into(),
+            }],
+            true,
+        );
+        let blank = reviews.turn("blank", false);
+        blank.diff(" \n".into());
+        blank.explanation = Some("  ".into());
+        blank.steps.push(Step {
+            text: "\t".into(),
+            status: "completed".into(),
+        });
+        reviews.turn("plan", false).plan_text = "Verify the build".into();
+        reviews.turn("reply", false);
+        assert_eq!(
+            reviews
+                .content_turns()
+                .map(|(ordinal, id, _)| (ordinal, id))
+                .collect::<Vec<_>>(),
+            [(4, "plan"), (2, "edit")]
+        );
+    }
 
     #[test]
     fn historical_files_and_plans_are_recovered_without_overwriting_live_patches() {
