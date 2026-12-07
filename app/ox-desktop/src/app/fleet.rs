@@ -854,17 +854,13 @@ impl super::Workspace {
                     (reg, scope.route.runtime, id.clone()),
                     index,
                 );
-                by_project
-                    .entry((
-                        reg,
-                        scope.project.clone(),
-                        id.clone(),
-                        Some(scope.route.runtime),
-                    ))
-                    .or_insert(index);
-                by_project
-                    .entry((reg, scope.project.clone(), id.clone(), None))
-                    .or_insert(index);
+                for runtime in [Some(scope.route.runtime), None] {
+                    crate::session_forest::record_candidate(
+                        &mut by_project,
+                        (reg, scope.project.clone(), id.clone(), runtime),
+                        index,
+                    );
+                }
             }
         }
         for (index, parent) in pending_parents {
@@ -884,7 +880,9 @@ impl super::Workspace {
                     if parent.native_fallback {
                         by_runtime.get(&(reg, parent.runtime?, parent.id))?.as_ref()
                     } else if parent.scope.is_none() {
-                        by_project.get(&(reg, parent.project, parent.id, parent.runtime))
+                        by_project
+                            .get(&(reg, parent.project, parent.id, parent.runtime))?
+                            .as_ref()
                     } else {
                         None
                     }

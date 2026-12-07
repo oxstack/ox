@@ -273,10 +273,13 @@ impl ParentLink {
     }
 }
 /// A hosted launch stamp names an exact route. A terminal stamp names its checkout.
+type ProjectParentKey = (PathBuf, String, Option<Runtime>);
+
 fn resolve_parent_key<'a, K: ?Sized>(
     parent: &ParentLink,
+    runtime: Option<Runtime>,
     by_route: &HashMap<(PathBuf, Route, String), &'a K>,
-    by_project: &HashMap<(PathBuf, String), &'a K>,
+    by_project: &HashMap<ProjectParentKey, Option<&'a K>>,
 ) -> Option<&'a K> {
     if let Some(route) = &parent.route {
         by_route
@@ -284,8 +287,9 @@ fn resolve_parent_key<'a, K: ?Sized>(
             .copied()
     } else {
         by_project
-            .get(&(parent.project.clone(), parent.id.clone()))
+            .get(&(parent.project.clone(), parent.id.clone(), runtime))
             .copied()
+            .flatten()
     }
 }
 
@@ -1474,14 +1478,17 @@ impl Host {
             .rev()
             .map(|&k| ((k.0.clone(), k.1, k.2.clone()), k))
             .collect();
-        let by_project: HashMap<_, _> = all_ordered
-            .iter()
-            .rev()
-            .map(|&k| ((k.0.clone(), k.2.clone()), k))
-            .collect();
+        let mut by_project = HashMap::new();
         let mut by_runtime = HashMap::new();
         let mut by_route = HashMap::new();
         for &key in all_ordered.iter().rev() {
+            for runtime in [Some(key.1.runtime), None] {
+                crate::session_forest::record_candidate(
+                    &mut by_project,
+                    (key.0.clone(), key.2.clone(), runtime),
+                    key,
+                );
+            }
             crate::session_forest::record_candidate(
                 &mut by_runtime,
                 (key.1.runtime, key.2.clone()),
@@ -1497,9 +1504,17 @@ impl Host {
         for &key in &all_ordered {
             let entry = &entries[key];
             let recorded = entry.origin.as_ref().and_then(ParentLink::from_origin);
-            let mut resolved = recorded
-                .as_ref()
-                .and_then(|parent| resolve_parent_key(parent, &by_route, &by_project));
+            let mut resolved = recorded.as_ref().and_then(|parent| {
+                resolve_parent_key(
+                    parent,
+                    entry
+                        .origin
+                        .as_ref()
+                        .and_then(|origin| origin.parent.runtime),
+                    &by_route,
+                    &by_project,
+                )
+            });
             // Native subagents can run in a separate checkout. Keep ambiguous IDs detached.
             if entry.origin.is_none()
                 && let Some(parent) = &entry.parent
@@ -3185,7 +3200,7 @@ mod parent_link_tests {
         )]);
         let by_project = HashMap::new();
         assert_eq!(
-            resolve_parent_key(&parent, &by_scope, &by_project),
+            resolve_parent_key(&parent, None, &by_scope, &by_project),
             Some("parent-in-other-checkout")
         );
     }
@@ -3201,10 +3216,37 @@ mod parent_link_tests {
         .unwrap();
         let by_scope = HashMap::new();
         let by_project = HashMap::from([(
-            (PathBuf::from("/work/parent"), "p".to_owned()),
-            "parent-in-this-project",
+            (PathBuf::from("/work/parent"), "p".to_owned(), None),
+            Some("parent-in-this-project"),
         )]);
-        assert_eq!(resolve_parent_key(&parent, &by_scope, &by_project), None);
+        assert_eq!(
+            resolve_parent_key(&parent, None, &by_scope, &by_project),
+            None
+        );
+    }
+
+    #[test]
+    fn a_project_only_origin_can_resolve_a_unique_parent_but_rejects_duplicates() {
+        use crate::session_forest::record_candidate;
+        let parent =
+            ParentLink::from_origin(&origin(Relation::Worker, "/work/parent", None, Some("p")))
+                .unwrap();
+        let mut projects = HashMap::new();
+        let key = (
+            parent.project.clone(),
+            parent.id.clone(),
+            Some(Runtime::Codex),
+        );
+        record_candidate(&mut projects, key.clone(), "parent");
+        assert_eq!(
+            resolve_parent_key(&parent, Some(Runtime::Codex), &HashMap::new(), &projects),
+            Some("parent")
+        );
+        record_candidate(&mut projects, key, "another route");
+        assert_eq!(
+            resolve_parent_key(&parent, Some(Runtime::Codex), &HashMap::new(), &projects),
+            None
+        );
     }
 
     #[test]

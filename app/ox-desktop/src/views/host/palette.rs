@@ -1079,7 +1079,13 @@ impl Host {
                     let parent = palette_parent(r, origin, workers.parents.get(&identity));
                     let role = palette_role(r, origin, parent.is_some());
                     identities.insert((p.project.clone(), scope, r.id.clone()), target.clone());
-                    by_project.entry(identity).or_insert_with(|| target.clone());
+                    for runtime in [Some(scope.runtime), None] {
+                        crate::session_forest::record_candidate(
+                            &mut by_project,
+                            (identity.0.clone(), identity.1.clone(), runtime),
+                            target.clone(),
+                        );
+                    }
                     crate::session_forest::record_candidate(
                         &mut by_runtime,
                         (scope.runtime, r.id.clone()),
@@ -1104,6 +1110,7 @@ impl Host {
                         role.is_some(),
                         parent,
                         origin.is_none().then_some(scope),
+                        origin.and_then(|o| o.parent.runtime),
                     ));
                 }
             }
@@ -1149,7 +1156,13 @@ impl Host {
             let parent = palette_parent(r, origin, workers.parents.get(&identity));
             let role = palette_role(r, origin, parent.is_some());
             identities.insert((r.cwd.clone(), saved.scope, r.id.clone()), target.clone());
-            by_project.entry(identity).or_insert_with(|| target.clone());
+            for runtime in [Some(saved.scope.runtime), None] {
+                crate::session_forest::record_candidate(
+                    &mut by_project,
+                    (identity.0.clone(), identity.1.clone(), runtime),
+                    target.clone(),
+                );
+            }
             crate::session_forest::record_candidate(
                 &mut by_runtime,
                 (saved.scope.runtime, r.id.clone()),
@@ -1171,6 +1184,7 @@ impl Host {
                 role.is_some(),
                 parent,
                 origin.is_none().then_some(saved.scope),
+                origin.and_then(|o| o.parent.runtime),
             ));
             if let Some(route) = route
                 && projects.insert(r.cwd.clone())
@@ -1209,7 +1223,7 @@ impl Host {
                 Target::Route(project.clone(), route),
             );
         }
-        for (index, status, route, subordinate, parent, native_scope) in overrides {
+        for (index, status, route, subordinate, parent, native_scope, origin_runtime) in overrides {
             if let Some(item) = items.get_mut(index) {
                 item.section = if status == Some("Needs you") {
                     Section::NeedsYou
@@ -1231,7 +1245,9 @@ impl Host {
                                         by_runtime.get(&(scope.runtime, parent.id))?.as_ref()
                                     })
                             } else if parent.route.is_none() {
-                                by_project.get(&(parent.project, parent.id))
+                                by_project
+                                    .get(&(parent.project, parent.id, origin_runtime))?
+                                    .as_ref()
                             } else {
                                 None
                             }

@@ -322,10 +322,13 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             let scope = target.scope.as_ref().expect("session scope");
             let id = target.thread.as_deref().expect("session id");
             crate::session_forest::record_candidate(&mut by_runtime, (scope.route.runtime, id), i);
-            by_project
-                .entry((&scope.project, id, Some(scope.route.runtime)))
-                .or_insert(i);
-            by_project.entry((&scope.project, id, None)).or_insert(i);
+            for runtime in [Some(scope.route.runtime), None] {
+                crate::session_forest::record_candidate(
+                    &mut by_project,
+                    (&scope.project, id, runtime),
+                    i,
+                );
+            }
             crate::defined::group(defined, &scope.project)
         })
         .collect();
@@ -361,7 +364,9 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
                             if p.native_fallback {
                                 by_runtime.get(&(p.runtime?, p.id.as_str()))?.as_ref()
                             } else if p.scope.is_none() {
-                                by_project.get(&(&p.project, p.id.as_str(), p.runtime))
+                                by_project
+                                    .get(&(&p.project, p.id.as_str(), p.runtime))?
+                                    .as_ref()
                             } else {
                                 None
                             }
