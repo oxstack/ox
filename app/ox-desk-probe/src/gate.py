@@ -122,7 +122,7 @@ class Fixture:
             output = next(o for o in json.loads(self.sway("-t", "get_outputs")) if o["active"])
             self.output = output["rect"]
 
-    def start(self, threads, items, smoke=False, real_settings=False, routes=False, restore=False, claude=False, remote=False, project_name=None, control=True):
+    def start(self, threads, items, smoke=False, real_settings=False, routes=False, restore=False, claude=False, remote=False, project_name=None, control=True, review=False):
         self.stop()
         previous = self.env if restore else {}
         if real_settings:
@@ -145,6 +145,19 @@ class Fixture:
                         OX_DESK_STATS_SOCKET=self.sock,
                         OX_DESK_SYNTH_TRACE=str(self.trace), OX_DESK_SYNTH_THREADS=str(threads),
                         OX_DESK_SYNTH_ITEMS=str(items))
+        if review:
+            self.env["OX_DESK_SYNTH_REVIEW"] = "1"
+            for ident in ["desk-0003", "desk-0004"]:
+                records = [{"type": "session_meta", "payload": {"id": ident, "thread_source": "guardian_review"}}]
+                if ident == "desk-0003":
+                    content = json.dumps({"outcome": "allow", "risk_level": "low", "rationale": "Read the ledger."})
+                    records.extend([
+                        {"type": "event_msg", "payload": {"type": "item_completed", "thread_id": ident, "turn_id": "check",
+                         "item": {"type": "AgentMessage", "id": "verdict", "phase": "final_answer",
+                                  "content": [{"type": "Text", "text": content}]}}},
+                        {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "check"}},
+                    ])
+                (stage / f"{ident}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
         if control:
             self.env["OX_DESK_SYNTH_CONTROL"] = self.control_socket
         if sys.platform == "darwin":
@@ -727,7 +740,71 @@ def navigate(f):
     for key, target in [("Down", 1), ("End", 29), ("Up", 28), ("Home", 0)]:
         f.x("key", key)
         wait(lambda: f.stats()["selected_thread"] == f"desk-{target:04}")
-    record("navigation", True, threads=30, keys=["Down", "End", "Up", "Home"])
+    review_navigation(f)
+    record("navigation", True, threads=30, keys=["Down", "End", "Up", "Home"],
+           review={"selected_turns": [9, 1, 14], "unique_files": 8, "copied_patches": 11,
+                   "guardian_decision": "Allowed", "guardian_empty": True, "isolated_session": "desk-0001"})
+
+
+def review_navigation(f):
+    f.wait_for("the selected thread actions", lambda: f.control("Thread actions"))
+    f.press("Thread actions")
+    f.wait_for("the session tools action", lambda: f.control("Show session tools"))
+    f.press("Show session tools")
+    f.wait_for("the changes and plan action", lambda: f.control("toggle-review"))
+    f.press("toggle-review")
+    f.wait_for("the buried historical patch without selecting an empty turn", lambda: f.control("▸ src/ledger.rs"))
+    assert not f.control("choose-review-turn")
+    assert not f.control("review-native-worker-desk-0003")
+    f.press("▸ src/ledger.rs")
+    f.wait_for("the review hunk actions", lambda: f.control("Select lines"))
+    f.press("Copy turn patch")
+    f.press("older-review-turns")
+    f.wait_for("the two turns with changes or plans", lambda: f.control("Turn 9 · 8 files"))
+    f.press("choose-review-turn")
+    f.wait_for("the earlier saved plan", lambda: f.control("menu-item Turn 1 · Plan"))
+    choices = [c["label"] for c in f.stats()["layout"] if c["id"].startswith("menu-item Turn ")]
+    assert choices == ["Turn 9 · 8 files", "Turn 1 · Plan"], choices
+    f.press("menu-item Turn 1 · Plan")
+    f.wait_for("the selected earlier plan", lambda: f.control("Turn 1 · Plan"))
+    f.press("choose-review-turn")
+    f.wait_for("the latest edit in the open turn menu", lambda: f.control("menu-item Turn 9 · 8 files"))
+    f.admin("review-plan")
+    f.wait_for("the next live turn and the pinned earlier plan", lambda: f.stats()["visible_turn"]
+               and f.control("Turn 1 · Plan"))
+    # The user's target stays the same even if it stops being the latest while the menu is open.
+    f.press("menu-item Turn 9 · 8 files")
+    f.wait_for("the selected historical edit after the live update", lambda: f.control("Turn 9 · 8 files"))
+    f.press("choose-review-turn")
+    f.wait_for("the newer live plan without losing the saved selection", lambda: f.control("menu-item Turn 14 · Plan"))
+    f.press("menu-item Turn 14 · Plan")
+    f.wait_for("the selected live plan", lambda: f.control("Turn 14 · Plan"))
+    f.press("close-review")
+    f.press("composer")
+    f.x("key", "ctrl+v")
+    patch = f.wait_for("the copied turn patch in the composer", lambda: f.stats().get("draft"))
+    assert patch.count("@@ -1 +1 @@") == 11 and "+new ledger 4" in patch, patch
+    f.press("worker-results-toggle")
+    f.wait_for("Guardian review in the lead's Workers list", lambda: f.control("Guardian review"))
+    f.press("Guardian review")
+    f.wait_for("the Guardian session opened in its own right", lambda: f.stats()["selected_thread"] == "desk-0003")
+    f.wait_for("the readable Guardian decision in the native transcript", lambda: "allowed" in f.words(2))
+    f.press("worker-parent")
+    f.wait_for("the original lead from its Guardian", lambda: f.stats()["selected_thread"] == "desk-0000")
+    if not f.control("Pending Guardian review"):
+        f.press("worker-results-toggle")
+    f.wait_for("the metadata-only Guardian in the lead's Workers list", lambda: f.control("Pending Guardian review"))
+    f.press("Pending Guardian review")
+    f.wait_for("the metadata-only Guardian's separate session", lambda: f.stats()["selected_thread"] == "desk-0004")
+    f.wait_for("the ready Guardian transcript's empty decision message",
+               lambda: {"recorded", "decision"}.issubset(f.words(2)))
+    f.press("worker-parent")
+    f.wait_for("Back to lead from the empty Guardian", lambda: f.stats()["selected_thread"] == "desk-0000")
+    f.click(f.thread_pos(1))
+    f.wait_for("the unrelated thread", lambda: f.stats()["selected_thread"] == "desk-0001")
+    f.press("toggle-review")
+    f.wait_for("the unrelated thread's open review", lambda: f.control("close-review"))
+    assert not f.control("choose-review-turn") and not f.control("copy-turn-patch")
 
 
 def recovery(f):
@@ -1288,7 +1365,7 @@ def run():
                 streaming(f)
             if "navigation" in selected:
                 f.stop()
-                f.start(30, 1)
+                f.start(30, 1, review=True)
                 navigate(f)
             if "reconnect" in selected:
                 f.stop()
