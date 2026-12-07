@@ -716,7 +716,13 @@ impl DiscoveredSession {
     }
 }
 
-pub(crate) type CatalogResult = (Vec<DiscoveredSession>, Vec<String>);
+impl From<DiscoveredSession> for (Scope, ThreadRow) {
+    fn from(session: DiscoveredSession) -> Self {
+        (session.scope, session.row)
+    }
+}
+
+pub(crate) type CatalogResult<Row = DiscoveredSession> = (Vec<Row>, Vec<String>);
 impl HostLink {
     /// Re-read the target's checkouts and routes when choosing a shared project.
     pub(crate) fn check_project(
@@ -912,7 +918,10 @@ impl HostLink {
     pub(crate) fn discover(&self) -> io::Result<CatalogResult> {
         self.discover_rows(false)
     }
-    pub(crate) fn discover_rows(&self, available_only: bool) -> io::Result<CatalogResult> {
+    pub(crate) fn discover_rows<Row: From<DiscoveredSession>>(
+        &self,
+        available_only: bool,
+    ) -> io::Result<CatalogResult<Row>> {
         let (mut input, mut socket, _, _) = self.handshake()?;
         write_frame(
             &mut socket,
@@ -932,7 +941,8 @@ impl HostLink {
                     rows.extend(
                         page.into_iter()
                             .filter_map(|view| DiscoveredSession::from_view(&scope, view))
-                            .filter(|session| !available_only || session.available),
+                            .filter(|session| !available_only || session.available)
+                            .map(Row::from),
                     );
                 }
                 Server::DiscoveredEnd { id, errors, .. } if id == "catalog" => {
