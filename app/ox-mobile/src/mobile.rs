@@ -11426,6 +11426,9 @@ impl Mobile {
                 cx.notify();
             }))
         });
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let tools_button =
+            tools_button.map(|b| scroll_test::find::review_control("conversation-tools", b));
         let header_card = column()
             .gap(px(4.))
             .when_some(worker_eyebrow, |card, eyebrow| {
@@ -11556,13 +11559,14 @@ impl Mobile {
                     origin: self.origin.clone(),
                     turn: None,
                 };
-                drawer = drawer.child(
-                    button("conversation-changes-plan", "Changes & plan")
-                        .w_full()
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.open_turn_review(&binding, window, cx);
-                        })),
-                );
+                let entry = button("conversation-changes-plan", "Changes & plan")
+                    .w_full()
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_turn_review(&binding, window, cx);
+                    }));
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                let entry = scroll_test::find::review_control("conversation-changes-plan", entry);
+                drawer = drawer.child(entry);
             }
             if has_transcript {
                 drawer = drawer.child(button("find-transcript", "Find").w_full().on_click(
@@ -13542,17 +13546,18 @@ impl Mobile {
             if let Some(dest) = dest {
                 let dest = dest.to_owned();
                 let binding = state.binding.clone();
-                controls = controls.child(button(id, label).on_click(cx.listener(
-                    move |app, _, _, cx| {
-                        if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
-                            && let Some(state) =
-                                app.turn_review.as_mut().filter(|s| s.binding == binding)
-                        {
-                            state.select_turn(&dest);
-                            cx.notify();
-                        }
-                    },
-                )));
+                let entry = button(id, label).on_click(cx.listener(move |app, _, _, cx| {
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
+                        && let Some(state) =
+                            app.turn_review.as_mut().filter(|s| s.binding == binding)
+                    {
+                        state.select_turn(&dest);
+                        cx.notify();
+                    }
+                }));
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                let entry = scroll_test::find::review_control(id, entry);
+                controls = controls.child(entry);
             }
         }
         if transcript.has_older() && neighbors.as_ref().is_none_or(|n| n.older.is_none()) {
@@ -13683,12 +13688,8 @@ impl Mobile {
             let open = shown.is_some();
             let toggle_path = path.to_owned();
             let binding = state.binding.clone();
-            view = view.child(
-                arcade::tappable_card(
-                    SharedString::from(format!("review-file-{index}")),
-                    palette,
-                    open,
-                )
+            let row_id = SharedString::from(format!("review-file-{index}"));
+            let file = arcade::tappable_card(row_id.clone(), palette, open)
                 .child(
                     div()
                         .flex()
@@ -13743,8 +13744,10 @@ impl Mobile {
                         state.toggle(&toggle_path);
                     }
                     cx.notify();
-                })),
-            );
+                }));
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            let file = scroll_test::find::review_control(&row_id, file);
+            view = view.child(file);
 
             let Some(offset) = shown else {
                 continue;
