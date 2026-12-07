@@ -42,24 +42,46 @@ pub enum Frame {
     },
 }
 
+pub(crate) enum ReplyTarget {
+    Method(Method),
+    GuardianPage { before: Option<String> },
+}
+
+impl ReplyTarget {
+    fn method(&self) -> Method {
+        match self {
+            Self::Method(m) => *m,
+            Self::GuardianPage { .. } => Method::Read,
+        }
+    }
+}
+
 impl Frame {
     pub fn decode(
         line: &[u8],
         lookup: impl FnOnce(&RequestId) -> Option<Method>,
     ) -> io::Result<Self> {
-        Self::decode_inner(line, lookup, false)
+        Self::decode_inner(line, |id| lookup(id).map(ReplyTarget::Method), false)
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_local(
         line: &[u8],
         lookup: impl FnOnce(&RequestId) -> Option<Method>,
+    ) -> io::Result<Self> {
+        Self::decode_inner(line, |id| lookup(id).map(ReplyTarget::Method), true)
+    }
+
+    pub(crate) fn decode_local_reply(
+        line: &[u8],
+        lookup: impl FnOnce(&RequestId) -> Option<ReplyTarget>,
     ) -> io::Result<Self> {
         Self::decode_inner(line, lookup, true)
     }
 
     fn decode_inner(
         line: &[u8],
-        lookup: impl FnOnce(&RequestId) -> Option<Method>,
+        lookup: impl FnOnce(&RequestId) -> Option<ReplyTarget>,
         local: bool,
     ) -> io::Result<Self> {
         let mut object: serde_json::Map<String, Value> = serde_json::from_slice(line)?;
@@ -113,7 +135,8 @@ impl Frame {
         }
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Codex RPC reply");
         let id = id.ok_or_else(invalid)?;
-        let method = lookup(&id);
+        let target = lookup(&id);
+        let method = target.as_ref().map(ReplyTarget::method);
         let result = match (object.remove("result"), object.remove("error")) {
             (Some(mut value), None) => {
                 if local {
@@ -136,7 +159,13 @@ impl Frame {
                         _ => (),
                     }
                 }
-                Reply::decode(method, value).map_err(|err| RpcError {
+                let reply = match target {
+                    Some(ReplyTarget::GuardianPage { before }) => {
+                        guardian_page(value, before.as_deref())
+                    }
+                    _ => Reply::decode(method, value),
+                };
+                reply.map_err(|err| RpcError {
                     invalid_reply: true,
                     code: -32603,
                     message: format!(
@@ -151,6 +180,31 @@ impl Frame {
         };
         Ok(Self::Reply { id, result })
     }
+}
+
+fn guardian_page(value: Value, before: Option<&str>) -> serde_json::Result<Reply> {
+    let thread = &value["thread"];
+    if !super::guardian::is_guardian(thread) {
+        return Err(serde_json::Error::io(io::Error::other(
+            "Codex no longer identifies this thread as a Guardian review",
+        )));
+    }
+    let fallback = if thread["turns"].as_array().is_none_or(Vec::is_empty) {
+        Some(super::guardian::journal_page(thread, before).map_err(serde_json::Error::io)?)
+    } else {
+        None
+    };
+    let Reply::Read(read, native) = Reply::decode(Some(Method::Read), value)? else {
+        unreachable!()
+    };
+    let page = match (fallback, native) {
+        (Some(page), _) => page,
+        (None, Some(page)) => {
+            super::guardian::page_from_api(page, before).map_err(serde_json::Error::io)?
+        }
+        _ => unreachable!(),
+    };
+    Ok(Reply::Read(read, Some(page)))
 }
 
 #[cfg(test)]

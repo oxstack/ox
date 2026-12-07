@@ -1231,6 +1231,7 @@ impl Store {
     }
 }
 pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
+    t.guardian_review = d["guardian_review"] == true;
     t.set_active_turn(bits(&d["active"]));
     t.last_finished = bits(&d["last_finished"]);
     t.interrupted = d["interrupted"] == true;

@@ -324,6 +324,7 @@ mod tests {
         store.checked_read(
             "root",
             ReadThread {
+                guardian: false,
                 thread: Box::new(row.clone()),
             },
         );

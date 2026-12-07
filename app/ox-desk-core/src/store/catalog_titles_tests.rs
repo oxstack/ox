@@ -79,6 +79,7 @@ fn verified_read_fills_placeholder_and_a_late_snapshot_cannot_undo_rename() {
     s.checked_read(
         "thread",
         ReadThread {
+            guardian: false,
             thread: Box::new(row(Some("Native name"), "Original message")),
         },
     );
@@ -91,6 +92,7 @@ fn verified_read_fills_placeholder_and_a_late_snapshot_cannot_undo_rename() {
     s.checked_read(
         "thread",
         ReadThread {
+            guardian: false,
             thread: Box::new(row(Some("Older name"), "Older preview")),
         },
     );
@@ -187,5 +189,71 @@ fn first_send_uses_the_first_nonempty_line_and_never_renames_an_image_only_draft
             s.history_page("thread", recent);
             assert_eq!(title(&s), expected);
         }
+    }
+}
+
+#[test]
+fn held_guardian_recovers_an_empty_stock_page_and_projects_the_decision_to_the_replica() {
+    use crate::{
+        codex::frame::RpcError,
+        host_protocol::{Cursor, Scope, Server},
+        store::Pending,
+        transcript::{ItemKey, item::Item},
+    };
+    let mut host = store();
+    let id = "thread";
+    host.select_from_catalog(row(None, "")).unwrap();
+    let read = || ReadThread {
+        thread: Box::new(row(None, "")),
+        guardian: true,
+    };
+    let respond = |host: &mut Store, result| {
+        host.apply(LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(host.seq),
+            result,
+        }));
+    };
+    respond(&mut host, Ok(Reply::Read(read(), None)));
+    respond(
+        &mut host,
+        Err(RpcError {
+            invalid_reply: false,
+            code: -32600,
+            message: Store::WRITER_LOCK.into(),
+            data: None,
+        }),
+    );
+    respond(
+        &mut host,
+        Ok(Reply::Turns(TurnPage {
+            data: vec![],
+            next_cursor: None,
+        })),
+    );
+    assert!(matches!(&host.pending[&host.seq].1,Pending::GuardianHistory(thread) if thread==id));
+    assert_eq!(
+        host.transcript(id).unwrap().guardian_history_notice(),
+        Some("Loading review history…")
+    );
+    let page=serde_json::from_value(json!({"data":[{"id":"t","status":"completed","items":[{"id":"decision","type":"agentMessage","text":"{\"outcome\":\"deny\"}"}]}]})).unwrap();
+    respond(&mut host, Ok(Reply::Read(read(), Some(page))));
+    let scope = Scope {
+        project: host.profile.project.clone(),
+        route: host.profile.route.clone(),
+    };
+    let mut replica = Store::remote_client(host.profile.clone(), |_, _| Ok("phone".into()));
+    replica.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+        cursor: Cursor {
+            epoch: "device".into(),
+            seq: 1,
+        },
+        scopes: vec![host.host_snapshot(&scope)],
+    })));
+    for view in [&host, &replica] {
+        let t = view.transcript(id).unwrap();
+        assert!(t.is_guardian_review() && t.is_ready() && t.guardian_history_notice().is_none());
+        assert!(
+            matches!(&t.entry(&ItemKey{turn:"t".into(),item:"decision".into()}).unwrap().item,Item::AgentMessage{text,..} if text=="Denied")
+        );
     }
 }

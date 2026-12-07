@@ -80,7 +80,7 @@ fn timeline_detail(t: &Transcript, prior: Option<&History>) -> Value {
 /// Everything in the detail but the reviews, which hold every loaded turn's diffs.
 fn timeline_detail_without_reviews(t: &Transcript, prior: Option<&History>) -> Value {
     let older = t.has_older() || prior.is_some_and(|history| history.previous.is_some());
-    json!({"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":null,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
+    json!({"guardian_review":t.is_guardian_review(),"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":null,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
 }
 /// The current detail, and whether it differs from the one in `previous`. Reviews
 /// that `previous` was already built from are moved across instead of being
