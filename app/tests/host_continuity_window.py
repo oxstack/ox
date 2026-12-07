@@ -57,6 +57,13 @@ def run_reviewed_fixture(window, marker, expected):
     window.press("terminal-run")
     window.wait(lambda s: inline_terminal(s).get("echo") is False,
                 "the terminal to take focus at a no-echo prompt")
+    window.press("inline-terminal-composer")
+    window.text("composer focus test")
+    window.wait(lambda s: s["draft"] == "composer focus test",
+                "the composer to accept input while the terminal is still running")
+    window.key("ctrl+a")
+    window.key("BackSpace")
+    window.press("inline-terminal-composer")
     window.key("ctrl+l")
     window.key("ctrl+u")  # Clear a Ctrl+L byte if the key was forwarded to the PTY.
     window.text("fixture-secret-42")

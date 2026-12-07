@@ -491,6 +491,9 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
                 .send(Control::Review {
                     review: preview,
                     cwd: cwd.clone(),
+                    cancels_turn: approval
+                        .as_ref()
+                        .is_some_and(|approval| approval.cancels_turn),
                 })
                 .await
         {

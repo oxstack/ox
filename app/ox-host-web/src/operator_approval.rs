@@ -1,6 +1,6 @@
 //! Bind a paired terminal preview to one live approval on its execution host.
 use super::{App, bridge};
-use crate::terminal_command::approved_sudo;
+use crate::terminal_command::{approved_sudo, system_sudo_path};
 use ox_desk_core::{
     actions::Action,
     asks::CommandApproval,
@@ -28,6 +28,7 @@ pub(super) struct Approval<S = UnixStream> {
     ask: RequestId,
     token: String,
     decline: usize,
+    pub(super) cancels_turn: bool,
 }
 
 struct Peer<S> {
@@ -143,6 +144,10 @@ impl Approval {
                 ask,
                 token,
                 decline: command.decline,
+                cancels_turn: command
+                    .codex_execution
+                    .as_ref()
+                    .is_some_and(|native| native.cancels_turn),
             },
             cwd,
             executable,
@@ -219,14 +224,7 @@ fn executable(approval: &CommandApproval) -> io::Result<(PathBuf, TerminalComman
     command.resolve().map_err(io::Error::other)?;
     // A same-name executable from a project or personal PATH must not become
     // the system password prompt. Only the reviewed system sudo is eligible.
-    let resolved = command.program.canonicalize()?;
-    if ![Path::new("/usr/bin/sudo"), Path::new("/bin/sudo")]
-        .into_iter()
-        .any(|path| path.canonicalize().is_ok_and(|system| system == resolved))
-    {
-        return Err(unavailable());
-    }
-    command.program = resolved;
+    command.program = system_sudo_path(&command.program).ok_or_else(unavailable)?;
     Ok((cwd, command))
 }
 
@@ -257,6 +255,7 @@ mod tests {
             command: "sudo id".into(),
             cwd: Some(scope.project.clone()),
             decline: 2,
+            codex_execution: None,
         };
         let lookalike = Scope {
             project: "/elsewhere".into(),
@@ -320,6 +319,7 @@ mod tests {
                 ask: RequestId::Number(9),
                 token: "live-incarnation".into(),
                 decline: 2,
+                cancels_turn: false,
             };
             let actor = tokio::spawn(async move {
                 let mut host = BufReader::new(host);

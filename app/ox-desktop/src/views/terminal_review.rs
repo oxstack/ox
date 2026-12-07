@@ -157,6 +157,7 @@ pub(super) struct Review {
     argv: Vec<String>,
     directory: PathBuf,
     from_tool: bool,
+    cancels_turn: bool,
 }
 
 impl Review {
@@ -166,11 +167,17 @@ impl Review {
             argv,
             directory: cwd.unwrap_or(project).to_owned(),
             from_tool: cwd.is_some(),
+            cancels_turn: false,
         }
     }
     pub(super) fn approval(command: &ox_desk_core::asks::CommandApproval) -> Option<Self> {
         let (cwd, argv) = ox_host_web::terminal_command::approved_sudo(command)?;
-        Some(Self::new(&command.command, argv, Some(cwd), cwd))
+        let mut review = Self::new(&command.command, argv, Some(cwd), cwd);
+        review.cancels_turn = command
+            .codex_execution
+            .as_ref()
+            .is_some_and(|execution| execution.cancels_turn);
+        Some(review)
     }
     pub(super) fn failed(entry: &Entry, project: &Path) -> Option<Self> {
         Self::failed_item(&entry.item, &entry.output, project)
@@ -248,7 +255,13 @@ impl Review {
             program,
             args: self.argv[1..].iter().map(Into::into).collect(),
         };
-        terminal::inline(self.directory.clone(), command, request_approval, cx)
+        terminal::inline(
+            self.directory.clone(),
+            command,
+            request_approval,
+            self.cancels_turn,
+            cx,
+        )
     }
 }
 
@@ -258,9 +271,7 @@ fn system_sudo(name: &str, directory: &Path) -> Option<PathBuf> {
     } else {
         crate::platform::find(name, &crate::platform::child_path())?
     };
-    let program = program.canonicalize().ok()?;
-    let system = Path::new("/usr/bin/sudo").canonicalize().ok()?;
-    (program == system).then_some(system)
+    ox_host_web::terminal_command::system_sudo_path(&program)
 }
 
 #[derive(Clone)]
@@ -285,6 +296,7 @@ pub(super) struct InlineTerminal {
     panel: InlinePanel,
     host: String,
     expanded: bool,
+    show_composer: bool,
 }
 
 pub(super) struct Pending {
@@ -425,6 +437,7 @@ impl Workbench {
                 panel: InlinePanel::Local(panel),
                 host: "This computer".into(),
                 expanded: false,
+                show_composer: false,
             },
         );
         cx.notify();
@@ -477,6 +490,7 @@ impl Workbench {
                 panel: InlinePanel::Paired(panel),
                 host: name,
                 expanded: false,
+                show_composer: false,
             },
         );
         cx.notify();
@@ -524,6 +538,9 @@ impl Workbench {
             InlinePanel::Local(view) => view.read(cx).inline_focus(),
             InlinePanel::Paired(view) => view.read(cx).inline_focus(),
         };
+        if terminal.show_composer && !focus.as_ref().is_some_and(|focus| focus.is_focused(window)) {
+            return false;
+        }
         if let Some(focus) = focus {
             focus.focus(window, cx);
         } else {
@@ -535,6 +552,7 @@ impl Workbench {
     pub(super) fn sync_inline_terminal_focus(&mut self, window: &mut Window, cx: &mut App) -> bool {
         let panel = self
             .current_inline_terminal()
+            .filter(|terminal| !terminal.show_composer)
             .map(|terminal| match &terminal.panel {
                 InlinePanel::Local(view) => view.entity_id(),
                 InlinePanel::Paired(view) => view.entity_id(),
@@ -566,6 +584,8 @@ impl Workbench {
             }
         };
         let expanded = panel.expanded;
+        let show_composer = panel.show_composer;
+        let compose_thread = thread.clone();
         let expand_thread = thread.clone();
         let close = cx.listener(move |view, _, _, cx| {
             view.inline_terminals.remove(&thread);
@@ -605,6 +625,31 @@ impl Workbench {
                                 .flex_1()
                                 .truncate(),
                         )
+                        .when(running || show_composer, |header| {
+                            header.child(button(
+                                p,
+                                "inline-terminal-composer",
+                                if show_composer {
+                                    "Focus terminal"
+                                } else {
+                                    "Show composer"
+                                },
+                                false,
+                                true,
+                                cx.listener(move |view, _, _, cx| {
+                                    if let Some(panel) =
+                                        view.inline_terminals.get_mut(&compose_thread)
+                                    {
+                                        panel.show_composer = !panel.show_composer;
+                                        if panel.show_composer {
+                                            view.focus_editor_for =
+                                                Some(Some(compose_thread.clone()));
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        })
                         .child(button(
                             p,
                             "inline-terminal-expand",
@@ -639,6 +684,7 @@ mod tests {
             command: text.to_owned(),
             cwd: Some("/demo".into()),
             decline: 1,
+            codex_execution: None,
         })
     }
     fn failed(command: &str, status: &str, code: Option<i32>, output: &str) -> Option<Review> {
@@ -762,6 +808,7 @@ mod tests {
             command: "sudo id".into(),
             cwd: Some(explicit.clone()),
             decline: 1,
+            codex_execution: None,
         };
         let review = Review::approval(&command).unwrap();
         assert_eq!(review.directory, explicit);

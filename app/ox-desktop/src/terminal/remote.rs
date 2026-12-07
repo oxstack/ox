@@ -69,6 +69,7 @@ pub(crate) struct Panel {
     managed: bool,
     input: Option<flume::Sender<Input>>,
     preview: Option<String>,
+    cancels_turn: bool,
     running: bool,
     grid: Option<Grid>,
     grid_sequence: u64,
@@ -105,6 +106,7 @@ impl Panel {
             session,
             finished: false,
             preview: None,
+            cancels_turn: false,
             running: false,
             grid: None,
             grid_sequence: 0,
@@ -181,8 +183,13 @@ impl Panel {
                             Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => {
                                 return;
                             }
-                            Event::Review { review, cwd } => {
+                            Event::Review {
+                                review,
+                                cwd,
+                                cancels_turn,
+                            } => {
                                 s.preview = Some(review);
+                                s.cancels_turn = cancels_turn;
                                 s.status = format!("Run on host · {}", cwd.display());
                             }
                             Event::Running { running } => {
@@ -478,7 +485,11 @@ impl Render for Panel {
                 .child(button(
                     p,
                     "start-remote-terminal",
-                    "Run",
+                    if self.cancels_turn {
+                        "Cancel turn and run"
+                    } else {
+                        "Run"
+                    },
                     true,
                     true,
                     cx.listener(|s, _, w, cx| {

@@ -95,6 +95,7 @@ enum Phase {
 struct Review {
     command: String,
     cwd: PathBuf,
+    cancels_turn: bool,
 }
 
 /// One terminal on the paired host, bound to the selected target.
@@ -150,6 +151,7 @@ impl Terminal {
         let copied_command = initial_command.map(|command| Review {
             command,
             cwd: scope.project.clone(),
+            cancels_turn: false,
         });
         let request = OpenTerminal::NativeSession { scope, thread };
         Self::with_request(client, request, context, copied_command, window, cx)
@@ -443,10 +445,15 @@ impl Terminal {
 
     fn observe(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Review { review, cwd } => {
+            Event::Review {
+                review,
+                cwd,
+                cancels_turn,
+            } => {
                 self.review = Some(Review {
                     command: review,
                     cwd,
+                    cancels_turn,
                 });
                 self.phase = Phase::Review;
             }
@@ -1685,8 +1692,10 @@ impl Render for Terminal {
                             .gap(px(2.))
                             .when(reviewing, |row| {
                                 row.child(
-                                    arcade::primary_keycap(button("terminal-run", "Run"), palette)
-                                        .accessibility_label("Run the reviewed command")
+                                    arcade::primary_keycap(
+                                        button("terminal-run", if self.review.as_ref().is_some_and(|review| review.cancels_turn) { "Cancel turn and run" } else { "Run" }),
+                                        palette,
+                                    )
                                         .on_click(cx.listener(|terminal, _, _, cx| {
                                             arcade::haptics::trigger(
                                                 arcade::haptics::Haptic::Medium,

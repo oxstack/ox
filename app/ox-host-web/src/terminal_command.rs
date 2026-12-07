@@ -1,23 +1,60 @@
 //! Identify a literal sudo invocation eligible for a reviewed terminal handoff.
 
 use ox_desk_core::asks::CommandApproval;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+const SYSTEM_SUDO_PATHS: [&str; 3] = ["/usr/bin/sudo", "/bin/sudo", "/run/wrappers/bin/sudo"];
+
+/// Resolve sudo to a system-managed path, including the wrapper on NixOS.
+pub fn system_sudo_path(program: &Path) -> Option<PathBuf> {
+    let resolved = program.canonicalize().ok()?;
+    SYSTEM_SUDO_PATHS
+        .iter()
+        .any(|path| {
+            Path::new(path)
+                .canonicalize()
+                .is_ok_and(|path| path == resolved)
+        })
+        .then_some(resolved)
+}
 
 /// Only use an execution directory from the runtime's approval. The path
 /// belongs to the execution host, so its existence is checked there.
 pub fn approved_sudo(approval: &CommandApproval) -> Option<(&Path, Vec<String>)> {
     let cwd = approval.cwd.as_deref().filter(|cwd| cwd.is_absolute())?;
-    Some((cwd, reviewed_sudo(&approval.command)?))
+    let codex_action = approval
+        .codex_execution
+        .as_ref()
+        .and_then(|execution| execution.action.as_deref());
+    let outer = literal_words(&approval.command)?;
+    let argv = match outer.as_slice() {
+        [shell, flag, script]
+            if matches!(
+                shell.as_str(),
+                "/bin/bash"
+                    | "/usr/bin/bash"
+                    | "/bin/zsh"
+                    | "/usr/bin/zsh"
+                    | "/bin/sh"
+                    | "/usr/bin/sh"
+                    | "bash"
+                    | "zsh"
+                    | "sh"
+            ) && matches!(flag.as_str(), "-c" | "-lc")
+                && codex_action == Some(script.as_str()) =>
+        {
+            literal_words(script)?
+        }
+        _ => outer,
+    };
+    Some((cwd, reviewed_sudo(argv)?))
 }
 
 /// A paired command handoff deliberately supports literal sudo invocations
 /// only. The execution host resolves and displays the executable before Run.
-fn reviewed_sudo(command: &str) -> Option<Vec<String>> {
-    let argv = literal_words(command)?;
-    if !matches!(
-        argv.first()?.as_str(),
-        "sudo" | "/usr/bin/sudo" | "/bin/sudo"
-    ) {
+fn reviewed_sudo(argv: Vec<String>) -> Option<Vec<String>> {
+    let program = argv.first()?.as_str();
+    if program != "sudo" && !SYSTEM_SUDO_PATHS.contains(&program) {
         return None;
     }
     let mut args = argv[1..].iter();
@@ -71,7 +108,18 @@ fn literal_words(script: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandApproval, approved_sudo, reviewed_sudo};
+    use super::{CommandApproval, approved_sudo};
+    use ox_desk_core::asks::CodexApprovalExecution;
+
+    fn reviewed_sudo(command: &str) -> Option<Vec<String>> {
+        approved_sudo(&CommandApproval {
+            command: command.into(),
+            cwd: Some("/project".into()),
+            decline: 0,
+            codex_execution: None,
+        })
+        .map(|(_, argv)| argv)
+    }
 
     #[test]
     fn accepts_literal_sudo_and_preserves_argument_boundaries() {
@@ -91,6 +139,7 @@ mod tests {
             command: "sudo id".into(),
             cwd: None,
             decline: 0,
+            codex_execution: None,
         };
         assert!(approved_sudo(&approval).is_none());
         approval.cwd = Some("relative".into());
@@ -99,6 +148,28 @@ mod tests {
         let (cwd, argv) = approved_sudo(&approval).unwrap();
         assert_eq!(cwd, std::path::Path::new("/host/project"));
         assert_eq!(argv, ["sudo", "id"]);
+    }
+
+    #[test]
+    fn unwraps_only_the_shell_that_corresponds_to_a_native_codex_action() {
+        let mut approval = CommandApproval {
+            command: "/usr/bin/bash -lc 'sudo -- true'".into(),
+            cwd: Some("/project".into()),
+            decline: 1,
+            codex_execution: None,
+        };
+        assert!(approved_sudo(&approval).is_none());
+        approval.codex_execution = Some(CodexApprovalExecution {
+            action: Some("sudo -- true".into()),
+            cancels_turn: true,
+        });
+        assert_eq!(approved_sudo(&approval).unwrap().1, ["sudo", "--", "true"]);
+        approval.codex_execution.as_mut().unwrap().action = Some("sudo -- id".into());
+        assert!(approved_sudo(&approval).is_none());
+        let script = "bash -lc 'sudo -- true'";
+        approval.command = shlex::try_join(["/usr/bin/bash", "-lc", script]).unwrap();
+        approval.codex_execution.as_mut().unwrap().action = Some(script.into());
+        assert!(approved_sudo(&approval).is_none());
     }
 
     #[test]

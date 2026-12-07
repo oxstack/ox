@@ -1653,8 +1653,8 @@ impl Workbench {
             px(24.)
         };
         let measure = px(760.);
-        let has_inline_terminal = self.sync_inline_terminal_focus(window, cx);
-        let composer = (!source_reserved && !has_inline_terminal)
+        let terminal_owns_input = self.sync_inline_terminal_focus(window, cx);
+        let composer = (!source_reserved && !terminal_owns_input)
             .then(|| self.composer((detail_width - gutter * 2.).min(measure), window, cx));
         use crate::platform::restore_probe::{self, Milestone};
         if self.front

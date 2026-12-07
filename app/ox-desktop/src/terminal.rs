@@ -96,6 +96,7 @@ pub(crate) struct Panel {
     inline: bool,
     request_approval: Option<RequestApproval>,
     awaiting_approval: bool,
+    cancels_turn: bool,
     project: PathBuf,
     command: TerminalCommand,
     preview: String,
@@ -117,6 +118,7 @@ pub(crate) fn inline(
     project: PathBuf,
     mut command: TerminalCommand,
     request_approval: Option<RequestApproval>,
+    cancels_turn: bool,
     cx: &mut App,
 ) -> Result<Entity<Panel>, String> {
     command.resolve()?;
@@ -133,6 +135,7 @@ pub(crate) fn inline(
             cx,
         );
         panel.request_approval = request_approval;
+        panel.cancels_turn = cancels_turn;
         panel
     }))
 }
@@ -417,6 +420,7 @@ impl Panel {
         Self {
             inline,
             request_approval: None,
+            cancels_turn: false,
             awaiting_approval: false,
             project,
             command,
@@ -901,7 +905,11 @@ impl Render for Panel {
                                 .child(button(
                                     p,
                                     "terminal-run",
-                                    "Run",
+                                    if self.cancels_turn {
+                                        "Cancel turn and run"
+                                    } else {
+                                        "Run"
+                                    },
                                     true,
                                     self.prepare.is_some() && !self.awaiting_approval,
                                     cx.listener(|s, _, w, cx| s.request_run(w, cx)),
