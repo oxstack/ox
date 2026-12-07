@@ -629,6 +629,7 @@ pub(crate) fn read_workspace_file(
             project,
             path,
             literal_path: supports_literals.then_some(literal_path).flatten(),
+            include_png: true,
         },
     )?;
     loop {

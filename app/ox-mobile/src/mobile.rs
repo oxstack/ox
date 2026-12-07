@@ -512,6 +512,7 @@ pub(crate) struct Mobile {
     access_picker: access_picker::AccessPicker,
     file_preview: crate::file_preview::FilePreviewState,
     file_preview_task: Option<Task<()>>,
+    preview_access: preview_access::Access,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -1047,6 +1048,7 @@ impl Mobile {
             access_picker: access_picker::AccessPicker::default(),
             file_preview: crate::file_preview::FilePreviewState::default(),
             file_preview_task: None,
+            preview_access: preview_access::Access::default(),
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -2686,6 +2688,7 @@ impl Mobile {
         if screen == Screen::Settings {
             self.interrupt_tap();
             host_details::service::refresh_in_background(self, window, cx);
+            self.refresh_preview_access(window, cx);
         }
         if leaving_project_memory && screen == Screen::Conversation {
             self.refresh_conversation(window, cx);
@@ -3020,6 +3023,9 @@ impl Mobile {
         self.pairing = Some(pairing);
         self.origin = origin;
         self.client = Some(client);
+        if self.screen == Screen::Settings {
+            self.refresh_preview_access(window, cx);
+        }
         if matches!(self.screen, Screen::Settings | Screen::HostDetails) {
             host_details::service::read_if_needed(self, window, cx);
         }
@@ -3125,6 +3131,7 @@ impl Mobile {
         self.updates.reset();
         self.devices = devices::Devices::default();
         self.details.reset(window, cx);
+        self.preview_access.reset();
         self.provider_keys = None;
         self.providers = None;
         self.handoff = None;
@@ -9874,6 +9881,7 @@ impl Mobile {
             .child(api_keys)
             .child(key_transfer)
             .child(arcade::section_rule(palette, "WORKSPACE", cx))
+            .child(self.outside_preview_setting(cx))
             .children(self.new_threads_setting(cx))
             .child(app_card)
             .children(android_alert_controls)
@@ -13811,6 +13819,7 @@ fn excerpt(text: &str) -> String {
 mod access_picker;
 mod file_preview;
 mod model_picker;
+mod preview_access;
 mod session_actions;
 mod session_details;
 mod usage;
