@@ -94,13 +94,16 @@ impl fmt::Debug for WorkspacePng {
 
 impl Serialize for WorkspacePng {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(&self.bytes))
+        serializer.collect_str(&base64::display::Base64Display::new(&self.bytes, &STANDARD))
     }
 }
 
 impl<'de> Deserialize<'de> for WorkspacePng {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
+        // A JSON frame already owns its base64 string. Borrow it while decoding.
+        #[derive(Deserialize)]
+        struct Encoded<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+        let Encoded(encoded) = Encoded::deserialize(deserializer)?;
         if encoded.len() > MAX_BYTES.div_ceil(3) * 4 {
             return Err(D::Error::custom("PNG preview exceeds byte limit"));
         }
