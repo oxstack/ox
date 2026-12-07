@@ -12540,15 +12540,84 @@ impl Mobile {
         };
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         scroll_test::record_row(index);
-        let key = match transcript.row(index) {
-            Some(Row::Message(key)) => key,
-            Some(Row::Tools(keys)) if keys.len() == 1 => &keys[0],
-            Some(Row::Tools(keys)) => {
-                return self.tool_group(index, keys, transcript, entity, window, cx);
+        let body = match transcript.row(index) {
+            Some(Row::Message(key)) => {
+                self.transcript_item(index, key, transcript, entity, window, cx)
             }
+            Some(Row::Tools(keys)) if keys.len() == 1 => {
+                self.transcript_item(index, &keys[0], transcript, entity, window, cx)
+            }
+            Some(Row::Tools(keys)) => self.tool_group(index, keys, transcript, entity, window, cx),
             None => return div().into_any_element(),
         };
-        self.transcript_item(index, key, transcript, entity, window, cx)
+        let Some((turn, summary)) = transcript.turn_change_summary(index) else {
+            return body;
+        };
+        let Some(binding) = self.turn_review_binding(turn) else {
+            return body;
+        };
+        let palette = Palette::get(cx);
+        let chip = button(("turn-change-summary", index), summary.files_label())
+            .accessibility_label(summary.accessibility_label())
+            .when(summary.added != 0 || summary.removed != 0, |button| {
+                button
+                    .child(
+                        div()
+                            .text_color(rgb(palette.success))
+                            .child(format!("+{}", summary.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(palette.error))
+                            .child(format!("−{}", summary.removed)),
+                    )
+            })
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                app.open_turn_review(&binding, window, cx);
+            }));
+        column()
+            .child(body)
+            .child(
+                column()
+                    .items_start()
+                    .px(px(12.))
+                    .gap(px(4.))
+                    .child(chip)
+                    .when(summary.partial, |footer| {
+                        footer.child(div().text_xs().text_color(rgb(palette.muted)).child(
+                            if summary.added == 0 && summary.removed == 0 {
+                                "Line counts unavailable"
+                            } else {
+                                "Partial line counts"
+                            },
+                        ))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn turn_review_binding(&self, turn: &str) -> Option<turn_review::Binding> {
+        Some(turn_review::Binding {
+            scope: self.scope.clone()?,
+            thread: self.owner()?.to_owned(),
+            origin: self.origin.clone(),
+            turn: turn.to_owned(),
+        })
+    }
+
+    fn open_turn_review(
+        &mut self,
+        binding: &turn_review::Binding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen == Screen::Conversation
+            && binding.is_current(self.scope.as_ref(), self.owner(), &self.origin)
+        {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            self.turn_review = Some(turn_review::State::new(binding.clone()));
+            self.navigate(Screen::TurnReview, window, cx);
+        }
     }
 
     fn transcript_item(
@@ -12974,17 +13043,7 @@ impl Mobile {
                 .map(|review| review.file_groups())
                 .unwrap_or_default()
         };
-        if let Some(binding) =
-            self.scope
-                .clone()
-                .zip(self.owner().map(str::to_owned))
-                .map(|(scope, thread)| turn_review::Binding {
-                    scope,
-                    thread,
-                    origin: self.origin.clone(),
-                    turn: key.turn.clone(),
-                })
-        {
+        if let Some(binding) = self.turn_review_binding(&key.turn) {
             card = card.child(
                 button(
                     SharedString::from(format!("review-turn-{}", key.item)),
@@ -12995,9 +13054,7 @@ impl Mobile {
                 .on_click(window.listener_for(
                     entity,
                     move |app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.turn_review = Some(turn_review::State::new(binding.clone()));
-                        app.navigate(Screen::TurnReview, window, cx);
+                        app.open_turn_review(&binding, window, cx);
                     },
                 )),
             );
@@ -13340,7 +13397,7 @@ impl Mobile {
                 palette,
                 Tone::Muted,
                 "TURN REVIEW",
-                "Open a turn review from a file edit in the conversation.",
+                "Open a turn review from a change summary or file edit in the conversation.",
                 cx,
             ));
         };
@@ -13352,7 +13409,7 @@ impl Mobile {
                 palette,
                 Tone::Warning,
                 "CONVERSATION CHANGED",
-                "This review belongs to a conversation that is no longer selected. Go back and open Review this turn again.",
+                "This review belongs to a conversation that is no longer selected. Go back and open the turn’s change summary again.",
                 cx,
             ));
         }
