@@ -1752,6 +1752,33 @@ impl Host {
                 }),
             )
     }
+    fn toggle_sidebar_pin(
+        &mut self,
+        key: &ThreadMetaKey,
+        row: &ThreadRow,
+        api: bool,
+        now: i64,
+        cx: &App,
+    ) {
+        if self.sidebar.toggle_pin(key, row, api, now) {
+            let index = self.workers.read(cx);
+            let identity = (
+                key.project.clone(),
+                Scope {
+                    runtime: key.runtime,
+                    api,
+                },
+                key.id.clone(),
+            );
+            let meta = self.sidebar.thread_mut(key);
+            if let Some(origin) = index.origins.get(&identity) {
+                meta.cached_worker |= origin.relation != ox_desk_core::origin::Relation::Handoff
+                    && origin.handoff.is_none();
+                meta.cached_origin = Some(origin.clone());
+            }
+        }
+    }
+
     pub(super) fn save_sidebar(&mut self, cx: &mut Context<Self>) {
         self.discovery.revision += 1;
         self.fleet_tree.revision = u64::MAX;
@@ -2127,9 +2154,11 @@ impl Host {
             }
         }
         (
-            owner.or_else(|| {
-                scope.saved_route(t, self.models.read(cx), self.api_provider.as_deref())
-            }),
+            owner
+                .or_else(|| self.discovery.historical_route(project, scope, t).cloned())
+                .or_else(|| {
+                    scope.saved_route(t, self.models.read(cx), self.api_provider.as_deref())
+                }),
             status,
         )
     }
@@ -2261,7 +2290,7 @@ impl Host {
             match event.keystroke.key.as_str() {
                 "p" => {
                     let now = chrono::Local::now().timestamp();
-                    self.sidebar.toggle_pin(&key, &row, scope.api, now);
+                    self.toggle_sidebar_pin(&key, &row, scope.api, now, cx);
                     self.save_sidebar(cx);
                     cx.stop_propagation();
                     return;
@@ -2601,7 +2630,7 @@ impl Host {
         menu = menu.item(crate::kit::menu_item(pin_label).on_click(move |_, _, cx| {
             let _ = host_pin.update(cx, |s, cx| {
                 let now = chrono::Local::now().timestamp();
-                s.sidebar.toggle_pin(&key_pin, &row_pin, scope.api, now);
+                s.toggle_sidebar_pin(&key_pin, &row_pin, scope.api, now, cx);
                 s.save_sidebar(cx);
             });
         }));
@@ -2940,7 +2969,7 @@ impl Host {
         let entries: Vec<CatalogEntry> =
             self.catalog.get(range.clone()).unwrap_or_default().to_vec();
         for entry in entries {
-            let (loc, depth, is_last_child, timestamp, result, in_finished_shelf) = match &entry {
+            let (depth, is_last_child, timestamp, result, in_finished_shelf) = match &entry {
                 CatalogEntry::NavigatorHeading(label) => {
                     rows.push(Self::navigator_section(p, width, label).into_any_element());
                     continue;
@@ -2950,7 +2979,7 @@ impl Host {
                     continue;
                 }
                 CatalogEntry::Thread {
-                    loc,
+                    loc: _,
                     ordinal,
                     depth,
                     is_last_child,
@@ -2963,7 +2992,6 @@ impl Host {
                         self.furthest_row = self.furthest_row.max(*ordinal + 1);
                     }
                     (
-                        *loc,
                         *depth,
                         *is_last_child,
                         *timestamp,
@@ -3501,14 +3529,14 @@ impl Host {
                 .workers
                 .read(cx)
                 .trees
-                .get(&(project.to_path_buf(), t.id.clone()))
+                .get(&(project.to_path_buf(), scope, t.id.clone()))
                 .cloned();
             // A worker shown on its own keeps a readable parent reference.
             let parent_hint = self
                 .workers
                 .read(cx)
                 .parents
-                .get(&(project.to_path_buf(), t.id.clone()))
+                .get(&(project.to_path_buf(), scope, t.id.clone()))
                 .map(|link| {
                     link.title.as_ref().map_or_else(
                         || {
@@ -3600,12 +3628,12 @@ impl Host {
             } else {
                 status
             };
-            let fold_key = (project.clone(), t.id.clone());
+            let fold_key = (project.clone(), scope, t.id.clone());
             let folders = self.navigator.project.is_none()
                 && self.sidebar.grouping == GroupingMode::Folders
                 && !in_finished_shelf;
             // Recent and Folders both nest workers under their lead with a fold toggle.
-            let nested = !in_finished_shelf;
+            let nested = tree.is_some();
             let expanded = tree
                 .as_ref()
                 .filter(|tree| nested && tree.children > 0)
@@ -3620,8 +3648,12 @@ impl Host {
                 Some(tree) if folded && tree.running > 0 => status.or(Some("Running")),
                 _ => status,
             };
-            let origin = self.origin_at(loc, cx);
-            let is_handoff = origin.as_ref().is_some_and(|o| {
+            let origin = self
+                .workers
+                .read(cx)
+                .origins
+                .get(&(project.clone(), scope, t.id.clone()));
+            let is_handoff = origin.is_some_and(|o| {
                 o.relation == ox_desk_core::origin::Relation::Handoff || o.handoff.is_some()
             });
             let subordinate = if is_handoff {
@@ -3663,11 +3695,7 @@ impl Host {
                         waiting: tree.waiting,
                         expanded,
                         toggle: std::rc::Rc::new(cx.listener(move |s, _, _, cx| {
-                            s.discovery.toggle(
-                                toggle_key.0.clone(),
-                                toggle_key.1.clone(),
-                                expanded,
-                            );
+                            s.discovery.toggle(toggle_key.clone(), expanded);
                             cx.notify();
                         })),
                     }
@@ -3773,10 +3801,11 @@ impl Host {
                     );
                     gpui::div()
                         .id(SharedString::from(format!(
-                            "fold-{}-{}-{}",
+                            "fold-{}-{:?}-{}-{}",
                             fold_key.0.display(),
+                            scope.runtime,
                             scope.api,
-                            fold_key.1
+                            fold_key.2
                         )))
                         .absolute()
                         .left_0()
@@ -3795,8 +3824,7 @@ impl Host {
                             gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.discovery
-                                .toggle(fold_key.0.clone(), fold_key.1.clone(), expanded);
+                            s.discovery.toggle(fold_key.clone(), expanded);
                             cx.notify();
                         }))
                 });
@@ -3853,8 +3881,9 @@ impl Host {
                     .child(model.render_with_menu(
                         p,
                         SharedString::from(format!(
-                            "thread-{}-{}-{}",
+                            "thread-{}-{:?}-{}-{}",
                             project.display(),
+                            scope.runtime,
                             scope.api,
                             t.id
                         )),

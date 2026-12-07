@@ -3,6 +3,7 @@ mod advanced;
 mod legacy;
 mod rows;
 mod transfer;
+mod workspace_preview;
 use crate::provider::{
     CodeoxConfig, MAX_CONFIG_BYTES, RelayError, SavedKeys, alias_for, process_env,
 };
@@ -56,6 +57,9 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
                 home, &id, &revision, &original, &text,
             )?)?)
         }
+        Request::WorkspacePreview { enabled } => Ok(serde_json::to_value(
+            workspace_preview::apply(home, enabled)?,
+        )?),
         Request::ReadRows => {
             let _lock = setup::lock_config(home)?;
             Ok(serde_json::to_value(rows::read(home)?)?)
@@ -131,14 +135,13 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
                 Request::ProviderModels { id } => Some(id.as_str()),
                 _ => None,
             };
-            if !home.join(REGISTRY).try_exists()? {
+            let Some(config) = CodeoxConfig::load_optional(&home.join(REGISTRY))? else {
                 return if provider.is_none() {
                     legacy::models(home).await
                 } else {
                     Ok(json!([]))
                 };
-            }
-            let config = CodeoxConfig::load(&home.join(REGISTRY))?;
+            };
             let keys = SavedKeys::for_config(home, &config)?;
             let app = App::codeox(
                 config,
@@ -161,10 +164,9 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
             Ok(json!(models))
         }
         Request::ModelContexts => {
-            if !home.join(REGISTRY).try_exists()? {
+            let Some(config) = CodeoxConfig::load_optional(&home.join(REGISTRY))? else {
                 return Ok(json!({}));
-            }
-            let config = CodeoxConfig::load(&home.join(REGISTRY))?;
+            };
             let keys = SavedKeys::for_config(home, &config)?;
             let app = App::codeox(
                 config,
@@ -239,9 +241,9 @@ fn snapshot(home: &Path) -> Result<(Settings, Option<String>), RelayError> {
         keys.scopes().map(|(n, s)| (n.into(), s.into())).collect();
     let mut models = Vec::new();
     // Read account and credential status even if the registry needs repair.
-    let config = (!registry.revision.is_empty())
-        .then(|| CodeoxConfig::load_from_str(&registry.text).ok())
-        .flatten();
+    let registry_config = CodeoxConfig::from_optional_str(&registry.text);
+    let has_registry = !registry.revision.is_empty() && !matches!(registry_config, Ok(None));
+    let config = registry_config.ok().flatten();
     if let Some(config) = &config {
         let stored_favorites = picker::read_favorites(home).unwrap_or_default();
         for vendor in &config.vendors {
@@ -275,7 +277,7 @@ fn snapshot(home: &Path) -> Result<(Settings, Option<String>), RelayError> {
             scopes.insert((search.env_key.clone(), SavedKeys::BRAVE_SCOPE.into()));
         }
     }
-    let legacy_key = if registry.revision.is_empty() {
+    let legacy_key = if !has_registry {
         legacy::key_destination(home).ok().flatten()
     } else {
         None
@@ -298,8 +300,7 @@ fn snapshot(home: &Path) -> Result<(Settings, Option<String>), RelayError> {
         .collect();
     prioritize(&mut models, home);
     let mut documents = vec![registry, favorites];
-    let mut api_provider =
-        (!documents[0].revision.is_empty()).then(|| crate::provider::PROVIDER_ID.to_owned());
+    let mut api_provider = has_registry.then(|| crate::provider::PROVIDER_ID.to_owned());
     let legacy = legacy::projection(home).unwrap_or(None);
     let legacy_id = legacy.as_ref().map(|(_, id, _)| id.clone());
     if let Some((doc, id, model)) = legacy {
@@ -359,7 +360,11 @@ fn save_document(home: &Path, id: &str, text: &str) -> Result<(), RelayError> {
             }
             return Ok(());
         }
-        REGISTRY => setup::check_alias_collisions(&CodeoxConfig::load_from_str(text)?)?,
+        REGISTRY => {
+            if let Some(config) = CodeoxConfig::from_optional_str(text)? {
+                setup::check_alias_collisions(&config)?;
+            }
+        }
         FAVORITES => {
             let values: Vec<String> = serde_json::from_str(text)
                 .map_err(|_| "Favorites must be a JSON array of model aliases.")?;
@@ -386,8 +391,7 @@ fn save_key(
         {
             return Err("Enter an API key without spaces or line breaks.".into());
         }
-        if home.join(REGISTRY).try_exists()? {
-            let config = CodeoxConfig::load(&home.join(REGISTRY))?;
+        if let Some(config) = CodeoxConfig::load_optional(&home.join(REGISTRY))? {
             setup::save_key(home, &config, &name, &scope, value)?;
         } else {
             if legacy::key_destination(home)? != Some((name.clone(), scope.clone())) {

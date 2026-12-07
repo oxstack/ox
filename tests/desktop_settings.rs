@@ -56,6 +56,111 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn workspace_preview_edits_only_the_selected_host_field_under_the_config_lock() {
+    let f = Fixture::new();
+    let other = Fixture::new();
+    let read = json!({"action":"workspace_preview"});
+    let set = |enabled: bool| json!({"action":"workspace_preview","enabled":enabled});
+    let off = json!({"configured":false, "environment":false});
+    let on = json!({"configured":true, "environment":false});
+    assert_eq!(f.request(read.clone()).unwrap(), off);
+    assert!(!f.0.join("codeox.toml").exists());
+    let path = f.0.join("codeox.toml");
+    for raw in [
+        "# installed config\n[host]\nallow_outside_workspace_preview = false # keep me\nname = 'render'\n[workers]\nhost = 'auto'\n",
+        "host = { name = 'render', allow_outside_workspace_preview = false } # inline\n",
+    ] {
+        fs::write(&path, raw).unwrap();
+        assert_eq!(f.request(set(true)).unwrap(), on);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            raw.replace("false", "true")
+        );
+        assert_eq!(f.request(set(true)).unwrap(), on);
+        assert_eq!(f.request(set(false)).unwrap(), off);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+    let lock = fs::File::open(f.0.join(".codeox.toml.lock")).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|scope| {
+        let update = scope.spawn(|| f.request(set(true)));
+        // Simulate another OX writer holding the same lock, editing another
+        // field by replacement while the preview write is in flight.
+        let temporary = f.0.join("updated-config");
+        fs::write(&temporary, "[host]\nname = 'new name'\n").unwrap();
+        fs::rename(temporary, &path).unwrap();
+        lock.unlock().unwrap();
+        assert_eq!(update.join().unwrap().unwrap(), on);
+    });
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("name = 'new name'")
+    );
+    assert_eq!(other.request(read).unwrap(), off);
+    assert_eq!(
+        f.request_using(set(false), &[("OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW", "1")])
+            .unwrap(),
+        json!({"configured":false,"environment":true})
+    );
+    for invalid in [
+        "[broken",
+        "host = 'render'\n",
+        "[host]\nallow_outside_workspace_preview = 'yes'\n",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(f.request(set(true)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn workspace_preview_on_a_subscription_or_legacy_host_keeps_the_existing_provider_mode() {
+    let f = Fixture::new();
+    let path = f.0.join("codeox.toml");
+    f.request(json!({"action":"workspace_preview","enabled":true}))
+        .unwrap();
+    assert_eq!(f.read()["api_provider"], Value::Null);
+    assert_eq!(
+        f.request(json!({"action":"model_contexts"})).unwrap(),
+        json!({})
+    );
+    fs::write(f.0.join("config.toml"), "model_provider = 'old'\nmodel = 'example'\n[model_providers.old]\nbase_url = 'https://example.org/v1'\nenv_key = 'LEGACY_KEY'\n").unwrap();
+    let snapshot = f.read();
+    assert_eq!(snapshot["api_provider"], "old");
+    assert_eq!(snapshot["models"], json!(["example"]));
+    f.request(json!({"action":"key","name":"LEGACY_KEY","scope":"https://example.org/v1","value":"fixture-value"})).unwrap();
+    let host_config = fs::read_to_string(&path).unwrap();
+    let doctor = Command::new(env!("CARGO_BIN_EXE_ox"))
+        .args(["doctor", "--fix"])
+        .env_clear()
+        .env("HOME", &f.0)
+        .env("CODEX_HOME", &f.0)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(doctor.stdout)
+            .unwrap()
+            .contains("nothing needed repair")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), host_config);
+    // Adding and later removing a provider still leaves the host policy intact.
+    let provider = |row: Value| json!({"section":"providers","changes":[{"row":row,"models":[]}]});
+    let add = provider(
+        json!({"original":null,"id":"local","fields":{"base_url":text("http://127.0.0.1:9/v1"),"discovery":{"type":"bool","value":false}}}),
+    );
+    row_save(&f, &row_read(&f)["revisions"]["registry"], add).unwrap();
+    assert_eq!(f.read()["api_provider"], "codeox");
+    let remove = provider(json!({"original":"local","id":null,"fields":{}}));
+    row_save(&f, &row_read(&f)["revisions"]["registry"], remove).unwrap();
+    assert_eq!(f.read()["api_provider"], "old");
+    assert_eq!(
+        f.request(json!({"action":"workspace_preview"})).unwrap()["configured"],
+        true
+    );
+}
+
+#[test]
 fn provider_models_use_route_ownership_with_custom_aliases() {
     let fixture = Fixture::new();
     fs::write(

@@ -10,6 +10,10 @@ use std::path::PathBuf;
 pub const MAX_KEY_BYTES: usize = 8192;
 /// The WebSocket frame ceiling for client-to-host traffic.
 pub const MAX_FRAME_BYTES: usize = 32768;
+/// How long the host waits for an answer to a `ClipboardRead` notice. After
+/// it, the host answers the program with an empty clipboard and ignores the
+/// client's reply, so the client drops its prompt.
+pub const CLIPBOARD_ANSWER_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 pub const MIN_ROWS: u16 = 8;
 pub const MAX_ROWS: u16 = 100;
 pub const MIN_COLS: u16 = 20;

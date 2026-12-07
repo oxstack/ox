@@ -144,7 +144,7 @@ for layout in home empty-home activity; do
 done
 check_launch sessions-scroll 'OX Mobile virtual Sessions and transcript rendered and scrolled' --sessions-scroll-test
 check_launch transcript-reader 'OX Mobile native transcript exposes ordered accessibility labels' --transcript-reader-test
-check_launch find-navigation 'OX Mobile verified Find and Project Hub navigation' --find-navigation-test
+check_launch find-navigation 'OX Mobile verified Find, Changes & plan and Project Hub navigation' --find-navigation-test
 check_launch settings 'OX Mobile Settings opened and drew after a tap' --settings-test
 check_launch approval-notice 'OX Mobile approval notice presented' --approval-notice-test
 check_launch gallery-projects-dark 'OX Mobile arcade gallery laid out: projects' --arcade-gallery=projects
@@ -160,6 +160,9 @@ echo 'OX Mobile reached pairing, checked Keychain, laid out the native editor, o
 
 # These checks also support ordinary local app builds without the CI feature.
 if [[ -n "${3:-}" ]]; then
+  # Stop the previous launch-check app (`stack-stress`) before starting the
+  # disposable host so it does not compete for CPU/I/O during host startup.
+  "${simctl[@]}" terminate "$device" "$bundle" >/dev/null 2>&1 || true
   if ! python3 "$(dirname "$0")/tests/fixtures/paired_terminal.py" "$3" "$artifacts/paired-terminal" \
     --device "$device" --device-set "$device_set" --bundle "$bundle"; then
     collect_crash_reports paired-terminal

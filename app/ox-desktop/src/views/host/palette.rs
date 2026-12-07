@@ -18,15 +18,17 @@ enum Section {
     Projects,
     Settings,
     Commands,
+    Detached,
 }
 
 impl Section {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::NeedsYou,
         Self::Threads,
         Self::Projects,
         Self::Settings,
         Self::Commands,
+        Self::Detached,
     ];
 
     fn rank(self) -> u8 {
@@ -36,6 +38,7 @@ impl Section {
             Self::Projects => 2,
             Self::Settings => 3,
             Self::Commands => 4,
+            Self::Detached => 5,
         }
     }
 
@@ -46,6 +49,7 @@ impl Section {
             Self::Projects => "PROJECTS",
             Self::Settings => "SETTINGS",
             Self::Commands => "COMMANDS",
+            Self::Detached => "WORKERS WITHOUT A VISIBLE LEAD",
         }
     }
 }
@@ -182,6 +186,47 @@ struct Item {
     section: Section,
     icon: Option<Cartridge>,
     shortcut: Option<&'static str>,
+    parent: Option<Target>,
+    subordinate: bool,
+    depth: usize,
+    matched: bool,
+}
+
+fn palette_role(
+    row: &ThreadRow,
+    origin: Option<&ox_desk_core::origin::Origin>,
+    has_parent: bool,
+) -> Option<&'static str> {
+    if let Some(origin) = origin {
+        return (origin.relation != ox_desk_core::origin::Relation::Handoff
+            && origin.handoff.is_none())
+        .then_some("Worker");
+    }
+    if row.worker {
+        Some("Worker")
+    } else if has_parent {
+        Some("Subagent")
+    } else {
+        None
+    }
+}
+
+fn palette_parent(
+    row: &ThreadRow,
+    origin: Option<&ox_desk_core::origin::Origin>,
+    indexed: Option<&ParentLink>,
+) -> Option<ParentLink> {
+    if let Some(origin) = origin {
+        return ParentLink::from_origin(origin);
+    }
+    indexed.cloned().or_else(|| {
+        Some(ParentLink {
+            project: row.cwd.clone(),
+            id: row.parent_thread_id.clone()?,
+            title: None,
+            route: None,
+        })
+    })
 }
 
 impl Item {
@@ -197,6 +242,10 @@ impl Item {
             section,
             icon,
             shortcut,
+            parent: None,
+            subordinate: false,
+            depth: 0,
+            matched: true,
         }
     }
 
@@ -209,6 +258,10 @@ impl Item {
             section,
             icon: None,
             shortcut: None,
+            parent: None,
+            subordinate: false,
+            depth: 0,
+            matched: false,
         }
     }
 
@@ -238,7 +291,10 @@ fn step(rows: &[Item], cursor: usize, direction: i32) -> usize {
 }
 
 fn first_selectable(rows: &[Item]) -> usize {
-    rows.iter().position(Item::selectable).unwrap_or_default()
+    rows.iter()
+        .position(|item| item.matched && item.selectable())
+        .or_else(|| rows.iter().position(Item::selectable))
+        .unwrap_or_default()
 }
 
 /// Rows per section when the palette opens with no query. Every cabinet stays
@@ -250,7 +306,12 @@ const EMPTY_SECTION_CAP: usize = 4;
 /// While searching, sections are ordered by their best match so an exact
 /// `Settings` or command beats a weak fuzzy thread hit. Without a query, or
 /// with `is:waiting`, the fixed order keeps NEEDS YOU first.
-fn grouped(matches: Vec<(i64, Item)>, searched: bool, needs_you_first: bool) -> Vec<Item> {
+fn grouped(
+    matches: Vec<(i64, Item)>,
+    mut context: Vec<Item>,
+    searched: bool,
+    needs_you_first: bool,
+) -> Vec<Item> {
     let mut matches = matches;
     let mut best: HashMap<Section, i64> = HashMap::new();
     if searched && !needs_you_first {
@@ -279,12 +340,46 @@ fn grouped(matches: Vec<(i64, Item)>, searched: bool, needs_you_first: bool) -> 
         matches.retain(|(_, item)| {
             let count = seen.entry(item.section).or_default();
             *count += 1;
-            *count <= EMPTY_SECTION_CAP
+            if *count <= EMPTY_SECTION_CAP {
+                true
+            } else {
+                context.push(item.clone());
+                false
+            }
         });
     }
-    let mut rows = Vec::with_capacity(matches.len() + Section::ALL.len());
+    let matched = matches.len();
+    let mut items: Vec<_> = matches
+        .into_iter()
+        .map(|(_, item)| item)
+        .chain(context)
+        .collect();
+    let forest: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            (
+                &item.target,
+                item.parent.as_ref(),
+                item.subordinate,
+                i < matched,
+            )
+        })
+        .collect();
+    let projection = crate::session_forest::project(&forest);
+    let sections: Vec<_> = items.iter().map(|item| item.section).collect();
+    let mut items: Vec<_> = items.drain(..).map(Some).collect();
+    let mut rows = Vec::with_capacity(projection.len() + Section::ALL.len());
     let mut current = None;
-    for (_, item) in matches {
+    for row in projection {
+        let mut item = items[row.index].take().expect("forest rows are unique");
+        item.depth = row.depth;
+        item.matched = row.index < matched;
+        item.section = if row.detached {
+            Section::Detached
+        } else {
+            sections[row.first_match]
+        };
         if current != Some(item.section) {
             rows.push(Item::header(item.section));
             current = Some(item.section);
@@ -660,7 +755,11 @@ impl Host {
             items.push(Item::new(title, context, target, true));
             items.len() - 1
         };
-        let mut overrides: Vec<(usize, Option<&'static str>, Option<Route>)> = Vec::new();
+        let mut overrides = Vec::new();
+        let mut identities = HashMap::new();
+        let mut by_route = HashMap::new();
+        let mut by_runtime = HashMap::new();
+        let mut by_project = HashMap::new();
         add(
             "Open project terminal".into(),
             format!("Local shell · {}", project.display()),
@@ -877,8 +976,13 @@ impl Host {
                 })
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|r| {
-                    let mut item = Item::new(r.title, r.context, Target::Fleet(r.target), r.online);
+                .map(|r| {
+                    let context = r
+                        .role
+                        .map_or(r.context.clone(), |role| format!("{role} · {}", r.context));
+                    let mut item = Item::new(r.title, context, Target::Fleet(r.target), r.online);
+                    item.subordinate = r.role.is_some();
+                    item.parent = r.parent.map(Target::Fleet);
                     // Both live tokens may be in the query; each row keeps the
                     // section its own state earns.
                     item.section = if r.needs_you {
@@ -886,18 +990,26 @@ impl Host {
                     } else {
                         Section::Threads
                     };
-                    Some((
-                        search::rank(&selection.text, &item.title, &item.context)?,
-                        item,
-                    ))
+                    let score = r
+                        .eligible
+                        .then(|| search::rank(&selection.text, &item.title, &item.context))
+                        .flatten();
+                    (score, item)
                 })
                 .collect()
         } else {
             vec![]
         };
+        let (mut matches, mut context) = (Vec::new(), Vec::new());
+        for (score, item) in fleet {
+            if let Some(score) = score {
+                matches.push((score, item));
+            } else {
+                context.push(item);
+            }
+        }
         if scoped {
-            let needs_you_first = selection.waiting;
-            return grouped(fleet, true, needs_you_first);
+            return grouped(matches, context, true, selection.waiting);
         }
         let mut preview_matches = HashMap::new();
         let mut threads = HashSet::new();
@@ -959,39 +1071,47 @@ impl Host {
                     let title = meta
                         .and_then(|m| m.custom_title.clone())
                         .unwrap_or_else(|| r.title().to_owned());
-                    let role = if r.worker
-                        || store.origin(&r.id).is_some_and(|o| {
-                            o.relation != ox_desk_core::origin::Relation::Handoff
-                                && o.handoff.is_none()
-                        }) {
-                        self.workers
-                            .read(cx)
-                            .parents
-                            .get(&(p.project.clone(), r.id.clone()))
-                            .and_then(|link| link.title.as_deref())
-                            .map_or_else(
-                                || "Worker".to_owned(),
-                                |lead| format!("Worker under {lead}"),
-                            )
-                    } else if r.parent_thread_id.is_some() {
-                        self.workers
-                            .read(cx)
-                            .parents
-                            .get(&(p.project.clone(), r.id.clone()))
-                            .and_then(|link| link.title.as_deref())
-                            .map_or_else(
-                                || "Subagent".to_owned(),
-                                |lead| format!("Subagent under {lead}"),
-                            )
-                    } else {
-                        "Lead".to_owned()
-                    };
+                    let identity = (p.project.clone(), scope, r.id.clone());
+                    let workers = self.workers.read(cx);
+                    let origin = store
+                        .origin(&r.id)
+                        .or_else(|| workers.origins.get(&identity));
+                    let parent = palette_parent(r, origin, workers.parents.get(&identity));
+                    let role = palette_role(r, origin, parent.is_some());
+                    identities.insert((p.project.clone(), scope, r.id.clone()), target.clone());
+                    for runtime in [Some(scope.runtime), None] {
+                        crate::session_forest::record_candidate(
+                            &mut by_project,
+                            (identity.0.clone(), identity.2.clone(), runtime),
+                            target.clone(),
+                        );
+                    }
+                    crate::session_forest::record_candidate(
+                        &mut by_runtime,
+                        (scope.runtime, r.id.clone()),
+                        target.clone(),
+                    );
+                    if let Some(route) = owner_route.as_ref() {
+                        by_route.insert(
+                            (p.project.clone(), route.clone(), r.id.clone()),
+                            target.clone(),
+                        );
+                    }
+                    let label = role.unwrap_or("Lead");
                     let index = add(
                         title,
-                        format!("{role} · {} · {route}", p.project.display()),
+                        format!("{label} · {} · {route}", p.project.display()),
                         target,
                     );
-                    overrides.push((index, status, owner_route));
+                    overrides.push((
+                        index,
+                        status,
+                        owner_route,
+                        role.is_some(),
+                        parent,
+                        origin.is_none().then_some(scope),
+                        origin.and_then(|o| o.parent.runtime),
+                    ));
                 }
             }
         }
@@ -1030,35 +1150,42 @@ impl Host {
             let title = meta
                 .and_then(|m| m.custom_title.clone())
                 .unwrap_or_else(|| r.title().to_owned());
-            let role = if r.worker {
-                self.workers
-                    .read(cx)
-                    .parents
-                    .get(&(r.cwd.clone(), r.id.clone()))
-                    .and_then(|link| link.title.as_deref())
-                    .map_or_else(
-                        || "Worker".to_owned(),
-                        |lead| format!("Worker under {lead}"),
-                    )
-            } else if r.parent_thread_id.is_some() {
-                self.workers
-                    .read(cx)
-                    .parents
-                    .get(&(r.cwd.clone(), r.id.clone()))
-                    .and_then(|link| link.title.as_deref())
-                    .map_or_else(
-                        || "Subagent".to_owned(),
-                        |lead| format!("Subagent under {lead}"),
-                    )
-            } else {
-                "Lead".to_owned()
-            };
+            let identity = (r.cwd.clone(), saved.scope, r.id.clone());
+            let workers = self.workers.read(cx);
+            let origin = workers.origins.get(&identity);
+            let parent = palette_parent(r, origin, workers.parents.get(&identity));
+            let role = palette_role(r, origin, parent.is_some());
+            identities.insert((r.cwd.clone(), saved.scope, r.id.clone()), target.clone());
+            for runtime in [Some(saved.scope.runtime), None] {
+                crate::session_forest::record_candidate(
+                    &mut by_project,
+                    (identity.0.clone(), identity.2.clone(), runtime),
+                    target.clone(),
+                );
+            }
+            crate::session_forest::record_candidate(
+                &mut by_runtime,
+                (saved.scope.runtime, r.id.clone()),
+                target.clone(),
+            );
+            if let Some(route) = route.as_ref() {
+                by_route.insert((r.cwd.clone(), route.clone(), r.id.clone()), target.clone());
+            }
+            let role_label = role.unwrap_or("Lead");
             let index = add(
                 title,
-                format!("{role} · {} · {label}", r.cwd.display()),
+                format!("{role_label} · {} · {label}", r.cwd.display()),
                 target,
             );
-            overrides.push((index, status, route.clone()));
+            overrides.push((
+                index,
+                status,
+                route.clone(),
+                role.is_some(),
+                parent,
+                origin.is_none().then_some(saved.scope),
+                origin.and_then(|o| o.parent.runtime),
+            ));
             if let Some(route) = route
                 && projects.insert(r.cwd.clone())
             {
@@ -1096,7 +1223,7 @@ impl Host {
                 Target::Route(project.clone(), route),
             );
         }
-        for (index, status, route) in overrides {
+        for (index, status, route, subordinate, parent, native_scope, origin_runtime) in overrides {
             if let Some(item) = items.get_mut(index) {
                 item.section = if status == Some("Needs you") {
                     Section::NeedsYou
@@ -1104,31 +1231,102 @@ impl Host {
                     Section::Threads
                 };
                 item.icon = route.as_ref().map(cartridge_for_route);
+                item.subordinate = subordinate;
+                item.parent = parent.and_then(|parent| {
+                    let exact = parent.route.as_ref().and_then(|route| {
+                        by_route.get(&(parent.project.clone(), route.clone(), parent.id.clone()))
+                    });
+                    exact
+                        .or_else(|| {
+                            if let Some(scope) = native_scope {
+                                identities
+                                    .get(&(parent.project, scope, parent.id.clone()))
+                                    .or_else(|| {
+                                        by_runtime.get(&(scope.runtime, parent.id))?.as_ref()
+                                    })
+                            } else if parent.route.is_none() {
+                                by_project
+                                    .get(&(parent.project, parent.id, origin_runtime))?
+                                    .as_ref()
+                            } else {
+                                None
+                            }
+                        })
+                        .cloned()
+                });
             }
         }
-        let mut matches: Vec<_> = items
-            .into_iter()
+        // A fleet edge can point at the active host. Use its native palette
+        // item when available so linked workers share the same visible lead.
+        let active_host = self.link.remote().map(|host| host.id.as_str());
+        let local_fleet: HashMap<_, _> = context
+            .iter()
             .filter_map(|item| {
-                let score = search::rank(&query, &item.title, &item.context)
-                    .max(preview_matches.get(&item.target).copied())
-                    .or_else(|| {
-                        let Target::Thread(pane, ref id) = item.target else {
-                            return None;
-                        };
-                        let project = &self.panes[pane].read(cx).project;
-                        self.panes
-                            .iter()
-                            .any(|pane| {
-                                let p = pane.read(cx);
-                                p.project == *project
-                                    && p.store.as_ref().is_some_and(|s| s.palette_contains(id))
-                            })
-                            .then_some(-1000)
-                    })?;
-                Some((score, item))
+                let Target::Fleet(target) = &item.target else {
+                    return None;
+                };
+                if target.host.as_deref() != active_host {
+                    return None;
+                }
+                let scope = target.scope.as_ref()?;
+                let identity = (
+                    scope.project.clone(),
+                    Scope {
+                        runtime: scope.route.runtime,
+                        api: scope.route.is_api(),
+                    },
+                    target.thread.clone()?,
+                );
+                Some((
+                    item.target.clone(),
+                    (identities.get(&identity)?.clone(), item.parent.clone()),
+                ))
             })
             .collect();
-        matches.extend(fleet);
+        let cross_host_parents: HashMap<_, _> = local_fleet
+            .values()
+            .filter_map(|(target, parent)| Some((target.clone(), parent.clone()?)))
+            .collect();
+        context.retain(|item| !local_fleet.contains_key(&item.target));
+        for item in context
+            .iter_mut()
+            .chain(matches.iter_mut().map(|(_, item)| item))
+            .chain(items.iter_mut())
+        {
+            if item.subordinate && item.parent.is_none() {
+                item.parent = cross_host_parents.get(&item.target).cloned();
+            }
+            if let Some((target, _)) = item
+                .parent
+                .as_ref()
+                .and_then(|parent| local_fleet.get(parent))
+            {
+                item.parent = Some(target.clone());
+            }
+        }
+        for item in items {
+            let score = search::rank(&query, &item.title, &item.context)
+                .max(preview_matches.get(&item.target).copied())
+                .or_else(|| {
+                    let Target::Thread(pane, ref id) = item.target else {
+                        return None;
+                    };
+                    let project = &self.panes[pane].read(cx).project;
+                    self.panes
+                        .iter()
+                        .any(|pane| {
+                            let p = pane.read(cx);
+                            p.project == *project
+                                && p.store.as_ref().is_some_and(|s| s.palette_contains(id))
+                        })
+                        .then_some(-1000)
+                });
+            if let Some(score) = score {
+                matches.push((score, item));
+            } else if matches!(item.target, Target::Thread(..) | Target::Saved(..)) {
+                context.push(item);
+            }
+        }
         if self.panes.iter().any(|pane| {
             pane.read(cx)
                 .store
@@ -1145,7 +1343,7 @@ impl Host {
             matches.push((-5000, more));
         }
         let needs_you_first = query.is_empty() || selection.waiting;
-        grouped(matches, !query.is_empty(), needs_you_first)
+        grouped(matches, context, !query.is_empty(), needs_you_first)
     }
     fn choose_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = &self.palette else {
@@ -1160,10 +1358,10 @@ impl Host {
                 .filter(|row| row.selectable())
                 .map(|row| row.target.clone())
         } else {
-            self.palette_items(query, cx)
-                .into_iter()
-                .find(Item::selectable)
-                .map(|row| row.target)
+            let rows = self.palette_items(query, cx);
+            rows.get(first_selectable(&rows))
+                .filter(|row| row.selectable())
+                .map(|row| row.target.clone())
         };
         let Some(target) = target else { return };
         match target {
@@ -1553,6 +1751,7 @@ impl Host {
                                                     .id(("palette-result", i))
                                                     .h(px(44.))
                                                     .px_2()
+                                                    .pl(px(8. + 12. * item.depth.min(8) as f32))
                                                     .gap_2()
                                                     .items_center()
                                                     .rounded_sm()
@@ -1657,7 +1856,7 @@ mod tests {
                 true,
             ),
         ));
-        let rows = grouped(matches, false, true);
+        let rows = grouped(matches, Vec::new(), false, true);
         let titles: Vec<_> = rows
             .iter()
             .filter(|item| item.selectable())
@@ -1702,6 +1901,7 @@ mod tests {
         );
         let rows = grouped(
             vec![(10, thread_item("seamstress")), (700, settings)],
+            Vec::new(),
             true,
             false,
         );
@@ -1712,12 +1912,42 @@ mod tests {
     }
 
     #[test]
+    fn search_retains_worker_ancestors_and_files_missing_leads_separately() {
+        let lead = thread_item("idle lead");
+        let mut worker = needs_you("matching worker");
+        worker.parent = Some(lead.target.clone());
+        worker.subordinate = true;
+        let mut orphan = thread_item("matching orphan");
+        orphan.parent = Some(Target::Thread(0, "missing".into()));
+        orphan.subordinate = true;
+        let rows = grouped(vec![(1, worker), (10, orphan)], vec![lead], true, true);
+        assert_eq!(
+            rows[super::first_selectable(&rows)].title,
+            "matching worker"
+        );
+        let entries: Vec<_> = rows
+            .into_iter()
+            .filter(Item::selectable)
+            .map(|item| (item.title, item.depth, item.section))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("idle lead".into(), 0, Section::NeedsYou),
+                ("matching worker".into(), 1, Section::NeedsYou),
+                ("matching orphan".into(), 1, Section::Detached),
+            ]
+        );
+    }
+
+    #[test]
     fn is_waiting_keeps_needs_you_on_top() {
         let rows = grouped(
             vec![
                 (900, thread_item("running now")),
                 (100, needs_you("approve me")),
             ],
+            Vec::new(),
             true,
             true,
         );

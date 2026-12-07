@@ -17,6 +17,15 @@ static ACTIVE: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("OX_DESK_STATS_SOCKET").is_some());
 static WINDOWS: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
+static PREVIEW_PIXELS: Mutex<std::sync::Weak<gpui::RenderImage>> =
+    Mutex::new(std::sync::Weak::new());
+
+#[cfg(test)]
+pub fn observe_preview_pixels(image: &std::sync::Arc<gpui::RenderImage>) {
+    *PREVIEW_PIXELS.lock().unwrap() = std::sync::Arc::downgrade(image);
+}
+
 struct Frame {
     window: WindowId,
     title: &'static str,
@@ -187,6 +196,11 @@ pub fn snapshot() -> (Value, Value) {
         list.push(json!({
             "title": frame.title, "x11": frame.x11, "frame": frame.frame, "state": frame.state,
         }));
+        #[cfg(test)]
+        if let Some(window) = list.last_mut() {
+            window["preview_pixels_alive"] =
+                (PREVIEW_PIXELS.lock().unwrap().strong_count() > 0).into();
+        }
         for c in &frame.controls {
             let [x, y, w, h] = c.bounds;
             layout.push(json!({

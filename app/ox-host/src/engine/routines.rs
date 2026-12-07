@@ -639,14 +639,9 @@ impl Engine {
         Ok(())
     }
 
-    fn routine_mode(&self, route: &RoutineRoute) -> Result<(), String> {
+    pub(super) fn routine_mode(&self, route: &RoutineRoute) -> Result<(), String> {
         let policy = HostPolicy::read(&self.state_dir).map_err(|e| e.to_string())?;
-        let mode = Level::of(route.route.runtime, route.access);
-        if policy
-            .starting_level()
-            .is_some_and(|limit| mode.is_none_or(|mode| mode > limit))
-            || (policy == HostPolicy::YoloAsksEveryTime && route.access.bypasses_permissions())
-        {
+        if policy == HostPolicy::YoloAsksEveryTime && route.access.bypasses_permissions() {
             return Err("The routine's access mode conflicts with the owner's session policy. Choose a mode the host can start unattended.".into());
         }
         Ok(())

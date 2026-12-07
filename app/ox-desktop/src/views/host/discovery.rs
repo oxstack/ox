@@ -14,9 +14,17 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct Scope {
+pub(crate) struct Scope {
     pub runtime: Runtime,
     pub api: bool,
+}
+impl From<&Route> for Scope {
+    fn from(route: &Route) -> Self {
+        Self {
+            runtime: route.runtime,
+            api: route.is_api(),
+        }
+    }
 }
 impl Scope {
     pub(super) fn saved_route(
@@ -56,10 +64,23 @@ pub(super) enum Location {
     PinnedCache(usize),
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Saved {
     pub row: ThreadRow,
     pub scope: Scope,
+    origin: Option<Box<Origin>>,
+    /// The exact route when the host marked this history row openable.
+    available_route: Option<Route>,
+}
+impl From<platform::DiscoveredSession> for Saved {
+    fn from(session: platform::DiscoveredSession) -> Self {
+        Self {
+            row: session.row,
+            scope: (&session.scope.route).into(),
+            origin: session.origin,
+            available_route: session.available.then_some(session.scope.route),
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -67,9 +88,6 @@ struct Hosted {
     saved: Saved,
     route: Route,
     status: String,
-    /// The immutable launch stamp. Its parent reference is the authority for
-    /// nesting, even when the parent runs in another checkout or billing route.
-    origin: Option<Origin>,
     /// The model the runtime confirmed, once it has answered.
     actual_model: Option<String>,
     result: Option<SessionResult>,
@@ -92,14 +110,12 @@ impl Hosted {
         Some(Self {
             saved: Saved {
                 row,
-                scope: Scope {
-                    runtime: scope.route.runtime,
-                    api: scope.route.is_api(),
-                },
+                scope: (&scope.route).into(),
+                origin: serde_json::from_value(view.detail["origin"].clone()).ok(),
+                available_route: None,
             },
             route: scope.route.clone(),
             status: view.status.clone(),
-            origin: serde_json::from_value(view.detail["origin"].clone()).ok(),
             actual_model: view.detail["worker_model"]["actual_model"]
                 .as_str()
                 .or_else(|| view.detail["worker_marks"]["actual_model"].as_str())
@@ -129,7 +145,7 @@ pub(super) struct IndexState {
     revision: usize,
     query: String,
     host: String,
-    selected: Option<(PathBuf, String)>,
+    selected: Option<WorkerKey>,
     project: Option<crate::defined::Group>,
     fleet: bool,
 }
@@ -137,6 +153,8 @@ pub(super) struct IndexState {
 #[derive(Default)]
 pub(super) struct Discovery {
     pub rows: Vec<Saved>,
+    /// Locate historical routes without scanning the full catalog for each sidebar row.
+    historical_by_id: Vec<usize>,
     hosted: Vec<Hosted>,
     pub pinned_cache: Vec<Saved>,
     // Cold host rows carry worker updates even before native discovery supplies their titles.
@@ -150,14 +168,14 @@ pub(super) struct Discovery {
     /// The last discovery failure, so a later success can clear the banner it raised.
     pub error: Option<String>,
     removed: HashMap<Scope, HashMap<PathBuf, HashSet<String>>>,
-    /// Explicit fold choices for parent rows, by project and thread id (`true` = expanded, `false` = collapsed).
-    pub fold_overrides: HashMap<(PathBuf, String), bool>,
+    /// Explicit fold choices for parent rows, by project, runtime, billing and thread id (`true` = expanded, `false` = collapsed).
+    pub fold_overrides: HashMap<WorkerKey, bool>,
     /// Day groups the user folded in the sidebar.
     pub folded_days: HashSet<Option<chrono::NaiveDate>>,
-    /// Each indexed child's parent, by project and thread id, from the last index.
-    pub parents: HashMap<(PathBuf, String), (PathBuf, String)>,
+    /// Each indexed child's parent, by its catalog identity, from the last index.
+    pub parents: HashMap<WorkerKey, WorkerKey>,
     /// Ancestors of the currently selected thread from the last index, used to auto-expand its branch.
-    pub selected_ancestors: HashSet<(PathBuf, String)>,
+    pub selected_ancestors: HashSet<WorkerKey>,
     /// The projects this host defines; None for a host without them, which keeps one
     /// header per folder.
     pub defined: Option<crate::defined::Defined>,
@@ -195,19 +213,24 @@ pub(crate) struct Tree {
     /// Newest activity timestamp among descendants.
     pub latest_activity: i64,
     /// The first running descendant, in catalog order.
-    pub first_running: Option<String>,
+    pub first_running: Option<ParentLink>,
 }
 
-/// Tree counts for every parent in the navigation index, keyed by project and thread id.
+/// Mirror the catalog's runtime and billing identity when reading worker metadata.
+type WorkerKey = (PathBuf, Scope, String);
+
+/// Tree counts for every parent in the navigation index.
 /// Set by `index_catalog`; read by the workbench activity line and the sidebar rows.
 #[derive(Default)]
 pub(crate) struct WorkerIndex {
-    pub trees: HashMap<(PathBuf, String), Tree>,
-    pub parents: HashMap<(PathBuf, String), ParentLink>,
+    pub trees: HashMap<WorkerKey, Tree>,
+    pub parents: HashMap<WorkerKey, ParentLink>,
+    pub origins: HashMap<WorkerKey, Origin>,
+    pub native_results: HashMap<WorkerKey, Vec<WorkerRow>>,
     pub results: HashMap<(HostScope, String), Vec<WorkerRow>>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct WorkerRow {
     pub target: ParentLink,
     pub status: &'static str,
@@ -248,8 +271,11 @@ pub(crate) struct ParentLink {
 impl ParentLink {
     /// A launch stamp names its parent. Handoffs record a source rather than a
     /// worker parent and keep their existing presentation.
-    fn from_origin(origin: &Origin) -> Option<Self> {
-        if origin.relation == Relation::Handoff || origin.linked.is_some() {
+    pub(super) fn from_origin(origin: &Origin) -> Option<Self> {
+        if origin.relation == Relation::Handoff
+            || origin.handoff.is_some()
+            || origin.linked.is_some()
+        {
             return None;
         }
         let id = origin.parent.session.clone()?;
@@ -266,42 +292,74 @@ impl ParentLink {
             title: None,
         })
     }
+
+    /// A hosted lead can be opened from its stamp even before its row arrives.
+    /// A terminal lead needs the index to resolve one concrete, matching route.
+    pub(crate) fn navigable(origin: &Origin, indexed: Option<&Self>) -> Option<Self> {
+        let recorded = Self::from_origin(origin)?;
+        let indexed = indexed.filter(|link| {
+            link.project == recorded.project
+                && link.id == recorded.id
+                && link
+                    .route
+                    .as_ref()
+                    .is_some_and(|route| match &recorded.route {
+                        Some(exact) => route == exact,
+                        None => origin
+                            .parent
+                            .runtime
+                            .is_none_or(|runtime| runtime == route.runtime),
+                    })
+        });
+        indexed
+            .cloned()
+            .or_else(|| recorded.route.is_some().then_some(recorded))
+    }
 }
-/// Resolve a recorded parent against the entries in the current index. Exact
-/// scope first, then the same project, so a filtered or differently routed view
-/// still groups a worker under its recorded parent when that parent is present.
+/// A hosted launch stamp names an exact route. A terminal stamp names its checkout.
+type ProjectParentKey = (PathBuf, String, Option<Runtime>);
+
 fn resolve_parent_key<'a, K: ?Sized>(
     parent: &ParentLink,
-    by_scope: &HashMap<(PathBuf, Scope, String), &'a K>,
-    by_project: &HashMap<(PathBuf, String), &'a K>,
+    runtime: Option<Runtime>,
+    by_route: &HashMap<(PathBuf, Route, String), &'a K>,
+    by_project: &HashMap<ProjectParentKey, Option<&'a K>>,
 ) -> Option<&'a K> {
-    parent
-        .route
-        .as_ref()
-        .and_then(|route| {
-            by_scope
-                .get(&(
-                    parent.project.clone(),
-                    Scope {
-                        runtime: route.runtime,
-                        api: route.is_api(),
-                    },
-                    parent.id.clone(),
-                ))
-                .copied()
-        })
+    if let Some(route) = &parent.route {
+        by_route
+            .get(&(parent.project.clone(), route.clone(), parent.id.clone()))
+            .copied()
+    } else {
+        by_project
+            .get(&(parent.project.clone(), parent.id.clone(), runtime))
+            .copied()
+            .flatten()
+    }
+}
+
+fn resolve_native_parent<'a, K>(
+    project: &Path,
+    scope: Scope,
+    id: &str,
+    by_scope: &HashMap<(PathBuf, Scope, String), &'a K>,
+    by_runtime: &HashMap<(Runtime, String), Option<&'a K>>,
+) -> Option<&'a K> {
+    by_scope
+        .get(&(project.to_path_buf(), scope, id.to_owned()))
+        .copied()
         .or_else(|| {
-            by_project
-                .get(&(parent.project.clone(), parent.id.clone()))
+            by_runtime
+                .get(&(scope.runtime, id.to_owned()))
                 .copied()
+                .flatten()
         })
 }
 
 /// Collects every ancestor of `start`, bounded by `parents.len()` so a malformed cycle terminates.
 pub(super) fn ancestor_chain(
-    parents: &HashMap<(PathBuf, String), (PathBuf, String)>,
-    start: (PathBuf, String),
-) -> HashSet<(PathBuf, String)> {
+    parents: &HashMap<WorkerKey, WorkerKey>,
+    start: WorkerKey,
+) -> HashSet<WorkerKey> {
     let mut ancestors = HashSet::new();
     let mut at = start;
     for _ in 0..parents.len() {
@@ -364,11 +422,11 @@ fn linked_activity(worker: &LinkedWorkerSummary) -> (bool, bool) {
 /// already a row of this catalog shows there instead, so it is not listed twice.
 pub(super) fn linked_children(
     roster: &[LinkedWorkerSummary],
-    present: impl Fn(&LinkedWorkerSession) -> bool,
+    present: impl Fn(&LinkedWorkerSummary, &LinkedWorkerSession) -> bool,
 ) -> Vec<&LinkedWorkerSummary> {
     roster
         .iter()
-        .filter(|worker| worker.target.as_ref().is_none_or(|t| !present(t)))
+        .filter(|worker| worker.target.as_ref().is_none_or(|t| !present(worker, t)))
         .collect()
 }
 
@@ -471,10 +529,10 @@ pub(super) fn timeline_rows<K: Copy + Eq + Hash, N: Copy, D: Copy + PartialEq>(
 /// the currently selected session sits inside the branch — unless the user
 /// explicitly toggled that parent.
 pub(super) fn branch_expanded(
-    overrides: &HashMap<(PathBuf, String), bool>,
-    key: &(PathBuf, String),
+    overrides: &HashMap<WorkerKey, bool>,
+    key: &WorkerKey,
     tree: &Tree,
-    selected_ancestors: &HashSet<(PathBuf, String)>,
+    selected_ancestors: &HashSet<WorkerKey>,
     filtering: bool,
 ) -> bool {
     if filtering {
@@ -489,9 +547,9 @@ pub(super) fn branch_expanded(
 /// Explicitly unfolds every ancestor of `start`. Returns whether any override changed.
 /// Bounded by the parent map's size, so a malformed parent cycle cannot spin.
 fn unfold_ancestors(
-    parents: &HashMap<(PathBuf, String), (PathBuf, String)>,
-    overrides: &mut HashMap<(PathBuf, String), bool>,
-    start: (PathBuf, String),
+    parents: &HashMap<WorkerKey, WorkerKey>,
+    overrides: &mut HashMap<WorkerKey, bool>,
+    start: WorkerKey,
 ) -> bool {
     let mut unfolded = false;
     for parent in ancestor_chain(parents, start) {
@@ -510,6 +568,8 @@ struct Indexed {
     order: (i64, u128),
     loc: Location,
     parent: Option<String>,
+    worker: bool,
+    route: Option<Route>,
     quality: (bool, bool, bool, bool, bool, bool, i64),
     origin: Option<Origin>,
     result: Option<(HostScope, SessionResult)>,
@@ -518,17 +578,28 @@ struct Indexed {
 }
 
 impl Indexed {
+    fn subordinate(&self) -> bool {
+        self.origin
+            .as_ref()
+            .map_or(self.worker || self.parent.is_some(), |origin| {
+                origin.relation != Relation::Handoff && origin.handoff.is_none()
+            })
+    }
+
     fn merge(&mut self, mut incoming: Self) {
         // Display quality and activity can differ across catalogs. Preserve
         // the host stamp even when a native row has a better title.
         let order = self.order.max(incoming.order);
         let matched = self.matched || incoming.matched;
+        let worker = self.worker || incoming.worker;
         if incoming.quality > self.quality {
             std::mem::swap(self, &mut incoming);
         }
         self.order = order;
         self.matched = matched;
+        self.worker = worker;
         self.parent = self.parent.take().or(incoming.parent);
+        self.route = self.route.take().or(incoming.route);
         self.origin = self.origin.take().or(incoming.origin);
         if self.linked.is_empty() {
             self.linked = incoming.linked;
@@ -564,17 +635,11 @@ impl Discovery {
         self.revision += 1;
     }
     /// Fold or unfold a parent's children in the sidebar, flipping its current effective state.
-    pub(super) fn toggle(&mut self, project: PathBuf, id: String, currently_expanded: bool) {
-        self.fold_overrides
-            .insert((project, id), !currently_expanded);
+    pub(super) fn toggle(&mut self, key: WorkerKey, currently_expanded: bool) {
+        self.fold_overrides.insert(key, !currently_expanded);
         self.revision += 1;
     }
-    pub(super) fn is_branch_expanded(
-        &self,
-        key: &(PathBuf, String),
-        tree: &Tree,
-        filtering: bool,
-    ) -> bool {
+    pub(super) fn is_branch_expanded(&self, key: &WorkerKey, tree: &Tree, filtering: bool) -> bool {
         branch_expanded(
             &self.fold_overrides,
             key,
@@ -688,6 +753,38 @@ impl Discovery {
             }
         }
     }
+    fn index_history(&mut self) {
+        self.historical_by_id.clear();
+        self.historical_by_id
+            .extend((0..self.rows.len()).filter(|&i| self.rows[i].available_route.is_some()));
+        self.historical_by_id
+            .sort_unstable_by(|&a, &b| self.rows[a].row.id.cmp(&self.rows[b].row.id));
+    }
+
+    pub(super) fn historical_route(
+        &self,
+        project: &Path,
+        scope: Scope,
+        row: &ThreadRow,
+    ) -> Option<&Route> {
+        let first = self
+            .historical_by_id
+            .partition_point(|&i| self.rows[i].row.id < row.id);
+        let mut candidates = self.historical_by_id[first..]
+            .iter()
+            .map(|&i| &self.rows[i])
+            .take_while(|saved| saved.row.id == row.id)
+            .filter(|saved| {
+                saved.scope == scope
+                    && saved.row.cwd == project
+                    && saved.row.model_provider == row.model_provider
+                    && saved.row.model == row.model
+            })
+            .filter_map(|saved| saved.available_route.as_ref());
+        let route = candidates.next()?;
+        candidates.all(|other| other == route).then_some(route)
+    }
+
     pub(super) fn route_status(
         &self,
         project: &Path,
@@ -716,50 +813,77 @@ impl Discovery {
         Some((h.route.clone(), status))
     }
 
-    fn worker_results(&self) -> HashMap<(HostScope, String), Vec<WorkerRow>> {
+    fn worker_results(
+        &self,
+        resolve_terminal: impl Fn(&Origin) -> Option<HostScope>,
+    ) -> HashMap<(HostScope, String), Vec<WorkerRow>> {
         let mut workers = HashMap::<_, Vec<_>>::new();
-        let mut ordered: Vec<_> = self.hosted.iter().collect();
+        // A live entry supplies current status. Cold entries carry the same immutable
+        // origin and should remain in their lead's Workers panel after a host restart.
+        let mut present = HashSet::new();
+        let mut ordered = Vec::new();
+        for hosted in &self.hosted {
+            if let Some(origin) = hosted.saved.origin.as_deref() {
+                present.insert((&hosted.saved.row.cwd, &hosted.route, &hosted.saved.row.id));
+                ordered.push((
+                    &hosted.saved.row,
+                    &hosted.route,
+                    origin,
+                    hosted.status.as_str(),
+                    hosted.result.as_ref(),
+                    hosted.actual_model.as_ref(),
+                ));
+            }
+        }
+        for saved in &self.rows {
+            if let (Some(origin), Some(route)) =
+                (saved.origin.as_deref(), saved.available_route.as_ref())
+                && !present.contains(&(&saved.row.cwd, route, &saved.row.id))
+            {
+                ordered.push((&saved.row, route, origin, "saved", None, None));
+            }
+        }
         ordered.sort_by(|a, b| {
-            b.saved
-                .row
-                .updated_at
-                .cmp(&a.saved.row.updated_at)
-                .then_with(|| a.saved.row.id.cmp(&b.saved.row.id))
+            b.0.updated_at
+                .cmp(&a.0.updated_at)
+                .then_with(|| a.0.id.cmp(&b.0.id))
         });
-        for worker in ordered {
-            let Some(origin) = worker
-                .origin
-                .as_ref()
-                .filter(|origin| origin.relation == Relation::Worker && origin.linked.is_none())
+        for (row, route, origin, status, result, model) in ordered {
+            if origin.relation != Relation::Worker || origin.linked.is_some() {
+                continue;
+            }
+            let Some(session) = &origin.parent.session else {
+                continue;
+            };
+            let Some(parent) = origin
+                .parent
+                .scope
+                .clone()
+                .or_else(|| resolve_terminal(origin))
             else {
                 continue;
             };
-            let (Some(parent), Some(session)) = (&origin.parent.scope, &origin.parent.session)
-            else {
-                continue;
-            };
-            let row = &worker.saved.row;
             workers
-                .entry((parent.clone(), session.clone()))
+                .entry((parent, session.clone()))
                 .or_default()
                 .push(WorkerRow {
                     target: ParentLink {
                         project: row.cwd.clone(),
-                        route: Some(worker.route.clone()),
+                        route: Some(route.clone()),
                         title: Some(row.title().to_owned()),
                         id: row.id.clone(),
                     },
-                    status: worker_status(&worker.status, worker.result.as_ref()),
-                    active: matches!(worker.status.as_str(), "queued" | "running" | "needs_input"),
-                    billing: worker.route.label(),
+                    status: worker_status(status, result),
+                    active: matches!(status, "queued" | "running" | "needs_input"),
+                    billing: route.label(),
                     access: origin.ceiling.label(origin.runtime).to_owned(),
-                    model: worker.actual_model.clone(),
+                    model: model.cloned(),
                 });
         }
         workers
     }
 
-    fn replace(&mut self, runtime: Runtime, api: Option<bool>, rows: Vec<ThreadRow>) {
+    fn replace(&mut self, runtime: Runtime, api: Option<bool>, rows: Vec<Saved>) {
         self.rows.retain(|saved| {
             let belongs =
                 saved.scope.runtime == runtime && api.is_none_or(|api| saved.scope.api == api);
@@ -773,19 +897,15 @@ impl Discovery {
             }
             !belongs
         });
-        for row in rows.into_iter().filter(|r| r.cwd.is_absolute()) {
-            let scope = Scope {
-                runtime,
-                api: api.unwrap_or_else(|| row.saved_claude_api().unwrap_or(false)),
-            };
+        for saved in rows.into_iter().filter(|s| s.row.cwd.is_absolute()) {
             if let Some(ids) = self
                 .removed
-                .get_mut(&scope)
-                .and_then(|m| m.get_mut(&row.cwd))
+                .get_mut(&saved.scope)
+                .and_then(|m| m.get_mut(&saved.row.cwd))
             {
-                ids.remove(&row.id);
+                ids.remove(&saved.row.id);
             }
-            self.rows.push(Saved { row, scope });
+            self.rows.push(saved);
         }
         self.removed.retain(|_, projects| {
             projects.retain(|_, ids| !ids.is_empty());
@@ -866,17 +986,22 @@ impl Host {
                         {
                             s.message = None;
                         }
-                        let mut groups = HashMap::<(Runtime, Option<bool>), Vec<ThreadRow>>::new();
-                        for (scope, row) in rows {
-                            let runtime = scope.route.runtime;
-                            let api = (runtime != Runtime::Claude).then_some(scope.route.is_api());
-                            groups.entry((runtime, api)).or_default().push(row);
+                        let mut groups = HashMap::<(Runtime, Option<bool>), Vec<Saved>>::new();
+                        for session in rows {
+                            let runtime = session.scope.route.runtime;
+                            let api = (runtime != Runtime::Claude)
+                                .then_some(session.scope.route.is_api());
+                            groups
+                                .entry((runtime, api))
+                                .or_default()
+                                .push(session.into());
                         }
                         let sources = [
                             (Runtime::Claude, None),
                             (Runtime::Codex, Some(false)),
                             (Runtime::Codex, Some(true)),
                             (Runtime::Antigravity, Some(false)),
+                            (Runtime::OpenCode, Some(true)),
                         ];
                         for (runtime, api) in sources {
                             let mut page = groups.remove(&(runtime, api)).unwrap_or_default();
@@ -886,16 +1011,20 @@ impl Host {
                                     let belongs = saved.scope.runtime == runtime
                                         && api.is_none_or(|api| saved.scope.api == api);
                                     if belongs
-                                        && !page
-                                            .iter()
-                                            .any(|r| r.cwd == saved.row.cwd && r.id == saved.row.id)
+                                        && !page.iter().any(|r| {
+                                            r.row.cwd == saved.row.cwd
+                                                && r.scope == saved.scope
+                                                && r.row.id == saved.row.id
+                                                && r.available_route == saved.available_route
+                                        })
                                     {
-                                        page.push(saved.row.clone());
+                                        page.push(saved.clone());
                                     }
                                 }
                             }
                             s.discovery.replace(runtime, api, page);
                         }
+                        s.discovery.index_history();
                         for message in errors {
                             eprintln!("Could not discover saved sessions: {message}");
                         }
@@ -979,8 +1108,24 @@ impl Host {
                 let row = store.threads().get(index)?;
                 store.origin(&row.id).cloned()
             }
-            Location::Hosted(index) => self.discovery.hosted.get(index)?.origin.clone(),
-            Location::Saved(_) | Location::PinnedCache(_) => None,
+            Location::Hosted(index) => self
+                .discovery
+                .hosted
+                .get(index)?
+                .saved
+                .origin
+                .as_deref()
+                .cloned(),
+            Location::Saved(index) => self.discovery.rows.get(index)?.origin.as_deref().cloned(),
+            Location::PinnedCache(index) => {
+                let saved = self.discovery.pinned_cache.get(index)?;
+                let key = ThreadMetaKey::new(
+                    saved.row.cwd.clone(),
+                    saved.scope.runtime,
+                    saved.row.id.clone(),
+                );
+                self.sidebar.thread(&key)?.cached_origin.clone()
+            }
         }
     }
 
@@ -1071,7 +1216,12 @@ impl Host {
         for saved in &self.discovery.rows {
             if saved.row.cwd == project
                 && saved.row.id == id
-                && route.is_none_or(|route| saved.scope.matches(route))
+                && route.is_none_or(|route| {
+                    saved
+                        .available_route
+                        .as_ref()
+                        .map_or_else(|| saved.scope.matches(route), |verified| route == verified)
+                })
             {
                 return Some((saved.row.clone(), saved.scope));
             }
@@ -1112,7 +1262,7 @@ impl Host {
         children: &HashMap<&Key, Vec<(&Key, i64, Location)>>,
         linked: &HashMap<&Key, Vec<&LinkedWorkerSummary>>,
         cx: &App,
-        out: &mut HashMap<(PathBuf, String), Tree>,
+        out: &mut HashMap<WorkerKey, Tree>,
     ) -> Tree {
         let mut total = Tree::default();
         for (child, ts, loc) in children.get(key).into_iter().flatten() {
@@ -1124,8 +1274,16 @@ impl Host {
             total.running += below.running + usize::from(running);
             total.waiting += below.waiting + usize::from(own == Some("Needs you"));
             total.latest_activity = total.latest_activity.max(*ts).max(below.latest_activity);
-            if running {
-                total.first_running.get_or_insert_with(|| child.2.clone());
+            if running
+                && total.first_running.is_none()
+                && let Some((row, project, scope)) = self.located(*loc, cx)
+            {
+                total.first_running = Some(ParentLink {
+                    project: project.to_path_buf(),
+                    route: self.project_row_state(project, row, scope, cx).0,
+                    id: row.id.clone(),
+                    title: Some(row.title().to_owned()),
+                });
             }
             if let Some(first) = below.first_running {
                 total.first_running.get_or_insert(first);
@@ -1136,7 +1294,7 @@ impl Host {
             linked.get(key).map(Vec::as_slice).unwrap_or_default(),
         );
         if total.children > 0 {
-            out.insert((key.0.clone(), key.2.clone()), total.clone());
+            out.insert((key.0.clone(), key.1, key.2.clone()), total.clone());
         }
         total
     }
@@ -1151,25 +1309,24 @@ impl Host {
     ) {
         let project = link.project.clone();
         let id = link.id.clone();
-        let selected = owner
-            .read(cx)
+        let pane = owner.read(cx);
+        let selected = pane
             .store
             .as_ref()
             .and_then(|s| s.selected())
-            .map(str::to_owned);
+            .map(|id| (pane.project.clone(), (&pane.route).into(), id.to_owned()));
         // The target may be a worker folded under the session being viewed, or under
         // any other folded ancestor. Unfold the whole chain so its row shows.
         let mut unfolded = selected.is_some_and(|selected| {
-            self.discovery
-                .fold_overrides
-                .insert((project.clone(), selected), true)
-                != Some(true)
+            self.discovery.fold_overrides.insert(selected, true) != Some(true)
         });
-        unfolded |= unfold_ancestors(
-            &self.discovery.parents,
-            &mut self.discovery.fold_overrides,
-            (project.clone(), id.clone()),
-        );
+        if let Some(route) = &link.route {
+            unfolded |= unfold_ancestors(
+                &self.discovery.parents,
+                &mut self.discovery.fold_overrides,
+                (project.clone(), route.into(), id.clone()),
+            );
+        }
         if unfolded {
             self.discovery.revision += 1;
             self.index_catalog(cx);
@@ -1182,9 +1339,17 @@ impl Host {
             self.index_catalog(cx);
             found = self.find_row(&project, &id, link.route.as_ref(), cx);
         }
-        if let Some((row, scope)) = found {
-            self.activate_row(project, scope, row, window, cx);
-        } else if let Some(route) = link.route {
+        if let Some(route) = link.route {
+            if let Some((row, _)) = found {
+                self.show_thread(
+                    HostScope { project, route },
+                    Some(id),
+                    Some(row),
+                    window,
+                    cx,
+                );
+                return;
+            }
             // Discovery has not listed the parent yet. Its recorded scope is
             // enough to open the right workbench and select the session there.
             let row = ThreadRow {
@@ -1204,6 +1369,8 @@ impl Host {
                 activity_order: 0,
             };
             self.open_catalog(project, row, route, window, cx);
+        } else if let Some((row, scope)) = found {
+            self.activate_row(project, scope, row, window, cx);
         }
     }
 
@@ -1220,7 +1387,7 @@ impl Host {
             pane.store
                 .as_ref()
                 .and_then(|s| s.selected())
-                .map(|id| (pane.project.clone(), id.to_owned()))
+                .map(|id| (pane.project.clone(), (&pane.route).into(), id.to_owned()))
         };
         let host = self
             .workspace
@@ -1272,6 +1439,8 @@ impl Host {
             {
                 pinned_cache.push(Saved {
                     row: meta.cached_row(&key),
+                    origin: None,
+                    available_route: None,
                     scope: Scope {
                         runtime: key.runtime,
                         api: meta.cached_api.unwrap_or(false),
@@ -1323,14 +1492,13 @@ impl Host {
             }
             let custom_title = meta.and_then(|m| m.custom_title.as_deref());
             let project_path = project.to_string_lossy();
-            let (route, state) = self.project_row_state(project, r, scope, cx);
-            let route = route.map(|route| route.label()).unwrap_or_default();
-            let group = crate::defined::group(defined, project);
-            let in_scope = self
-                .navigator
-                .project
-                .as_ref()
-                .is_none_or(|scope| *scope == group);
+            let (mut owner_route, state) = self.project_row_state(project, r, scope, cx);
+            if let Location::Saved(index) = loc
+                && let Some(verified) = &self.discovery.rows[index].available_route
+            {
+                owner_route = Some(verified.clone());
+            }
+            let route = owner_route.as_ref().map(Route::label).unwrap_or_default();
             let project_name = self
                 .defined_owner(project)
                 .map(|project| project.name.as_str())
@@ -1352,7 +1520,7 @@ impl Host {
             let result = self.result_at(loc, r, cx);
             let running = matches!(state, Some("Running")) || result.is_some();
             let needs = matches!(state, Some("Needs you"));
-            if in_scope && text_match {
+            if text_match {
                 count_keys
                     .entry((
                         project.to_owned(),
@@ -1376,7 +1544,7 @@ impl Host {
                     StatusFilter::Pinned => meta.and_then(|m| m.pinned_at).is_some(),
                 },
             };
-            let matched = in_scope && text_match && status_match;
+            let matched = text_match && status_match;
             let key = (
                 project.to_owned(),
                 scope,
@@ -1402,6 +1570,8 @@ impl Host {
                 order,
                 loc,
                 parent: r.parent_thread_id.clone(),
+                worker: r.worker,
+                route: owner_route,
                 quality,
                 origin: self.origin_at(loc, cx),
                 result,
@@ -1417,27 +1587,6 @@ impl Host {
                 }
             }
         }
-        let mut counts = FilterCounts::default();
-        for (_, running, needs) in count_keys.values() {
-            counts.all += 1;
-            counts.live += usize::from(*running);
-            counts.needs += usize::from(*needs);
-        }
-        // A pinned row outside the text query is not in `count_keys`; count it
-        // through the same metadata the filter reads, over the same rows.
-        counts.pinned = count_keys
-            .keys()
-            .filter(|key| {
-                self.sidebar
-                    .thread(&ThreadMetaKey::new(
-                        key.0.clone(),
-                        key.1.runtime,
-                        key.2.clone(),
-                    ))
-                    .is_some_and(|meta| meta.pinned_at.is_some())
-            })
-            .count();
-        self.discovery.filter_counts = counts;
         let mut all_ordered: Vec<_> = entries.keys().collect();
         all_ordered.sort_unstable_by(|a, b| {
             entries[b]
@@ -1462,70 +1611,106 @@ impl Host {
         // Resolve every parent edge across the full unfiltered catalog first so a worker
         // that matches a filter (`is:running`, `is:waiting`, or search) still stays anchored
         // under its lead conversation even when the lead itself is idle.
-        let by_scope: HashMap<_, _> = entries
-            .keys()
-            .map(|k| ((k.0.clone(), k.1, k.2.clone()), k))
-            .collect();
-        let by_project: HashMap<_, _> = entries
-            .keys()
-            .map(|k| ((k.0.clone(), k.2.clone()), k))
-            .collect();
-        // Jobs a lead dispatched to linked worker hosts nest under it, unless the
-        // receiving session is already a row here.
-        let linked: HashMap<&Key, Vec<&LinkedWorkerSummary>> = entries
+        let by_scope: HashMap<_, _> = all_ordered
             .iter()
-            .filter_map(|(key, entry)| {
-                let workers = linked_children(&entry.linked, |target| {
-                    by_scope.contains_key(&(
-                        target.scope.project.clone(),
-                        Scope {
-                            runtime: target.scope.route.runtime,
-                            api: target.scope.route.is_api(),
-                        },
-                        target.session.clone(),
-                    ))
-                });
-                (!workers.is_empty()).then_some((key, workers))
-            })
+            .rev()
+            .map(|&k| ((k.0.clone(), k.1, k.2.clone()), k))
             .collect();
+        let mut by_project = HashMap::new();
+        let mut by_runtime = HashMap::new();
+        let mut by_route = HashMap::new();
+        for &key in all_ordered.iter().rev() {
+            for runtime in [Some(key.1.runtime), None] {
+                crate::session_forest::record_candidate(
+                    &mut by_project,
+                    (key.0.clone(), key.2.clone(), runtime),
+                    key,
+                );
+            }
+            crate::session_forest::record_candidate(
+                &mut by_runtime,
+                (key.1.runtime, key.2.clone()),
+                key,
+            );
+            if let Some(route) = entries[key].route.as_ref() {
+                by_route.insert((key.0.clone(), route.clone(), key.2.clone()), key);
+            }
+        }
         let mut resolved_parents: HashMap<&Key, &Key> = HashMap::new();
-        let mut links: HashMap<(PathBuf, String), ParentLink> = HashMap::new();
+        let mut links: HashMap<WorkerKey, ParentLink> = HashMap::new();
+        let mut native_results: HashMap<_, Vec<_>> = HashMap::new();
         for &key in &all_ordered {
             let entry = &entries[key];
             let recorded = entry.origin.as_ref().and_then(ParentLink::from_origin);
-            let mut resolved = recorded
-                .as_ref()
-                .and_then(|parent| resolve_parent_key(parent, &by_scope, &by_project));
-            // Native subagent rows carry only a parent thread id in the same project.
-            if recorded.is_none()
-                && entry
-                    .origin
-                    .as_ref()
-                    .is_none_or(|origin| origin.linked.is_none())
+            let mut resolved = recorded.as_ref().and_then(|parent| {
+                resolve_parent_key(
+                    parent,
+                    entry
+                        .origin
+                        .as_ref()
+                        .and_then(|origin| origin.parent.runtime),
+                    &by_route,
+                    &by_project,
+                )
+            });
+            // Native subagents can run in a separate checkout. Keep ambiguous IDs detached.
+            if entry.origin.is_none()
                 && let Some(parent) = &entry.parent
             {
-                resolved = by_scope
-                    .get(&(key.0.clone(), key.1, parent.clone()))
-                    .or_else(|| by_project.get(&(key.0.clone(), parent.clone())))
-                    .copied();
+                resolved = entry
+                    .route
+                    .as_ref()
+                    .and_then(|route| {
+                        by_route
+                            .get(&(key.0.clone(), route.clone(), parent.clone()))
+                            .copied()
+                    })
+                    .or_else(|| {
+                        resolve_native_parent(&key.0, key.1, parent, &by_scope, &by_runtime)
+                    });
             }
             if let Some(parent_key) = resolved.filter(|parent| *parent != key) {
                 resolved_parents.insert(key, parent_key);
+                if entry.origin.is_none()
+                    && key.0 != parent_key.0
+                    && let Some((row, _, _)) = self.located(entry.loc, cx)
+                {
+                    let status = self.status_at(entry.loc, cx);
+                    native_results
+                        .entry((parent_key.0.clone(), parent_key.1, parent_key.2.clone()))
+                        .or_default()
+                        .push(WorkerRow {
+                            target: ParentLink {
+                                project: key.0.clone(),
+                                route: entry.route.clone(),
+                                id: key.2.clone(),
+                                title: Some(row.title().to_owned()),
+                            },
+                            status: status.unwrap_or(if entry.worker {
+                                "Worker"
+                            } else {
+                                "Subagent"
+                            }),
+                            active: matches!(status, Some("Running" | "Needs you")),
+                            billing: entry.route.as_ref().map(Route::label).unwrap_or_default(),
+                            access: if entry.worker {
+                                "Worker".into()
+                            } else {
+                                "Subagent".into()
+                            },
+                            model: row.model.clone(),
+                        });
+                }
             }
             if let Some(mut link) = recorded {
-                if let Some((row, project, scope)) =
-                    resolved.and_then(|k| self.located(entries[k].loc, cx))
-                {
+                if let Some((row, _, _)) = resolved.and_then(|k| self.located(entries[k].loc, cx)) {
                     link.title = Some(row.title().to_owned());
                     if link.route.is_none() {
-                        link.route = self.project_row_state(project, row, scope, cx).0;
+                        link.route = resolved.and_then(|k| entries[k].route.clone());
                     }
                 }
-                links.insert((key.0.clone(), key.2.clone()), link);
-            } else if entry
-                .origin
-                .as_ref()
-                .is_none_or(|origin| origin.linked.is_none())
+                links.insert((key.0.clone(), key.1, key.2.clone()), link);
+            } else if entry.origin.is_none()
                 && let Some(parent_id) = &entry.parent
             {
                 let (title, route, project) = resolved
@@ -1541,7 +1726,7 @@ impl Host {
                         },
                     );
                 links.insert(
-                    (key.0.clone(), key.2.clone()),
+                    (key.0.clone(), key.1, key.2.clone()),
                     ParentLink {
                         project,
                         route,
@@ -1551,11 +1736,113 @@ impl Host {
                 );
             }
         }
+        let mut project_roots = HashMap::new();
+        if self.navigator.project.is_some() {
+            let unfiltered: Vec<_> = all_ordered
+                .iter()
+                .map(|&key| {
+                    (
+                        key,
+                        resolved_parents.get(key).copied(),
+                        entries[key].subordinate(),
+                        true,
+                    )
+                })
+                .collect();
+            project_roots.extend(
+                crate::session_forest::project(&unfiltered)
+                    .into_iter()
+                    .map(|row| (all_ordered[row.index], all_ordered[row.root])),
+            );
+        }
+        let in_project = |key: &Key| {
+            self.navigator.project.as_ref().is_none_or(|scope| {
+                *scope == crate::defined::group(defined, &key.0)
+                    || project_roots
+                        .get(key)
+                        .is_some_and(|root| *scope == crate::defined::group(defined, &root.0))
+            })
+        };
+        count_keys.retain(|key, _| in_project(key));
+        let mut counts = FilterCounts::default();
+        for (_, running, needs) in count_keys.values() {
+            counts.all += 1;
+            counts.live += usize::from(*running);
+            counts.needs += usize::from(*needs);
+        }
+        // A pinned row outside the text query is not in `count_keys`; count it
+        // through the same metadata the filter reads, over the same rows.
+        counts.pinned = count_keys
+            .keys()
+            .filter(|key| {
+                self.sidebar
+                    .thread(&ThreadMetaKey::new(
+                        key.0.clone(),
+                        key.1.runtime,
+                        key.2.clone(),
+                    ))
+                    .is_some_and(|meta| meta.pinned_at.is_some())
+            })
+            .count();
+        self.discovery.filter_counts = counts;
+        // A receiving catalog row replaces the dispatch roster entry only when
+        // its actual local edge already points to this lead.
+        let workspace = self.workspace.as_ref().and_then(WeakEntity::upgrade);
+        let host_id = self.link.remote().map(|host| host.id.as_str());
+        let linked: HashMap<&Key, Vec<&LinkedWorkerSummary>> = entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                let workers: Vec<_> = linked_children(&entry.linked, |worker, target| {
+                    let child = by_scope.get(&(
+                        target.scope.project.clone(),
+                        Scope {
+                            runtime: target.scope.route.runtime,
+                            api: target.scope.route.is_api(),
+                        },
+                        target.session.clone(),
+                    ));
+                    child
+                        .and_then(|child| resolved_parents.get(child))
+                        .is_some_and(|parent| *parent == key)
+                        && workspace.as_ref().is_some_and(|workspace| {
+                            workspace
+                                .read(cx)
+                                .linked_session(&worker.host, &target.scope, &target.session, cx)
+                                .is_some_and(|destination| destination.host.as_deref() == host_id)
+                        })
+                })
+                .into_iter()
+                .filter(|worker| {
+                    let (running, waiting) = linked_activity(worker);
+                    let status_match = match status_filter {
+                        Some(StatusFilter::Running) => running,
+                        Some(StatusFilter::Waiting) => waiting,
+                        Some(StatusFilter::Finished) => !running && !waiting,
+                        Some(StatusFilter::Pinned) => false,
+                        None => true,
+                    };
+                    status_match
+                        && (query.is_empty()
+                            || entry.matched
+                            || matches_all_words(
+                                &query,
+                                [
+                                    worker.title.as_deref().unwrap_or("Worker"),
+                                    worker.name.as_str(),
+                                    worker.status_label(),
+                                    &worker.route.label(),
+                                ],
+                            ))
+                })
+                .collect();
+                (!workers.is_empty()).then_some((key, workers))
+            })
+            .collect();
         let mut just_finished = Vec::new();
         let mut matched_main: HashSet<&Key> = HashSet::new();
         for &key in &all_ordered {
             let entry = &entries[key];
-            if !entry.matched {
+            if !entry.matched || !in_project(key) {
                 continue;
             }
             if running_only {
@@ -1569,54 +1856,86 @@ impl Host {
                 matched_main.insert(key);
             }
         }
-        just_finished.sort_by_key(|(_, completed_at)| std::cmp::Reverse(*completed_at));
-        let mut kept_main: HashSet<&Key> = matched_main.clone();
-        if filtering || self.navigator.project.is_some() {
-            for &key in &matched_main {
-                let mut cursor = key;
-                for _ in 0..entries.len() {
-                    let Some(&parent_key) = resolved_parents.get(cursor) else {
-                        break;
-                    };
-                    if self.navigator.project.as_ref().is_some_and(|scope| {
-                        *scope != crate::defined::group(defined, &parent_key.0)
-                    }) || !kept_main.insert(parent_key)
-                    {
-                        break;
-                    }
-                    cursor = parent_key;
-                }
-            }
+        if filtering {
+            matched_main.extend(linked.keys().copied().filter(|lead| in_project(lead)));
         }
+        just_finished.sort_by_key(|(_, completed_at)| std::cmp::Reverse(*completed_at));
+        const VISIBLE_RESULTS: usize = 4;
+        let has_more_finished = just_finished.len() > VISIBLE_RESULTS;
+        just_finished.truncate(VISIBLE_RESULTS);
+        // Keep finished workers in their branch, including when their lead is idle.
+        let finished_workers: HashSet<_> = just_finished
+            .iter()
+            .filter(|(key, _)| entries[key].subordinate())
+            .map(|(key, _)| *key)
+            .collect();
+        matched_main.extend(&finished_workers);
+        let forest: Vec<_> = all_ordered
+            .iter()
+            .map(|&key| {
+                (
+                    key,
+                    resolved_parents.get(key).copied(),
+                    entries[key].subordinate(),
+                    matched_main.contains(key),
+                )
+            })
+            .collect();
+        let mut projected = crate::session_forest::project(&forest);
+        let kept: HashSet<_> = projected.iter().map(|row| all_ordered[row.index]).collect();
+        just_finished.retain(|(key, _)| !kept.contains(key) && !entries[key].subordinate());
+        projected.sort_unstable_by_key(|row| row.index);
         let mut roots = Vec::new();
+        let mut detached = Vec::new();
         let mut children = HashMap::new();
-        let mut parents: HashMap<(PathBuf, String), (PathBuf, String)> = HashMap::new();
-        for &key in &all_ordered {
-            if !kept_main.contains(key) {
-                continue;
-            }
+        let mut branch_pins: HashMap<&Key, (i64, i64)> = HashMap::new();
+        let mut branch_sections: HashMap<&Key, String> = HashMap::new();
+        let mut parents: HashMap<WorkerKey, WorkerKey> = HashMap::new();
+        let mut open_for_context = HashSet::new();
+        for row in projected {
+            let key = all_ordered[row.index];
             let entry = &entries[key];
             let node = (key, entry.order.0, entry.loc);
-            let mkey = ThreadMetaKey::new(key.0.clone(), key.1.runtime, key.2.clone());
-            let promoted = self.sidebar.thread(&mkey).is_some_and(|m| {
-                m.pinned_at.is_some()
-                    || m.section
-                        .as_deref()
-                        .is_some_and(|id| self.sidebar.sections.iter().any(|s| s.id == id))
-            });
-            let parent_key = resolved_parents
-                .get(key)
-                .copied()
-                .filter(|parent| kept_main.contains(parent));
-            if !promoted && let Some(parent_key) = parent_key {
-                parents.insert(
-                    (node.0.0.clone(), node.0.2.clone()),
-                    (parent_key.0.clone(), parent_key.2.clone()),
-                );
-                children
-                    .entry(parent_key)
-                    .or_insert_with(Vec::new)
-                    .push(node);
+            let root = all_ordered[row.root];
+            let meta_key = ThreadMetaKey::new(key.0.clone(), key.1.runtime, key.2.clone());
+            if !row.detached
+                && let Some(meta) = self.sidebar.thread(&meta_key)
+            {
+                if let Some(pinned) = meta.pinned_at {
+                    let rank = (meta.order.unwrap_or(i64::MAX), -pinned.saturating_abs());
+                    branch_pins
+                        .entry(root)
+                        .and_modify(|p| *p = (*p).min(rank))
+                        .or_insert(rank);
+                }
+                if let Some(section) = meta
+                    .section
+                    .as_ref()
+                    .filter(|id| self.sidebar.sections.iter().any(|s| &s.id == *id))
+                {
+                    let slot = branch_sections
+                        .entry(root)
+                        .or_insert_with(|| section.clone());
+                    if root == key {
+                        slot.clone_from(section);
+                    }
+                }
+            }
+            if let Some(parent) = row.parent {
+                let parent = all_ordered[parent];
+                let parent_identity = (parent.0.clone(), parent.1, parent.2.clone());
+                if !matched_main.contains(parent)
+                    || self
+                        .sidebar
+                        .thread(&meta_key)
+                        .is_some_and(|meta| meta.pinned_at.is_some() || meta.section.is_some())
+                {
+                    open_for_context.insert(parent_identity.clone());
+                }
+                parents.insert((key.0.clone(), key.1, key.2.clone()), parent_identity);
+                children.entry(parent).or_insert_with(Vec::new).push(node);
+            } else if row.detached {
+                detached.push(node);
             } else {
                 roots.push(node);
             }
@@ -1624,42 +1943,58 @@ impl Host {
         // Counts cover the whole tree, folded or not, so a collapsed parent can still
         // say what is running under it.
         let mut tree = HashMap::new();
-        for (key, _, _) in &roots {
+        for (key, _, _) in roots.iter().chain(&detached) {
             self.walk_tree(key, &children, &linked, cx, &mut tree);
         }
-        let worker_results = self.discovery.worker_results();
+        let worker_results = self.discovery.worker_results(|origin| {
+            let parent = ParentLink::from_origin(origin)?;
+            let key = resolve_parent_key(&parent, origin.parent.runtime, &by_route, &by_project)?;
+            Some(HostScope {
+                project: key.0.clone(),
+                route: entries[key].route.clone()?,
+            })
+        });
+        let origins = all_ordered
+            .iter()
+            .rev()
+            .filter_map(|key| {
+                Some((
+                    (key.0.clone(), key.1, key.2.clone()),
+                    entries[*key].origin.clone()?,
+                ))
+            })
+            .collect();
         self.workers.update(cx, |index, cx| {
-            if index.results != worker_results {
-                index.results = worker_results;
-                cx.notify();
-            }
+            let changed = index.results != worker_results
+                || index.native_results != native_results
+                || index.parents != links;
+            index.results = worker_results;
+            index.native_results = native_results;
             index.trees = tree;
             index.parents = links;
+            index.origins = origins;
+            if changed {
+                cx.notify();
+            }
         });
         let selected_ancestors = active_selection
             .map(|sel| ancestor_chain(&parents, sel))
             .unwrap_or_default();
         self.discovery.parents = parents;
         self.discovery.selected_ancestors = selected_ancestors;
+        self.discovery.selected_ancestors.extend(open_for_context);
         let tree_snapshot = self.workers.read(cx).trees.clone();
         // Roll newest descendant activity onto each root so a lead whose workers are
         // actively working stays near the top of its folder even when folded.
         for (key, timestamp, _) in &mut roots {
-            if let Some(sub) = tree_snapshot.get(&(key.0.clone(), key.2.clone())) {
+            if let Some(sub) = tree_snapshot.get(&(key.0.clone(), key.1, key.2.clone())) {
                 *timestamp = (*timestamp).max(sub.latest_activity);
             }
         }
         let mut pinned_roots = Vec::new();
         let mut unpinned_roots = Vec::new();
         for root in roots {
-            let mkey =
-                ThreadMetaKey::new((root.0).0.clone(), (root.0).1.runtime, (root.0).2.clone());
-            if let Some(pinned_at) = self.sidebar.thread(&mkey).and_then(|m| m.pinned_at) {
-                let order = self
-                    .sidebar
-                    .thread(&mkey)
-                    .and_then(|m| m.order)
-                    .unwrap_or(i64::MAX);
+            if let Some(&(order, pinned_at)) = branch_pins.get(root.0) {
                 pinned_roots.push((order, pinned_at, root));
             } else {
                 unpinned_roots.push(root);
@@ -1668,7 +2003,7 @@ impl Host {
         // Pinned threads sort by explicit order first, then most recently pinned first.
         pinned_roots.sort_by(|a, b| {
             a.0.cmp(&b.0)
-                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| (b.2).1.cmp(&(a.2).1))
         });
         let mut children = nest_linked(
@@ -1709,7 +2044,7 @@ impl Host {
                 depth,
                 is_last_child,
                 result: unseen_results.get(key).map(|result| result.outcome),
-                in_finished_shelf,
+                in_finished_shelf: in_finished_shelf || finished_workers.contains(key),
             });
             *ordinal += 1;
         };
@@ -1732,7 +2067,7 @@ impl Host {
             let Branch::Thread(key) = node else {
                 return false;
             };
-            let fold_key = (key.0.clone(), key.2.clone());
+            let fold_key = (key.0.clone(), key.1, key.2.clone());
             tree_snapshot
                 .get(&fold_key)
                 .is_some_and(|sub| self.discovery.is_branch_expanded(&fold_key, sub, filtering))
@@ -1762,8 +2097,7 @@ impl Host {
                 },
             );
         };
-        let node_rollup = |nodes: &[(&Key, i64, Location)],
-                           tree: &HashMap<(PathBuf, String), Tree>| {
+        let node_rollup = |nodes: &[(&Key, i64, Location)], tree: &HashMap<WorkerKey, Tree>| {
             let mut running = 0;
             let mut waiting = 0;
             for (key, _, loc) in nodes {
@@ -1773,7 +2107,7 @@ impl Host {
                 } else if own == Some("Needs you") {
                     waiting += 1;
                 }
-                if let Some(sub) = tree.get(&(key.0.clone(), key.2.clone())) {
+                if let Some(sub) = tree.get(&(key.0.clone(), key.1, key.2.clone())) {
                     running += sub.running;
                     waiting += sub.waiting;
                 }
@@ -1892,17 +2226,7 @@ impl Host {
                 let mut by_section: HashMap<String, Vec<(&Key, i64, Location)>> = HashMap::new();
                 let mut by_group: HashMap<Group, Vec<(&Key, i64, Location)>> = HashMap::new();
                 for root in unpinned_roots {
-                    let mkey = ThreadMetaKey::new(
-                        (root.0).0.clone(),
-                        (root.0).1.runtime,
-                        (root.0).2.clone(),
-                    );
-                    if let Some(sec_id) = self
-                        .sidebar
-                        .thread(&mkey)
-                        .and_then(|m| m.section.clone())
-                        .filter(|id| self.sidebar.sections.iter().any(|s| &s.id == id))
-                    {
+                    if let Some(sec_id) = branch_sections.get(root.0).cloned() {
                         by_section.entry(sec_id).or_default().push(root);
                     } else {
                         by_group
@@ -2100,10 +2424,17 @@ impl Host {
                 }
             }
         }
+        if !detached.is_empty() {
+            catalog.push(CatalogEntry::NavigatorHeading(
+                "Workers without a visible lead",
+            ));
+            for node in detached {
+                push_tree(&mut catalog, &mut children, &mut ordinal, node);
+            }
+        }
         if !just_finished.is_empty() {
-            const VISIBLE_RESULTS: usize = 4;
             catalog.push(CatalogEntry::JustFinished);
-            for (key, completed_at) in just_finished.iter().take(VISIBLE_RESULTS) {
+            for (key, completed_at) in &just_finished {
                 push_thread(
                     &mut catalog,
                     &mut ordinal,
@@ -2114,9 +2445,9 @@ impl Host {
                     true,
                 );
             }
-            if just_finished.len() > VISIBLE_RESULTS {
-                catalog.push(CatalogEntry::ViewFinished);
-            }
+        }
+        if has_more_finished {
+            catalog.push(CatalogEntry::ViewFinished);
         } else if running_only && catalog.is_empty() {
             catalog.push(CatalogEntry::NoRunning);
         }
@@ -2178,7 +2509,7 @@ mod linked_worker_tests {
             job(2, "running", Some("remote")),
             job(3, "starting", None),
         ];
-        let nested = linked_children(&roster, |target| target.session == "here");
+        let nested = linked_children(&roster, |_, target| target.session == "here");
         assert_eq!(
             nested.iter().map(|w| w.job).collect::<Vec<_>>(),
             [2, 3],
@@ -2391,8 +2722,12 @@ mod unfold_tests {
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
-    fn key(id: &str) -> (PathBuf, String) {
-        (PathBuf::from("/work/app"), id.to_owned())
+    fn key(id: &str) -> super::WorkerKey {
+        (
+            PathBuf::from("/work/app"),
+            (&super::Route::CODEX_SUBSCRIPTION).into(),
+            id.to_owned(),
+        )
     }
 
     #[test]
@@ -2452,6 +2787,19 @@ mod unfold_tests {
     }
 
     #[test]
+    fn opening_a_worker_preserves_the_fold_of_a_namesake_lead_in_another_runtime() {
+        let lead = key("lead");
+        let mut namesake = lead.clone();
+        namesake.1.runtime = super::Runtime::Claude;
+        let worker = key("worker");
+        let parents = HashMap::from([(worker.clone(), lead.clone())]);
+        let mut overrides = HashMap::from([(lead.clone(), false), (namesake.clone(), false)]);
+        assert!(unfold_ancestors(&parents, &mut overrides, worker));
+        assert_eq!(overrides.get(&lead), Some(&true));
+        assert_eq!(overrides.get(&namesake), Some(&false));
+    }
+
+    #[test]
     fn reports_nothing_to_do_when_ancestors_are_already_expanded() {
         let parents = HashMap::from([(key("G"), key("C"))]);
         let mut overrides = HashMap::from([(key("C"), true), (key("X"), false)]);
@@ -2478,7 +2826,12 @@ mod unfold_tests {
             running: 1,
             waiting: 0,
             latest_activity: 100,
-            first_running: Some("w1".into()),
+            first_running: Some(super::ParentLink {
+                project: "/work/app".into(),
+                route: Some(super::Route::CODEX_SUBSCRIPTION),
+                id: "w1".into(),
+                title: None,
+            }),
         };
         // Quietly running or idle workers fold cleanly under the lead by default.
         assert!(!branch_expanded(
@@ -2663,19 +3016,22 @@ mod tests {
             runtime: Runtime::Codex,
             api: true,
         };
-        let row = || {
-            serde_json::from_value::<ThreadRow>(
+        let row = |scope| super::Saved {
+            row: serde_json::from_value::<ThreadRow>(
                 serde_json::json!({"id":"duplicate","cwd":project,"modelProvider":"openai"}),
             )
-            .unwrap()
+            .unwrap(),
+            scope,
+            origin: None,
+            available_route: None,
         };
-        library.replace(Runtime::Codex, Some(false), vec![row()]);
-        library.replace(Runtime::Codex, Some(true), vec![row()]);
+        library.replace(Runtime::Codex, Some(false), vec![row(native)]);
+        library.replace(Runtime::Codex, Some(true), vec![row(relay)]);
         library.replace(Runtime::Codex, Some(false), vec![]);
         assert_eq!(library.rows.len(), 1);
         assert!(library.removed(project, native, "duplicate"));
         assert!(!library.removed(project, relay, "duplicate"));
-        library.replace(Runtime::Codex, Some(false), vec![row()]);
+        library.replace(Runtime::Codex, Some(false), vec![row(native)]);
         assert!(!library.removed(project, native, "duplicate"));
         assert_eq!(library.rows.len(), 2);
     }
@@ -2897,6 +3253,8 @@ mod parent_link_tests {
                     Location::Saved(0)
                 },
                 parent: host.then(|| "p".to_owned()),
+                worker: host,
+                route: None,
                 quality: (true, !host, false, false, false, false, 0),
                 origin: host.then(|| {
                     origin(
@@ -2961,7 +3319,7 @@ mod parent_link_tests {
         let mut discovery = super::Discovery::default();
         let key = (parent, "p".to_owned());
         assert!(discovery.live_event(CatalogEvent::Update(worker.clone(), view.clone())));
-        let results = discovery.worker_results();
+        let results = discovery.worker_results(|_| None);
         let result = &results[&key][0];
         assert_eq!(result.target.project, worker.project);
         assert_eq!(result.target.route.as_ref(), Some(&worker.route));
@@ -2971,7 +3329,7 @@ mod parent_link_tests {
 
         view.status = "failed".into();
         assert!(discovery.live_event(CatalogEvent::Update(worker, view)));
-        let results = discovery.worker_results();
+        let results = discovery.worker_results(|_| None);
         assert_eq!(results[&key][0].status, "Failed");
         assert!(!results[&key][0].active);
     }
@@ -2991,7 +3349,171 @@ mod parent_link_tests {
     }
 
     #[test]
-    fn a_recorded_parent_resolves_across_projects_before_the_same_project_fallback() {
+    fn cold_workers_panel_uses_the_recorded_route_and_live_status_replaces_history() {
+        use crate::platform::{CatalogEvent, DiscoveredSession};
+        use ox_desk_core::host_protocol::{Scope as HostScope, SessionView};
+        let stamp = crate::session_forest::worker_stamp(Runtime::Claude, Runtime::Codex);
+        let parent = stamp.parent.scope.clone().unwrap();
+        let worker = HostScope {
+            project: "/review".into(),
+            route: Route::codex_api("vendor/review".into()),
+        };
+        let mut stamp = stamp;
+        stamp.route = worker.route.clone();
+        let mut view = SessionView {
+            id: "worker".into(),
+            title: "Review".into(),
+            parent: Some("lead".into()),
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({"origin":stamp, "worker":true,
+                "row":{"id":"worker", "cwd":worker.project, "modelProvider":"codeox", "model":"vendor/review"}}),
+        };
+        let mut discovery = super::Discovery::default();
+        discovery.replace(
+            Runtime::Codex,
+            Some(true),
+            vec![
+                DiscoveredSession::from_view(&worker, view.clone())
+                    .unwrap()
+                    .into(),
+            ],
+        );
+        discovery.index_history();
+        let saved = &discovery.rows[0];
+        assert_eq!(
+            discovery.historical_route(&worker.project, saved.scope, &saved.row),
+            Some(&worker.route)
+        );
+        assert_eq!(saved.origin.as_deref(), Some(&stamp));
+        let key = (parent, "lead".to_owned());
+        let results = discovery.worker_results(|_| None);
+        assert_eq!(results[&key].len(), 1);
+        assert_eq!(results[&key][0].target.route.as_ref(), Some(&worker.route));
+        assert_eq!(results[&key][0].status, "Open");
+        // A live update for the same session provides status and keeps one row in the panel.
+        view.detail["owned"] = true.into();
+        view.status = "running".into();
+        discovery.live_event(CatalogEvent::Update(worker, view));
+        let results = discovery.worker_results(|_| None);
+        assert_eq!(results[&key].len(), 1);
+        assert_eq!(results[&key][0].status, "Running");
+    }
+
+    #[test]
+    fn sidebar_and_back_to_lead_follow_all_worker_harness_pairs_across_checkouts() {
+        use crate::session_forest::record_candidate;
+        for parent in crate::session_forest::worker_runtimes() {
+            for child in crate::session_forest::worker_runtimes() {
+                let mut stamp = crate::session_forest::worker_stamp(parent, child);
+                let scope = stamp.parent.scope.clone().unwrap();
+                let other = if parent == Runtime::Codex {
+                    Runtime::Claude
+                } else {
+                    Runtime::Codex
+                };
+                let mut right = ParentLink::from_origin(&stamp).unwrap();
+                right.title = Some("Correct lead".into());
+                let wrong = ParentLink {
+                    route: Some(other.route(None)),
+                    ..right.clone()
+                };
+                let worker = ox_desk_core::host_protocol::Scope {
+                    project: "/review".into(),
+                    route: stamp.route.clone(),
+                };
+                let mut directory = super::Discovery::default();
+                let update = |stamp: &Origin| {
+                    crate::platform::CatalogEvent::Update(
+                        worker.clone(),
+                        ox_desk_core::host_protocol::SessionView {
+                            id: "worker".into(),
+                            title: "Review".into(),
+                            parent: None,
+                            status: "running".into(),
+                            updated_at: 1,
+                            capabilities: vec![],
+                            detail: serde_json::json!({"owned":true,"origin":stamp,
+                            "row":{"id":"worker","cwd":worker.project,"modelProvider":"fixture"}}),
+                        },
+                    )
+                };
+                directory.live_event(update(&stamp));
+                let results = directory.worker_results(|_| panic!("exact scope is authoritative"));
+                let target = &results[&(scope.clone(), "lead".into())][0].target;
+                assert_eq!(
+                    (&target.project, target.route.as_ref()),
+                    (&worker.project, Some(&worker.route))
+                );
+
+                let mut projects = HashMap::new();
+                for lead in [&wrong, &right] {
+                    for runtime in [lead.route.as_ref().map(|r| r.runtime), None] {
+                        record_candidate(
+                            &mut projects,
+                            (lead.project.clone(), lead.id.clone(), runtime),
+                            lead,
+                        );
+                    }
+                }
+                let routes = HashMap::from([(
+                    (scope.project.clone(), scope.route.clone(), "lead".into()),
+                    &right,
+                )]);
+                assert_eq!(
+                    resolve_parent_key(&right, Some(parent), &routes, &projects),
+                    Some(&right)
+                );
+                assert_eq!(
+                    resolve_parent_key(&right, Some(parent), &HashMap::new(), &projects),
+                    None
+                );
+                assert_eq!(
+                    ParentLink::navigable(&stamp, Some(&wrong)).unwrap().route,
+                    Some(scope.route.clone())
+                );
+                stamp.parent.scope = None;
+                let unscoped = ParentLink::from_origin(&stamp).unwrap();
+                assert_eq!(
+                    resolve_parent_key(&unscoped, Some(parent), &routes, &projects),
+                    Some(&right)
+                );
+                assert_eq!(
+                    ParentLink::navigable(&stamp, Some(&right)),
+                    Some(right.clone())
+                );
+                assert_eq!(ParentLink::navigable(&stamp, Some(&wrong)), None);
+                let terminal_scope = |stamp: &Origin| {
+                    let parent = ParentLink::from_origin(stamp)?;
+                    let resolved =
+                        resolve_parent_key(&parent, stamp.parent.runtime, &routes, &projects)?;
+                    Some(ox_desk_core::host_protocol::Scope {
+                        project: resolved.project.clone(),
+                        route: resolved.route.clone()?,
+                    })
+                };
+                directory.live_event(update(&stamp));
+                let panel = directory.worker_results(terminal_scope);
+                assert_eq!(
+                    panel[&(scope.clone(), "lead".into())][0].target,
+                    target.clone()
+                );
+                assert_eq!(panel.len(), 1);
+                stamp.parent.runtime = None;
+                directory.live_event(update(&stamp));
+                assert!(directory.worker_results(terminal_scope).is_empty());
+                assert_eq!(
+                    resolve_parent_key(&unscoped, None, &routes, &projects),
+                    None
+                );
+                assert_eq!(ParentLink::navigable(&stamp, Some(&unscoped)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_recorded_parent_resolves_its_exact_route_in_another_project() {
         let parent = ParentLink::from_origin(&origin(
             Relation::Worker,
             "/work/parent",
@@ -3002,23 +3524,20 @@ mod parent_link_tests {
         let by_scope = HashMap::from([(
             (
                 PathBuf::from("/work/parent"),
-                Scope {
-                    runtime: Runtime::Codex,
-                    api: false,
-                },
+                Route::CODEX_SUBSCRIPTION,
                 "p".to_owned(),
             ),
             "parent-in-other-checkout",
         )]);
         let by_project = HashMap::new();
         assert_eq!(
-            resolve_parent_key(&parent, &by_scope, &by_project),
+            resolve_parent_key(&parent, None, &by_scope, &by_project),
             Some("parent-in-other-checkout")
         );
     }
 
     #[test]
-    fn a_parent_whose_route_is_filtered_away_still_resolves_in_its_project() {
+    fn a_missing_stamped_route_does_not_attach_to_another_session() {
         let parent = ParentLink::from_origin(&origin(
             Relation::Worker,
             "/work/parent",
@@ -3028,12 +3547,74 @@ mod parent_link_tests {
         .unwrap();
         let by_scope = HashMap::new();
         let by_project = HashMap::from([(
-            (PathBuf::from("/work/parent"), "p".to_owned()),
-            "parent-in-this-project",
+            (PathBuf::from("/work/parent"), "p".to_owned(), None),
+            Some("parent-in-this-project"),
         )]);
         assert_eq!(
-            resolve_parent_key(&parent, &by_scope, &by_project),
-            Some("parent-in-this-project")
+            resolve_parent_key(&parent, None, &by_scope, &by_project),
+            None
+        );
+    }
+
+    #[test]
+    fn a_project_only_origin_can_resolve_a_unique_parent_but_rejects_duplicates() {
+        use crate::session_forest::record_candidate;
+        let parent =
+            ParentLink::from_origin(&origin(Relation::Worker, "/work/parent", None, Some("p")))
+                .unwrap();
+        let mut projects = HashMap::new();
+        let key = (
+            parent.project.clone(),
+            parent.id.clone(),
+            Some(Runtime::Codex),
+        );
+        record_candidate(&mut projects, key.clone(), "parent");
+        assert_eq!(
+            resolve_parent_key(&parent, Some(Runtime::Codex), &HashMap::new(), &projects),
+            Some("parent")
+        );
+        record_candidate(&mut projects, key, "another route");
+        assert_eq!(
+            resolve_parent_key(&parent, Some(Runtime::Codex), &HashMap::new(), &projects),
+            None
+        );
+    }
+
+    #[test]
+    fn native_parent_prefers_same_scope_then_a_unique_runtime_id_on_this_host() {
+        use super::resolve_native_parent;
+        use crate::session_forest::record_candidate;
+
+        let checkout = PathBuf::from("/work/worker");
+        let scope = Scope {
+            runtime: Runtime::Codex,
+            api: false,
+        };
+        let mut by_scope = HashMap::new();
+        let mut by_runtime = HashMap::new();
+        record_candidate(
+            &mut by_runtime,
+            (Runtime::Codex, "p".into()),
+            &"another-checkout",
+        );
+        record_candidate(
+            &mut by_runtime,
+            (Runtime::Claude, "p".into()),
+            &"another-runtime",
+        );
+        assert_eq!(
+            resolve_native_parent(&checkout, scope, "p", &by_scope, &by_runtime),
+            Some(&"another-checkout")
+        );
+        record_candidate(&mut by_runtime, (Runtime::Codex, "p".into()), &"duplicate");
+        assert_eq!(
+            resolve_native_parent(&checkout, scope, "p", &by_scope, &by_runtime),
+            None
+        );
+        by_scope.insert((checkout.clone(), scope, "p".into()), &"same-checkout");
+        assert_eq!(
+            resolve_native_parent(&checkout, scope, "p", &by_scope, &by_runtime),
+            Some(&"same-checkout")
         );
     }
 

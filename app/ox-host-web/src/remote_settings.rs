@@ -845,6 +845,7 @@ pub(super) async fn settings(
         if !matches!(
             &request,
             Request::ReadRows
+                | Request::WorkspacePreview { .. }
                 | Request::ReadAdvanced
                 | Request::SaveAdvanced { .. }
                 | Request::Edit { .. }
@@ -911,6 +912,11 @@ fn helper(request: Request) -> Result<Value, String> {
         result.map_err(|_| "Incompatible settings response".to_owned())
     };
     match request {
+        Request::WorkspacePreview { .. } => {
+            let status: protocol::workspace_preview::Status =
+                ox::request(&companion, &path, request)?;
+            encode(serde_json::to_value(status))
+        }
         Request::ReadRows => encode(serde_json::to_value(ox::snapshot(&companion, &path)?)),
         Request::ReadAdvanced => {
             let mut docs: Vec<protocol::Document> = ox::request(&companion, &path, request)?;

@@ -4,6 +4,7 @@
 //! project a session belongs to (`ox_desk_core::projects::owner`), and builds the
 //! `ProjectEdit` requests the phone sends. Nothing here is drawn, so all of it is
 //! tested on the build machine.
+use crate::session_tree::{self, FoldState, ParentLookup, TreeInput, TreeRow};
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
     host_protocol::{
@@ -181,6 +182,8 @@ pub(crate) struct Recent {
     pub live: bool,
     pub role: crate::session_tree::Role,
     pub parent_hint: Option<String>,
+    pub parent: Option<ParentLookup>,
+    pub handoff: bool,
 }
 
 /// The same all-words search used in Activity, including every checkout a project owns.
@@ -199,7 +202,42 @@ pub(crate) fn project_matches(needle: &str, project: &Project) -> bool {
     )
 }
 
+/// Signed launch origins, native parent IDs and legacy worker flags can reach
+/// a client in different updates. Use the most specific evidence for this ID.
+pub(crate) fn lineage_priority(
+    role: session_tree::Role,
+    parent: Option<&ParentLookup>,
+    handoff: bool,
+) -> (u8, bool) {
+    let priority = if handoff {
+        4
+    } else if matches!(role, session_tree::Role::Worker { job_id: Some(_) }) {
+        3
+    } else if parent.is_some() {
+        2
+    } else {
+        u8::from(role.is_subordinate())
+    };
+    (priority, parent.is_some())
+}
+
 impl Recent {
+    fn inherit_lineage(&mut self, other: Self) {
+        if lineage_priority(other.role, other.parent.as_ref(), other.handoff)
+            > lineage_priority(self.role, self.parent.as_ref(), self.handoff)
+        {
+            self.handoff = other.handoff;
+            self.role = other.role;
+            self.parent = other.parent;
+            self.parent_hint = other.parent_hint;
+        } else if self.parent_hint.is_none()
+            && self.parent == other.parent
+            && self.role == other.role
+        {
+            self.parent_hint = other.parent_hint;
+        }
+    }
+
     pub(crate) fn matches(&self, needle: &str, projects: &[Project]) -> bool {
         if needle.is_empty() {
             return true;
@@ -225,11 +263,17 @@ pub(crate) fn recent_activity(rows: impl IntoIterator<Item = Recent>) -> Vec<Rec
     let mut kept: HashMap<(Scope, String), Recent> = HashMap::new();
     for row in rows {
         let key = (row.scope.clone(), row.id.clone());
-        match kept.get(&key) {
-            Some(old) if old.live && !row.live => {}
-            Some(old) if old.live == row.live && old.updated_at >= row.updated_at => {}
-            _ => {
-                kept.insert(key, row);
+        match kept.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(row);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let current = entry.get_mut();
+                let mut other = row;
+                if (other.live, other.updated_at) > (current.live, current.updated_at) {
+                    std::mem::swap(current, &mut other);
+                }
+                current.inherit_lineage(other);
             }
         }
     }
@@ -240,6 +284,116 @@ pub(crate) fn recent_activity(rows: impl IntoIterator<Item = Recent>) -> Vec<Rec
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.id.cmp(&b.id))
     });
+    rows
+}
+
+pub(crate) enum RecentRow {
+    Section(&'static str, usize),
+    Thread(TreeRow<usize>),
+    OtherWorkers { count: usize, waiting: usize },
+}
+
+impl RecentRow {
+    pub(crate) fn starts_family(&self) -> bool {
+        match self {
+            Self::OtherWorkers { .. } => true,
+            Self::Thread(node) => node.depth == 0 && !node.role.is_subordinate(),
+            Self::Section(..) => false,
+        }
+    }
+}
+
+/// Project ownership and urgency belong to the whole conversation. Searching a
+/// child's title retains its ancestors, including a lead in another checkout.
+pub(crate) fn recent_rows(
+    activity: &[Recent],
+    projects: &[Project],
+    project: Option<&str>,
+    query: &str,
+    fold: &FoldState,
+    show_other_workers: bool,
+) -> Vec<RecentRow> {
+    let query = query.trim();
+    let inputs = activity
+        .iter()
+        .enumerate()
+        .map(|(index, thread)| TreeInput {
+            key: (thread.scope.clone(), thread.id.clone()),
+            item: index,
+            title: thread.title.clone(),
+            role: thread.role,
+            parent: thread.parent.clone(),
+            updated_at: thread.updated_at,
+            running: thread.status == Status::Live,
+            waiting: thread.status == Status::NeedsApproval,
+            matched: thread.matches(query, projects),
+        })
+        .collect();
+    let (tree, _) = session_tree::build_tree(
+        inputs,
+        crate::catalog_rows::Sort::Recent,
+        !query.is_empty(),
+        fold,
+    );
+    let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut roots = [0; 4];
+    let mut detached_waiting = 0;
+    let mut group = 0;
+    let mut include = true;
+    for node in tree {
+        if node.depth == 0 {
+            let thread = &activity[node.item];
+            include = project.is_none_or(|id| {
+                projects::owner(projects, &thread.scope.project).is_some_and(|owner| owner.id == id)
+            });
+            group = if node.role.is_subordinate() {
+                3
+            } else if thread.status == Status::NeedsApproval || node.rollup.waiting > 0 {
+                0
+            } else if thread.status == Status::Live || node.rollup.running > 0 {
+                1
+            } else {
+                2
+            };
+            if include {
+                roots[group] += if group == 3 {
+                    detached_waiting +=
+                        usize::from(thread.status == Status::NeedsApproval) + node.rollup.waiting;
+                    1 + node.rollup.descendants
+                } else {
+                    1
+                };
+            }
+        }
+        if include {
+            groups[group].push(node);
+        }
+    }
+    let mut rows = Vec::new();
+    let [waiting, live, recent, others] = groups;
+    let mut other_rows = Vec::new();
+    if !others.is_empty() {
+        other_rows.push(RecentRow::OtherWorkers {
+            count: roots[3],
+            waiting: detached_waiting,
+        });
+        if show_other_workers || !query.is_empty() {
+            other_rows.extend(others.into_iter().map(RecentRow::Thread));
+        }
+    }
+    if detached_waiting > 0 {
+        rows.append(&mut other_rows);
+    }
+    for ((label, group), count) in [("NEEDS YOU", waiting), ("LIVE", live), ("RECENT", recent)]
+        .into_iter()
+        .zip(roots)
+    {
+        if project.is_some() && count > 0 {
+            rows.push(RecentRow::Section(label, count));
+        }
+        rows.extend(group.into_iter().map(RecentRow::Thread));
+    }
+    rows.append(&mut other_rows);
     rows
 }
 
@@ -646,6 +800,161 @@ mod tests {
             live,
             role: crate::session_tree::Role::Lead,
             parent_hint: None,
+            parent: None,
+            handoff: false,
+        }
+    }
+
+    #[test]
+    fn home_search_and_project_keep_guardian_reviews_under_their_recorded_lead() {
+        use crate::session_tree::Role;
+        let lead = recent("/work/ox", "PR 514", 7, true);
+        let ordinary = recent("/work/ox", "Guardian review", 9, true);
+        let mut guardian = recent("/worker/tree", "guardian-id", 10, false);
+        guardian.title = ordinary.title.clone();
+        guardian.role = Role::Subagent;
+        guardian.parent = Some(ParentLookup::HostScope {
+            scope: lead.scope.clone(),
+            id: lead.id.clone(),
+        });
+        let mut live = guardian.clone();
+        live.live = true;
+        live.role = Role::Lead;
+        live.parent = None;
+        live.status = Status::NeedsApproval;
+        let mut orphan = recent("/work/ox", "unresolved", 11, false);
+        orphan.role = Role::Worker { job_id: Some(12) };
+        let projects = [project("OX", &["/work/ox"])];
+        for duplicates in [
+            [live.clone(), guardian.clone()],
+            [guardian.clone(), live.clone()],
+        ] {
+            let activity = recent_activity(
+                [ordinary.clone(), lead.clone(), orphan.clone()]
+                    .into_iter()
+                    .chain(duplicates),
+            );
+            let worker = activity.iter().find(|r| r.id == "guardian-id").unwrap();
+            assert!(worker.live);
+            assert_eq!(worker.role, Role::Subagent);
+            assert_eq!(worker.parent, guardian.parent);
+            let mut fold = FoldState::default();
+            for project_id in [None, Some("OX")] {
+                let rows = recent_rows(&activity, &projects, project_id, "", &fold, false);
+                let sessions = |rows: &[RecentRow]| {
+                    rows.iter()
+                        .filter_map(|row| match row {
+                            RecentRow::Thread(node) => Some((node.key.1.clone(), node.depth)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    sessions(&rows),
+                    [
+                        ("PR 514".into(), 0),
+                        ("guardian-id".into(), 1),
+                        ("Guardian review".into(), 0)
+                    ]
+                );
+                assert!(matches!(
+                    rows.last(),
+                    Some(RecentRow::OtherWorkers {
+                        count: 1,
+                        waiting: 0
+                    })
+                ));
+                if project_id.is_some() {
+                    assert!(matches!(
+                        rows.first(),
+                        Some(RecentRow::Section("NEEDS YOU", 1))
+                    ));
+                }
+                fold.toggle((lead.scope.clone(), lead.id.clone()), true);
+                assert_eq!(
+                    sessions(&recent_rows(
+                        &activity, &projects, project_id, "", &fold, false
+                    ))
+                    .len(),
+                    2
+                );
+                assert_eq!(
+                    sessions(&recent_rows(
+                        &activity, &projects, project_id, "guardian", &fold, false
+                    )),
+                    sessions(&rows)
+                );
+                let others = recent_rows(&activity, &projects, project_id, "", &fold, true);
+                assert!(
+                    matches!(&others[others.len()-2..], [RecentRow::OtherWorkers { count: 1, waiting: 0 }, RecentRow::Thread(node)] if node.key.1=="unresolved")
+                );
+                assert_eq!(others.iter().filter(|row| row.starts_family()).count(), 3);
+                fold.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn an_unattached_approval_is_actionable_on_the_first_page_of_home_and_projects() {
+        let projects = [project("OX", &["/work/ox"])];
+        let mut orphan = recent("/work/ox", "orphan", 1, true);
+        orphan.role = session_tree::Role::Subagent;
+        let mut child = recent("/work/ox", "review", 0, true);
+        child.role = session_tree::Role::Subagent;
+        child.status = Status::NeedsApproval;
+        child.parent = Some(ParentLookup::HostScope {
+            scope: orphan.scope.clone(),
+            id: orphan.id.clone(),
+        });
+        let activity = recent_activity(
+            (0..12)
+                .map(|i| recent("/work/ox", &format!("lead-{i}"), i + 5, true))
+                .chain([orphan, child]),
+        );
+        for project in [None, Some("OX")] {
+            let rows = recent_rows(
+                &activity,
+                &projects,
+                project,
+                "",
+                &FoldState::default(),
+                false,
+            );
+            assert!(matches!(
+                rows.first(),
+                Some(RecentRow::OtherWorkers {
+                    count: 2,
+                    waiting: 1
+                })
+            ));
+            let expanded = recent_rows(
+                &activity,
+                &projects,
+                project,
+                "",
+                &FoldState::default(),
+                true,
+            );
+            assert!(
+                matches!(&expanded[..3], [RecentRow::OtherWorkers { waiting: 1, .. }, RecentRow::Thread(parent), RecentRow::Thread(child)] if parent.key.1 == "orphan" && child.key.1 == "review" && child.depth == 1)
+            );
+            assert!(session_tree::other_workers_label(2, 1).contains("Needs you"));
+        }
+    }
+
+    #[test]
+    fn signed_handoff_wins_over_an_incomplete_duplicate_worker_record() {
+        let mut handoff = recent("/w", "handoff", 1, false);
+        handoff.handoff = true;
+        let mut live = recent("/w", "handoff", 2, true);
+        live.role = session_tree::Role::Worker { job_id: None };
+        for duplicates in [
+            [live.clone(), handoff.clone()],
+            [handoff.clone(), live.clone()],
+        ] {
+            let rows = recent_activity(duplicates);
+            assert!(rows[0].live && rows[0].handoff);
+            assert_eq!(rows[0].role, session_tree::Role::Lead);
         }
     }
 

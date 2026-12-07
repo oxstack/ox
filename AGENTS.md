@@ -427,6 +427,7 @@ Every UI change in `app/ox-desktop` and `app/ox-mobile` follows
   view. Tabs, choices, and selectors always use uniform-height segmented/choice
   controls (never `primary = selected`). Confirmations apply only to
   irreversible harm and require a user setting to disable them.
+- **Session lists:** Keep workers, native subagents and automated reviews under their recorded lead on every platform, including search and project views. Keep unresolved workers in a separate group. Verify every ordered pair of worker-capable harnesses for live and saved sessions against the [hierarchy requirements](docs/design-system.md#leads-and-workers-in-session-lists).
 - **Settings:** Place every setting in one of the 4 canonical groups
   (`HOST & FLEET`, `ACCOUNTS & MODELS`, `WORKSPACE`, `ADVANCED`), with live
   Mobile disclosure summaries and non-blocking inline Desktop saves.

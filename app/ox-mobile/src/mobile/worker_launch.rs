@@ -218,11 +218,19 @@ impl Mobile {
             return;
         }
         let task = form.task.read(cx).value();
+        let parent_is_yolo = self.store().is_some_and(|store| {
+            store.applied_ceiling(Some(form.binding.thread())) == Some(Level::Yolo)
+                || store
+                    .displayed_access(Some(form.binding.thread()))
+                    .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+        });
         let request = match (&form.linked, choice) {
             (None, None) => {
                 let Some(route) = &form.local_route else {
                     return;
                 };
+                let yolo_confirmed = form.permission == ModeRequest::Level(Level::Yolo)
+                    || (form.permission == ModeRequest::Inherit && parent_is_yolo);
                 worker_launch::start(
                     form.binding.thread(),
                     route,
@@ -230,6 +238,7 @@ impl Mobile {
                     task.as_ref(),
                     form.mode,
                     form.permission,
+                    yolo_confirmed,
                 )
             }
             (Some(linked), Some(choice))
@@ -387,6 +396,12 @@ impl Mobile {
         let local_route_offered = offered.iter().any(|candidate| candidate == route);
         let on_pick: RouteCallback = Rc::new(|app, picked, _, cx| {
             if let Some(form) = app.editable_worker_form() {
+                if let ModeRequest::Level(level) = form.permission {
+                    let supported = level.for_runtime(picked.runtime);
+                    if supported != level {
+                        form.permission = ModeRequest::Level(supported);
+                    }
+                }
                 form.local_route = Some(picked);
                 form.mode = WorkerMode::Session;
                 cx.notify();
@@ -403,12 +418,20 @@ impl Mobile {
             on_pick,
             cx,
         );
-        let permissions = [
-            ModeRequest::Inherit,
-            ModeRequest::Level(Level::Read),
-            ModeRequest::Level(Level::Write),
-            ModeRequest::Level(Level::Classifier),
-        ];
+        let mut permissions = vec![ModeRequest::Inherit];
+        for level in Level::ALL {
+            if level == level.for_runtime(route.runtime) {
+                permissions.push(ModeRequest::Level(level));
+            }
+        }
+        let parent_is_yolo = self.store().is_some_and(|store| {
+            store.applied_ceiling(Some(form.binding.thread())) == Some(Level::Yolo)
+                || store
+                    .displayed_access(Some(form.binding.thread()))
+                    .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+        });
+        let starts_in_yolo = form.permission == ModeRequest::Level(Level::Yolo)
+            || (form.permission == ModeRequest::Inherit && parent_is_yolo);
         view.child(
             arcade::card(p)
                 .child(
@@ -466,23 +489,43 @@ impl Mobile {
         )
         .child(arcade::section_rule(p, "PERMISSIONS", cx))
         .child(
-            arcade::card(p).children(permissions.into_iter().enumerate().map(
-                |(index, permission)| {
-                    let label = match permission {
-                        ModeRequest::Inherit => "Inherit from conversation",
-                        ModeRequest::Level(level) => level.label(route.runtime),
-                    };
-                    button(("worker-permission", index), label)
-                        .w_full()
-                        .selected(form.permission == permission)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some(form) = app.editable_worker_form() {
-                                form.permission = permission;
-                                cx.notify();
-                            }
-                        }))
-                },
-            )),
+            arcade::card(p)
+                .children(
+                    permissions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, permission)| {
+                            let label = match permission {
+                                ModeRequest::Inherit => "Inherit from conversation",
+                                ModeRequest::Level(level) => level.label(route.runtime),
+                            };
+                            button(("worker-permission", index), label)
+                                .w_full()
+                                .selected(form.permission == permission)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(form) = app.editable_worker_form() {
+                                        arcade::haptics::trigger(
+                                            if permission == ModeRequest::Level(Level::Yolo) {
+                                                arcade::haptics::Haptic::Warning
+                                            } else {
+                                                arcade::haptics::Haptic::Light
+                                            },
+                                        );
+                                        form.permission = permission;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                )
+                .when(starts_in_yolo, |card| {
+                    card.child(arcade::banner(
+                        p,
+                        Tone::Warning,
+                        "YOLO",
+                        "This worker will run without permission prompts.",
+                        cx,
+                    ))
+                }),
         )
         .child(
             arcade::primary_keycap(button("submit-worker", "Start worker"), p)
