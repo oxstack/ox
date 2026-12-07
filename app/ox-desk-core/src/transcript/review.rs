@@ -289,26 +289,41 @@ fn section_name(section: &str) -> String {
 fn hunk_size(line: &str) -> Option<(usize, usize)> {
     let mut fields = line.strip_prefix("@@ ")?.split_ascii_whitespace();
     fn count(field: &str) -> Option<usize> {
-        field
-            .split_once(',')
-            .map_or(Some(1), |(_, length)| length.parse().ok())
+        let (start, length) = field.split_once(',').unwrap_or((field, "1"));
+        start.parse::<usize>().ok()?;
+        length.parse().ok()
     }
-    Some((
-        count(fields.next()?.strip_prefix('-')?)?,
-        count(fields.next()?.strip_prefix('+')?)?,
-    ))
+    let old = count(fields.next()?.strip_prefix('-')?)?;
+    let new = count(fields.next()?.strip_prefix('+')?)?;
+    (fields.next()? == "@@").then_some((old, new))
+}
+
+fn metadata_only_patch(diff: &str) -> bool {
+    let binary = diff.lines().any(|line| {
+        line.strip_prefix("Binary files ")
+            .and_then(|paths| paths.strip_suffix(" differ"))
+            .is_some_and(|paths| paths.contains(" and "))
+    });
+    if binary {
+        return true;
+    }
+    let has = |prefix: &str| diff.lines().any(|line| line.starts_with(prefix));
+    has("diff --git ")
+        && ((has("rename from ") && has("rename to "))
+            || (has("copy from ") && has("copy to "))
+            || (has("old mode ") && has("new mode "))
+            || diff.lines().any(|line| line == "GIT binary patch"))
 }
 
 fn patch_counts(diff: &str) -> (usize, usize, bool) {
     let (mut added, mut removed) = (0, 0);
-    let (mut unified, mut recognized, mut complete) = (false, false, true);
+    let (mut unified, mut complete) = (false, true);
     let mut remaining = (0usize, 0usize);
     for line in diff.lines() {
         if let Some(size) = hunk_size(line) {
             complete &= remaining == (0, 0);
             remaining = size;
             unified = true;
-            recognized = true;
         } else if remaining != (0, 0) {
             match line.as_bytes().first() {
                 Some(b' ') if remaining.0 > 0 && remaining.1 > 0 => {
@@ -326,26 +341,18 @@ fn patch_counts(diff: &str) -> (usize, usize, bool) {
                 _ if line == r"\ No newline at end of file" => {}
                 _ => complete = false,
             }
-        } else if !unified {
-            if line.starts_with('+') && !line.starts_with("+++ ") {
-                added += 1;
-                recognized = true;
-            } else if line.starts_with('-') && !line.starts_with("--- ") {
-                removed += 1;
-                recognized = true;
-            } else if line.starts_with("rename to ")
-                || line.starts_with("new mode ")
-                || line == "GIT binary patch"
-                || line.starts_with("Binary files ")
-            {
-                recognized = true;
-            }
+        } else if line.starts_with("@@")
+            || (line.starts_with('+') && !line.starts_with("+++ "))
+            || (line.starts_with('-') && !line.starts_with("--- "))
+        {
+            // Raw text and malformed hunks cannot provide reliable line counts.
+            complete = false;
         }
     }
     (
         added,
         removed,
-        recognized && complete && remaining == (0, 0),
+        complete && remaining == (0, 0) && (unified || metadata_only_patch(diff)),
     )
 }
 
@@ -460,6 +467,31 @@ mod tests {
             patches.iter().map(|p| p.diff.as_ref()).collect::<Vec<_>>(),
             [add, delete, rename]
         );
+    }
+
+    #[test]
+    fn line_counts_require_a_unified_hunk_or_a_non_text_patch_record() {
+        assert_eq!(patch_counts("# Notes\n- one\n- two\n"), (0, 0, false));
+        assert_eq!(patch_counts("-old\n+new\n"), (0, 0, false));
+        assert_eq!(patch_counts("@@ -1 +1\n-old\n+new\n"), (0, 0, false));
+        assert_eq!(patch_counts("@@ -x +y @@\n-old\n+new\n"), (0, 0, false));
+        assert_eq!(
+            patch_counts("@@ -1 +1 @@ heading\n-old\n+new\n"),
+            (1, 1, true)
+        );
+        assert_eq!(
+            patch_counts("@@ -1 +1 @@\n-old\n+new\n+extra\n"),
+            (1, 1, false)
+        );
+        for record in [
+            "diff --git a/a b/b\nrename from a\nrename to b\n",
+            "diff --git a/a b/a\nold mode 100644\nnew mode 100755\n",
+            "diff --git a/a b/a\nGIT binary patch\nliteral 0\nHcmV?d00001\n",
+            "Binary files a/a and b/a differ\n",
+        ] {
+            assert_eq!(patch_counts(record), (0, 0, true), "{record}");
+        }
+        assert_eq!(patch_counts("rename to b\n"), (0, 0, false));
     }
 
     #[test]
