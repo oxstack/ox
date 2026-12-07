@@ -196,12 +196,13 @@ fn measure_terminal(
 fn terminal_metrics(
     display: &display::Display,
     p: Palette,
+    window: &Window,
     cx: &App,
 ) -> (Font, Pixels, Size<Pixels>) {
     let font = terminal_font(display, cx);
     let font_size = display.font_size(p.text(Step::Ui));
     let cells = size(
-        display::cell_advance(cx, &font, font_size),
+        display::cell_advance(window, &font, font_size),
         font_size * 1.35,
     );
     (font, font_size, cells)
@@ -378,7 +379,7 @@ impl Panel {
             prepare,
             dimensions(
                 window.viewport_size(),
-                terminal_metrics(&self.display, Palette::get(cx), cx).2,
+                terminal_metrics(&self.display, Palette::get(cx), window, cx).2,
             ),
             pty::TerminalOptions {
                 theme,
@@ -579,7 +580,7 @@ impl Render for Panel {
             .text_color(rgb(p.fg))
             .overflow_hidden();
         if let Some(screen) = &self.screen {
-            let (font, font_size, cells) = terminal_metrics(&self.display, p, cx);
+            let (font, font_size, cells) = terminal_metrics(&self.display, p, window, cx);
             let grid = screen.lock().unwrap().grid().ok();
             let status = self
                 .status

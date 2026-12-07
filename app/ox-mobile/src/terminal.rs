@@ -681,12 +681,17 @@ impl Terminal {
         }
     }
 
-    fn screen(&mut self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn screen(
+        &mut self,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let font_size = self.display.font_size(theme.mono_font_size);
-        let font = self.display.font(theme.mono_font_family.clone());
+        let font = self.display.mobile_font(cx);
         let line = font_size * 1.35;
-        let width = display::cell_advance(cx, &font, font_size);
+        let width = display::cell_advance(window, &font, font_size);
         let this = cx.entity().downgrade();
         let current_size = self.size;
         #[cfg(target_os = "android")]
@@ -1505,7 +1510,7 @@ impl Render for Terminal {
                 )
             })
             .when(!reviewing && self.phase != Phase::Choosing, |view| {
-                view.child(self.screen(palette, cx))
+                view.child(self.screen(palette, window, cx))
                     .when_some(
                         self.copied_command
                             .clone()

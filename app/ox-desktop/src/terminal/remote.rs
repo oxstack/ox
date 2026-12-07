@@ -474,7 +474,7 @@ impl Render for Panel {
                 }),
             ));
         }
-        let (font, font_size, cells) = terminal_metrics(&self.display, p, cx);
+        let (font, font_size, cells) = terminal_metrics(&self.display, p, w, cx);
         if self.grid.is_some() {
             let entity = cx.entity();
             content = content.child(terminal_toolbar(
