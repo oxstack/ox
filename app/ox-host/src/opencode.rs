@@ -141,6 +141,15 @@ impl Session {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    #[cfg(test)]
+    pub(super) fn test_stub(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            owner: Owner::new("test-host".into(), Path::new("/"), "test/model".into()).unwrap(),
+            profile_root: PathBuf::from("/"),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +227,7 @@ fn v1_shell_directory(
 #[derive(Clone, Copy, Debug)]
 pub enum Decision {
     AllowOnce,
+    AllowAlways,
     Reject,
 }
 
@@ -779,6 +789,7 @@ impl Adapter {
         }
         let reply = match decision {
             Decision::AllowOnce => "once",
+            Decision::AllowAlways => "always",
             Decision::Reject => "reject",
         };
         let ok: bool = self.json(

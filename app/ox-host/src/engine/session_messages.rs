@@ -18,13 +18,11 @@ fn enabled(name: &str) -> bool {
 impl Engine {
     fn messageable_sessions(&self) -> impl Iterator<Item = (&Scope, &Live, String)> {
         self.running.iter().flat_map(move |(scope, live)| {
-            let local_runtime = matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude);
             live.store
                 .live_threads()
                 .into_iter()
                 .filter(move |id| {
-                    local_runtime
-                        && live.store.state() == &Connection::Ready
+                    live.store.state() == &Connection::Ready
                         && !live.store.is_draft(id)
                         && !live.store.is_ended(id)
                         && !live.store.move_writer_is_unpublished(id)

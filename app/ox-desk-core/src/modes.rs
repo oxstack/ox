@@ -44,6 +44,7 @@ impl Level {
             (Runtime::Codex, Access::AutoReview) => Self::Classifier,
             (Runtime::Codex, Access::Yolo) => Self::Yolo,
             (Runtime::Claude | Runtime::Antigravity, Access::Plan | Access::Default) => Self::Read,
+            (Runtime::Claude, Access::DontAsk) => Self::Read,
             (Runtime::Claude | Runtime::Antigravity, Access::AcceptEdits) => Self::Write,
             (Runtime::Claude | Runtime::Antigravity, Access::Auto) => Self::Classifier,
             (Runtime::Claude, Access::BypassPermissions) => Self::Yolo,
@@ -149,7 +150,9 @@ impl ModeRequest {
             .as_str()
         {
             "inherit" | "" => return Some(Self::Inherit),
-            "read" | "read_only" | "readonly" | "plan" | "default" => Level::Read,
+            "read" | "read_only" | "readonly" | "plan" | "default" | "dont_ask" | "dontask" => {
+                Level::Read
+            }
             "write" | "workspace" | "workspace_write" | "accept_edits" => Level::Write,
             "classifier" | "auto_review" | "auto" => Level::Classifier,
             "yolo" | "bypass" | "bypass_permissions" => Level::Yolo,

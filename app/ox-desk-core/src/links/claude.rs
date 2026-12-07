@@ -33,6 +33,8 @@ pub struct Launch {
     /// The selected subscription model or exact worker pin, passed as `--model` so the
     /// first inference already uses it. Ignored on an API route, whose alias is the model.
     pub model: Option<String>,
+    /// Optional initial reasoning effort level, passed as `--effort`.
+    pub effort: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub enum Session {
@@ -124,6 +126,13 @@ impl Launch {
         ]);
         if let Some(mode) = &self.permission_mode {
             cmd.args(["--permission-mode", mode]);
+        }
+        if let Some(effort) = self
+            .effort
+            .as_deref()
+            .filter(|e| !e.trim().is_empty() && !e.starts_with('-'))
+        {
+            cmd.args(["--effort", effort]);
         }
         cmd.arg(
             if self.permission_mode.as_deref() == Some("bypassPermissions") {
@@ -340,6 +349,12 @@ impl Link {
             ));
         }
         self.control(json!({"subtype":"set_model","model":model}))
+    }
+    pub fn set_effort(&self, effort: &str) -> io::Result<String> {
+        self.control(json!({
+            "subtype": "apply_flag_settings",
+            "settings": { "effortLevel": effort }
+        }))
     }
     fn control(&self, request: Value) -> io::Result<String> {
         let id = format!("ox-{}", self.seq.fetch_add(1, Ordering::Relaxed));
@@ -728,6 +743,7 @@ mod tests {
             permission_mode: Some("acceptEdits".into()),
             contract,
             model: None,
+            effort: None,
         };
         launch
             .command()
@@ -771,6 +787,7 @@ mod tests {
                 permission_mode: Some("plan".into()),
                 contract: None,
                 model: Some("claude-fable-5-2".into()),
+                effort: Some("high".into()),
             }
             .command()
             .unwrap()
@@ -782,6 +799,8 @@ mod tests {
         let at = sub.iter().position(|a| a == "--model").unwrap();
         assert_eq!(sub[at + 1], "claude-fable-5-2");
         assert_eq!(sub[at - 1], "--subscription");
+        let eff = sub.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(sub[eff + 1], "high");
         let api = pinned(Billing::Api("alias".into()));
         assert_eq!(api.iter().filter(|a| *a == "--model").count(), 1);
         assert!(!api.iter().any(|a| a == "claude-fable-5-2"));

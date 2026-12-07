@@ -1,7 +1,11 @@
 //! The OX helper owns provider storage, configuration locks and credentials.
-use crate::settings_protocol::{Request, VERSION, model::Snapshot};
+use crate::settings_protocol::{
+    Request, VERSION,
+    model::{Cell, Key, Snapshot},
+};
 use serde::de::DeserializeOwned;
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     io::Write,
     path::Path,
@@ -72,4 +76,105 @@ pub(crate) fn process(ox: &Path, path: &OsStr) -> Command {
     let mut cmd = Command::new(ox);
     cmd.env("PATH", path);
     cmd
+}
+
+/// Every credential environment variable name OX manages (saved keys, provider
+/// `env_key`s, search `env_key`, and legacy `env_key`), obtained via the typed
+/// OX settings port rather than opening Codex-owned files directly.
+pub fn managed_credential_env_keys(ox: &Path, path: &OsStr) -> Result<Vec<String>, String> {
+    let settings = snapshot(ox, path)?;
+    Ok(credential_env_keys_from_snapshot(&settings))
+}
+
+fn credential_env_keys_from_snapshot(settings: &Snapshot) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    let mut push = |key: &str| {
+        if !key.is_empty() && !key.contains(['=', '\0']) {
+            keys.insert(key.to_owned());
+        }
+    };
+    for cred in &settings.credentials {
+        push(&cred.name);
+    }
+    if let Some(registry) = &settings.registry {
+        for provider in &registry.providers {
+            if let Some(Cell::Text(key)) = provider.fields.get(&Key::CredentialEnv) {
+                push(key);
+            }
+        }
+        if let Some(Cell::Text(key)) = registry.search.get(&Key::CredentialEnv) {
+            push(key);
+        }
+    }
+    if let Some(legacy) = &settings.legacy
+        && let Some(Cell::Text(key)) = legacy.fields.get(&Key::CredentialEnv)
+    {
+        push(key);
+    }
+    keys.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_protocol::{
+        Credential,
+        model::{Legacy, ProviderRow, Registry},
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn extracts_deduplicated_managed_credential_env_keys_from_snapshot() {
+        let mut provider_fields = BTreeMap::new();
+        provider_fields.insert(
+            Key::CredentialEnv,
+            Cell::Text("CUSTOM_PROVIDER_SECRET".into()),
+        );
+        let mut search = BTreeMap::new();
+        search.insert(Key::CredentialEnv, Cell::Text("SEARCH_SECRET_KEY".into()));
+        let mut legacy_fields = BTreeMap::new();
+        legacy_fields.insert(Key::CredentialEnv, Cell::Text("LEGACY_KEY".into()));
+        let snapshot = Snapshot {
+            version: VERSION,
+            credentials: vec![
+                Credential {
+                    name: "SAVED_ONLY_KEY".into(),
+                    scope: "https://api.example/v1".into(),
+                    saved: true,
+                    environment: false,
+                    configured: true,
+                },
+                Credential {
+                    name: "CUSTOM_PROVIDER_SECRET".into(),
+                    scope: "https://api.example/v1".into(),
+                    saved: false,
+                    environment: true,
+                    configured: true,
+                },
+            ],
+            registry: Some(Registry {
+                providers: vec![ProviderRow {
+                    id: "custom".into(),
+                    fields: provider_fields,
+                    models: Vec::new(),
+                }],
+                search,
+            }),
+            legacy: Some(Legacy {
+                id: "legacy".into(),
+                model: None,
+                fields: legacy_fields,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            credential_env_keys_from_snapshot(&snapshot),
+            vec![
+                "CUSTOM_PROVIDER_SECRET",
+                "LEGACY_KEY",
+                "SAVED_ONLY_KEY",
+                "SEARCH_SECRET_KEY",
+            ]
+        );
+    }
 }

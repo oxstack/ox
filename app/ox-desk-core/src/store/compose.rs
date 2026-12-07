@@ -470,11 +470,6 @@ impl Store {
             return Err(io::Error::other("Enter a message"));
         }
         if self.is_session_scoped() {
-            if has_images {
-                return Err(io::Error::other(
-                    "Remove the attachment before submitting to Claude Code",
-                ));
-            }
             return self.claude_resume_send(id, None);
         }
         if !self.is_antigravity() && self.is_slash_input(Some(id), text) {
