@@ -1135,8 +1135,10 @@ Desktop and on a paired phone. The `+` on the project starts a session there,
 and the route picker applies as usual.
 
 A worktree is `<repository>/.worktrees/<name>` on branch `ox/<name>`, started
-from the source checkout's committed `HEAD`. Uncommitted changes in the
-source are never copied. `.worktrees/` is added to the repository's
+from the source checkout's committed `HEAD`. The project's folder must be the
+repository's top folder; a project for a subfolder keeps starting in its
+checkout, and the host says so when asked for a worktree. Uncommitted changes
+in the source are never copied. `.worktrees/` is added to the repository's
 `info/exclude`, never to `.gitignore`, so it stays out of `git status` and
 file search. Worktrees are ordinary checkouts from then on: they appear in the
 Projects page, a session can join an existing one, and workers started from
@@ -1155,9 +1157,11 @@ ox worktree rm PATH              # clean ones only
 ox worktree rm PATH --force      # also discards uncommitted and ignored files
 ```
 
-A worktree with tracked changes, untracked files or ignored files (build
-output, a local `.env`, a database) is only removed with the confirmation in
-the apps or `--force`. `git worktree prune` is not a substitute: it deletes
+A worktree with tracked changes, untracked files, ignored files (build output,
+a local `.env`, a database) or entries Git status does not check
+(`assume-unchanged`, `skip-worktree`) is only removed with the confirmation in
+the apps or `--force`. A detached worktree has no branch, so removing it keeps
+its commit under `refs/ox/worktrees/<name>`. `git worktree prune` is not a substitute: it deletes
 administrative records, not checkouts. Resuming a thread whose worktree was
 removed needs the checkout back; recreate it with `git worktree add PATH
 BRANCH`, because the branch holds every commit.

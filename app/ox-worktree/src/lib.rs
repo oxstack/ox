@@ -13,8 +13,10 @@
 //! them. The branch is never deleted: every commit stays reachable, so recreating
 //! the worktree from the branch restores the session's files.
 use std::{
+    ffi::OsStr,
     fs,
     io::Read,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -81,6 +83,24 @@ pub fn repo_root(project: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("OX could not open {}: {e}", root.display()))
 }
 
+/// The repository's own checkout, even when `checkout` is one of its linked worktrees.
+fn main_root(checkout: &Path) -> Result<PathBuf, String> {
+    let common = run(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .map_err(|e| format!("OX could not find this repository's Git directory: {e}"))?;
+    let common = PathBuf::from(common.trim());
+    let root = common
+        .parent()
+        .filter(|_| common.file_name() == Some(OsStr::new(".git")))
+        .ok_or(
+            "This repository keeps its Git directory outside a checkout, so it has no worktrees.",
+        )?;
+    root.canonicalize()
+        .map_err(|e| format!("OX could not open {}: {e}", root.display()))
+}
+
 /// Where OX puts worktrees for the repository at `repo_root`.
 pub fn root(repo_root: &Path) -> PathBuf {
     repo_root.join(DIR)
@@ -96,13 +116,19 @@ pub fn list(project: &Path) -> Result<Vec<Worktree>, String> {
         let mut head = String::new();
         let mut branch = None;
         for field in record {
-            let field = String::from_utf8_lossy(field);
-            if let Some(rest) = field.strip_prefix("worktree ") {
-                path = Some(PathBuf::from(rest));
-            } else if let Some(rest) = field.strip_prefix("HEAD ") {
-                head = rest.trim().to_owned();
-            } else if let Some(rest) = field.strip_prefix("branch ") {
-                branch = Some(rest.trim().trim_start_matches("refs/heads/").to_owned());
+            if let Some(rest) = field.strip_prefix(b"worktree ") {
+                // Paths are bytes on Unix: two different names must never collapse
+                // into one and make removal target the wrong checkout.
+                path = Some(PathBuf::from(OsStr::from_bytes(rest)));
+            } else if let Some(rest) = field.strip_prefix(b"HEAD ") {
+                head = String::from_utf8_lossy(rest).trim().to_owned();
+            } else if let Some(rest) = field.strip_prefix(b"branch ") {
+                branch = Some(
+                    String::from_utf8_lossy(rest)
+                        .trim()
+                        .trim_start_matches("refs/heads/")
+                        .to_owned(),
+                );
             }
         }
         if let Some(path) = path {
@@ -125,14 +151,33 @@ pub fn list(project: &Path) -> Result<Vec<Worktree>, String> {
 
 /// The tracked, untracked and ignored entries of a checkout.
 pub fn changes(path: &Path) -> Result<Changes, String> {
-    let raw = run_bytes(path, &["status", "--porcelain", "--ignored=matching", "-z"])
-        .map_err(|e| format!("OX could not read the worktree at {}: {e}", path.display()))?;
+    let raw = run_bytes(
+        path,
+        &[
+            // A user's `status.showUntrackedFiles=no` makes Git refuse the ignored
+            // listing, which would report a worktree as clean when its removal fails.
+            "-c",
+            "status.showUntrackedFiles=normal",
+            "status",
+            "--porcelain",
+            "--ignored=matching",
+            "-z",
+        ],
+    )
+    .map_err(|e| format!("OX could not read the worktree at {}: {e}", path.display()))?;
     let mut changes = Changes::default();
-    for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+    let entries: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|e| !e.is_empty()).collect();
+    let mut at = 0;
+    while let Some(entry) = entries.get(at) {
+        at += 1;
         if entry.starts_with(b"!!") {
             changes.ignored += 1;
-        } else {
-            changes.dirty += 1;
+            continue;
+        }
+        changes.dirty += 1;
+        // A rename or copy is followed by the path it moved from.
+        if matches!(entry.first(), Some(b'R' | b'C')) {
+            at += 1;
         }
     }
     Ok(changes)
@@ -144,6 +189,16 @@ pub fn changes(path: &Path) -> Result<Changes, String> {
 /// `YYYY-MM-DD-<8 hex>`. Uncommitted changes in `project` are never copied.
 pub fn create(project: &Path, name: Option<&str>) -> Result<Created, String> {
     let repo = repo_root(project)?;
+    let folder = project
+        .canonicalize()
+        .map_err(|e| format!("OX could not open {}: {e}", project.display()))?;
+    if folder != repo {
+        return Err(format!(
+            "Worktree sessions need the repository's top folder, not {}. Move the project to {} or start new sessions in the project checkout.",
+            folder.display(),
+            repo.display()
+        ));
+    }
     let base = run(
         &repo,
         &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
@@ -164,7 +219,9 @@ pub fn create(project: &Path, name: Option<&str>) -> Result<Created, String> {
         Some(name) => slug(name)?,
         None => stamp(),
     };
-    let root = root(&repo);
+    // Beside the repository's own checkout, even when the session starts from a
+    // linked worktree, so worktrees never nest inside one another.
+    let root = main_root(&repo)?.join(DIR);
     if root.parent() == Some(repo.as_path()) {
         exclude(&repo)?;
     }
@@ -206,30 +263,40 @@ pub fn create(project: &Path, name: Option<&str>) -> Result<Created, String> {
 /// discarded.
 pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
     let repo = repo_root(project)?;
-    let canonical = path
-        .canonicalize()
-        .map_err(|_| format!("{} is not an existing worktree.", path.display()))?;
     let worktrees = list(&repo)?;
-    let Some(worktree) = worktrees.iter().find(|w| w.path == canonical) else {
+    // The exact registered path, never a path that merely resolves to one: a stale
+    // row whose directory was replaced by a symlink must not remove its target.
+    let Some(worktree) = worktrees.iter().find(|w| w.path == path) else {
         return Err(format!(
             "{} is not a worktree of this repository.",
-            canonical.display()
+            path.display()
         ));
     };
     if worktree.main {
         return Err("The repository's own checkout cannot be removed.".into());
     }
+    if let Some(nested) = worktrees
+        .iter()
+        .find(|w| !w.main && w.path != path && w.path.starts_with(path))
+    {
+        return Err(format!(
+            "{} holds the worktree {}, which removing it would delete too. Remove {} first.",
+            path.display(),
+            nested.path.display(),
+            nested.path.display()
+        ));
+    }
     if !worktree.ox && !force {
         return Err(format!(
             "{} was not created by OX. Removing it needs --force.",
-            canonical.display()
+            path.display()
         ));
     }
-    let changes = changes(&canonical)?;
+    let changes = changes(path)?;
     if !force && changes.dirty > 0 {
         return Err(format!(
             "{} has {} uncommitted or untracked {}; commit or remove them first, or remove it with --force.",
-            canonical.display(),
+            path.display(),
             changes.dirty,
             if changes.dirty == 1 {
                 "entry"
@@ -241,7 +308,7 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
     if !force && changes.ignored > 0 {
         return Err(format!(
             "{} holds {} ignored {} (build output, a local .env or a database) that Git would delete with it. Remove it with --force to discard them.",
-            canonical.display(),
+            path.display(),
             changes.ignored,
             if changes.ignored == 1 {
                 "file"
@@ -250,12 +317,34 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
             }
         ));
     }
+    if !force && let Some(count) = unverified(path)? {
+        return Err(format!(
+            "{} has {count} {} that Git status does not check (assume-unchanged or skip-worktree), so an edit to one would be lost. Remove it with --force to discard them.",
+            path.display(),
+            if count == 1 { "file" } else { "files" }
+        ));
+    }
+    if worktree.branch.is_none() {
+        // A detached checkout has no branch to keep its commits; keep them under refs.
+        let slug = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "detached".to_owned());
+        let _ = run(
+            &repo,
+            &[
+                "update-ref",
+                &format!("refs/ox/worktrees/{slug}"),
+                &worktree.head,
+            ],
+        );
+    }
     let mut command = git(&repo);
     command.args(["worktree", "remove"]);
     if force {
         command.arg("--force");
     }
-    command.arg(&canonical);
+    command.arg(path);
     let output = command
         .output()
         .map_err(|e| format!("OX could not start git: {e}"))?;
@@ -267,6 +356,17 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
             first_line(&output.stderr)
         ))
     }
+}
+
+/// Entries whose content Git status does not check (`assume-unchanged` and
+/// `skip-worktree`). A clean status cannot vouch for an edit to one of them.
+fn unverified(path: &Path) -> Result<Option<usize>, String> {
+    let raw = run_bytes(path, &["ls-files", "-v", "-z"])?;
+    let count = raw
+        .split(|b| *b == 0)
+        .filter(|line| matches!(line.first(), Some(b'a'..=b'z' | b'S')))
+        .count();
+    Ok((count > 0).then_some(count))
 }
 
 fn exclude(repo: &Path) -> Result<(), String> {
@@ -281,16 +381,21 @@ fn exclude(repo: &Path) -> Result<(), String> {
     let info = common.join("info");
     fs::create_dir_all(&info).map_err(|e| format!("OX could not make {}: {e}", info.display()))?;
     let path = info.join("exclude");
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    if existing.lines().any(|line| line.trim() == EXCLUDE_RULE) {
+    // Bytes, not text: a rule naming a non-UTF-8 file must survive untouched.
+    let mut next = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("OX could not read {}: {e}", path.display())),
+    };
+    let written = String::from_utf8_lossy(&next);
+    if written.lines().any(|line| line.trim() == EXCLUDE_RULE) {
         return Ok(());
     }
-    let mut next = existing;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
+    if !next.is_empty() && !next.ends_with(b"\n") {
+        next.push(b'\n');
     }
-    next.push_str(EXCLUDE_RULE);
-    next.push('\n');
+    next.extend_from_slice(EXCLUDE_RULE.as_bytes());
+    next.push(b'\n');
     fs::write(&path, next).map_err(|e| format!("OX could not write {}: {e}", path.display()))
 }
 
@@ -443,7 +548,7 @@ mod tests {
 
     fn repo() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("repo");
+        let root = tmp.path().canonicalize().unwrap().join("repo");
         fs::create_dir_all(&root).unwrap();
         git(&root).args(["init", "-q", "."]).status().unwrap();
         git(&root)
@@ -649,6 +754,107 @@ mod tests {
             "{exclude}"
         );
         assert_eq!(git_ok(&repo, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn removing_a_worktree_that_holds_another_is_refused() {
+        let (_tmp, repo) = repo();
+        let parent = create(&repo, Some("parent")).unwrap();
+        let child = parent.path.join(".worktrees/child");
+        git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "ox/child",
+                child.to_str().unwrap(),
+            ],
+        );
+        let refused = remove(&repo, &parent.path, true).unwrap_err();
+        assert!(refused.contains("holds the worktree"), "{refused}");
+        assert!(parent.path.is_dir() && child.is_dir());
+    }
+
+    #[test]
+    fn a_project_registered_in_a_subfolder_is_refused() {
+        let (_tmp, repo) = repo();
+        let sub = repo.join("services/api");
+        fs::create_dir_all(&sub).unwrap();
+        let error = create(&sub, None).unwrap_err();
+        assert!(error.contains("repository's top folder"), "{error}");
+    }
+
+    #[test]
+    fn creating_from_a_linked_worktree_lands_beside_the_main_checkout() {
+        let (_tmp, repo) = repo();
+        let first = create(&repo, Some("first")).unwrap();
+        let second = create(&first.path, Some("second")).unwrap();
+        assert_eq!(second.path, repo.join(".worktrees/second"));
+        assert!(!first.path.join(".worktrees").exists());
+    }
+
+    #[test]
+    fn an_assume_unchanged_edit_needs_force() {
+        let (_tmp, repo) = repo();
+        fs::write(repo.join("config.toml"), "a = 1\n").unwrap();
+        git_ok(&repo, &["add", "config.toml"]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.email=ox@example.com",
+                "-c",
+                "user.name=OX",
+                "commit",
+                "-q",
+                "-m",
+                "config",
+            ],
+        );
+        let made = create(&repo, Some("hidden")).unwrap();
+        git_ok(
+            &made.path,
+            &["update-index", "--assume-unchanged", "config.toml"],
+        );
+        fs::write(made.path.join("config.toml"), "a = 2\n").unwrap();
+        assert!(changes(&made.path).unwrap().clean());
+        let refused = remove(&repo, &made.path, false).unwrap_err();
+        assert!(refused.contains("assume-unchanged"), "{refused}");
+        assert!(made.path.is_dir());
+    }
+
+    #[test]
+    fn removing_a_detached_worktree_keeps_its_commit() {
+        let (_tmp, repo) = repo();
+        let path = repo.join("detached");
+        git_ok(
+            &repo,
+            &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+        );
+        fs::write(path.join("work.txt"), "x").unwrap();
+        git_ok(&path, &["add", "work.txt"]);
+        git_ok(
+            &path,
+            &[
+                "-c",
+                "user.email=ox@example.com",
+                "-c",
+                "user.name=OX",
+                "commit",
+                "-q",
+                "-m",
+                "detached work",
+            ],
+        );
+        let head = git_ok(&path, &["rev-parse", "HEAD"]).trim().to_owned();
+        remove(&repo, &path, true).unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            git_ok(&repo, &["rev-parse", "refs/ox/worktrees/detached"]).trim(),
+            head
+        );
     }
 
     #[test]

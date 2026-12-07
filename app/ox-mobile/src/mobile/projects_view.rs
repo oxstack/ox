@@ -1031,6 +1031,16 @@ impl Mobile {
         let Some(project) = self.project.clone() else {
             return;
         };
+        // "New thread with…" started from a project follows the same policy as "+".
+        if self.route_pick == RoutePick::NewThread
+            && self.directory.support.worktrees
+            && self.defined_owner(&project).is_some_and(|owner| {
+                owner.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
+            })
+        {
+            self.start_worktree_thread(project, Some(route), window, cx);
+            return;
+        }
         if let Some(report) = self.error_report_route.take() {
             self.open_error_report(project, route, report, window, cx);
             return;
@@ -2225,7 +2235,7 @@ impl Mobile {
             && self.directory.support.worktrees
             && let Some(source) = project.folders.first().cloned()
         {
-            self.start_worktree_thread(source, window, cx);
+            self.start_worktree_thread(source, None, window, cx);
             return;
         }
         let Some(folder) = project.folders.first().cloned() else {
@@ -2243,6 +2253,7 @@ impl Mobile {
     fn start_worktree_thread(
         &mut self,
         source: PathBuf,
+        chosen: Option<Route>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2273,8 +2284,15 @@ impl Mobile {
                         app.project = Some(path.clone());
                         app.start_thread_in = Some(path.clone());
                         app.route_pick = RoutePick::NewThread;
-                        match app.new_thread_route() {
-                            Start::Open(route, _) => app.connect_scope(
+                        let route = match chosen {
+                            Some(route) => Some(route),
+                            None => match app.new_thread_route() {
+                                Start::Open(route, _) => Some(route),
+                                Start::Ask { .. } => None,
+                            },
+                        };
+                        match route {
+                            Some(route) => app.connect_scope(
                                 Scope {
                                     project: path,
                                     route,
@@ -2282,7 +2300,7 @@ impl Mobile {
                                 window,
                                 cx,
                             ),
-                            Start::Ask { .. } => app.navigate(Screen::Routes, window, cx),
+                            None => app.navigate(Screen::Routes, window, cx),
                         }
                     }
                     Err(error) => app.failure(error, cx),

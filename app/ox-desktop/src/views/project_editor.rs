@@ -87,6 +87,10 @@ struct Editor {
     form: Form,
     /// Where the project's new sessions start, as this window has it.
     new_session: SessionStart,
+    /// That value as the editor opened it, so an unchanged choice is never sent.
+    opened_new_session: SessionStart,
+    /// A new project: the host creates it in its own folder, so the choice is hidden.
+    creating: bool,
     /// The repository's worktrees, and what each holds.
     worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
     worktrees_error: Option<String>,
@@ -169,6 +173,11 @@ impl Editor {
                 .as_ref()
                 .and_then(|p| p.new_session)
                 .unwrap_or_default(),
+            opened_new_session: project
+                .as_ref()
+                .and_then(|p| p.new_session)
+                .unwrap_or_default(),
+            creating: project.is_none(),
             session: crate::defined::Session {
                 opened: project.clone(),
                 project,
@@ -349,7 +358,7 @@ impl Editor {
                     &repository,
                     self.session.folders.clone(),
                     workers,
-                    Some(self.new_session),
+                    (self.new_session != self.opened_new_session).then_some(self.new_session),
                 ) {
                     Ok(Some(edit)) => Ok(edit),
                     Ok(None) => {
@@ -637,7 +646,7 @@ impl Render for Editor {
         {
             panel = panel.child(small(p, format!("Repository · {repo}")));
         }
-        if self.target.worktrees {
+        if self.target.worktrees && !self.creating {
             panel = panel
                 .child(crate::preferences::layout::section(p, "New sessions"))
                 .child(

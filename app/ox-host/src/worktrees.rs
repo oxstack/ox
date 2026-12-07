@@ -1,9 +1,17 @@
 //! Git worktrees for sessions, as the session host makes and reports them.
 //!
 //! The Git work lives in `ox_worktree`, shared with the installed CLI. This module
-//! only projects it on the wire and keeps the host's own bookkeeping in step.
+//! projects it on the wire and keeps the host's own bookkeeping in step. A worktree
+//! made for a session that has not started yet is listed until its scope exists, so
+//! the registration is kept in the host's state directory and survives a restart.
 use ox_desk_core::host_protocol::WorktreeInfo;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+const FILE: &str = "worktrees.json";
 
 /// Make a worktree for one session of `project`.
 pub(crate) fn create(
@@ -18,7 +26,7 @@ pub(crate) fn create(
 pub(crate) fn list(project: &Path) -> Result<Vec<WorktreeInfo>, String> {
     let mut rows = Vec::new();
     for worktree in ox_worktree::list(project)? {
-        let changes = ox_worktree::changes(&worktree.path).unwrap_or_default();
+        let changes = ox_worktree::changes(&worktree.path)?;
         rows.push(WorktreeInfo {
             path: worktree.path,
             branch: worktree.branch,
@@ -35,4 +43,21 @@ pub(crate) fn list(project: &Path) -> Result<Vec<WorktreeInfo>, String> {
 /// Remove one worktree of `project`'s repository, keeping its branch.
 pub(crate) fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
     ox_worktree::remove(project, path, force)
+}
+
+/// Worktrees this host made that no session has listed yet. A path that no longer
+/// exists is dropped.
+pub(crate) fn load(state_dir: &Path) -> BTreeSet<PathBuf> {
+    let Ok(bytes) = fs::read(state_dir.join(FILE)) else {
+        return BTreeSet::new();
+    };
+    let listed: Vec<PathBuf> = serde_json::from_slice(&bytes).unwrap_or_default();
+    listed.into_iter().filter(|path| path.is_dir()).collect()
+}
+
+/// Save that list. A failure only means a restart forgets an unstarted worktree,
+/// which the next listing or session restores, so it never fails a request.
+pub(crate) fn save(state_dir: &Path, paths: &BTreeSet<PathBuf>) {
+    let listed: Vec<&PathBuf> = paths.iter().collect();
+    let _ = ox_desk_core::state_file::write_json(&state_dir.join(FILE), &listed);
 }

@@ -534,7 +534,7 @@ impl Engine {
             yolo_projects: Vec::new(),
             yolo_announced: HashSet::new(),
             scratch: Default::default(),
-            made_worktrees: Default::default(),
+            made_worktrees: crate::worktrees::load(dir),
             scratch_root: None,
             launch_warnings: HashMap::new(),
             project_queries: Vec::new(),
@@ -855,12 +855,16 @@ impl Engine {
                     id,
                     frame,
                 }) => {
+                    let mut changed = false;
                     if let Some(path) = made {
                         // Listed from now on, so a fresh connection's Hello reaches it.
-                        self.made_worktrees.insert(path);
+                        changed |= self.made_worktrees.insert(path);
                     }
                     if let Some(path) = gone {
-                        self.made_worktrees.remove(&path);
+                        changed |= self.made_worktrees.remove(&path);
+                    }
+                    if changed {
+                        crate::worktrees::save(&self.state_dir, &self.made_worktrees);
                     }
                     self.reply(id, *frame)?;
                 }
@@ -13785,6 +13789,113 @@ for line in sys.stdin:
             panic!("list")
         };
         assert!(!directory.checkouts.iter().any(|c| c.path == path));
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_unstarted_worktree_is_listed_after_a_host_restart() {
+        const WAIT: Duration = Duration::from_secs(30);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-C", project.to_str().unwrap()])
+                .args(["-c", "user.email=ox@example.com", "-c", "user.name=OX"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q", "."]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let state = root.join("state");
+        crate::projects::edit(
+            &state,
+            wire::ProjectEdit::Create {
+                name: "Project".into(),
+                repository: None,
+                folders: vec![project.clone()],
+            },
+        )
+        .unwrap();
+        let config = || RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: root.join("desktop"),
+        };
+        let start = |state: &Path| {
+            let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(), state, mailbox.clone()).unwrap();
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: None,
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            let host = std::thread::spawn(move || engine.serve(rx));
+            let ask = {
+                let mailbox = mailbox.clone();
+                move |client: Client| {
+                    mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+                    serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("a reply"))
+                        .unwrap()
+                }
+            };
+            (mailbox, ask, host)
+        };
+        let (mailbox, ask, host) = start(&state);
+        let Server::Hello { .. } = ask(Client::Hello {
+            version: wire::VERSION,
+        }) else {
+            panic!("hello")
+        };
+        let Server::Worktree { path, .. } = ask(Client::NewWorktree {
+            id: "w1".into(),
+            project: project.clone(),
+            name: Some("later".into()),
+        }) else {
+            panic!("worktree")
+        };
+        assert!(path.is_dir());
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+
+        // Nothing started a session there, so only the saved registration lists it.
+        let (mailbox, ask, host) = start(&state);
+        let Server::Hello { projects, .. } = ask(Client::Hello {
+            version: wire::VERSION,
+        }) else {
+            panic!("hello")
+        };
+        assert!(projects.contains(&path), "{projects:?}");
+        let Server::DiscoveredEnd {
+            directory: Some(directory),
+            ..
+        } = ask(Client::Discover {
+            id: "list".into(),
+            projects: Some(wire::ProjectQuery::List),
+        })
+        else {
+            panic!("list")
+        };
+        assert!(directory.checkouts.iter().any(|c| c.path == path));
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
     }

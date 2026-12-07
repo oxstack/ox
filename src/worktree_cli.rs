@@ -37,29 +37,34 @@ fn run_in(args: &[OsString], cwd: &Path) -> Result<u8, RelayError> {
     let mut force = false;
     let mut name: Option<String> = None;
     let mut path: Option<PathBuf> = None;
-    let mut args = rest
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .peekable();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-C" => {
-                let Some(next) = args.next() else {
+    let mut at = 0;
+    while at < rest.len() {
+        let arg = &rest[at];
+        at += 1;
+        match arg.to_str() {
+            Some("-C") => {
+                let Some(next) = rest.get(at) else {
                     return Err("-C needs a directory.".into());
                 };
+                at += 1;
                 dir = PathBuf::from(next);
             }
-            "--json" if command == "list" => json = true,
-            "--force" | "-f" if command == "rm" => force = true,
-            flag if flag.starts_with('-') => {
+            Some("--json") if command == "list" => json = true,
+            Some("--force" | "-f") if command == "rm" => force = true,
+            Some(flag) if flag.starts_with('-') => {
                 return Err(format!("Unknown option {flag} for `ox worktree {command}`.").into());
             }
-            other if command == "new" && name.is_none() => name = Some(other.to_owned()),
-            other if command == "rm" && path.is_none() => path = Some(PathBuf::from(other)),
-            other => {
-                return Err(
-                    format!("Unexpected argument {other} for `ox worktree {command}`.").into(),
-                );
+            // A worktree path is bytes: never map it through lossy text.
+            _ if command == "rm" && path.is_none() => path = Some(PathBuf::from(arg)),
+            _ if command == "new" && name.is_none() => {
+                name = Some(arg.to_string_lossy().into_owned())
+            }
+            _ => {
+                return Err(format!(
+                    "Unexpected argument {} for `ox worktree {command}`.",
+                    arg.to_string_lossy()
+                )
+                .into());
             }
         }
     }
