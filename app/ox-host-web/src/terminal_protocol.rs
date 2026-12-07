@@ -11,9 +11,9 @@ pub const MAX_KEY_BYTES: usize = 8192;
 /// The WebSocket frame ceiling for client-to-host traffic.
 pub const MAX_FRAME_BYTES: usize = 32768;
 pub const MIN_ROWS: u16 = 8;
-pub const MAX_ROWS: u16 = 100;
+pub const MAX_ROWS: u16 = 200;
 pub const MIN_COLS: u16 = 20;
-pub const MAX_COLS: u16 = 240;
+pub const MAX_COLS: u16 = 400;
 
 mod viewport_wire;
 pub(crate) use viewport_wire::{MAX_OUTPUT_BYTES, WireViewport};
@@ -97,6 +97,14 @@ pub struct Viewport {
 
 pub fn size_allowed(rows: u16, cols: u16) -> bool {
     (MIN_ROWS..=MAX_ROWS).contains(&rows) && (MIN_COLS..=MAX_COLS).contains(&cols)
+}
+
+/// Clamp a requested terminal size into the supported host viewport bounds.
+pub fn clamp_size(rows: u16, cols: u16) -> (u16, u16) {
+    (
+        rows.clamp(MIN_ROWS, MAX_ROWS),
+        cols.clamp(MIN_COLS, MAX_COLS),
+    )
 }
 
 pub fn hyperlink_url(candidate: &str) -> Option<String> {

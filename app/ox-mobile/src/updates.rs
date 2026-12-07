@@ -283,4 +283,13 @@ fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
                     perform(app, window, cx, schedule);
                 })),
         )
+        .child(
+            button("update-now", "Update now")
+                .w_full()
+                .disabled(busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                    perform(app, window, cx, Command::UpdateNow);
+                })),
+        )
 }

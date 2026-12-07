@@ -5,7 +5,10 @@ use crate::{
     platform::hosts::{Folders, SavedHost},
 };
 use gpui::{prelude::*, *};
-use gpui_component::Root;
+use gpui_component::{
+    Root,
+    input::{Input, InputState},
+};
 use ox_desk_core::store::Route;
 use std::path::PathBuf;
 
@@ -36,6 +39,8 @@ pub(crate) fn open(
                     host,
                     route,
                     listing: None,
+                    show_hidden: false,
+                    new_folder: None,
                     busy: false,
                     error: None,
                     on_choose: Some(Box::new(on_choose)),
@@ -54,6 +59,8 @@ struct Picker {
     host: SavedHost,
     route: Option<Route>,
     listing: Option<Folders>,
+    show_hidden: bool,
+    new_folder: Option<Entity<InputState>>,
     busy: bool,
     error: Option<String>,
     on_choose: Option<OnChoose>,
@@ -67,6 +74,7 @@ impl Picker {
         self.error = None;
         let host = self.host.clone();
         let route = self.route.clone();
+        let show_hidden = self.show_hidden;
         let cursor = if more {
             self.listing
                 .as_ref()
@@ -75,7 +83,7 @@ impl Picker {
             None
         };
         let task = cx.background_spawn(async move {
-            let listing = host.folders(path, cursor)?;
+            let listing = host.folders_with_options(path, cursor, show_hidden)?;
             let route = match route {
                 Some(route) => route,
                 None => {
@@ -113,6 +121,42 @@ impl Picker {
                     Err(e) => s.error = Some(e.to_string()),
                 }
                 cx.notify()
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn create_folder(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(parent) = self.listing.as_ref().map(|p| p.path.clone()) else {
+            return;
+        };
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            self.error = Some("Enter a folder name.".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let host = self.host.clone();
+        let task = cx.background_spawn(async move { host.create_folder(parent, trimmed) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                match result {
+                    Ok(path) => {
+                        s.new_folder = None;
+                        s.browse(Some(path), false, cx);
+                    }
+                    Err(e) => {
+                        s.error = Some(e.to_string());
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -180,6 +224,37 @@ impl Render for Picker {
                     cx.listener(move |s, _, _, cx| s.browse(Some(parent.clone()), false, cx)),
                 ));
             }
+            let current_path = page.path.clone();
+            actions = actions
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "folder-show-hidden",
+                    if self.show_hidden {
+                        "Hide dotfiles"
+                    } else {
+                        "Show dotfiles"
+                    },
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.show_hidden = !s.show_hidden;
+                        s.browse(Some(current_path.clone()), false, cx);
+                    }),
+                ))
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "folder-new",
+                    "New folder",
+                    !self.busy,
+                    cx.listener(|s, _, window, cx| {
+                        if s.new_folder.is_none() {
+                            let input =
+                                cx.new(|cx| InputState::new(window, cx).placeholder("Folder name"));
+                            input.read(cx).focus_handle(cx).focus(window, cx);
+                            s.new_folder = Some(input);
+                            cx.notify();
+                        }
+                    }),
+                ));
             panel = panel.child(actions.child(button(
                 p,
                 "open-folder",
@@ -188,6 +263,42 @@ impl Render for Picker {
                 !self.busy,
                 cx.listener(|s, _, w, cx| s.choose(w, cx)),
             )));
+            if let Some(input) = self.new_folder.clone() {
+                let save_input = input.clone();
+                panel = panel.child(
+                    crate::kit::row()
+                        .flex_wrap()
+                        .gap(px(crate::kit::SPACE_S))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(160.))
+                                .child(Input::new(&input).disabled(self.busy)),
+                        )
+                        .child(button(
+                            p,
+                            "folder-new-create",
+                            "Create",
+                            false,
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| {
+                                let name = save_input.read(cx).value().to_string();
+                                s.create_folder(name, cx);
+                            }),
+                        ))
+                        .child(button(
+                            p,
+                            "folder-new-cancel",
+                            "Cancel",
+                            false,
+                            !self.busy,
+                            cx.listener(|s, _, _, cx| {
+                                s.new_folder = None;
+                                cx.notify();
+                            }),
+                        )),
+                );
+            }
             for (i, name) in page.folders.iter().enumerate() {
                 let path = page.path.join(name);
                 panel = panel.child(

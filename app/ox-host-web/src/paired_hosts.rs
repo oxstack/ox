@@ -138,9 +138,31 @@ impl SavedHost {
         client::runtime()?.block_on(self.client()?.choose_project(path, route))
     }
     pub fn folders(&self, path: Option<PathBuf>, after: Option<String>) -> io::Result<Folders> {
-        Ok(serde_json::from_value(self.settings(
-            json!({"action":"browse_folders","path":path,"after":after}),
-        )?)?)
+        self.folders_with_options(path, after, false)
+    }
+    pub fn folders_with_options(
+        &self,
+        path: Option<PathBuf>,
+        after: Option<String>,
+        show_hidden: bool,
+    ) -> io::Result<Folders> {
+        Ok(serde_json::from_value(self.settings(json!({
+            "action": "browse_folders",
+            "path": path,
+            "after": after,
+            "show_hidden": show_hidden,
+        }))?)?)
+    }
+    pub fn create_folder(&self, parent: PathBuf, name: String) -> io::Result<PathBuf> {
+        let reply = self.settings(json!({
+            "action": "create_folder",
+            "parent": parent,
+            "name": name,
+        }))?;
+        reply["path"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::other("Host did not return created folder path"))
     }
     pub fn revoke(&self) -> io::Result<()> {
         client::runtime()?.block_on(self.client()?.revoke_self())?;

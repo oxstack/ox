@@ -112,7 +112,8 @@ install code that is not ours.
   the app's protected storage or memory can recover the credential and act
   within that pairing's grants until the host revokes or expires it.
 - Revoking a device removes its record and closes its live sockets and
-  terminals. Phone and desktop pairings expire after 30 days unused.
+  terminals. Paired operator devices remain valid until revoked unless an
+  inactivity expiry is configured on the host.
 
 ### What is reachable from where
 
@@ -146,8 +147,10 @@ install code that is not ours.
 - Send prompts, stop, fork and rename sessions, answer approvals, change a
   session's permission mode, and start workers and handoffs.
 - Open a terminal on the host only if the user granted that device terminal
-  access, which is off by default. Each terminal start is previewed and
-  confirmed.
+  access, which is off by default. Once terminal access is granted, terminals
+  start immediately unless the opt-in "Confirm before starting remote
+  terminals" setting is enabled on the host (command-approval transfers always
+  preview before cancelling an active turn).
 - Change host settings (including enabling or disabling the host's login service for future logins) with a signed request; worker host links cannot call `/api/settings`.
 
 A paired device doing any of this is the user acting remotely.

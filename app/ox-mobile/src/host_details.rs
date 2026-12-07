@@ -17,6 +17,7 @@ use gpui::{
 use gpui_component::{
     Disableable as _,
     input::{Input, InputState},
+    switch::Switch,
 };
 use ox_host_web::{
     client::{self, PairedClient},
@@ -54,6 +55,10 @@ pub(crate) struct Details {
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
     request: Option<Task<()>>,
+    confirm_terminal: Option<bool>,
+    confirm_terminal_busy: bool,
+    confirm_terminal_error: Option<String>,
+    confirm_terminal_request: Option<Task<()>>,
 }
 
 impl Details {
@@ -74,6 +79,10 @@ impl Details {
             notice: None,
             generation: 0,
             request: None,
+            confirm_terminal: None,
+            confirm_terminal_busy: false,
+            confirm_terminal_error: None,
+            confirm_terminal_request: None,
         }
     }
 
@@ -98,6 +107,8 @@ impl Details {
         self.policy.cancel();
         self.request = None;
         self.pending = None;
+        self.confirm_terminal_request = None;
+        self.confirm_terminal_busy = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -116,6 +127,8 @@ impl Details {
         self.load_error = None;
         self.save_error = None;
         self.notice = None;
+        self.confirm_terminal = None;
+        self.confirm_terminal_error = None;
         self.fill(&HostProfile::default(), window, cx);
     }
 
@@ -153,6 +166,57 @@ fn labels(text: &str) -> Vec<String> {
         .collect()
 }
 
+async fn confirm_terminal_request(client: PairedClient, enabled: Option<bool>) -> io::Result<bool> {
+    let body = match enabled {
+        Some(enabled) => serde_json::json!({
+            "action": "confirm_terminal_start",
+            "enabled": enabled,
+        }),
+        None => serde_json::json!({"action": "confirm_terminal_start"}),
+    };
+    let reply = client.settings(body).await?;
+    reply["confirm_terminal_start"]
+        .as_bool()
+        .ok_or_else(|| io::Error::other("Update the host to configure terminal confirmation."))
+}
+
+fn sync_confirm_terminal(
+    app: &mut Mobile,
+    enabled: Option<bool>,
+    window: &mut Window,
+    cx: &mut Context<Mobile>,
+) {
+    let Some(client) = app
+        .client
+        .clone()
+        .filter(|_| !app.details.confirm_terminal_busy)
+    else {
+        return;
+    };
+    app.details.confirm_terminal_busy = true;
+    app.details.confirm_terminal_error = None;
+    let origin = app.origin.clone();
+    let generation = app.details.generation;
+    let task = cx.background_spawn(async move {
+        client::runtime()?.block_on(confirm_terminal_request(client, enabled))
+    });
+    app.details.confirm_terminal_request = Some(cx.spawn_in(window, async move |view, cx| {
+        let result = task.await;
+        let _ = view.update_in(cx, |app, _, cx| {
+            if app.origin != origin || app.details.generation != generation {
+                return;
+            }
+            app.details.confirm_terminal_busy = false;
+            match result {
+                Ok(value) => app.details.confirm_terminal = Some(value),
+                Err(error) => app.details.confirm_terminal_error = Some(error.to_string()),
+            }
+            cx.notify();
+        });
+    }));
+    cx.notify();
+}
+
 pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
     if app.details.policy.needs_initial_read() {
         policy::read(app, window, cx);
@@ -160,6 +224,7 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
     if app.details.service.needs_initial_read() {
         service::read(app, window, cx);
     }
+    sync_confirm_terminal(app, None, window, cx);
     let Some(client) = app.client.clone().filter(|_| app.details.pending.is_none()) else {
         return;
     };
@@ -343,7 +408,52 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 )
         })
         .child(service::controls(app, cx))
+        .child(confirm_terminal_controls(app, cx))
         .child(policy::controls(app, cx))
+}
+
+fn confirm_terminal_controls(app: &Mobile, cx: &mut Context<Mobile>) -> gpui::Div {
+    let palette = Palette::get(cx);
+    let busy = app.details.confirm_terminal_busy;
+    let checked = app.details.confirm_terminal.unwrap_or(false);
+    let mut card = arcade::card(palette)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_h(gpui::px(arcade::TOUCH_TARGET))
+                .child(
+                    Switch::new("confirm-terminal-start")
+                        .label("Confirm before starting remote terminals")
+                        .checked(checked)
+                        .disabled(busy || app.details.confirm_terminal.is_none())
+                        .on_change(cx.listener(|app, enabled: &bool, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            sync_confirm_terminal(app, Some(*enabled), window, cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child("Off by default: paired devices with terminal access start shells, session terminals, and sign-in terminals immediately. Turn on to review the command first."),
+        );
+    if let Some(error) = &app.details.confirm_terminal_error {
+        card = card.child(arcade::banner(
+            palette,
+            Tone::Error,
+            "TERMINAL SETTING",
+            error.clone(),
+            cx,
+        ));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(section("Remote terminals", cx))
+        .child(card)
 }
 
 fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {

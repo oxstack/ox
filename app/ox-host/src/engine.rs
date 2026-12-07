@@ -58,7 +58,7 @@ pub(crate) enum Message {
     },
     MemoryFinish(MemoryTurn, ox_memory::Receipt),
     Stop,
-    Replace(PathBuf, std::os::unix::net::UnixStream),
+    Replace(PathBuf, Option<std::os::unix::net::UnixStream>),
     /// Upgrade handover: refuse new turns, let running turns finish until the
     /// deadline, then stop. The next host reads why the previous one stopped.
     Drain(Duration),
@@ -690,7 +690,7 @@ impl Engine {
                     self.advance_flows()?;
                 }
                 Some(Message::Replace(binary, _reservation)) => {
-                    crate::handover::record(&self.state_dir, "upgrade", 0)?;
+                    crate::handover::record(&self.state_dir, "upgrade", self.running_turns())?;
                     self.replacement = Some(binary);
                     break;
                 }

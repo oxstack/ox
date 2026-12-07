@@ -279,12 +279,11 @@ impl Preferences {
         }
     }
     pub(crate) fn open_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.link.remote().is_some() {
-            return;
-        }
         self.prefer_providers = true;
         if self.memory.is_none() {
-            self.memory = Some(cx.new(|cx| memory::Library::new(self.project.clone(), window, cx)));
+            let link = self.link.clone();
+            self.memory =
+                Some(cx.new(|cx| memory::Library::new(self.project.clone(), link, window, cx)));
         }
         self.goto(Page::Memory, cx);
     }
@@ -305,8 +304,6 @@ impl Preferences {
                     self.pending_page = Some(Page::Advanced);
                 }
             }
-            // A remote host has no local Remote access page.
-            Page::Remote if self.link.remote().is_some() => self.goto(Page::Hosts, cx),
             _ => self.goto(page, cx),
         }
     }
@@ -320,21 +317,18 @@ impl Preferences {
     fn goto(&mut self, page: Page, cx: &mut Context<Self>) {
         self.pending_page = None;
         self.search_target = None;
-        let page = if page == Page::Remote && self.link.remote().is_some() {
-            Page::Hosts
-        } else {
-            page
-        };
         self.remote = (page == Page::Remote).then(|| {
             let owner = cx.weak_entity();
-            let view = cx.new(|cx| remote::Remote::new(self.project.clone(), owner, cx));
+            let link = self.link.clone();
+            let local = link.remote().is_none();
+            let view = cx.new(|cx| remote::Remote::new(self.project.clone(), link, owner, cx));
             cx.subscribe(
                 &view,
-                |settings, owner, report: &ox_desk_core::error_report::ErrorReport, cx| {
+                move |settings, owner, report: &ox_desk_core::error_report::ErrorReport, cx| {
                     if settings.remote.as_ref() == Some(&owner) {
                         cx.emit(SendSettingsError {
                             report: report.clone(),
-                            local: true,
+                            local,
                         });
                     }
                 },
@@ -356,7 +350,9 @@ impl Preferences {
                 hosts.search_startup = None;
             });
         }
-        if page == Page::Accounts && self.link.remote().is_some() {
+        if matches!(page, Page::Accounts | Page::Behavior | Page::Sessions)
+            && self.link.remote().is_some()
+        {
             self.refresh_remote_behavior(cx);
         }
         if page == Page::Favorites {
@@ -367,14 +363,6 @@ impl Preferences {
     }
 
     fn rail_page_available(&self, page: Page) -> bool {
-        if self.link.remote().is_some()
-            && matches!(
-                page,
-                Page::Behavior | Page::Sessions | Page::Remote | Page::Memory
-            )
-        {
-            return false;
-        }
         if page == Page::Legacy && self.legacy.is_none() {
             return false;
         }
@@ -1723,8 +1711,15 @@ impl Preferences {
 
     fn scope_label(&self) -> String {
         match self.page {
-            Page::Behavior | Page::Notifications => "On this desktop".into(),
-            Page::Memory => "On this computer · Project, host and global memory".into(),
+            Page::Notifications => "On this desktop".into(),
+            Page::Behavior => self.link.remote().map_or_else(
+                || "On this desktop".into(),
+                |host| format!("On this desktop · Host settings on {}", host.name),
+            ),
+            Page::Memory => self.link.remote().map_or_else(
+                || "On this computer · Project, host and global memory".into(),
+                |host| format!("Host · {} · Project, host and global memory", host.name),
+            ),
             _ => self.link.remote().map_or_else(
                 || "Host · This computer".into(),
                 |host| format!("Host · {}", host.name),

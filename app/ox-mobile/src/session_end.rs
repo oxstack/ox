@@ -64,14 +64,55 @@ impl Target {
             .any(|process| Self::idle(process).as_ref() == Some(self))
     }
 
-    /// The typed end the paired link carries. No approval: the web phone's
-    /// bridge permits `EndSession` only with `approval: None`, and this slice
-    /// never sends `ForceEndSession`.
+    /// Every non-empty thread owned by a live, non-draft process, including
+    /// busy sessions and multi-thread Codex rows.
+    pub(crate) fn all_for_process(process: &ProcessView) -> Vec<Self> {
+        if process.draft {
+            return Vec::new();
+        }
+        let mut targets = Vec::new();
+        for thread in &process.threads {
+            if thread.is_empty() {
+                continue;
+            }
+            let target = Self {
+                scope: process.scope.clone(),
+                thread: thread.clone(),
+            };
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        targets
+    }
+
+    /// Every idle thread of a process, supporting multi-thread Codex rows.
+    pub(crate) fn idle_threads(process: &ProcessView) -> Vec<Self> {
+        if process.running || process.draft {
+            return Vec::new();
+        }
+        Self::all_for_process(process)
+    }
+
+    /// The typed end the paired link carries.
     pub(crate) fn request(&self, id: &str) -> Client {
+        self.request_with_force(id, false)
+    }
+
+    /// The typed force-end for a busy/running thread (`Action::ForceEndSession`).
+    pub(crate) fn force_request(&self, id: &str) -> Client {
+        self.request_with_force(id, true)
+    }
+
+    pub(crate) fn request_with_force(&self, id: &str, force: bool) -> Client {
         Client::Act {
             id: id.into(),
             scope: self.scope.clone(),
-            action: Action::EndSession(self.thread.clone()),
+            action: if force {
+                Action::ForceEndSession(self.thread.clone())
+            } else {
+                Action::EndSession(self.thread.clone())
+            },
             approval: None,
         }
     }
@@ -651,5 +692,32 @@ mod tests {
             note.text,
             "No idle sessions ended: no process list. Refresh to see the host's list."
         );
+    }
+
+    #[test]
+    fn force_end_and_multi_thread_codex_targets_produce_exact_actions() {
+        let multi_idle = process(&["codex-1", "codex-2"], false, false);
+        assert!(Target::idle(&multi_idle).is_none());
+        let idle_threads = Target::idle_threads(&multi_idle);
+        assert_eq!(idle_threads.len(), 2);
+        assert_eq!(idle_threads[0].thread, "codex-1");
+        assert_eq!(idle_threads[1].thread, "codex-2");
+
+        let busy = process(&["busy-1"], true, false);
+        assert!(Target::idle_threads(&busy).is_empty());
+        let active = Target::all_for_process(&busy);
+        assert_eq!(active.len(), 1);
+        assert!(matches!(
+            active[0].force_request("req-force"),
+            Client::Act {
+                id,
+                scope,
+                action: Action::ForceEndSession(thread),
+                approval: None,
+            } if id == "req-force" && scope == busy.scope && thread == "busy-1"
+        ));
+
+        let draft = process(&["warm-draft"], false, true);
+        assert!(Target::all_for_process(&draft).is_empty());
     }
 }

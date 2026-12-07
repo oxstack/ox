@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::sync::Semaphore;
-pub(super) static HELPERS: Semaphore = Semaphore::const_new(3);
+pub(super) static HELPERS: Semaphore = Semaphore::const_new(16);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,13 +35,13 @@ enum DeviceAction {
     PushService {
         edit: Option<crate::push_service::Edit>,
     },
-    /// Read the host's relay and its admission, or choose the OX relay or
-    /// the public ones. An own relay needs its operator token, so it is set
-    /// on the host (`ox host relay set`); choosing `own` keeps one already
-    /// set. A host of the previous release refuses this action.
+    /// Read or change the host's relay, including configuring an own relay
+    /// (`edit: {type: "set", ...}`) or switching choice (`choice`).
     HostRelay {
         #[serde(default)]
         choice: Option<crate::relay::Choice>,
+        #[serde(default)]
+        edit: Option<crate::relay::Edit>,
     },
     /// Read or toggle whether this host starts at login (`ox host install`).
     HostService {
@@ -65,9 +65,23 @@ enum DeviceAction {
     ClosePairingWindow,
     ApprovePending {
         id: String,
+        #[serde(default)]
+        terminal: bool,
     },
     DenyPending {
         id: String,
+    },
+    /// Grant or revoke terminal access on a paired operator device.
+    /// Requires the requesting device to already hold terminal access.
+    TerminalGrant {
+        device_id: String,
+        allow: bool,
+    },
+    /// Read or toggle the opt-in guardrail requiring preview confirmation
+    /// before starting paired remote terminals.
+    ConfirmTerminalStart {
+        #[serde(default)]
+        enabled: Option<bool>,
     },
     /// Read-only address for one tapped approval. Only a phone may ask.
     LookupApproval {
@@ -216,44 +230,103 @@ impl NativePush {
 #[serde(tag = "action", deny_unknown_fields)]
 enum MemoryAction {
     #[serde(rename = "read_project_memory")]
-    Read { project: PathBuf },
+    Read {
+        #[serde(default)]
+        project: Option<PathBuf>,
+    },
     #[serde(rename = "add_project_memory")]
-    Add { project: PathBuf, text: String },
+    Add {
+        #[serde(default)]
+        project: Option<PathBuf>,
+        text: String,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        kind: Option<ox_memory::Kind>,
+        #[serde(default)]
+        sensitivity: Option<ox_memory::Sensitivity>,
+        #[serde(default)]
+        pin: bool,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
     #[serde(rename = "edit_project_memory")]
     Edit {
-        project: PathBuf,
+        #[serde(default)]
+        project: Option<PathBuf>,
         id: String,
         expected_seq: u64,
         text: String,
+    },
+    #[serde(rename = "pin_project_memory")]
+    Pin {
+        #[serde(default)]
+        project: Option<PathBuf>,
+        id: String,
+        pin: bool,
+    },
+    #[serde(rename = "forget_project_memory")]
+    Forget {
+        #[serde(default)]
+        project: Option<PathBuf>,
+        id: String,
     },
 }
 impl MemoryAction {
     fn apply(self, path: PathBuf, host: &str) -> Result<Value, ox_memory::MemoryError> {
         use ox_memory::{EditOutcome, Kind, MemoryStore, NewMemory, Scope, Sensitivity};
 
-        let project = match &self {
-            Self::Read { project } | Self::Add { project, .. } | Self::Edit { project, .. } => {
-                project
-            }
+        let project_path = match &self {
+            Self::Read { project }
+            | Self::Add { project, .. }
+            | Self::Edit { project, .. }
+            | Self::Pin { project, .. }
+            | Self::Forget { project, .. } => project.as_ref(),
         };
-        if !project.is_absolute() {
-            return Err(ox_memory::MemoryError::InvalidInput(
-                "Open a project before using OX Memory.".into(),
-            ));
-        }
-        let project = ox_memory::canonical_project_id(project);
+        let canonical = match project_path {
+            Some(project) => {
+                if !project.is_absolute() {
+                    return Err(ox_memory::MemoryError::InvalidInput(
+                        "Open a project before using OX Memory.".into(),
+                    ));
+                }
+                Some(ox_memory::canonical_project_id(project))
+            }
+            None => None,
+        };
         let store = MemoryStore::open(path);
         let edit_status = match self {
             Self::Read { .. } => None,
-            Self::Add { text, .. } => {
+            Self::Add {
+                text,
+                scope,
+                kind,
+                sensitivity,
+                pin,
+                tags,
+                ..
+            } => {
+                let target_scope = match scope.as_deref().map(str::trim) {
+                    Some("global") => Scope::Global,
+                    Some("host") => Scope::Host(host.to_owned()),
+                    Some("project") | None => match &canonical {
+                        Some(project) => Scope::Project(project.clone()),
+                        None => Scope::Global,
+                    },
+                    Some(other) => {
+                        return Err(ox_memory::MemoryError::InvalidInput(format!(
+                            "Unknown memory scope '{other}'. Expected global, project, or host."
+                        )));
+                    }
+                };
                 store.upsert(NewMemory {
                     id: None,
-                    scope: Scope::Project(project.clone()),
-                    kind: Kind::Preference,
-                    sensitivity: Sensitivity::Private,
+                    scope: target_scope,
+                    kind: kind.unwrap_or(Kind::Preference),
+                    sensitivity: sensitivity.unwrap_or(Sensitivity::Private),
                     text,
-                    tags: Vec::new(),
-                    pin: false,
+                    tags,
+                    pin,
                     source_host: host.to_owned(),
                 })?;
                 None
@@ -263,27 +336,68 @@ impl MemoryAction {
                 expected_seq,
                 text,
                 ..
-            } => Some(
-                match store.edit_project_preference(&project, &id, expected_seq, &text, host)? {
+            } => {
+                let outcome = match &canonical {
+                    Some(project) => {
+                        store.edit_for_project(project, &id, expected_seq, &text, host)?
+                    }
+                    None => store.edit_entry(&id, expected_seq, &text, host)?,
+                };
+                Some(match outcome {
                     EditOutcome::Saved(_) => "saved",
                     EditOutcome::Stale => "stale",
                     EditOutcome::Unavailable => "unavailable",
-                },
-            ),
+                })
+            }
+            Self::Pin { id, pin, .. } => {
+                match &canonical {
+                    Some(project) => {
+                        store.set_pin_for_project(project, &id, pin, host)?;
+                    }
+                    None => {
+                        store.set_pin(&id, pin, host)?;
+                    }
+                }
+                Some("saved")
+            }
+            Self::Forget { id, .. } => {
+                match &canonical {
+                    Some(project) => {
+                        store.forget_for_project(project, &id, host)?;
+                    }
+                    None => {
+                        store.forget(&id, host)?;
+                    }
+                }
+                Some("deleted")
+            }
         };
-        let entries = store.list_for_project_id(&project, host, Sensitivity::Private)?;
+        let entries = match &canonical {
+            Some(project) => store.list_for_project_id(project, host, Sensitivity::LocalOnly)?,
+            None => store.list(None, None, Sensitivity::LocalOnly)?,
+        };
         let entries: Vec<_> = entries
             .into_iter()
             .map(|entry| {
-                let mut row = json!({
-                    "text": entry.text, "scope": entry.scope.short_label(),
-                    "kind": entry.kind.as_str(), "sensitivity": entry.sensitivity.as_str(),
-                    "pinned": entry.pin, "saved_here": entry.source_host == host,
-                });
-                if entry.is_editable_project_preference(&project, host) {
-                    row["edit"] = json!({"id":entry.id,"seq":entry.seq});
-                }
-                row
+                let scope_value = match &entry.scope {
+                    Scope::Global => None,
+                    Scope::Project(v) | Scope::Host(v) => Some(v.as_str()),
+                };
+                json!({
+                    "id": entry.id,
+                    "seq": entry.seq,
+                    "text": entry.text,
+                    "scope": entry.scope.short_label(),
+                    "scope_value": scope_value,
+                    "kind": entry.kind.as_str(),
+                    "sensitivity": entry.sensitivity.as_str(),
+                    "pinned": entry.pin,
+                    "tags": entry.tags,
+                    "updated_at_ms": entry.updated_at_ms,
+                    "source_host": entry.source_host,
+                    "saved_here": entry.source_host == host,
+                    "edit": {"id": entry.id, "seq": entry.seq},
+                })
             })
             .collect();
         let mut result = json!({"entries": entries});
@@ -388,10 +502,22 @@ pub(super) async fn settings(
                         }
                     })?))
                 }
-                DeviceAction::HostRelay { choice } => {
+                DeviceAction::HostRelay { choice, edit } => {
                     let dir = state.dir().to_owned();
-                    match choice {
-                        Some(choice) => {
+                    match (choice, edit) {
+                        (Some(_), Some(_)) => return Err(StatusCode::BAD_REQUEST),
+                        (None, Some(edit)) => {
+                            if let Err(e) = crate::relay::apply(&dir, edit.clone()) {
+                                if e.kind() == std::io::ErrorKind::InvalidInput {
+                                    return Ok(Json(json!({
+                                        "error": safe_error(&e.to_string())
+                                    })));
+                                }
+                                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                            }
+                            crate::relay::wake();
+                        }
+                        (Some(choice), None) => {
                             crate::relay::apply(&dir, crate::relay::Edit::Use { choice: *choice })
                                 .map_err(|e| {
                                     if e.kind() == std::io::ErrorKind::InvalidInput {
@@ -404,7 +530,7 @@ pub(super) async fn settings(
                         }
                         // A phone that just vouched for this host reads
                         // this: ask the gate again soon.
-                        None => crate::relay::peer_connected(),
+                        (None, None) => crate::relay::peer_connected(),
                     }
                     Some(json!(crate::relay::status(&dir)))
                 }
@@ -426,13 +552,40 @@ pub(super) async fn settings(
                     state.close_window();
                     Some(json!({"status":"closed"}))
                 }
-                DeviceAction::ApprovePending { id } => {
-                    state.approve_pending(id).ok_or(StatusCode::CONFLICT)?;
+                DeviceAction::ApprovePending {
+                    id: pending_id,
+                    terminal,
+                } => {
+                    if *terminal && state.terminal_generation(&id).is_none() {
+                        return Err(DENY);
+                    }
+                    state
+                        .approve_pending_with_terminal(pending_id, *terminal)
+                        .ok_or(StatusCode::CONFLICT)?;
                     Some(json!({"status":"approved"}))
                 }
                 DeviceAction::DenyPending { id } => {
                     state.deny_pending(id);
                     Some(json!({"status":"denied"}))
+                }
+                DeviceAction::TerminalGrant { device_id, allow } => {
+                    if state.terminal_generation(&id).is_none() {
+                        return Err(DENY);
+                    }
+                    Some(match state.terminal_grant(device_id, *allow) {
+                        Ok(()) => json!({"status":"applied"}),
+                        Err(error) => json!({"error": safe_error(&error.to_string())}),
+                    })
+                }
+                DeviceAction::ConfirmTerminalStart { enabled } => {
+                    if let Some(enabled) = *enabled {
+                        state
+                            .set_confirm_terminal_start(enabled)
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    }
+                    Some(json!({
+                        "confirm_terminal_start": state.confirm_terminal_start()
+                    }))
                 }
                 DeviceAction::LookupApproval { reference }
                 | DeviceAction::LookupSessionAlert { reference } => {
@@ -615,6 +768,7 @@ pub(super) async fn settings(
             "window": reply.window,
             "pending": reply.pending,
             "legacy_tailscale": reply.legacy_tailscale,
+            "confirm_terminal_start": reply.confirm_terminal_start,
             "host_name": state.display_name(),
             "legacy_tailscale_help": (!reply.legacy_tailscale.is_empty())
                 .then_some(crate::LEGACY_TAILSCALE_HELP),
@@ -941,19 +1095,19 @@ fn helper(request: Request) -> Result<Value, String> {
     }
 }
 
-fn safe_error(message: &str) -> &'static str {
-    // TOML parser diagnostics, remote provider errors and OS error paths can quote private
-    // input. Only fixed messages cross the device boundary.
-    let s = message.to_lowercase();
-    if s.contains("changed") || s.contains("reload") {
-        "Settings changed on the laptop. Reload and review your edits."
-    } else if s.contains("credential") || s.contains("api key") {
-        "Check the provider credential name and value."
-    } else if s.contains("provider") || s.contains("model") {
-        "Check the provider and model settings on the laptop."
-    } else {
-        "The laptop could not apply this request. Review the settings and try again."
+pub(super) fn safe_error(message: &str) -> String {
+    // Preserve real validation/TOML/provider diagnostics while redacting any
+    // credentials or secret material before crossing the device boundary.
+    let redacted = ox_desk_core::error_report::redact(message);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return "The host could not apply this request. Review the settings and try again.".into();
     }
+    let mut out: String = trimmed.chars().take(500).collect();
+    if trimmed.chars().count() > 500 {
+        out.push('…');
+    }
+    out
 }
 
 /// Answer one native push action with the fixed four-value status object.
@@ -1141,7 +1295,7 @@ mod memory_tests {
     use ox_memory::{Kind, MemoryStore, NewMemory, Scope, Sensitivity};
 
     #[test]
-    fn paired_memory_excludes_local_only_and_other_projects() {
+    fn paired_memory_includes_local_only_and_isolates_other_projects_when_scoped() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("memory.json");
         let project = tmp.path().join("project");
@@ -1170,13 +1324,24 @@ mod memory_tests {
                 .unwrap();
         }
         let result = MemoryAction::Add {
-            project: project.clone(),
+            project: Some(project.clone()),
             text: "Use the staging API".into(),
+            scope: None,
+            kind: None,
+            sensitivity: None,
+            pin: false,
+            tags: Vec::new(),
         }
         .apply(path.clone(), "fixture")
         .unwrap();
         let entries = result["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["text"] == "Local-only fixture"
+                    && entry["sensitivity"] == "local_only")
+        );
         assert!(
             entries
                 .iter()
@@ -1187,16 +1352,28 @@ mod memory_tests {
                 .iter()
                 .any(|entry| entry["text"] == "Use the staging API" && entry["scope"] == "project")
         );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry["text"] == "Other project fixture")
+        );
         assert_eq!(
-            MemoryAction::Read { project }
-                .apply(path, "fixture")
-                .unwrap(),
+            MemoryAction::Read {
+                project: Some(project)
+            }
+            .apply(path.clone(), "fixture")
+            .unwrap(),
             result
         );
+        // Host-wide library read (`project: None`) returns every active entry on the host.
+        let all = MemoryAction::Read { project: None }
+            .apply(path, "fixture")
+            .unwrap();
+        assert_eq!(all["entries"].as_array().unwrap().len(), 4);
     }
 
     #[test]
-    fn paired_memory_only_projects_and_edits_local_private_project_preferences() {
+    fn paired_memory_supports_full_crud_across_scopes_kinds_and_sensitivities() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("memory.json");
         let project = tmp.path().join("project");
@@ -1213,7 +1390,7 @@ mod memory_tests {
         std::fs::create_dir(&other).unwrap();
         let scope = Scope::Project(ox_memory::canonical_project_id(&project));
         let store = MemoryStore::open(&path);
-        let mut ineligible = Vec::new();
+        let mut visible_entries = Vec::new();
         for (scope, kind, sensitivity, source, text) in [
             (
                 Scope::Global,
@@ -1224,48 +1401,20 @@ mod memory_tests {
             ),
             (
                 Scope::Host("local".into()),
-                Kind::Preference,
-                Sensitivity::Private,
-                "local",
-                "This host",
-            ),
-            (
-                scope.clone(),
-                Kind::Preference,
-                Sensitivity::Public,
-                "local",
-                "Public",
-            ),
-            (
-                scope.clone(),
-                Kind::Preference,
+                Kind::Fact,
                 Sensitivity::LocalOnly,
                 "local",
-                "Local only",
-            ),
-            (
-                scope.clone(),
-                Kind::Preference,
-                Sensitivity::Private,
-                "remote",
-                "Synced",
+                "This host local-only",
             ),
             (
                 scope.clone(),
                 Kind::Fact,
-                Sensitivity::Private,
-                "local",
-                "Fact",
-            ),
-            (
-                Scope::Project(ox_memory::canonical_project_id(&other)),
-                Kind::Preference,
-                Sensitivity::Private,
-                "local",
-                "Other project",
+                Sensitivity::Public,
+                "remote",
+                "Synced project fact",
             ),
         ] {
-            ineligible.push(
+            visible_entries.push(
                 store
                     .upsert(NewMemory {
                         id: None,
@@ -1274,7 +1423,7 @@ mod memory_tests {
                         sensitivity,
                         text: text.into(),
                         tags: vec!["fixture-tag".into()],
-                        pin: true,
+                        pin: false,
                         source_host: source.into(),
                     })
                     .unwrap()
@@ -1282,81 +1431,142 @@ mod memory_tests {
                     .clone(),
             );
         }
+        let other_entry = store
+            .upsert(NewMemory {
+                id: None,
+                scope: Scope::Project(ox_memory::canonical_project_id(&other)),
+                kind: Kind::Preference,
+                sensitivity: Sensitivity::Private,
+                text: "Other project".into(),
+                tags: Vec::new(),
+                pin: false,
+                source_host: "local".into(),
+            })
+            .unwrap()
+            .entry()
+            .clone();
+
+        // Add with explicit scope/kind/sensitivity/pin.
         let added = MemoryAction::Add {
-            project: project.clone(),
+            project: Some(project.clone()),
             text: "Local project preference".into(),
+            scope: Some("project".into()),
+            kind: Some(Kind::Preference),
+            sensitivity: Some(Sensitivity::LocalOnly),
+            pin: true,
+            tags: vec!["workflow".into()],
         }
         .apply(path.clone(), "local")
         .unwrap();
         assert!(added.get("status").is_none());
         let rows = added["entries"].as_array().unwrap();
-        let editable = rows
+        let added_row = rows
             .iter()
             .find(|row| row["text"] == "Local project preference")
             .unwrap();
-        let id = editable["edit"]["id"].as_str().unwrap();
-        let seq = editable["edit"]["seq"].as_u64().unwrap();
-        assert_eq!(
-            editable,
-            &json!({
-                "text":"Local project preference", "scope":"project", "kind":"preference",
-                "sensitivity":"private", "pinned":false, "saved_here":true, "edit":{"id":id,"seq":seq},
-            })
-        );
-        for row in rows
-            .iter()
-            .filter(|row| row["text"] != "Local project preference")
-        {
-            assert_eq!(row.as_object().unwrap().len(), 6);
-            assert!(row.get("edit").is_none());
-        }
-        assert!(
-            !rows
-                .iter()
-                .any(|row| matches!(row["text"].as_str(), Some("Local only" | "Other project")))
-        );
-        let edit = |project, id: &str, expected_seq| {
-            MemoryAction::Edit {
-                project,
-                id: id.into(),
-                expected_seq,
-                text: "Updated project preference".into(),
+        assert_eq!(added_row["pinned"], true);
+        assert_eq!(added_row["sensitivity"], "local_only");
+        let id = added_row["edit"]["id"].as_str().unwrap().to_owned();
+        let seq = added_row["edit"]["seq"].as_u64().unwrap();
+
+        // Every visible entry (global, host, project, local_only, fact, synced) is editable.
+        for entry in &visible_entries {
+            let edited = MemoryAction::Edit {
+                project: Some(project.clone()),
+                id: entry.id.clone(),
+                expected_seq: entry.seq,
+                text: format!("{} edited", entry.text),
             }
             .apply(path.clone(), "local")
-            .unwrap()
-        };
-        let before = std::fs::read(&path).unwrap();
-        for row in ineligible {
-            assert_eq!(
-                edit(project.clone(), &row.id, row.seq)["status"],
-                "unavailable"
-            );
+            .unwrap();
+            assert_eq!(edited["status"], "saved");
         }
-        assert_eq!(edit(other, id, seq)["status"], "unavailable");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        let saved = edit(copy, id, seq);
+
+        // Another project's entry cannot be edited from this project scope.
+        let other_edit = MemoryAction::Edit {
+            project: Some(project.clone()),
+            id: other_entry.id.clone(),
+            expected_seq: other_entry.seq,
+            text: "Should not change".into(),
+        }
+        .apply(path.clone(), "local")
+        .unwrap();
+        assert_eq!(other_edit["status"], "unavailable");
+
+        // Canonical git-remote sibling checkout edits the same project entry.
+        let saved = MemoryAction::Edit {
+            project: Some(copy),
+            id: id.clone(),
+            expected_seq: seq,
+            text: "Updated project preference".into(),
+        }
+        .apply(path.clone(), "local")
+        .unwrap();
         assert_eq!(saved["status"], "saved");
         let updated = saved["entries"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["edit"]["id"] == id)
+            .find(|row| row["id"] == id)
             .unwrap();
         assert_eq!(updated["text"], "Updated project preference");
-        assert!(updated["edit"]["seq"].as_u64().unwrap() > seq);
-        let stale = edit(project.clone(), id, seq);
+        let next_seq = updated["seq"].as_u64().unwrap();
+        assert!(next_seq > seq);
+
+        // Stale seq is rejected.
+        let stale = MemoryAction::Edit {
+            project: Some(project.clone()),
+            id: id.clone(),
+            expected_seq: seq,
+            text: "Stale write".into(),
+        }
+        .apply(path.clone(), "local")
+        .unwrap();
         assert_eq!(stale["status"], "stale");
-        assert_eq!(stale["entries"], saved["entries"]);
-        store.forget(id, "local").unwrap();
-        let gone = edit(project, id, updated["edit"]["seq"].as_u64().unwrap());
-        assert_eq!(gone["status"], "unavailable");
+
+        // Pin / unpin works remotely.
+        let unpinned = MemoryAction::Pin {
+            project: Some(project.clone()),
+            id: id.clone(),
+            pin: false,
+        }
+        .apply(path.clone(), "local")
+        .unwrap();
+        assert_eq!(unpinned["status"], "saved");
         assert!(
-            !gone["entries"]
+            unpinned["entries"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|row| row.get("edit").is_some())
+                .any(|row| row["id"] == id && row["pinned"] == false)
         );
+
+        // Forget deletes remotely.
+        let forgotten = MemoryAction::Forget {
+            project: Some(project.clone()),
+            id: id.clone(),
+        }
+        .apply(path.clone(), "local")
+        .unwrap();
+        assert_eq!(forgotten["status"], "deleted");
+        assert!(
+            !forgotten["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id)
+        );
+    }
+
+    #[test]
+    fn safe_error_preserves_diagnostics_while_redacting_secrets() {
+        let raw = "TOML parse error at line 4: invalid model name; Authorization: Bearer secret-token-12345; api_key=sk-proj-fake0123456789";
+        let sanitized = safe_error(raw);
+        assert!(sanitized.contains("TOML parse error at line 4: invalid model name"));
+        assert!(sanitized.contains("[redacted]"));
+        assert!(!sanitized.contains("secret-token-12345"));
+        assert!(!sanitized.contains("sk-proj-fake0123456789"));
+        assert!(!safe_error("   ").is_empty());
     }
 }
 
@@ -1516,6 +1726,25 @@ mod lookup_tests {
         assert_eq!(
             crate::relay::Setting::load(dir.path()).unwrap(),
             crate::relay::Setting::Ox
+        );
+        // A paired operator device can configure an own relay via `edit: Set`.
+        let set_own = ask(json!({
+            "action": "host_relay",
+            "edit": {
+                "action": "set",
+                "url": "https://relay.example.test",
+                "gate": "https://relay.example.test",
+                "token": "operator-secret-token"
+            }
+        }))
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(set_own["choice"], "own");
+        assert_eq!(set_own["url"], "https://relay.example.test");
+        assert!(
+            !set_own.to_string().contains("operator-secret-token"),
+            "relay status must never echo operator token"
         );
     }
 
@@ -2458,6 +2687,311 @@ mod lookup_tests {
         app.state.lock().unwrap().revoke(&id).unwrap();
         release.send(()).unwrap();
         assert_eq!(task.await.unwrap().unwrap_err(), DENY);
+    }
+
+    #[tokio::test]
+    async fn remote_terminal_grant_and_window_approval_enforce_terminal_capability() {
+        use crate::admin::DeviceClass;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let admin_key = SigningKey::random(&mut OsRng);
+        let plain_key = SigningKey::random(&mut OsRng);
+        let target_key = SigningKey::random(&mut OsRng);
+        let ((admin_id, admin_cookie), (plain_id, plain_cookie), (target_id, _)) = {
+            let mut state = app.state.lock().unwrap();
+            let admin = pair(&mut state, &admin_key, "Admin Phone", DeviceClass::Phone);
+            state.terminal_grant(&admin.0, true).unwrap();
+            let plain = pair(&mut state, &plain_key, "Plain Phone", DeviceClass::Phone);
+            let target = pair(
+                &mut state,
+                &target_key,
+                "Target Desktop",
+                DeviceClass::Desktop,
+            );
+            (admin, plain, target)
+        };
+
+        // A non-terminal device CANNOT grant terminal access (403).
+        let grant_req =
+            json!({"action": "terminal_grant", "device_id": target_id, "allow": true}).to_string();
+        assert_eq!(
+            call(
+                app.clone(),
+                &plain_cookie,
+                signed(&app, &plain_id, &plain_key, &grant_req)
+            )
+            .await
+            .unwrap_err(),
+            DENY
+        );
+        assert!(
+            app.state
+                .lock()
+                .unwrap()
+                .terminal_generation(&target_id)
+                .is_none()
+        );
+
+        // A terminal-granted operator device CAN grant and revoke terminal access.
+        let reply = call(
+            app.clone(),
+            &admin_cookie,
+            signed(&app, &admin_id, &admin_key, &grant_req),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["status"], "applied");
+        assert!(
+            app.state
+                .lock()
+                .unwrap()
+                .terminal_generation(&target_id)
+                .is_some()
+        );
+        let revoke_req =
+            json!({"action": "terminal_grant", "device_id": target_id, "allow": false}).to_string();
+        let reply = call(
+            app.clone(),
+            &admin_cookie,
+            signed(&app, &admin_id, &admin_key, &revoke_req),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["status"], "applied");
+        assert!(
+            app.state
+                .lock()
+                .unwrap()
+                .terminal_generation(&target_id)
+                .is_none()
+        );
+
+        // Window approval with `terminal: true`: refused for non-terminal device, allowed for terminal-granted device.
+        let pending_id = {
+            let mut state = app.state.lock().unwrap();
+            state.open_window().unwrap();
+            let k = SigningKey::random(&mut OsRng);
+            let pub_k = B64.encode(k.verifying_key().to_encoded_point(false).as_bytes());
+            state
+                .request_window(&pub_k, "Joining Desktop", DeviceClass::Desktop)
+                .unwrap()
+                .id
+        };
+        let approve_terminal =
+            json!({"action": "approve_pending", "id": pending_id, "terminal": true}).to_string();
+        assert_eq!(
+            call(
+                app.clone(),
+                &plain_cookie,
+                signed(&app, &plain_id, &plain_key, &approve_terminal)
+            )
+            .await
+            .unwrap_err(),
+            DENY
+        );
+        let reply = call(
+            app.clone(),
+            &admin_cookie,
+            signed(&app, &admin_id, &admin_key, &approve_terminal),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["status"], "approved");
+        let devices = app.state.lock().unwrap().reply(None).devices;
+        let joined = devices
+            .iter()
+            .find(|d| d.label == "Joining Desktop")
+            .expect("approved device registered");
+        assert!(
+            joined.terminal,
+            "approved device should hold terminal access"
+        );
+
+        // `confirm_terminal_start` defaults to false and toggles cleanly via `/api/settings`.
+        let read_confirm = r#"{"action":"confirm_terminal_start"}"#;
+        let reply = call(
+            app.clone(),
+            &plain_cookie,
+            signed(&app, &plain_id, &plain_key, read_confirm),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["confirm_terminal_start"], false);
+        let set_confirm = r#"{"action":"confirm_terminal_start","enabled":true}"#;
+        let reply = call(
+            app.clone(),
+            &plain_cookie,
+            signed(&app, &plain_id, &plain_key, set_confirm),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["confirm_terminal_start"], true);
+        let devices_reply = call(
+            app.clone(),
+            &plain_cookie,
+            signed(&app, &plain_id, &plain_key, r#"{"action":"devices"}"#),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(devices_reply["confirm_terminal_start"], true);
+    }
+
+    #[tokio::test]
+    async fn project_picker_allows_phone_api_routes_dotfiles_and_folder_creation() {
+        use crate::admin::DeviceClass;
+        use ox_desk_core::{host_protocol::Scope, runtime::Runtime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".hidden")).unwrap();
+        std::fs::create_dir_all(workspace.join("visible")).unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (phone_id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", DeviceClass::Phone)
+        };
+
+        // Default `browse_folders` hides dotfiles; `show_hidden: true` includes them.
+        let hidden_off =
+            json!({"action": "browse_folders", "path": workspace, "after": null}).to_string();
+        let reply = call(
+            app.clone(),
+            &cookie,
+            signed(&app, &phone_id, &key, &hidden_off),
+        )
+        .await
+        .unwrap()
+        .0;
+        let names: Vec<_> = reply["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(names, vec!["visible"]);
+
+        let hidden_on = json!({
+            "action": "browse_folders",
+            "path": workspace,
+            "after": null,
+            "show_hidden": true
+        })
+        .to_string();
+        let reply = call(
+            app.clone(),
+            &cookie,
+            signed(&app, &phone_id, &key, &hidden_on),
+        )
+        .await
+        .unwrap()
+        .0;
+        let names: Vec<_> = reply["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(names, vec![".hidden", "visible"]);
+
+        // `create_folder` creates a subfolder and refuses traversal names.
+        let create = json!({
+            "action": "create_folder",
+            "parent": workspace,
+            "name": "fresh-project"
+        })
+        .to_string();
+        let reply = call(app.clone(), &cookie, signed(&app, &phone_id, &key, &create))
+            .await
+            .unwrap()
+            .0;
+        assert!(workspace.join("fresh-project").is_dir());
+        assert_eq!(
+            reply["path"],
+            json!(workspace.join("fresh-project").canonicalize().unwrap())
+        );
+        let bad = json!({
+            "action": "create_folder",
+            "parent": workspace,
+            "name": "../escape"
+        })
+        .to_string();
+        assert_eq!(
+            call(app.clone(), &cookie, signed(&app, &phone_id, &key, &bad))
+                .await
+                .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Phone `choose_project` allows any API route (`route.is_api()`) even if not listed in Hello routes,
+        // and `discovered` evicts oldest entries at capacity instead of returning 429.
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(&mut stream);
+                    let mut line = Vec::new();
+                    if crate::bridge::line(&mut reader, &mut line).await.is_ok() {
+                        let hello = Server::Hello {
+                            version: VERSION,
+                            projects: vec![],
+                            routes: vec![],
+                            capabilities: vec![],
+                            host: None,
+                        };
+                        let _ = crate::bridge::write(&mut stream, &hello).await;
+                    }
+                });
+            }
+        });
+        let first_scope = Scope {
+            project: PathBuf::from("/evict-0"),
+            route: Runtime::Codex.route(Some("demo/model".into())),
+        };
+        {
+            let mut known = app.discovered.lock().unwrap();
+            known.insert(first_scope.clone());
+            for i in 1..super::super::DiscoveredScopes::CAPACITY {
+                known.insert(Scope {
+                    project: PathBuf::from(format!("/evict-{i}")),
+                    route: Runtime::Codex.route(Some("demo/model".into())),
+                });
+            }
+            assert_eq!(known.len(), super::super::DiscoveredScopes::CAPACITY);
+        }
+        let api_route = Runtime::OpenCode.route(Some("openrouter/model".into()));
+        let choose = json!({
+            "action": "choose_project",
+            "path": workspace.join("fresh-project"),
+            "route": api_route,
+        })
+        .to_string();
+        let reply = call(app.clone(), &cookie, signed(&app, &phone_id, &key, &choose))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reply["project"],
+            json!(workspace.join("fresh-project").canonicalize().unwrap())
+        );
+        let known = app.discovered.lock().unwrap();
+        assert_eq!(known.len(), super::super::DiscoveredScopes::CAPACITY);
+        assert!(
+            !known.contains(&first_scope),
+            "oldest discovered scope should have been evicted"
+        );
+        server_task.abort();
     }
 }
 

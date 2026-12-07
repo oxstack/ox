@@ -414,9 +414,16 @@ fn native_desktop() {
         fs::read(project.join(".ox-terminal-keys")).unwrap(),
         "é\x1bOA\x7f\x1b[3~\x1b[3~\x1b[200~a\nb\x1b[201~".as_bytes()
     );
-    // The Claude sign-in reaches the same signed operator and host review.
-    // Dropping it after the preview starts no process and leaves the grant
+    // Enable opt-in terminal confirmation to verify the Claude sign-in review
+    // path; dropping it after the preview starts no process and leaves the grant
     // untouched.
+    let confirmed = rt
+        .block_on(client.settings(json!({
+            "action": "confirm_terminal_start",
+            "enabled": true,
+        })))
+        .unwrap();
+    assert_eq!(confirmed["confirm_terminal_start"], true);
     let claude = rt
         .block_on(client.operator(OpenTerminal::ClaudeLogin))
         .unwrap();
@@ -425,6 +432,10 @@ fn native_desktop() {
     };
     assert!(review.ends_with("login claude"), "{review}");
     drop(claude);
+    let _ = rt.block_on(client.settings(json!({
+        "action": "confirm_terminal_start",
+        "enabled": false,
+    })));
     rt.block_on(client.revoke_self()).unwrap();
     assert!(rt.block_on(client.session()).is_err());
     credential.discard_key().unwrap();
@@ -1330,6 +1341,14 @@ fn native_continuity_terminal() {
             break;
         }
     }
+    // Enable opt-in terminal start confirmation to verify the reviewed Run path.
+    let confirmed = rt
+        .block_on(client.settings(json!({
+            "action": "confirm_terminal_start",
+            "enabled": true,
+        })))
+        .unwrap();
+    assert_eq!(confirmed["confirm_terminal_start"], true);
     let operator = rt
         .block_on(client.operator(OpenTerminal::NativeSession {
             scope: scope.clone(),

@@ -122,6 +122,8 @@ pub enum Request {
     CloseWindow,
     ApprovePending {
         id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminal: bool,
     },
     DenyPending {
         id: String,
@@ -138,6 +140,10 @@ pub enum Request {
     },
     TerminalGrant {
         id: String,
+        enabled: bool,
+    },
+    /// Require explicit command review before starting paired remote terminals.
+    ConfirmTerminalStart {
         enabled: bool,
     },
 }
@@ -305,6 +311,10 @@ pub struct Reply {
     /// Show [`crate::LEGACY_TAILSCALE_HELP`] while this is not empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legacy_tailscale: Vec<LegacyPairing>,
+    /// Opt-in guardrail: require a preview confirmation before starting paired
+    /// remote terminals. Off by default once a device holds terminal access.
+    #[serde(default)]
+    pub confirm_terminal_start: bool,
 }
 
 /// What the host key listener knows about its home relay.

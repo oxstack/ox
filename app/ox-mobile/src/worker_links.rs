@@ -48,6 +48,7 @@ impl Outgoing {
 enum LinkEdit {
     Add { address: Secret, origin: String },
     Remove(Link),
+    RevokeIncoming(String),
 }
 
 impl LinkEdit {
@@ -73,6 +74,7 @@ impl LinkEdit {
                 json!({"action": "add_worker_link", "address": address, "code": ""})
             }
             Self::Remove(link) => json!({"action": "remove_worker_link", "host": link.id}),
+            Self::RevokeIncoming(id) => json!({"action": "revoke_device", "id": id}),
         }
     }
 
@@ -102,6 +104,16 @@ impl LinkEdit {
                 };
             }
             Self::Remove(_) => {}
+            Self::RevokeIncoming(id)
+                if reply["status"] == "applied"
+                    && !inventory
+                        .incoming
+                        .iter()
+                        .any(|row| row.id.as_deref() == Some(id.as_str())) =>
+            {
+                return Ok("Incoming worker link revoked.");
+            }
+            Self::RevokeIncoming(_) => {}
         }
         Err("The change could not be confirmed. Review the refreshed links before trying again.")
     }
@@ -129,7 +141,10 @@ struct Grant {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GrantKind {
+    Launch,
+    Ceiling(Level),
     Memory,
+    Moves,
     Routines,
 }
 
@@ -181,36 +196,62 @@ impl Inventory {
 impl GrantEdit {
     fn enabled(&self) -> bool {
         match self.kind {
+            GrantKind::Launch => !self.before.may_launch,
+            GrantKind::Ceiling(_) => true,
             GrantKind::Memory => !self.before.may_sync_memory,
+            GrantKind::Moves => !self.before.may_accept_moves,
             GrantKind::Routines => !self.before.may_manage_routines,
         }
     }
 
     fn request(&self) -> Value {
-        if self.kind == GrantKind::Routines {
-            return json!({
+        match self.kind {
+            GrantKind::Routines => json!({
                 "action":"routine_access",
                 "id":self.id,
                 "before":self.before,
                 "enabled":self.enabled()
-            });
+            }),
+            GrantKind::Memory => json!({
+                "action": "edit_worker_link",
+                "id": self.id,
+                "before": self.before,
+                "may_launch": self.before.may_launch,
+                "ceiling": self.before.ceiling,
+                "may_sync_memory": self.enabled(),
+            }),
+            GrantKind::Launch => json!({
+                "action": "edit_worker_link",
+                "id": self.id,
+                "before": self.before,
+                "may_launch": self.enabled(),
+                "ceiling": self.before.ceiling,
+            }),
+            GrantKind::Ceiling(ceiling) => json!({
+                "action": "edit_worker_link",
+                "id": self.id,
+                "before": self.before,
+                "may_launch": self.before.may_launch,
+                "ceiling": ceiling,
+            }),
+            GrantKind::Moves => json!({
+                "action": "edit_worker_link",
+                "id": self.id,
+                "before": self.before,
+                "may_launch": self.before.may_launch,
+                "ceiling": self.before.ceiling,
+                "may_accept_moves": self.enabled(),
+            }),
         }
-        // Required by the existing edit action. Copy both from the value the
-        // host will compare, and omit the optional session-move change.
-        json!({
-            "action": "edit_worker_link",
-            "id": self.id,
-            "before": self.before,
-            "may_launch": self.before.may_launch,
-            "ceiling": self.before.ceiling,
-            "may_sync_memory": self.enabled(),
-        })
     }
 
     fn verified(&self, inventory: &Inventory) -> bool {
         let mut applied = self.clone();
         match self.kind {
+            GrantKind::Launch => applied.before.may_launch = self.enabled(),
+            GrantKind::Ceiling(ceiling) => applied.before.ceiling = ceiling,
             GrantKind::Memory => applied.before.may_sync_memory = self.enabled(),
+            GrantKind::Moves => applied.before.may_accept_moves = self.enabled(),
             GrantKind::Routines => applied.before.may_manage_routines = self.enabled(),
         }
         inventory.matches(&applied)
@@ -438,5 +479,76 @@ mod tests {
                 .is_none()
         );
         assert!(serde_json::from_value::<Inventory>(json!({"hosts": []})).is_err());
+    }
+
+    #[test]
+    fn incoming_launch_ceiling_moves_and_revoke_edits_verify_cleanly() {
+        let view = inventory(vec![row()]);
+        // Toggle may_launch
+        let launch = view.incoming[0].grant_edit(GrantKind::Launch).unwrap();
+        assert_eq!(
+            launch.request(),
+            json!({
+                "action": "edit_worker_link",
+                "id": "registered-device",
+                "before": launch.before,
+                "may_launch": true,
+                "ceiling": "read",
+            })
+        );
+        let mut after_launch = row();
+        after_launch["worker"]["may_launch"] = json!(true);
+        assert!(launch.verified(&inventory(vec![after_launch])));
+
+        // Change ceiling to Yolo
+        let ceiling = view.incoming[0]
+            .grant_edit(GrantKind::Ceiling(Level::Yolo))
+            .unwrap();
+        assert_eq!(
+            ceiling.request(),
+            json!({
+                "action": "edit_worker_link",
+                "id": "registered-device",
+                "before": ceiling.before,
+                "may_launch": false,
+                "ceiling": "yolo",
+            })
+        );
+        let mut after_ceiling = row();
+        after_ceiling["worker"]["ceiling"] = json!("yolo");
+        assert!(ceiling.verified(&inventory(vec![after_ceiling])));
+
+        // Toggle may_accept_moves
+        let moves = view.incoming[0].grant_edit(GrantKind::Moves).unwrap();
+        assert_eq!(
+            moves.request(),
+            json!({
+                "action": "edit_worker_link",
+                "id": "registered-device",
+                "before": moves.before,
+                "may_launch": false,
+                "ceiling": "read",
+                "may_accept_moves": false,
+            })
+        );
+        let mut after_moves = row();
+        after_moves["worker"]["may_accept_moves"] = json!(false);
+        assert!(moves.verified(&inventory(vec![after_moves])));
+
+        // Revoke incoming link
+        let revoke = LinkEdit::RevokeIncoming("registered-device".into());
+        assert_eq!(
+            revoke.request(),
+            json!({"action": "revoke_device", "id": "registered-device"})
+        );
+        assert_eq!(
+            revoke.verified(&json!({"status": "applied"}), &inventory(vec![])),
+            Ok("Incoming worker link revoked.")
+        );
+        assert!(
+            revoke
+                .verified(&json!({"status": "applied"}), &view)
+                .is_err()
+        );
     }
 }

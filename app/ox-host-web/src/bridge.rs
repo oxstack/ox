@@ -189,10 +189,7 @@ impl Access {
         } else if self.discovery.is_some() {
             match serde_json::from_slice::<Server>(bytes)? {
                 Server::Discovered { id, scope, .. } if Some(&id) == self.discovery.as_ref() => {
-                    let mut known = app.discovered.lock().unwrap();
-                    if known.len() < 8192 {
-                        known.insert(scope);
-                    }
+                    app.discovered.lock().unwrap().insert(scope);
                 }
                 Server::DiscoveredEnd { id, .. } if Some(&id) == self.discovery.as_ref() => {
                     self.discovery = None
@@ -494,7 +491,9 @@ impl Access {
                             && ox_desk_core::runtime::Access::choices(scope.route.runtime)
                                 .contains(mode)
                     }
-                    Action::AnswerAsk(..) | Action::AnswerQuestions(..) => approval
+                    Action::AnswerAsk(..)
+                    | Action::AnswerQuestions(..)
+                    | Action::AnswerOpenCodeQuestions(..) => approval
                         .as_ref()
                         .is_some_and(|s| !s.is_empty() && s.len() <= 256),
                     _ => false,
@@ -505,7 +504,7 @@ impl Access {
     }
 }
 pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, history_blocks: bool) {
-    let Ok(Some(Ok(Message::Text(frame)))) = timeout(Duration::from_secs(5), ws.recv()).await
+    let Ok(Some(Ok(Message::Text(frame)))) = timeout(Duration::from_secs(20), ws.recv()).await
     else {
         return;
     };
@@ -1400,5 +1399,66 @@ mod tests {
         };
         assert!(a.invalid(&app, &empty_path).is_some());
         assert!(!a.permit(&app, &empty_path));
+    }
+
+    #[test]
+    fn opencode_question_answers_are_permitted_for_phone_and_desktop() {
+        use ox_desk_core::{actions::Action, runtime::RequestId};
+
+        let (_dir, app) = cold_app();
+        let scope = Scope {
+            project: "/approved".into(),
+            route: Runtime::OpenCode.route(Some("demo/model".into())),
+        };
+        for class in [
+            crate::admin::DeviceClass::Phone,
+            crate::admin::DeviceClass::Desktop,
+        ] {
+            let mut a = Access {
+                class,
+                ..Access::default()
+            };
+            assert!(a.permit(&app, &Client::Hello { version: VERSION }));
+            let hello = Server::Hello {
+                version: VERSION,
+                projects: vec!["/approved".into()],
+                routes: vec![scope.route.clone()],
+                capabilities: vec![],
+                host: None,
+            };
+            a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
+            assert!(a.permit(
+                &app,
+                &Client::Subscribe {
+                    scope: Some(scope.clone()),
+                    after: None,
+                    terminal: false,
+                }
+            ));
+            let answer = Client::Act {
+                id: "oc-q-1".into(),
+                scope: scope.clone(),
+                action: Action::AnswerOpenCodeQuestions(
+                    RequestId::Text("req-1".into()),
+                    vec![vec!["Option A".into()]],
+                ),
+                approval: Some("approval-token".into()),
+            };
+            assert!(a.permit(&app, &answer), "allowed for {class:?}");
+            // Still requires a non-empty approval token.
+            let missing_token = Client::Act {
+                id: "oc-q-2".into(),
+                scope: scope.clone(),
+                action: Action::AnswerOpenCodeQuestions(
+                    RequestId::Text("req-1".into()),
+                    vec![vec!["Option A".into()]],
+                ),
+                approval: None,
+            };
+            assert!(
+                !a.permit(&app, &missing_token),
+                "refused without token for {class:?}"
+            );
+        }
     }
 }

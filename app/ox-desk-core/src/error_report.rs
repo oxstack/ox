@@ -50,7 +50,7 @@ impl ErrorReport {
 
 // Relay errors already scrub configured credentials. Other errors can come from
 // arbitrary clients and tools, so also scrub credential syntax at the UI boundary.
-fn redact(text: &str) -> Cow<'_, str> {
+pub fn redact(text: &str) -> Cow<'_, str> {
     static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",

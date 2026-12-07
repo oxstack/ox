@@ -14,6 +14,7 @@ pub enum Command {
     SetMode { mode: Mode },
     SetChannel { channel: Channel },
     UpdateWhenIdle,
+    UpdateNow,
     Cancel,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +59,7 @@ mod wire_tests {
                 json!({"type": "set_channel", "channel": "dev"}),
             ),
             (Command::UpdateWhenIdle, json!({"type": "update_when_idle"})),
+            (Command::UpdateNow, json!({"type": "update_now"})),
             (Command::Cancel, json!({"type": "cancel"})),
         ] {
             assert_eq!(serde_json::to_value(command).unwrap(), expected);
@@ -121,6 +123,7 @@ mod controller {
     };
     struct State {
         prefs: Preferences,
+        immediate: bool,
         message: String,
         revision: u64,
     }
@@ -170,6 +173,7 @@ mod controller {
                 installed: version.to_owned(),
                 state: Mutex::new(State {
                     prefs,
+                    immediate: false,
                     revision: 0,
                     message: message.into(),
                 }),
@@ -191,20 +195,35 @@ mod controller {
                     return Err(io::Error::other(s.message.clone()));
                 }
                 let mut next = s.prefs.clone();
+                let mut immediate = s.immediate;
                 match op {
                     Command::SetMode { mode } => {
                         next.mode = mode;
                         next.scheduled = false;
+                        immediate = false;
                     }
                     Command::SetChannel { channel } => next.channel = channel,
-                    Command::UpdateWhenIdle => next.scheduled = true,
-                    Command::Cancel => next.scheduled = false,
+                    Command::UpdateWhenIdle => {
+                        next.scheduled = true;
+                        immediate = false;
+                    }
+                    Command::UpdateNow => {
+                        next.scheduled = true;
+                        immediate = true;
+                    }
+                    Command::Cancel => {
+                        next.scheduled = false;
+                        immediate = false;
+                    }
                     Command::Status => unreachable!(),
                 }
                 self.save(&next)?;
                 s.prefs = next.clone();
+                s.immediate = immediate;
                 s.revision += 1;
-                s.message = if next.scheduled {
+                s.message = if immediate {
+                    "Checking and installing update now"
+                } else if next.scheduled {
                     "Update scheduled for the next idle point"
                 } else {
                     "Preferences saved"
@@ -224,6 +243,10 @@ mod controller {
         pub fn current(&self) -> (u64, Preferences) {
             let s = self.state.lock().unwrap();
             (s.revision, s.prefs.clone())
+        }
+        pub fn current_request(&self) -> (u64, Preferences, bool) {
+            let s = self.state.lock().unwrap();
+            (s.revision, s.prefs.clone(), s.immediate)
         }
         pub fn wait(&self, rev: u64, delay: Duration) {
             drop(
@@ -250,13 +273,14 @@ mod controller {
                 return Ok(None);
             }
             let result = apply()?;
-            if s.prefs.scheduled {
+            if s.prefs.scheduled || s.immediate {
                 let next = Preferences {
                     scheduled: false,
                     ..s.prefs.clone()
                 };
                 self.save(&next)?;
                 s.prefs = next.clone();
+                s.immediate = false;
             }
             s.message = message.into();
             Ok(Some(result))

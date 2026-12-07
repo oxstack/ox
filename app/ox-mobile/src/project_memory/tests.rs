@@ -171,7 +171,7 @@ fn edit_sends_the_exact_project_id_revision_and_draft() {
 }
 
 #[test]
-fn old_private_project_replies_and_ambiguous_rows_have_no_edit_target() {
+fn old_replies_and_ambiguous_rows_have_no_edit_target_while_all_host_entries_do() {
     let mut old = editable_reply(12, "Saved note");
     old["entries"][0].as_object_mut().unwrap().remove("edit");
     let old: Entries = serde_json::from_value(old).unwrap();
@@ -183,16 +183,38 @@ fn old_private_project_replies_and_ambiguous_rows_have_no_edit_target() {
     duplicate.scope = "global".into();
     assert!(EditTarget::find(&[valid.entries[0].clone(), duplicate], "fixture-note").is_none());
     for (key, value) in [
+        ("scope", json!("global")),
         ("scope", json!("host")),
-        ("kind", json!("future_kind")),
-        ("sensitivity", json!("public")),
+        ("kind", json!("fact")),
+        ("sensitivity", json!("local_only")),
         ("saved_here", json!(false)),
     ] {
         let mut value_reply = editable_reply(12, "Saved note");
         value_reply["entries"][0][key] = value;
         let value_reply: Entries = serde_json::from_value(value_reply).unwrap();
-        assert!(EditTarget::find(&value_reply.entries, "fixture-note").is_none());
+        assert!(EditTarget::find(&value_reply.entries, "fixture-note").is_some());
     }
+}
+
+#[test]
+fn pin_and_forget_serialize_the_host_memory_actions() {
+    assert_eq!(
+        serde_json::to_value(Request::Pin {
+            project: "/srv/checkout".into(),
+            id: "note-1".into(),
+            pin: true,
+        })
+        .unwrap(),
+        json!({"action": "pin_project_memory", "project": "/srv/checkout", "id": "note-1", "pin": true})
+    );
+    assert_eq!(
+        serde_json::to_value(Request::Forget {
+            project: "/srv/checkout".into(),
+            id: "note-1".into(),
+        })
+        .unwrap(),
+        json!({"action": "forget_project_memory", "project": "/srv/checkout", "id": "note-1"})
+    );
 }
 
 #[test]

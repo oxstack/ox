@@ -45,10 +45,10 @@ pub fn start(paths: Paths, tx: SyncSender<Message>) -> io::Result<()> {
                 controller.wait(initial, Duration::from_secs(60));
             }
             loop {
-                let (rev, prefs) = controller.current();
+                let (rev, prefs, immediate) = controller.current_request();
                 let mut delay = Duration::from_secs(1800);
                 if prefs.scheduled || (prefs.mode != Mode::Manual && background_allowed(&store)) {
-                    match check(controller, &store, &paths, rev, prefs, &tx) {
+                    match check(controller, &store, &paths, rev, prefs, immediate, &tx) {
                         Ok(true) => break,
                         Ok(false) => (),
                         Err(e) => {
@@ -75,6 +75,7 @@ fn check(
     paths: &Paths,
     rev: u64,
     prefs: Preferences,
+    immediate: bool,
     tx: &SyncSender<Message>,
 ) -> io::Result<bool> {
     controller.message(
@@ -108,10 +109,19 @@ fn check(
         controller.message(rev, format!("Ready to install {version}"));
         return Ok(false);
     }
-    controller.message(rev, format!("Waiting for idle to install {version}"));
+    if immediate {
+        controller.message(rev, format!("Installing {version} now"));
+    } else {
+        controller.message(rev, format!("Waiting for idle to install {version}"));
+    }
     let mut retry = Duration::from_secs(3);
     while controller.current().0 == rev && (prefs.scheduled || background_allowed(store)) {
-        if let Some(reservation) = reserve(paths)? {
+        let ready = if immediate {
+            Some(None)
+        } else {
+            reserve(paths)?.map(Some)
+        };
+        if let Some(reservation) = ready {
             let result = controller.finish(rev, "Restarting on the selected release", || {
                 if let Some(candidate) = &pending {
                     let out = Command::new(&cli)
@@ -190,11 +200,12 @@ pub fn cli(paths: &Paths, args: &[String]) -> io::Result<()> {
     {
         ["-h" | "--help"] => {
             println!(
-                "Usage: ox host update [status|when-idle|automatic|download|manual|stable|dev|cancel]"
+                "Usage: ox host update [status|now|when-idle|automatic|download|manual|stable|dev|cancel]"
             );
             return Ok(());
         }
         [] | ["when-idle"] => Command::UpdateWhenIdle,
+        ["now"] => Command::UpdateNow,
         ["status"] => Command::Status,
         ["cancel"] => Command::Cancel,
         ["automatic"] => Command::SetMode {
@@ -212,7 +223,7 @@ pub fn cli(paths: &Paths, args: &[String]) -> io::Result<()> {
         },
         _ => {
             return Err(io::Error::other(
-                "Usage: ox host update [status|when-idle|automatic|download|manual|stable|dev|cancel]",
+                "Usage: ox host update [status|now|when-idle|automatic|download|manual|stable|dev|cancel]",
             ));
         }
     };

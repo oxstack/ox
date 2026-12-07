@@ -9,7 +9,7 @@ use gpui_component::input::{Input, InputState};
 use ox_host_web::{
     Grants, Role,
     admin::{Device, DeviceClass, Pairing, PendingPair},
-    relay::{Choice as RelayChoice, Status as RelayStatus},
+    relay::{Choice as RelayChoice, Edit as RelayEdit, Status as RelayStatus},
 };
 use std::{
     path::PathBuf,
@@ -20,7 +20,14 @@ use std::{
 /// What the page says about the connection, once, under its title.
 const TRANSPORT: &str = "Traffic is end-to-end encrypted to this host's key. It goes directly when possible, otherwise through a relay that cannot read it.";
 
+struct OwnRelayForm {
+    url: Entity<InputState>,
+    gate: Entity<InputState>,
+    token: Entity<InputState>,
+}
+
 pub(super) struct Remote {
+    link: crate::platform::HostLink,
     report: Option<Report>,
     message: Option<String>,
     busy: bool,
@@ -38,15 +45,18 @@ pub(super) struct Remote {
     terminal: bool,
     worker_host: bool,
     rename: Option<(String, Entity<InputState>)>,
+    own_relay: Option<OwnRelayForm>,
 }
 impl EventEmitter<ox_desk_core::error_report::ErrorReport> for Remote {}
 impl Remote {
     pub fn new(
         _project: PathBuf,
+        link: crate::platform::HostLink,
         owner: WeakEntity<super::Preferences>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self {
+            link,
             owner,
             report: None,
             message: None,
@@ -61,9 +71,28 @@ impl Remote {
             terminal: false,
             worker_host: false,
             rename: None,
+            own_relay: None,
         };
         view.submit(Operation::Status, cx);
         view
+    }
+    fn self_has_terminal(&self) -> bool {
+        if self.link.remote().is_none() {
+            return true;
+        }
+        let Some(report) = &self.report else {
+            return false;
+        };
+        let Some(self_id) = report.self_id.as_deref() else {
+            return false;
+        };
+        report
+            .access
+            .host
+            .devices
+            .iter()
+            .find(|d| d.id == self_id)
+            .is_some_and(|d| d.terminal)
     }
     pub(super) fn set_session(
         &mut self,
@@ -90,18 +119,29 @@ impl Remote {
     fn grants(&self) -> Grants {
         Grants {
             device: true,
-            terminal: self.terminal,
+            terminal: self.terminal && self.self_has_terminal(),
             worker: self.worker_host && self.session.is_none(),
         }
     }
     fn submit(&mut self, op: Operation, cx: &mut Context<Self>) {
         let renamed = matches!(op, Operation::RenameDevice(..));
-        self.perform(move || remote::run(op), renamed, cx);
+        let saved_relay = matches!(op, Operation::RelayEdit(..));
+        let remote_host = self.link.remote().cloned();
+        self.perform(
+            move || match remote_host {
+                Some(host) => remote::run_remote(&host, op),
+                None => remote::run(op),
+            },
+            renamed,
+            saved_relay,
+            cx,
+        );
     }
     fn perform(
         &mut self,
         work: impl FnOnce() -> Result<Report, String> + Send + 'static,
         renamed: bool,
+        saved_relay: bool,
         cx: &mut Context<Self>,
     ) {
         if self.busy {
@@ -125,6 +165,9 @@ impl Remote {
                     Ok(mut r) => {
                         if renamed {
                             s.rename = None;
+                        }
+                        if saved_relay {
+                            s.own_relay = None;
                         }
                         if let Some(pair) = &mut r.access.host.pairing {
                             if let Some((_, target)) = &s.session {
@@ -209,17 +252,21 @@ impl Remote {
     }
     /// The invitation controls: what it grants, and the button that makes it.
     fn invitation(&self, p: Palette, pair: Option<&Pairing>, cx: &Context<Self>) -> Div {
-        let mut boxes = div().flex().flex_wrap().gap_2().child(button(
-            p,
-            "remote-grant-terminal",
-            format!("{} Terminal access", if self.terminal { "☑" } else { "☐" }),
-            false,
-            !self.busy,
-            cx.listener(|s, _, _, cx| {
-                s.terminal = !s.terminal;
-                cx.notify();
-            }),
-        ));
+        let can_grant_terminal = self.self_has_terminal();
+        let mut boxes = div().flex().flex_wrap().gap_2();
+        if can_grant_terminal {
+            boxes = boxes.child(button(
+                p,
+                "remote-grant-terminal",
+                format!("{} Terminal access", if self.terminal { "☑" } else { "☐" }),
+                false,
+                !self.busy,
+                cx.listener(|s, _, _, cx| {
+                    s.terminal = !s.terminal;
+                    cx.notify();
+                }),
+            ));
+        }
         if self.session.is_none() {
             boxes = boxes.child(button(
                 p,
@@ -247,7 +294,11 @@ impl Remote {
             .child(boxes)
             .child(Self::note(
                 p,
-                "Terminal access lets the device run commands as you on this computer. A worker host lets another OX host run workers here.",
+                if can_grant_terminal {
+                    "Terminal access lets the device run commands as you on this computer. A worker host lets another OX host run workers here."
+                } else {
+                    "This device does not hold terminal access on this host, so it cannot grant terminal access to new invitations."
+                },
             ))
             .child(button(
                 p,
@@ -345,29 +396,55 @@ impl Remote {
                 )),
         )
     }
-    /// Which relay the host uses, and whether the OX gate admits it. An own
-    /// relay needs its operator token, so it is set in a terminal.
+    /// Which relay the host uses, and whether the OX gate admits it.
     fn relay(&self, p: Palette, status: &RelayStatus, cx: &Context<Self>) -> Div {
         let chosen = status.chosen();
+        let current_url = status.url.clone().unwrap_or_default();
+        let current_gate = status.gate.clone().unwrap_or_default();
         let mut choices = div().flex().flex_wrap().gap_2();
         for (index, choice) in RelayChoice::ALL.into_iter().enumerate() {
-            let selected = choice == chosen;
-            // The chosen one stays fully drawn: a dimmed choice reads as
-            // unavailable, not as the one in effect.
-            let enabled = !self.busy && (choice != RelayChoice::Own || selected);
+            let selected =
+                choice == chosen || (choice == RelayChoice::Own && self.own_relay.is_some());
+            let url_seed = current_url.clone();
+            let gate_seed = current_gate.clone();
             choices = choices.child(crate::kit::choice_button(
                 p,
                 ("remote-relay", index),
                 choice.label(),
                 selected,
-                enabled,
-                cx.listener(move |s, _, _, cx| {
+                !self.busy,
+                cx.listener(move |s, _, window, cx| {
+                    if choice == RelayChoice::Own {
+                        if s.own_relay.is_none() {
+                            let url = cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .placeholder("https://relay.example.com")
+                                    .default_value(url_seed.clone())
+                            });
+                            let gate = cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .placeholder("Gate origin (defaults to relay URL)")
+                                    .default_value(gate_seed.clone())
+                            });
+                            let token = cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .placeholder("Relay operator token")
+                                    .masked(true)
+                            });
+                            s.own_relay = Some(OwnRelayForm { url, gate, token });
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    s.own_relay = None;
                     if s.report
                         .as_ref()
                         .and_then(|report| report.access.host.relay.as_ref())
                         .is_some_and(|status| status.chosen() != choice)
                     {
-                        s.submit(Operation::Relay(choice), cx)
+                        s.submit(Operation::Relay(choice), cx);
+                    } else {
+                        cx.notify();
                     }
                 }),
             ));
@@ -386,11 +463,77 @@ impl Remote {
             ))
             .child(choices)
             .child(Self::note(p, status.summary(now)));
-        if chosen != RelayChoice::Own {
-            section = section.child(Self::note(
-                p,
-                "To use your own relay, run ox host relay set URL in a terminal: it asks for the relay's operator token.",
-            ));
+        if let Some(form) = &self.own_relay {
+            let url = form.url.clone();
+            let gate = form.gate.clone();
+            let token = form.token.clone();
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .child(Self::note(
+                        p,
+                        "Own relay URL, gate origin (optional), and operator token:",
+                    ))
+                    .child(Input::new(&url).disabled(self.busy))
+                    .child(Input::new(&gate).disabled(self.busy))
+                    .child(Input::new(&token).disabled(self.busy))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(button(
+                                p,
+                                "remote-relay-save",
+                                "Save own relay",
+                                false,
+                                !self.busy,
+                                cx.listener(move |s, _, _, cx| {
+                                    let url_val = url.read(cx).value().trim().to_owned();
+                                    let gate_val = gate.read(cx).value().trim().to_owned();
+                                    let token_val = token.read(cx).value().trim().to_owned();
+                                    if url_val.is_empty() || token_val.is_empty() {
+                                        s.message = Some(
+                                            "Enter both the relay URL and its operator token."
+                                                .into(),
+                                        );
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let gate_resolved = if gate_val.is_empty() {
+                                        url_val.clone()
+                                    } else {
+                                        gate_val
+                                    };
+                                    s.submit(
+                                        Operation::RelayEdit(RelayEdit::Set {
+                                            url: url_val,
+                                            gate: gate_resolved,
+                                            token: token_val,
+                                        }),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(button(
+                                p,
+                                "remote-relay-cancel",
+                                "Cancel",
+                                false,
+                                !self.busy,
+                                cx.listener(|s, _, _, cx| {
+                                    s.own_relay = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            );
         }
         if let Some(error) = &status.error {
             section = section.child(Self::note(p, format!("The gate did not answer: {error}")));
@@ -416,28 +559,52 @@ impl Remote {
         // Accepting registered the device; there is nothing left to decline.
         if !pending.approved {
             let accept = pending.id.clone();
+            let accept_terminal = pending.id.clone();
             let deny = pending.id.clone();
-            row = row
-                .child(button(
+            row = row.child(button(
+                p,
+                ("pending-accept", index),
+                "Accept",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    s.submit(
+                        Operation::ApprovePending {
+                            id: accept.clone(),
+                            terminal: false,
+                        },
+                        cx,
+                    )
+                }),
+            ));
+            if pending.role == Role::Device && self.self_has_terminal() {
+                row = row.child(button(
                     p,
-                    ("pending-accept", index),
-                    "Accept",
+                    ("pending-accept-terminal", index),
+                    "Accept + terminal",
                     false,
                     !self.busy,
                     cx.listener(move |s, _, _, cx| {
-                        s.submit(Operation::ApprovePending { id: accept.clone() }, cx)
-                    }),
-                ))
-                .child(button(
-                    p,
-                    ("pending-deny", index),
-                    "Decline",
-                    false,
-                    !self.busy,
-                    cx.listener(move |s, _, _, cx| {
-                        s.submit(Operation::DenyPending { id: deny.clone() }, cx)
+                        s.submit(
+                            Operation::ApprovePending {
+                                id: accept_terminal.clone(),
+                                terminal: true,
+                            },
+                            cx,
+                        )
                     }),
                 ));
+            }
+            row = row.child(button(
+                p,
+                ("pending-deny", index),
+                "Decline",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    s.submit(Operation::DenyPending { id: deny.clone() }, cx)
+                }),
+            ));
         }
         row
     }
@@ -508,7 +675,7 @@ impl Remote {
                 !self.busy,
                 cx.listener(move |s, _, _, cx| s.submit(Operation::Revoke(revoke.clone()), cx)),
             ));
-        if device.class != DeviceClass::Host {
+        if device.class != DeviceClass::Host && self.self_has_terminal() {
             let grant = device.id.clone();
             let enable = !device.terminal;
             let confirming = enable && self.confirm_grant.as_deref() == Some(device.id.as_str());
@@ -663,25 +830,76 @@ impl Render for Remote {
                 "Remote access by host key · {}",
                 if host.enabled { "On" } else { "Off" }
             ));
-        toggle = if host.enabled {
-            toggle.child(self.action(
-                p,
-                "remote-disable",
-                "Disable remote access",
-                Operation::Iroh(false),
-                cx,
-            ))
-        } else {
-            toggle.child(self.action(
-                p,
-                "remote-enable",
-                "Enable remote access",
-                Operation::Iroh(true),
-                cx,
-            ))
-        };
+        if self.link.remote().is_none() {
+            toggle = if host.enabled {
+                toggle.child(self.action(
+                    p,
+                    "remote-disable",
+                    "Disable remote access",
+                    Operation::Iroh(false),
+                    cx,
+                ))
+            } else {
+                toggle.child(self.action(
+                    p,
+                    "remote-enable",
+                    "Enable remote access",
+                    Operation::Iroh(true),
+                    cx,
+                ))
+            };
+        }
         toggle = toggle.child(self.action(p, "remote-refresh", "Refresh", Operation::Status, cx));
         view = view.child(toggle);
+        let confirm_enabled = host.confirm_terminal_start;
+        view = view.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .child("Confirm before starting remote terminals")
+                        .child(crate::kit::choice_button(
+                            p,
+                            "remote-confirm-terminal-off",
+                            "Start immediately (default)",
+                            !confirm_enabled,
+                            !self.busy,
+                            cx.listener(|s, _, _, cx| {
+                                if s.report
+                                    .as_ref()
+                                    .is_some_and(|r| r.access.host.confirm_terminal_start)
+                                {
+                                    s.submit(Operation::ConfirmTerminalStart(false), cx);
+                                }
+                            }),
+                        ))
+                        .child(crate::kit::choice_button(
+                            p,
+                            "remote-confirm-terminal-on",
+                            "Review command first",
+                            confirm_enabled,
+                            !self.busy,
+                            cx.listener(|s, _, _, cx| {
+                                if s.report
+                                    .as_ref()
+                                    .is_some_and(|r| !r.access.host.confirm_terminal_start)
+                                {
+                                    s.submit(Operation::ConfirmTerminalStart(true), cx);
+                                }
+                            }),
+                        )),
+                )
+                .child(Self::note(
+                    p,
+                    "Paired devices with terminal access start shells, session terminals, and sign-in terminals immediately unless you turn on command review.",
+                )),
+        );
         // An invitation turns remote access on, so it is offered either way.
         let anchor = self.search_pairing.as_mut().map(|(anchor, scroll)| {
             if std::mem::take(scroll) {

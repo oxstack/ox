@@ -294,7 +294,10 @@ impl Mobile {
                     false
                 }
                 Event::Running { running: true } => {
-                    if matches!(login.phase, LoginPhase::Review | LoginPhase::Starting) {
+                    if matches!(
+                        login.phase,
+                        LoginPhase::WaitingForReview | LoginPhase::Review | LoginPhase::Starting
+                    ) {
                         login.phase = LoginPhase::Running;
                     }
                     false

@@ -93,7 +93,7 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
                 "On your phone, or in Add host on OX Desktop, enter this address to ask to pair: {origin}"
             );
             println!(
-                "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id>`."
+                "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id> [--terminal]`."
             );
             println!("Anyone who has this address may ask. Nothing pairs until you approve it.");
         }
@@ -193,10 +193,38 @@ pub fn pending(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-pub fn approve(paths: &Paths, id: &str) -> Result<(), String> {
-    access::run(paths, Operation::ApprovePending { id: id.to_owned() })
-        .map_err(|e| e.to_string())?;
-    println!("Accepted. The device collects its credential within a minute.");
+pub fn approve(paths: &Paths, id: &str, terminal: bool) -> Result<(), String> {
+    access::run(
+        paths,
+        Operation::ApprovePending {
+            id: id.to_owned(),
+            terminal,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if terminal {
+        println!(
+            "Accepted with terminal access. The device collects its credential within a minute."
+        );
+    } else {
+        println!("Accepted. The device collects its credential within a minute.");
+    }
+    Ok(())
+}
+
+pub fn confirm_terminal(paths: &Paths, enabled: Option<bool>) -> Result<(), String> {
+    let reply = match enabled {
+        Some(enabled) => access::run(paths, Operation::ConfirmTerminalStart(enabled))?.host,
+        None => access::status(paths)?,
+    };
+    println!(
+        "Confirm before starting remote terminals: {}",
+        if reply.confirm_terminal_start {
+            "on"
+        } else {
+            "off"
+        }
+    );
     Ok(())
 }
 

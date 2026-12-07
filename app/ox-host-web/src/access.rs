@@ -23,6 +23,7 @@ pub enum Operation {
     /// asked for.
     ApprovePending {
         id: String,
+        terminal: bool,
     },
     DenyPending {
         id: String,
@@ -31,9 +32,12 @@ pub enum Operation {
     RenameDevice(String, String),
     DismissLegacyPairing(String),
     TerminalGrant(String, bool),
+    ConfirmTerminalStart(bool),
     /// Use the OX relay or the public ones. An own relay is set with
     /// `ox host relay set`, which reads its operator token.
     Relay(crate::relay::Choice),
+    /// Configure the host's own relay directly.
+    RelayEdit(crate::relay::Edit),
     /// Install or disable the per-user login service (`ox host install`)
     /// without stopping the running host.
     HostService(bool),
@@ -90,15 +94,21 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
         Operation::PairWorker => request(Request::pair(WORKER_HOST))?,
         Operation::OpenWindow => request(Request::open_window())?,
         Operation::CloseWindow => request(Request::CloseWindow)?,
-        Operation::ApprovePending { id } => request(Request::ApprovePending { id })?,
+        Operation::ApprovePending { id, terminal } => {
+            request(Request::ApprovePending { id, terminal })?
+        }
         Operation::DenyPending { id } => request(Request::DenyPending { id })?,
         Operation::RenameDevice(id, label) => request(Request::RenameDevice { id, label })?,
         Operation::DismissLegacyPairing(id) => request(Request::DismissLegacyPairing { id })?,
         Operation::Revoke(id) => request(Request::Revoke { id })?,
         Operation::TerminalGrant(id, enabled) => request(Request::TerminalGrant { id, enabled })?,
+        Operation::ConfirmTerminalStart(enabled) => {
+            request(Request::ConfirmTerminalStart { enabled })?
+        }
         Operation::Relay(choice) => request(Request::Relay {
             edit: Some(crate::relay::Edit::Use { choice }),
         })?,
+        Operation::RelayEdit(edit) => request(Request::Relay { edit: Some(edit) })?,
         Operation::HostService(enabled) => {
             let applied = request(Request::HostService {
                 enabled: Some(enabled),

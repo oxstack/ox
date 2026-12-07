@@ -1106,6 +1106,7 @@ impl Render for Hosts {
                         },
                         status.channel == Channel::Dev,
                     ),
+                    ("Update now", Command::UpdateNow, false),
                     ("Update when idle", Command::UpdateWhenIdle, false),
                     ("Refresh", Command::Status, false),
                 ] {

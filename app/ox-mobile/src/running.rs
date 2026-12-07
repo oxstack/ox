@@ -52,6 +52,8 @@ pub(crate) struct Running {
     /// Only a bulk end sets this, so its control says "Ending" for itself and
     /// not for a single card's end.
     bulk_ending: bool,
+    /// Process awaiting a second tap before sending `Action::ForceEndSession`.
+    confirm_force: Option<ProcessKey>,
     /// Bumped when the paired host or this screen changes, so a reply that
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
@@ -101,6 +103,7 @@ impl Running {
         self.end_request = None;
         self.ending = false;
         self.bulk_ending = false;
+        self.confirm_force = None;
         self.processes = None;
         self.list.replace(Vec::new());
         self.list.scroll_to_start();
@@ -166,6 +169,7 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, target: 
         return;
     }
     app.running.ending = true;
+    app.running.confirm_force = None;
     app.running.note = None;
     app.clear_error();
     let host_generation = app.running.host_generation;
@@ -196,6 +200,61 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, target: 
                 } else {
                     app.running.note = Some(note.text());
                 }
+            }
+            cx.notify();
+        });
+    }));
+    cx.notify();
+}
+
+/// End all threads of a process (multi-thread Codex or force-ending a busy
+/// session), using `ForceEndSession` when `force` is true.
+fn end_process(
+    app: &mut Mobile,
+    window: &mut Window,
+    cx: &mut Context<Mobile>,
+    targets: Vec<Target>,
+    force: bool,
+) {
+    let Some(client) = app
+        .client
+        .clone()
+        .filter(|_| !app.running.busy && !app.running.ending && !targets.is_empty())
+    else {
+        return;
+    };
+    let shown = targets.len();
+    app.running.ending = true;
+    app.running.confirm_force = None;
+    app.running.note = None;
+    app.clear_error();
+    let origin = app.origin.clone();
+    let host_generation = app.running.host_generation;
+    let generation = app.running.generation;
+    let sent = targets.clone();
+    let task = cx.background_spawn(async move { remote::end_targets(client, sent, force) });
+    app.running.end_request = Some(cx.spawn_in(window, async move |view, cx| {
+        let attempt = task.await;
+        let _ = view.update_in(cx, |app, window, cx| {
+            if app.origin != origin || app.running.host_generation != host_generation {
+                return;
+            }
+            app.running.ending = false;
+            if app.running.generation != generation {
+                if std::mem::take(&mut app.running.refresh_after_end) {
+                    refresh(app, window, cx);
+                }
+                return;
+            }
+            let note = session_end::bulk_note(shown, &targets, &attempt);
+            match attempt.processes {
+                Some(processes) => app.running.set_processes(processes),
+                None => refresh(app, window, cx),
+            }
+            if note.failed {
+                app.failure(std::io::Error::other(note.text), cx);
+            } else {
+                app.running.note = Some(note.text);
             }
             cx.notify();
         });
@@ -479,19 +538,93 @@ fn card(
                 .text_color(rgb(palette.muted))
                 .child(facts.join(" · ")),
         );
-    let Some(target) = Target::idle(process) else {
-        return card;
-    };
     let host_generation = app.running.host_generation;
-    card.child(
-        button(("end-session", index), "End")
+    if let Some(target) = Target::idle(process) {
+        return card.child(
+            button(("end-session", index), "End")
+                .danger()
+                .disabled(app.running.ending || app.running.busy)
+                .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                    if app.running.host_generation == host_generation {
+                        end(app, window, cx, target.clone());
+                    }
+                })),
+        );
+    }
+    let idle_multi = Target::idle_threads(process);
+    if !idle_multi.is_empty() {
+        let count = idle_multi.len();
+        return card.child(
+            button(
+                ("end-multi-session", index),
+                format!("End {count} sessions"),
+            )
             .danger()
             .disabled(app.running.ending || app.running.busy)
             .on_click(window.listener_for(entity, move |app, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
                 if app.running.host_generation == host_generation {
-                    end(app, window, cx, target.clone());
+                    end_process(app, window, cx, idle_multi.clone(), false);
                 }
             })),
-    )
+        );
+    }
+    let active_targets = Target::all_for_process(process);
+    if !active_targets.is_empty() && process.running {
+        let key: ProcessKey = (
+            process.scope.clone(),
+            process.kind.clone(),
+            process.started_at,
+            process.threads.first().cloned(),
+        );
+        let confirming = app.running.confirm_force.as_ref() == Some(&key);
+        let count = active_targets.len();
+        let label = if confirming {
+            if count > 1 {
+                format!("Confirm force end ({count} sessions)")
+            } else {
+                "Confirm force end".to_owned()
+            }
+        } else if count > 1 {
+            format!("Force end {count} sessions")
+        } else {
+            "Force end".to_owned()
+        };
+        let mut actions = div().flex().flex_wrap().gap_2().child(
+            button(("force-end-session", index), label)
+                .danger()
+                .disabled(app.running.ending || app.running.busy)
+                .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                    if app.running.host_generation != host_generation {
+                        return;
+                    }
+                    if app.running.confirm_force.as_ref() == Some(&key) {
+                        end_process(app, window, cx, active_targets.clone(), true);
+                    } else {
+                        app.running.confirm_force = Some(key.clone());
+                        cx.notify();
+                    }
+                })),
+        );
+        if confirming {
+            actions = actions.child(
+                button(("cancel-force-end", index), "Cancel")
+                    .disabled(app.running.ending || app.running.busy)
+                    .on_click(window.listener_for(entity, |app, _, _, cx| {
+                        app.running.confirm_force = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        return card
+            .when(confirming, |card| {
+                card.child(div().text_xs().text_color(rgb(palette.error)).child(
+                    "Stops the active turn and terminates the process. Transcript history is kept.",
+                ))
+            })
+            .child(actions);
+    }
+    card
 }

@@ -76,7 +76,12 @@ fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<
         return;
     };
     let origin = owner.origin.clone();
-    let (terminal, worker) = (state.terminal, state.worker);
+    let this_has_terminal = app
+        .devices
+        .snapshot
+        .as_ref()
+        .is_some_and(super::Reply::this_has_terminal);
+    let (terminal, worker) = (state.terminal && this_has_terminal, state.worker);
     state.notice = None;
     let request = cx.background_spawn(async move {
         client::runtime()
@@ -211,42 +216,52 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             origin: app.origin.clone(),
         };
         let locked = app.devices.busy || state.request.is_some();
-        for (id, label, checked, terminal) in [
-            (
-                "pairing-grants-terminal",
-                "Allow terminal access on this host",
-                state.terminal,
-                true,
-            ),
-            (
-                "pairing-grants-worker",
-                "Allow it to run workers here (for another OX host)",
-                state.worker,
-                false,
-            ),
-        ] {
+        let this_has_terminal = app
+            .devices
+            .snapshot
+            .as_ref()
+            .is_some_and(super::Reply::this_has_terminal);
+        if this_has_terminal {
             card = card.child(
                 div()
                     .flex()
                     .items_center()
                     .min_h(gpui::px(arcade::TOUCH_TARGET))
                     .child(
-                        Switch::new(id)
-                            .label(label)
-                            .checked(checked)
+                        Switch::new("pairing-grants-terminal")
+                            .label("Allow terminal access on this host")
+                            .checked(state.terminal)
                             .disabled(locked)
-                            .on_change(cx.listener(move |app, on: &bool, _, cx| {
-                                let state = &mut app.devices.invitation;
-                                if terminal {
-                                    state.terminal = *on;
-                                } else {
-                                    state.worker = *on;
-                                }
+                            .on_change(cx.listener(|app, on: &bool, _, cx| {
+                                app.devices.invitation.terminal = *on;
                                 cx.notify();
                             })),
                     ),
             );
+        } else {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("This phone does not hold terminal access on this host, so new pairing codes cannot grant terminal access."),
+            );
         }
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .min_h(gpui::px(arcade::TOUCH_TARGET))
+                .child(
+                    Switch::new("pairing-grants-worker")
+                        .label("Allow it to run workers here (for another OX host)")
+                        .checked(state.worker)
+                        .disabled(locked)
+                        .on_change(cx.listener(|app, on: &bool, _, cx| {
+                            app.devices.invitation.worker = *on;
+                            cx.notify();
+                        })),
+                ),
+        );
         card = card.child(
             button(
                 "create-pairing-code",

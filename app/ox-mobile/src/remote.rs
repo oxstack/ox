@@ -459,19 +459,46 @@ pub(crate) struct Folders {
 }
 
 /// Browse the host's folders through the same signed settings request the web
-/// phone and desktop use. The host decides which folders a phone may see.
+/// phone and desktop use.
 pub(crate) fn folders(
     client: PairedClient,
     path: Option<PathBuf>,
     after: Option<String>,
 ) -> io::Result<Folders> {
+    folders_with_hidden(client, path, after, false)
+}
+
+pub(crate) fn folders_with_hidden(
+    client: PairedClient,
+    path: Option<PathBuf>,
+    after: Option<String>,
+    show_hidden: bool,
+) -> io::Result<Folders> {
     let request = serde_json::json!({
         "action": "browse_folders",
         "path": path,
         "after": after,
+        "show_hidden": show_hidden,
     });
     let reply = client::runtime()?.block_on(client.settings(request))?;
     serde_json::from_value(reply).map_err(io::Error::other)
+}
+
+pub(crate) fn create_folder(
+    client: PairedClient,
+    parent: PathBuf,
+    name: String,
+) -> io::Result<PathBuf> {
+    let request = serde_json::json!({
+        "action": "create_folder",
+        "parent": parent,
+        "name": name,
+    });
+    let reply = client::runtime()?.block_on(client.settings(request))?;
+    reply["path"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("Host did not return the created folder path."))
 }
 
 pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
@@ -805,6 +832,12 @@ pub(crate) fn end_session(client: PairedClient, target: Target) -> Attempt {
 /// stops the batch and leaves no list, and the screen then says it cannot tell
 /// what ended instead of guessing.
 pub(crate) fn end_idle(client: PairedClient, targets: Vec<Target>) -> BulkAttempt {
+    end_targets(client, targets, false)
+}
+
+/// End one or more target threads (optionally forcing busy threads), then read
+/// the host's process list once.
+pub(crate) fn end_targets(client: PairedClient, targets: Vec<Target>, force: bool) -> BulkAttempt {
     let mut link = match Link::open(&client) {
         Ok(link) => link,
         Err(error) => return BulkAttempt::failed(error),
@@ -818,7 +851,7 @@ pub(crate) fn end_idle(client: PairedClient, targets: Vec<Target>) -> BulkAttemp
     let mut outcomes = Vec::with_capacity(targets.len());
     let mut lost = false;
     for target in &targets {
-        match end_thread(&mut link, target) {
+        match end_thread_with_force(&mut link, target, force) {
             Ended::Acknowledged => outcomes.push(Ok(())),
             Ended::Refused(message) => outcomes.push(Err(io::Error::other(message))),
             Ended::Lost(error) => {
@@ -848,6 +881,10 @@ enum Ended {
 }
 
 fn end_thread(link: &mut Link, target: &Target) -> Ended {
+    end_thread_with_force(link, target, false)
+}
+
+fn end_thread_with_force(link: &mut Link, target: &Target, force: bool) -> Ended {
     // The bridge forwards an action only for the scope this connection has
     // subscribed to. Because the subscribe and the action share one socket,
     // a refused subscribe arrives first as `Server::Error`, which the reply
@@ -866,7 +903,7 @@ fn end_thread(link: &mut Link, target: &Target) -> Ended {
         Ok(nonce) => format!("mobile-end-{nonce:016x}"),
         Err(error) => return Ended::Lost(io::Error::other(error)),
     };
-    if let Err(error) = write_frame(&mut link.socket, &target.request(&id)) {
+    if let Err(error) = write_frame(&mut link.socket, &target.request_with_force(&id, force)) {
         return Ended::Lost(error);
     }
     loop {

@@ -64,6 +64,69 @@ pub(super) fn sandbox_text(missing: &[&str]) -> String {
 
 impl Preferences {
     pub(super) fn sessions_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let remote = self.link.remote();
+        let note = |text: &'static str| {
+            div()
+                .text_size(p.text(Step::Label))
+                .text_color(rgb(p.muted))
+                .child(text)
+        };
+        if let Some(host) = remote {
+            let idle_value = match &self.remote_behavior {
+                None => "Loading…".to_owned(),
+                Some(Err(err)) => format!("Could not read host setting: {err}"),
+                Some(Ok(b)) => idle_text(b.idle_minutes),
+            };
+            let idle_note = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(note(
+                    "Sessions with a running turn, a pending approval or a worker are never ended.",
+                ))
+                .child(crate::kit::button(
+                    p,
+                    "sessions-open-appearance-idle",
+                    "Change in Appearance & input → End idle sessions",
+                    false,
+                    true,
+                    cx.listener(|s, _, _, cx| s.goto(Page::Behavior, cx)),
+                ))
+                .into_any_element();
+            return div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .text_size(p.text(Step::Title))
+                        .child(format!("Sessions · {}", host.name)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_size(p.text(Step::Ui)).child("Idle sessions end after"))
+                        .child(
+                            div()
+                                .text_size(p.text(Step::Ui))
+                                .text_color(rgb(p.fg))
+                                .child(idle_value),
+                        )
+                        .child(idle_note),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_size(p.text(Step::Ui)).child("Worker limits & sandbox"))
+                        .child(note(
+                            "Environment overrides (OX_HOST_IDLE_MINUTES, OX_WORKER_MAX_MINUTES, OX_WORKER_MAX_PER_PARENT) and sandbox binaries (bwrap, socat) are checked on the remote host itself.",
+                        )),
+                );
+        }
         let configured = cx.global::<super::behavior::Active>().0.idle_minutes;
         let (minutes, overridden) = idle_timeout(
             std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref(),
@@ -74,12 +137,6 @@ impl Preferences {
             vec![]
         } else {
             missing_sandbox_tools(std::env::var_os("PATH").as_deref())
-        };
-        let note = |text: &'static str| {
-            div()
-                .text_size(p.text(Step::Label))
-                .text_color(rgb(p.muted))
-                .child(text)
         };
         let idle_note = if overridden {
             div()
