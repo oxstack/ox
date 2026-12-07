@@ -835,10 +835,45 @@ mod gpui_impl {
     /// A diagnostic banner with two equally weighted, wrapping touch actions.
     pub(crate) fn error_banner(
         p: Palette,
+        ids: (&'static str, &'static str),
+        message: &str,
+        source: (&str, Option<std::path::PathBuf>),
+        can_send: bool,
+        cx: &mut gpui::Context<crate::mobile::Mobile>,
+    ) -> Stateful<Div> {
+        error_card(p, ids, message, source, can_send, None, cx)
+    }
+
+    /// What a Dismiss control does to the app that shows the banner.
+    pub(crate) type Dismiss = Box<
+        dyn Fn(
+            &mut crate::mobile::Mobile,
+            &mut gpui::Window,
+            &mut gpui::Context<crate::mobile::Mobile>,
+        ),
+    >;
+
+    /// An error banner the user can put away once read. Dismiss wraps with Copy and Send to
+    /// agent at the same touch height; the caller clears the error, and the next one shows.
+    pub(crate) fn error_banner_dismiss(
+        p: Palette,
+        ids: (&'static str, &'static str),
+        message: &str,
+        source: (&str, Option<std::path::PathBuf>),
+        can_send: bool,
+        dismiss: (&'static str, Dismiss),
+        cx: &mut gpui::Context<crate::mobile::Mobile>,
+    ) -> Stateful<Div> {
+        error_card(p, ids, message, source, can_send, Some(dismiss), cx)
+    }
+
+    fn error_card(
+        p: Palette,
         (id, label): (&'static str, &'static str),
         message: &str,
         (location, project): (&str, Option<std::path::PathBuf>),
         can_send: bool,
+        dismiss: Option<(&'static str, Dismiss)>,
         cx: &mut gpui::Context<crate::mobile::Mobile>,
     ) -> Stateful<Div> {
         use gpui_component::Disableable as _;
@@ -917,7 +952,18 @@ mod gpui_impl {
                                     cx,
                                 );
                             })),
-                    ),
+                    )
+                    .when_some(dismiss, |row, (dismiss_id, dismiss)| {
+                        row.child(
+                            crate::mobile::button(dismiss_id, "Dismiss")
+                                .ghost()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    haptics::trigger(haptics::Haptic::Light);
+                                    dismiss(app, window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
     }
 

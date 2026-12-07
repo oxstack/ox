@@ -527,6 +527,7 @@ impl Store {
                 self.notice = None;
                 self.forward(action)?;
             }
+            Action::DismissError(id) => self.dismiss_error(&id),
             Action::InjectHandoff(..) => {
                 let id = self.forward_id(action)?;
                 self.remote_mut().await_new = Some(id);

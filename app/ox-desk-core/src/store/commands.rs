@@ -248,6 +248,33 @@ impl Store {
             t.command_notice = None;
         }
     }
+    /// Clears a session's turn error after the user has read it. The next failed turn sets
+    /// a new one. A session the sidebar lists as failed returns to idle.
+    pub fn dismiss_error(&mut self, id: &str) {
+        let cleared = self
+            .transcripts
+            .get_mut(id)
+            .and_then(|t| t.error.take())
+            .is_some();
+        if self.remote().is_some() {
+            let _ = self.forward(crate::actions::Action::DismissError(id.to_owned()));
+        } else if matches!(self.link, crate::links::Link::Claude(_)) {
+            if self.claude_row_failed(id) {
+                self.claude_status(id, "idle");
+            }
+        } else if let Some(row) = self.catalog.get_mut(id)
+            && let Some(status) = row.status.as_mut()
+            && status.kind == "systemError"
+        {
+            status.kind = "idle".into();
+            self.catalog_revision += 1;
+            self.changed.mark(Changed::THREADS);
+        }
+        if cleared {
+            self.changed.transcript(id);
+            self.changed.mark(Changed::THREADS);
+        }
+    }
     pub(crate) fn run_command(
         &mut self,
         id: Option<&str>,

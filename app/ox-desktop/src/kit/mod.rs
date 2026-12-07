@@ -380,11 +380,52 @@ pub fn error_banner<T: 'static>(
     + 'static,
     cx: &mut gpui::Context<T>,
 ) -> gpui::Stateful<gpui::Div> {
+    error_card(p, (id, copy_label), message, source, send, None, cx)
+}
+
+/// An error banner the user can put away once read. Dismiss sits with Copy and Send to
+/// agent; the caller clears the error, and the next one shows again.
+#[allow(clippy::too_many_arguments)]
+pub fn error_banner_dismiss<T: 'static>(
+    p: Palette,
+    (id, copy_label): (&'static str, &'static str),
+    message: &str,
+    source: (&str, Option<std::path::PathBuf>),
+    send: impl Fn(&mut T, ox_desk_core::error_report::ErrorReport, &mut Window, &mut gpui::Context<T>)
+    + 'static,
+    dismiss_id: &'static str,
+    dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &mut gpui::Context<T>,
+) -> gpui::Stateful<gpui::Div> {
+    let dismiss = toolbar_button(p, dismiss_id, "Dismiss", true, dismiss);
+    error_card(
+        p,
+        (id, copy_label),
+        message,
+        source,
+        send,
+        Some(dismiss),
+        cx,
+    )
+}
+
+fn error_card<T: 'static>(
+    p: Palette,
+    (id, copy_label): (&'static str, &'static str),
+    message: &str,
+    source: (&str, Option<std::path::PathBuf>),
+    send: impl Fn(&mut T, ox_desk_core::error_report::ErrorReport, &mut Window, &mut gpui::Context<T>)
+    + 'static,
+    dismiss: Option<Button>,
+    cx: &mut gpui::Context<T>,
+) -> gpui::Stateful<gpui::Div> {
     col()
         .id(id)
         .gap(px(SPACE_XS))
         .p(px(SPACE_S))
         .min_w_0()
+        // In a column with a flexible transcript, a shrinking banner draws over it.
+        .flex_shrink_0()
         .border_1()
         .border_color(rgb(p.error))
         .bg(rgb(p.panel))
@@ -394,14 +435,10 @@ pub fn error_banner<T: 'static>(
                 .text_color(rgb(p.error))
                 .child(message.to_owned()),
         )
-        .child(diagnostic_actions(
-            p,
-            ("error-actions", copy_label),
-            message,
-            source,
-            send,
-            cx,
-        ))
+        .child(
+            diagnostic_actions(p, ("error-actions", copy_label), message, source, send, cx)
+                .children(dismiss),
+        )
 }
 
 pub fn send_to_agent(

@@ -598,12 +598,17 @@ impl Render for Remote {
             .child(div().text_size(p.text(Step::Title)).child("Remote access"))
             .child(Self::note(p, TRANSPORT));
         if let Some(msg) = self.message.as_ref() {
-            view = view.child(crate::kit::error_banner(
+            view = view.child(crate::kit::error_banner_dismiss(
                 p,
                 ("remote-access-error", "Copy error"),
                 msg,
                 ("Desktop → Settings → Remote access", None),
                 |_, report, _, cx| cx.emit(report),
+                "remote-access-error-dismiss",
+                cx.listener(|s, _, _, cx| {
+                    s.message = None;
+                    cx.notify();
+                }),
                 cx,
             ));
         }

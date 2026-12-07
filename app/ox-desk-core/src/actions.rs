@@ -87,6 +87,7 @@ actions! {
     YoloGrant(String,bool)=>Target::Host,
     InjectHandoff(String,Vec<serde_json::Value>)=>Target::Runtime(Operation::Submit),
     DismissNotice=>Target::Local,
+    DismissError(String)=>Target::Local,
     TerminalText(Option<String>,String)=>Target::Terminal,
     SendImages(Option<String>,String,Vec<crate::mentions::ImageInput>)=>Target::Runtime(Operation::Submit),
     SendText(Option<String>,String)=>Target::Runtime(Operation::Submit),
@@ -185,6 +186,7 @@ impl Store {
             }
             Action::InjectHandoff(text, items) => self.start_handoff(text, items)?,
             Action::DismissNotice => self.dismiss_notice(),
+            Action::DismissError(id) => self.dismiss_error(&id),
             Action::TerminalText(id, text) => self.handoff_text(id, text)?,
             Action::SendImages(owner, text, images) => {
                 self.send_client_message(owner, text, images)?

@@ -517,11 +517,7 @@ impl Store {
                 }
                 let interrupted = t.interrupted;
                 if r.is_error && !interrupted {
-                    t.error = Some(if r.errors.is_empty() {
-                        format!("Claude turn ended ({})", r.subtype)
-                    } else {
-                        r.errors.join("\n")
-                    });
+                    t.error = Some(r.error_message());
                 }
                 self.claude_status(
                     owner,
@@ -635,7 +631,13 @@ impl Store {
         }
         turn
     }
-    fn claude_status(&mut self, id: &str, kind: &str) {
+    pub(in crate::store) fn claude_row_failed(&self, id: &str) -> bool {
+        self.catalog
+            .get(id)
+            .and_then(|r| r.status.as_ref())
+            .is_some_and(|s| s.kind == "systemError")
+    }
+    pub(in crate::store) fn claude_status(&mut self, id: &str, kind: &str) {
         let Some(r) = self.catalog.get_mut(id) else {
             return;
         };
@@ -1124,6 +1126,90 @@ mod tests {
         let result = replica.last_result(&a).unwrap();
         assert_eq!(result.turn, "prompt");
         assert_eq!(result.outcome, SessionOutcome::Completed);
+    }
+
+    /// Claude Code reports a request that never reached the model (signed out, for
+    /// one) as a "success" result with `is_error`. The banner shows its reason, and the
+    /// user can dismiss it; the next failure shows again.
+    #[test]
+    fn a_failed_claude_turn_shows_its_reason_and_can_be_dismissed() {
+        let (mut s, a, _) = fixture();
+        let fail = || {
+            let user = decode(
+                json!({"type":"user","session_id":A,"uuid":"prompt","message":{"content":"hi"}}),
+            );
+            let result = decode(json!({"type":"result","subtype":"success","is_error":true,
+                "session_id":A,"result":"Not logged in · Please run /login"}));
+            (user, result)
+        };
+        let (user, result) = fail();
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(user))).unwrap();
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(result))).unwrap();
+        assert_eq!(
+            s.transcript(&a).unwrap().error(),
+            Some("Not logged in · Please run /login")
+        );
+        assert!(s.claude_row_failed(&a));
+        s.dismiss_error(&a);
+        assert_eq!(s.transcript(&a).unwrap().error(), None);
+        assert!(!s.claude_row_failed(&a));
+        assert_eq!(
+            s.catalog
+                .get(&a)
+                .and_then(|r| r.status.as_ref())
+                .map(|s| s.kind.as_str()),
+            Some("idle")
+        );
+        let (user, result) = fail();
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(user))).unwrap();
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(result))).unwrap();
+        assert!(s.transcript(&a).unwrap().error().is_some());
+        assert!(s.claude_row_failed(&a));
+    }
+
+    /// A client dismisses the banner at once and asks the host, which owns the error,
+    /// to clear it, so other clients and the sidebar follow.
+    #[test]
+    fn a_replica_dismissal_reaches_the_host() {
+        use crate::actions::Action;
+        use crate::host_protocol::{Cursor, Scope, Server};
+        use std::sync::{Arc, Mutex};
+        let (mut host, a, _) = fixture();
+        let scope = Scope {
+            project: host.profile.project.clone(),
+            route: host.profile.route.clone(),
+        };
+        let user = decode(
+            json!({"type":"user","session_id":A,"uuid":"prompt","message":{"content":"hi"}}),
+        );
+        update(&mut host, &a, 2, Data::Stock(pipe::Event::Frame(user))).unwrap();
+        let result = decode(json!({"type":"result","subtype":"success","is_error":true,
+            "session_id":A,"result":"Not logged in · Please run /login"}));
+        update(&mut host, &a, 2, Data::Stock(pipe::Event::Frame(result))).unwrap();
+        let state = host.host_snapshot(&scope);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let mut replica = Store::remote_client(host.profile.clone(), move |action, _| {
+            log.lock().unwrap().push(action);
+            Ok("receipt".into())
+        });
+        replica
+            .apply_host(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "error".into(),
+                    seq: 1,
+                },
+                scopes: vec![state],
+            })
+            .unwrap();
+        assert!(replica.transcript(&a).unwrap().error().is_some());
+        replica.dismiss_error(&a);
+        assert_eq!(replica.transcript(&a).unwrap().error(), None);
+        let sent = sent.lock().unwrap();
+        assert!(matches!(sent.as_slice(), [Action::DismissError(id)] if id == &a));
+        drop(sent);
+        host.dismiss_error(&a);
+        assert_eq!(host.transcript(&a).unwrap().error(), None);
     }
 
     /// The replica clears its composer when the host acknowledges a resume send. When the

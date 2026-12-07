@@ -1065,19 +1065,29 @@ impl Render for Library {
                 cx,
             ));
         if let Some(error) = &self.error {
-            screen = screen.child(crate::kit::banner_tone(
+            screen = screen.child(crate::kit::banner_tone_dismiss(
                 p,
                 "routine-error",
+                "routine-error-dismiss",
                 p.error,
                 error.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.error = None;
+                    cx.notify();
+                }),
             ));
         }
         if let Some(notice) = &self.notice {
-            screen = screen.child(crate::kit::banner_tone(
+            screen = screen.child(crate::kit::banner_tone_dismiss(
                 p,
                 "routine-notice",
+                "routine-notice-dismiss",
                 p.success,
                 notice.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.notice = None;
+                    cx.notify();
+                }),
             ));
         }
         if let Some(draft) = &self.draft {
