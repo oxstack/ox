@@ -8,7 +8,7 @@ use gpui::{
 };
 use gpui_component::{Disableable as _, Selectable as _};
 use ox_desk_core::{
-    desktop_behavior::{self, Behavior, Outcome, Snapshot},
+    desktop_behavior::{self, Behavior, Outcome, Snapshot, WorkerApprovals},
     host_policy::HostPolicy,
     runtime::{Access, Runtime},
 };
@@ -134,6 +134,27 @@ fn agent_start_choices(
                 }),
         )
         .collect()
+}
+
+/// Who answers the approvals and questions of a worker an agent started,
+/// matching Desktop's `Settings › Accounts › Agents › Worker requests`.
+fn worker_request_choices(b: Behavior) -> [(&'static str, Behavior); 2] {
+    [
+        (
+            "Parent agent answers",
+            Behavior {
+                worker_approvals: WorkerApprovals::Parent,
+                ..b
+            },
+        ),
+        (
+            "I answer",
+            Behavior {
+                worker_approvals: WorkerApprovals::Operator,
+                ..b
+            },
+        ),
+    ]
 }
 
 pub(super) fn read(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
@@ -487,6 +508,34 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                         ),
                     ));
         }
+        agents_card = agents_card
+            .child(arcade::eyebrow(palette, Tone::Accent, "WORKER REQUESTS", cx))
+            .child(div().flex().flex_wrap().gap_2().children(
+                worker_request_choices(behavior).into_iter().enumerate().map(
+                    |(index, (label, next))| {
+                        button(("worker-requests", index), label)
+                            .selected(next == behavior)
+                            .disabled(behavior_busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.details.policy.generation == generation
+                                    && app.details.policy.behavior == Some(behavior)
+                                    && app.details.policy.behavior_request.is_none()
+                                {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    save_behavior(app, behavior, next, window, cx);
+                                }
+                            }))
+                    },
+                ),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(
+                        "A parent agent answers its workers' questions, and approves their actions when its own mode runs without asking you (Auto, Auto-review or YOLO). Read-only workers, secrets, lasting rules and YOLO always ask you. You can still answer any request yourself. A project's worker rules can override this.",
+                    ),
+            );
     } else if behavior_busy {
         agents_card = agents_card.child(arcade::banner(
             palette,
@@ -562,6 +611,24 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_request_choices_change_only_who_answers() {
+        let base = Behavior {
+            claude_start: Some(Access::BypassPermissions),
+            ..Behavior::default()
+        };
+        let [(_, parent), (_, operator)] = worker_request_choices(base);
+        assert_eq!(parent, base, "the default is the parent agent");
+        assert_eq!(operator.worker_approvals, WorkerApprovals::Operator);
+        assert_eq!(
+            Behavior {
+                worker_approvals: WorkerApprovals::Parent,
+                ..operator
+            },
+            base
+        );
+    }
 
     #[test]
     fn per_agent_start_choices_offer_same_as_terminal_and_yolo_for_all_four_runtimes() {
