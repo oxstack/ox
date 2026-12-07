@@ -1,5 +1,8 @@
 //! Host terminal effects and delivery to the device operating the PTY.
-use crate::{server::App, terminal_protocol::TerminalNotice};
+use crate::{
+    server::App,
+    terminal_protocol::{CLIPBOARD_ANSWER_TIME, TerminalNotice},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ox_pty::{ClipboardLocation, PromptEvent, TerminalEffect, TerminalHooks};
 use std::{
@@ -9,12 +12,14 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::broadcast;
+use tokio::{
+    sync::{Notify, broadcast},
+    time::Instant,
+};
 
 const LONG_COMMAND: Duration = Duration::from_secs(10);
-const CLIPBOARD_ANSWER_TIME: Duration = Duration::from_secs(30);
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug)]
@@ -33,6 +38,8 @@ struct State {
     phones: Mutex<BTreeSet<String>>,
     metadata: Mutex<Metadata>,
     read: Mutex<Option<ReadRequest>>,
+    /// Wakes the effect loop when a pending read loses its recipient.
+    read_changed: Notify,
 }
 
 #[derive(Default)]
@@ -45,7 +52,7 @@ struct ReadRequest {
     id: u64,
     recipient: u64,
     location: ClipboardLocation,
-    when: Instant,
+    deadline: Instant,
 }
 
 pub(super) enum Effect {
@@ -121,6 +128,7 @@ impl Default for Effects {
             phones: Mutex::default(),
             metadata: Mutex::default(),
             read: Mutex::default(),
+            read_changed: Notify::new(),
         }))
     }
 }
@@ -156,9 +164,12 @@ impl Attachment {
 impl Drop for Attachment {
     fn drop(&mut self) {
         self.deactivate();
+        // Nobody can answer this read any more. The effect loop completes it
+        // with an empty reply so the program does not wait for one forever.
         let mut read = self.effects.0.read.lock().unwrap();
-        if read.as_ref().is_some_and(|read| read.recipient == self.id) {
-            *read = None;
+        if let Some(read) = read.as_mut().filter(|read| read.recipient == self.id) {
+            read.deadline = Instant::now();
+            self.effects.0.read_changed.notify_one();
         }
     }
 }
@@ -202,10 +213,39 @@ impl Effects {
         ));
     }
 
-    pub(super) async fn watch(&self, app: &App, queue: flume::Receiver<Effect>) {
+    /// Handles terminal effects until the terminal ends. `reply` writes an
+    /// OSC 52 answer that no client gave to the program's input.
+    pub(super) async fn watch<F: Future<Output = ()>>(
+        &self,
+        app: &App,
+        queue: flume::Receiver<Effect>,
+        reply: impl Fn(Vec<u8>) -> F,
+    ) {
         let mut command = None;
         let mut noticed = false;
-        while let Ok(effect) = queue.recv_async().await {
+        loop {
+            let deadline = self
+                .0
+                .read
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|read| read.deadline);
+            let effect = tokio::select! {
+                effect = queue.recv_async() => match effect {
+                    Ok(effect) => effect,
+                    Err(_) => break,
+                },
+                () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
+                    if deadline.is_some() =>
+                {
+                    if let Some(bytes) = self.expire(Instant::now()) {
+                        reply(bytes).await;
+                    }
+                    continue;
+                }
+                () = self.0.read_changed.notified() => continue,
+            };
             match effect {
                 Effect::Terminal(TerminalEffect::Bell) => {
                     self.notify(None, TerminalNotice::Bell);
@@ -251,41 +291,77 @@ impl Effects {
                     self.notify(Some(recipient), TerminalNotice::ClipboardWrite { text });
                 }
                 Effect::ClipboardRead(recipient, location) => {
-                    if self.0.active.lock().unwrap().contains(&recipient) {
-                        let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
-                        *self.0.read.lock().unwrap() = Some(ReadRequest {
-                            id,
-                            recipient,
-                            location,
-                            when: Instant::now(),
-                        });
-                        self.notify(Some(recipient), TerminalNotice::ClipboardRead { id });
+                    // Queue any superseded read's empty reply before exposing
+                    // the next notice so an eager client reply cannot overtake
+                    // it on the PTY input channel.
+                    if let Some(bytes) = self.supersede_read() {
+                        reply(bytes).await;
+                    }
+                    if let Some(bytes) = self.request_read(recipient, location) {
+                        reply(bytes).await;
                     }
                 }
             }
         }
     }
 
+    /// Takes any unanswered clipboard read and returns its empty reply so the
+    /// caller can queue it before exposing a replacement request.
+    fn supersede_read(&self) -> Option<Vec<u8>> {
+        let earlier = self.0.read.lock().unwrap().take()?;
+        Some(osc52(earlier.location, ""))
+    }
+
+    /// Asks the recipient for consent, or returns an empty reply when the
+    /// recipient is no longer active. Expects any earlier read to have been
+    /// superseded first so every deferred read gets one reply in order.
+    fn request_read(&self, recipient: u64, location: ClipboardLocation) -> Option<Vec<u8>> {
+        let mut pending = self.0.read.lock().unwrap();
+        debug_assert!(pending.is_none());
+        if self.0.active.lock().unwrap().contains(&recipient) {
+            let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
+            *pending = Some(ReadRequest {
+                id,
+                recipient,
+                location,
+                deadline: Instant::now() + CLIPBOARD_ANSWER_TIME,
+            });
+            drop(pending);
+            self.notify(Some(recipient), TerminalNotice::ClipboardRead { id });
+            None
+        } else {
+            Some(osc52(location, ""))
+        }
+    }
+
+    /// Completes a read whose answer time has passed with an empty reply.
+    fn expire(&self, now: Instant) -> Option<Vec<u8>> {
+        let mut pending = self.0.read.lock().unwrap();
+        let read = pending.take_if(|read| read.deadline <= now)?;
+        Some(osc52(read.location, ""))
+    }
+
     pub(super) fn clipboard_reply(&self, recipient: u64, id: u64, text: Option<&str>) -> Vec<u8> {
         let mut pending = self.0.read.lock().unwrap();
-        let Some(read) = pending.as_ref().filter(|read| {
-            read.recipient == recipient
-                && read.id == id
-                && read.when.elapsed() < CLIPBOARD_ANSWER_TIME
+        let Some(read) = pending.take_if(|read| {
+            read.recipient == recipient && read.id == id && Instant::now() < read.deadline
         }) else {
             return Vec::new();
         };
-        let location = match read.location {
-            ClipboardLocation::Standard => 'c',
-            ClipboardLocation::Selection => 's',
-            ClipboardLocation::Primary => 'p',
-        };
-        *pending = None;
         let text = text
             .filter(|text| text.len() <= MAX_CLIPBOARD_BYTES)
             .unwrap_or_default();
-        format!("\x1b]52;{location};{}\x1b\\", STANDARD.encode(text)).into_bytes()
+        osc52(read.location, text)
     }
+}
+
+fn osc52(location: ClipboardLocation, text: &str) -> Vec<u8> {
+    let location = match location {
+        ClipboardLocation::Standard => 'c',
+        ClipboardLocation::Selection => 's',
+        ClipboardLocation::Primary => 'p',
+    };
+    format!("\x1b]52;{location};{}\x1b\\", STANDARD.encode(text)).into_bytes()
 }
 
 fn plain(text: &str, limit: usize) -> String {
@@ -365,7 +441,7 @@ mod tests {
             id: 42,
             recipient: client.id,
             location: ClipboardLocation::Standard,
-            when: Instant::now(),
+            deadline: Instant::now() + CLIPBOARD_ANSWER_TIME,
         });
         assert!(
             effects
@@ -381,5 +457,266 @@ mod tests {
                 .clipboard_reply(client.id, 42, Some("abc"))
                 .is_empty()
         );
+    }
+
+    fn deferred(effects: &Effects, recipient: u64) -> u64 {
+        let mut notices = effects.0.notices.subscribe();
+        assert!(
+            effects
+                .request_read(recipient, ClipboardLocation::Standard)
+                .is_none()
+        );
+        match notices.try_recv().unwrap().value {
+            TerminalNotice::ClipboardRead { id } => id,
+            _ => panic!("expected a clipboard read notice"),
+        }
+    }
+
+    const EMPTY: &[u8] = b"\x1b]52;c;\x1b\\";
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_read_gets_one_empty_reply_and_ignores_a_late_answer() {
+        for late in [Some("secret"), None] {
+            let effects = Effects::default();
+            let client = effects.launch_attachment(None);
+            let id = deferred(&effects, client.id);
+            tokio::time::advance(CLIPBOARD_ANSWER_TIME).await;
+            assert_eq!(effects.expire(Instant::now()).as_deref(), Some(EMPTY));
+            assert!(effects.expire(Instant::now()).is_none());
+            // Neither a late approval nor a late denial writes anything.
+            assert!(effects.clipboard_reply(client.id, id, late).is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answered_read_never_expires_into_a_second_reply() {
+        let effects = Effects::default();
+        let client = effects.launch_attachment(None);
+        let id = deferred(&effects, client.id);
+        assert_eq!(effects.clipboard_reply(client.id, id, None), EMPTY);
+        tokio::time::advance(CLIPBOARD_ANSWER_TIME).await;
+        assert!(effects.expire(Instant::now()).is_none());
+        assert!(effects.clipboard_reply(client.id, id, Some("x")).is_empty());
+    }
+
+    #[test]
+    fn a_read_that_replaces_an_unanswered_one_completes_it_first() {
+        let effects = Effects::default();
+        let client = effects.launch_attachment(None);
+        let first = deferred(&effects, client.id);
+        assert_eq!(effects.supersede_read().as_deref(), Some(EMPTY));
+        assert!(
+            effects
+                .clipboard_reply(client.id, first, Some("x"))
+                .is_empty()
+        );
+        assert!(
+            effects
+                .request_read(client.id, ClipboardLocation::Primary)
+                .is_none()
+        );
+        let passive = effects.attach(None);
+        assert_eq!(
+            effects.supersede_read().as_deref(),
+            Some(b"\x1b]52;p;\x1b\\".as_slice())
+        );
+        assert_eq!(
+            effects
+                .request_read(passive.id, ClipboardLocation::Selection)
+                .as_deref(),
+            Some(b"\x1b]52;s;\x1b\\".as_slice())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_superseded_read_queues_its_empty_reply_before_notifying_the_next_read() {
+        let (_directory, _, app) = super::super::tests::app();
+        let effects = Effects::default();
+        let client = effects.launch_attachment(None);
+        let (tx, queue) = flume::unbounded();
+        let (written, replies) = flume::unbounded();
+        let input_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let reply_started = Arc::new(Notify::new());
+
+        let watcher = effects.clone();
+        let watch_app = app.clone();
+        let watch_written = written.clone();
+        let watch_lock = input_lock.clone();
+        let watch_started = reply_started.clone();
+        let task = tokio::spawn(async move {
+            watcher
+                .watch(&watch_app, queue, |bytes| {
+                    let written = watch_written.clone();
+                    let lock = watch_lock.clone();
+                    let started = watch_started.clone();
+                    async move {
+                        started.notify_one();
+                        let _guard = lock.lock().await;
+                        written.send(bytes).unwrap();
+                    }
+                })
+                .await;
+        });
+
+        let mut notices = client.subscribe();
+        tx.send(Effect::ClipboardRead(
+            client.id,
+            ClipboardLocation::Standard,
+        ))
+        .unwrap();
+        let TerminalNotice::ClipboardRead { id: first } = notices.recv().await.unwrap().value
+        else {
+            panic!("expected first clipboard read notice");
+        };
+
+        // Hold the session input lock while a second read arrives to simulate
+        // contention between watch's unprompted write and an auto-replying client.
+        let held = input_lock.lock().await;
+        tx.send(Effect::ClipboardRead(client.id, ClipboardLocation::Primary))
+            .unwrap();
+        reply_started.notified().await;
+
+        assert!(
+            effects
+                .clipboard_reply(client.id, first, Some("late"))
+                .is_empty()
+        );
+        assert!(matches!(
+            notices.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let auto_effects = effects.clone();
+        let auto_written = written.clone();
+        let auto_lock = input_lock.clone();
+        let client_id = client.id;
+        let auto_client = tokio::spawn(async move {
+            let TerminalNotice::ClipboardRead { id: second } = notices.recv().await.unwrap().value
+            else {
+                panic!("expected replacement clipboard read notice");
+            };
+            let _guard = auto_lock.lock().await;
+            let bytes = auto_effects.clipboard_reply(client_id, second, Some("secret"));
+            assert!(!bytes.is_empty());
+            auto_written.send(bytes).unwrap();
+        });
+
+        drop(held);
+        auto_client.await.unwrap();
+
+        assert_eq!(replies.recv_async().await.unwrap(), EMPTY);
+        assert_eq!(
+            replies.recv_async().await.unwrap(),
+            b"\x1b]52;p;c2VjcmV0\x1b\\"
+        );
+
+        drop(tx);
+        task.await.unwrap();
+        assert!(replies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detaching_while_superseding_a_read_still_replies_to_both_in_order() {
+        let (_directory, _, app) = super::super::tests::app();
+        let effects = Effects::default();
+        let client = effects.launch_attachment(None);
+        let (tx, queue) = flume::unbounded();
+        let (written, replies) = flume::unbounded();
+        let input_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let reply_started = Arc::new(Notify::new());
+
+        let watcher = effects.clone();
+        let watch_app = app.clone();
+        let watch_written = written.clone();
+        let watch_lock = input_lock.clone();
+        let watch_started = reply_started.clone();
+        let task = tokio::spawn(async move {
+            watcher
+                .watch(&watch_app, queue, |bytes| {
+                    let written = watch_written.clone();
+                    let lock = watch_lock.clone();
+                    let started = watch_started.clone();
+                    async move {
+                        started.notify_one();
+                        let _guard = lock.lock().await;
+                        written.send(bytes).unwrap();
+                    }
+                })
+                .await;
+        });
+
+        let mut notices = client.subscribe();
+        tx.send(Effect::ClipboardRead(
+            client.id,
+            ClipboardLocation::Standard,
+        ))
+        .unwrap();
+        let TerminalNotice::ClipboardRead { .. } = notices.recv().await.unwrap().value else {
+            panic!("expected first clipboard read notice");
+        };
+
+        let held = input_lock.lock().await;
+        tx.send(Effect::ClipboardRead(client.id, ClipboardLocation::Primary))
+            .unwrap();
+        reply_started.notified().await;
+        drop(client);
+        drop(held);
+
+        assert_eq!(replies.recv_async().await.unwrap(), EMPTY);
+        assert_eq!(replies.recv_async().await.unwrap(), b"\x1b]52;p;\x1b\\");
+        assert!(matches!(
+            notices.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        drop(tx);
+        task.await.unwrap();
+        assert!(replies.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_effect_loop_writes_one_reply_on_expiry_and_on_detach() {
+        let (_directory, _, app) = super::super::tests::app();
+        for detach in [false, true] {
+            let effects = Effects::default();
+            let client = effects.launch_attachment(None);
+            let (tx, queue) = flume::unbounded();
+            let (written, replies) = flume::unbounded();
+            let watcher = effects.clone();
+            let app = app.clone();
+            let task = tokio::spawn(async move {
+                watcher
+                    .watch(&app, queue, |bytes| {
+                        let written = written.clone();
+                        async move { written.send(bytes).unwrap() }
+                    })
+                    .await;
+            });
+            let mut notices = client.subscribe();
+            tx.send(Effect::ClipboardRead(
+                client.id,
+                ClipboardLocation::Standard,
+            ))
+            .unwrap();
+            let TerminalNotice::ClipboardRead { id } = notices.recv().await.unwrap().value else {
+                panic!("expected a clipboard read notice");
+            };
+            if detach {
+                let detached = Instant::now();
+                drop(client);
+                assert_eq!(replies.recv_async().await.unwrap(), EMPTY);
+                assert!(detached.elapsed() < CLIPBOARD_ANSWER_TIME);
+            } else {
+                tokio::time::advance(CLIPBOARD_ANSWER_TIME - Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
+                assert!(replies.is_empty());
+                tokio::time::advance(Duration::from_millis(1)).await;
+                assert_eq!(replies.recv_async().await.unwrap(), EMPTY);
+                assert!(effects.clipboard_reply(client.id, id, Some("x")).is_empty());
+            }
+            drop(tx);
+            task.await.unwrap();
+            assert!(replies.is_empty());
+        }
     }
 }
