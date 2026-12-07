@@ -40,10 +40,7 @@ pub fn reviewed_sudo(command: &str) -> Option<Vec<String>> {
             "-k" => (),
             name if name.split_once('=').is_some_and(|(key, value)| {
                 matches!(key, "--user" | "--group") && !value.is_empty()
-            }) =>
-            {
-                ()
-            }
+            }) => {}
             name if !name.is_empty() && !name.starts_with('-') => return Some(argv),
             // Unknown options and options that bypass the interactive password flow
             // are outside this handoff. The original approval stays available.
