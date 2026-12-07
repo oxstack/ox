@@ -109,10 +109,12 @@ pub(crate) fn stays_local() -> bool {
 }
 
 /// The builder every OX endpoint starts from. Tests stay on the machine: no
-/// relay and no address lookup.
+/// relay, no address lookup, and no system DNS configuration lookup.
 pub(crate) fn builder() -> iroh::endpoint::Builder {
     if stays_local() {
-        Endpoint::builder(presets::Minimal).relay_mode(iroh::RelayMode::Disabled)
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .dns_resolver(iroh::dns::DnsResolver::builder().disable_fallback().build())
     } else {
         Endpoint::builder(presets::N0)
     }
