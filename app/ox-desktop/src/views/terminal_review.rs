@@ -297,7 +297,7 @@ pub(super) fn paired_approval_candidate(
 ) -> bool {
     runtime == Runtime::Codex
         && command.cwd.as_ref().is_some_and(|cwd| cwd.is_absolute())
-        && ox_desk_core::terminal_command::reviewed_sudo(&command.command).is_some()
+        && ox_host_web::terminal_command::reviewed_sudo(&command.command).is_some()
 }
 
 pub(super) struct Pending {

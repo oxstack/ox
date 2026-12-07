@@ -5,10 +5,8 @@ use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Styled as _, Window, div, px,
 };
-use ox_desk_core::{
-    asks::Ask, host_protocol::Scope, runtime::Runtime, terminal_command::reviewed_sudo,
-};
-use ox_host_web::terminal_protocol::OpenTerminal;
+use ox_desk_core::{asks::Ask, host_protocol::Scope, runtime::Runtime};
+use ox_host_web::{terminal_command::reviewed_sudo, terminal_protocol::OpenTerminal};
 
 pub(super) struct InlineTerminal {
     pairing: String,

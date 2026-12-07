@@ -137,6 +137,15 @@ pub(crate) fn inline(
     }))
 }
 
+#[derive(serde::Serialize)]
+struct TerminalProbe<'a> {
+    reviewing: bool,
+    running: bool,
+    exited: bool,
+    status: Option<&'a str>,
+    echo: Option<bool>,
+}
+
 const FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
 } else {
@@ -425,14 +434,17 @@ impl Panel {
         self.is_running().then(|| self.focus.clone())
     }
 
-    pub(crate) fn probe(&self) -> serde_json::Value {
-        serde_json::json!({
-            "reviewing": self.prepare.is_some(),
-            "running": self.is_running(),
-            "exited": self.prepare.is_none() && !self.is_running(),
-            "status": self.status,
-            "echo": self.screen.as_ref().and_then(|screen| screen.lock().unwrap().echo),
-        })
+    fn probe(&self) -> TerminalProbe<'_> {
+        TerminalProbe {
+            reviewing: self.prepare.is_some(),
+            running: self.is_running(),
+            exited: self.prepare.is_none() && !self.is_running(),
+            status: self.status.as_deref(),
+            echo: self
+                .screen
+                .as_ref()
+                .and_then(|screen| screen.lock().unwrap().echo),
+        }
     }
 
     fn request_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,11 +1,11 @@
 //! Bind a paired terminal preview to one live approval on its execution host.
 use super::{App, bridge};
+use crate::terminal_command::reviewed_sudo;
 use ox_desk_core::{
     actions::Action,
     asks::CommandApproval,
     host_protocol::{Client, Scope, Server, VERSION},
     runtime::{RequestId, Runtime},
-    terminal_command::reviewed_sudo,
 };
 use ox_pty::TerminalCommand;
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use tokio::{
     net::UnixStream,
 };
 
-const MAX_FRAMES: usize = 32;
+const MAX_PREVIEW_FRAMES: usize = 32;
 const MAX_SCOPES: usize = 4096;
 const MAX_ASKS: usize = 16384;
 
@@ -124,7 +124,7 @@ impl Approval {
         })
         .await?;
         let mut live = None;
-        for _ in 0..MAX_FRAMES {
+        for _ in 0..MAX_PREVIEW_FRAMES {
             match peer.receive().await? {
                 HostReply::Snapshot { scopes } => {
                     live = Some(scopes);
@@ -164,7 +164,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Approval<S> {
                 approval: Some(self.token),
             })
             .await?;
-        for _ in 0..MAX_FRAMES {
+        // This subscriber can have unrelated notifications queued from while
+        // the preview was open. The operator bounds the wait by time.
+        loop {
             match self.peer.receive().await? {
                 HostReply::Ack { id: receipt } if receipt == id => return Ok(()),
                 HostReply::Error { id: Some(receipt) } if receipt == id => {
@@ -173,7 +175,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Approval<S> {
                 _ => (),
             }
         }
-        Err(unavailable())
     }
 }
 
@@ -336,14 +337,16 @@ mod tests {
                 };
                 assert_eq!(actual, scope());
                 assert_eq!(token, "live-incarnation");
-                bridge::write(
-                    host.get_mut(),
-                    &Server::Ack {
-                        id: "another action".into(),
-                    },
-                )
-                .await
-                .unwrap();
+                for _ in 0..(MAX_PREVIEW_FRAMES + 1) {
+                    bridge::write(
+                        host.get_mut(),
+                        &Server::Ack {
+                            id: "another action".into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
                 let receipt = if accept {
                     Server::Ack { id }
                 } else {
