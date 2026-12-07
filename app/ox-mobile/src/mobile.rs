@@ -8620,7 +8620,7 @@ impl Mobile {
         });
         if signature != self.sessions_signature {
             if let (Some(store), Some(scope)) = (self.store(), self.scope.clone()) {
-                let inputs = store
+                let mut inputs = store
                     .threads()
                     .iter()
                     .map(|thread| {
@@ -8652,6 +8652,40 @@ impl Mobile {
                         }
                     })
                     .collect();
+                session_tree::attach_saved_ancestors(
+                    &mut inputs,
+                    self.projects_ui.history(),
+                    |candidate, view| {
+                        candidate == &scope
+                            && !store.archived_threads().contains(&view.id)
+                            && !self.catalog.archived_id(candidate, &view.id)
+                    },
+                    |scope, view| {
+                        if !view.capabilities.iter().any(|cap| cap == "open") {
+                            return None;
+                        }
+                        let thread = ox_desk_core::store::replica::row(view)?;
+                        if thread.id != view.id || thread.cwd != scope.project {
+                            return None;
+                        }
+                        let (role, origin) = session_tree::classify_session(view);
+                        Some(TreeInput {
+                            key: (scope.clone(), thread.id.clone()),
+                            title: thread.title().to_owned(),
+                            updated_at: view.updated_at,
+                            parent: session_tree::parent_lookup(
+                                scope,
+                                origin.as_ref(),
+                                session_tree::session_parent_id(view),
+                            ),
+                            item: thread,
+                            role,
+                            running: false,
+                            waiting: false,
+                            matched: false,
+                        })
+                    },
+                );
                 let (mut rows, counts) = session_tree::build_tree(
                     inputs,
                     catalog_rows::Sort::Recent,
@@ -8909,6 +8943,18 @@ impl Mobile {
             .map(|scope| arcade::cartridge_for_route(&scope.route))
             .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
         let id = thread.id.clone();
+        let key = node.key.clone();
+        let open = move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            if app
+                .store()
+                .is_some_and(|store| store.catalog_row(&key.1).is_some())
+            {
+                app.open_thread(key.1.clone(), window, cx);
+            } else {
+                app.open_catalog_row(key.0.clone(), key.1.clone(), window, cx);
+            }
+        };
         let own_waiting = store
             .asks()
             .iter()
@@ -9003,15 +9049,11 @@ impl Mobile {
                                     .pr(px(12.))
                                     .py(px(8.))
                                     .active(move |style| style.bg(rgb(active_bg)))
-                                    .on_click(window.listener_for(
-                                        entity,
-                                        move |app, _, window, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            app.open_thread(id.clone(), window, cx)
-                                        },
-                                    ))
+                                    .on_click(
+                                        window.listener_for(entity, move |app, _, window, cx| {
+                                            open(app, window, cx)
+                                        }),
+                                    )
                                     .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
                                     .child(
                                         div()
@@ -9151,10 +9193,11 @@ impl Mobile {
                         .px(px(12.))
                         .py(px(10.))
                         .active(move |style| style.bg(rgb(active_bg)))
-                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.open_thread(id.clone(), window, cx)
-                        }))
+                        .on_click(
+                            window.listener_for(entity, move |app, _, window, cx| {
+                                open(app, window, cx)
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
