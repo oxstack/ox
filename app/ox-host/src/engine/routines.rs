@@ -1190,6 +1190,20 @@ fn is_agent_revision(caller: &str) -> bool {
     !caller.starts_with("local-client-")
         && !caller.starts_with("device:")
         && caller != "local-operator"
+        && !is_linked_operator_caller(caller)
+}
+
+fn is_linked_operator_caller(caller: &str) -> bool {
+    let Some(rest) = caller.strip_prefix("linked:") else {
+        return false;
+    };
+    let Some((source, rest)) = rest.split_once(':') else {
+        return false;
+    };
+    let Some((device, role)) = rest.split_once(':') else {
+        return false;
+    };
+    !source.is_empty() && !device.is_empty() && role == "local-operator"
 }
 
 fn latest_tool(state: &wire::ScopeState, thread: &str, turn: &str) -> Option<String> {
@@ -1343,5 +1357,30 @@ mod tests {
                 .error
                 .is_some()
         );
+    }
+
+    #[test]
+    fn is_agent_revision_treats_remote_operators_as_operators_and_agents_as_agents() {
+        // Local, direct device, and linked remote operator callers are human operators.
+        assert!(!is_agent_revision("local-client-1"));
+        assert!(!is_agent_revision("device:phone-1"));
+        assert!(!is_agent_revision("local-operator"));
+        assert!(!is_agent_revision("linked:host-a:dev-1:local-operator"));
+
+        // Local and linked agent callers remain classified as agent revisions.
+        assert!(is_agent_revision("hosted-agent"));
+        assert!(is_agent_revision("agent:sess-1"));
+        assert!(is_agent_revision("terminal-agent:launch-1"));
+        assert!(is_agent_revision("linked:host-a:dev-1:agent:sess-1"));
+        assert!(is_agent_revision("linked:host-a:dev-1:terminal-agent:abc"));
+        assert!(is_agent_revision("linked:host-a:dev-1:hosted-agent"));
+        assert!(is_agent_revision(
+            "linked:host-a:dev-1:agent:local-operator"
+        ));
+        assert!(is_agent_revision("linked::dev-1:local-operator"));
+        assert!(is_agent_revision("linked:host-a::local-operator"));
+        assert!(is_agent_revision(
+            "agent:linked:host-a:dev-1:local-operator"
+        ));
     }
 }

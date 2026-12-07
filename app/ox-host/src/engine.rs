@@ -1203,12 +1203,13 @@ impl Engine {
             Client::WorkerLaunch {
                 id: key,
                 mut caller,
-                start,
+                mut start,
             } => {
                 let reply = Replier::Client(id, key);
                 match caller.project.canonicalize() {
                     Ok(project) if key_ok(&reply) => {
                         caller.project = project;
+                        start.yolo_confirmed = false;
                         self.launch(Caller::External(caller), start, reply)
                     }
                     _ => self.answer(
@@ -2583,7 +2584,9 @@ impl Engine {
                         && let Some(entry) = self.workers.get_mut(scope, thread)
                     {
                         entry.marks.max_minutes = w.max_minutes.or_else(|| {
-                            crate::workers::env_limit("OX_WORKER_MAX_MINUTES")
+                            (!l.origin.by_operator)
+                                .then(|| crate::workers::env_limit("OX_WORKER_MAX_MINUTES"))
+                                .flatten()
                                 .map(|m| m.min(u64::from(u32::MAX)) as u32)
                         });
                         entry.marks.warning = self.launch_warnings.remove(&l.origin.job_id);
@@ -3310,15 +3313,23 @@ impl Engine {
         rules.check_permission(start.mode_request())
     }
     /// The rules when an agent asked; None for the operator's own start, which the
-    /// guardrails (`allowed_routes`, `max_permission`, `max_per_parent`) never bind.
+    /// guardrails (`allowed_routes`, `max_permission`, `max_per_parent`, `default_max_minutes`)
+    /// never bind.
     pub(super) fn agent_rules<'a>(
         caller: &Caller,
         rules: Option<&'a crate::project_workers::Governing>,
     ) -> Option<&'a crate::project_workers::Governing> {
-        rules.filter(|_| !matches!(caller, Caller::Operator { .. }))
+        rules.filter(|_| !caller.is_operator())
     }
-    fn accept_launch(&mut self, caller: &Caller, start: WorkerStart) -> Result<Accepted, String> {
+    fn accept_launch(
+        &mut self,
+        caller: &Caller,
+        mut start: WorkerStart,
+    ) -> Result<Accepted, String> {
         start.validate()?;
+        if matches!(caller, Caller::External(_)) {
+            start.yolo_confirmed = false;
+        }
         let (project, parent, source, external) =
             self.worker_source(caller, start.mode_request())?;
         let rules = self.launch_rules(caller, &project)?;
@@ -3333,7 +3344,7 @@ impl Engine {
         let requested = resolved.level;
         let resolved = policy.child_start(resolved, start.mode_request(), ceiling, start.runtime);
         let this_parent = crate::workers::parent_ref(caller, parent.clone());
-        self.check_worker_cap(&this_parent, Self::agent_rules(caller, rules.as_ref()))?;
+        self.check_worker_cap(caller, &this_parent, rules.as_ref())?;
         let project = ox_desk_core::worker_checkout::resolve(
             &project,
             start.checkout.as_deref(),
@@ -13047,7 +13058,7 @@ for line in sys.stdin:
             project_rules(root.path(), &[root.path()], json!({"max_per_parent": 1}));
             let rules = rules_for(root.path(), root.path());
             let err = engine
-                .check_worker_cap(&parent_ref, rules.as_ref())
+                .check_worker_cap(&thread(&parent, "a"), &parent_ref, rules.as_ref())
                 .unwrap_err();
             assert!(err.contains("max_per_parent of project OX"), "{err}");
             assert!(
@@ -13059,11 +13070,335 @@ for line in sys.stdin:
                     .accept_launch(&thread(&parent, "a"), start(false))
                     .is_err()
             );
-            // The operator's own start is not bound by the project's cap.
+            // The operator's own start is not bound by the project's cap or OX_WORKER_MAX_PER_PARENT.
+            assert!(
+                engine
+                    .check_worker_cap_with_env(&operator(&parent), &parent_ref, None, Some(1))
+                    .is_ok()
+            );
+            assert!(
+                engine
+                    .check_worker_cap_with_env(&thread(&parent, "a"), &parent_ref, None, Some(1))
+                    .is_err()
+            );
             launched(engine.accept_launch(&operator(&parent), start(false)));
             project_rules(root.path(), &[root.path()], json!({"max_per_parent": 2}));
             let rules = rules_for(root.path(), root.path());
-            assert!(engine.check_worker_cap(&parent_ref, rules.as_ref()).is_ok());
+            assert!(
+                engine
+                    .check_worker_cap(&thread(&parent, "a"), &parent_ref, rules.as_ref())
+                    .is_ok()
+            );
+        }
+
+        #[test]
+        fn default_max_minutes_binds_agents_and_never_leaks_onto_operators() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker, _) = routes(root.path());
+            with_parent(&mut engine, &parent, "workspace");
+            engine
+                .running
+                .insert(worker.clone(), live(&worker, vec![], &[], vec![]).0);
+            project_rules(
+                root.path(),
+                &[root.path()],
+                json!({"default_max_minutes": 45}),
+            );
+
+            // Agent launch inherits project default_max_minutes when unset.
+            let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+            engine
+                .launch(
+                    thread(&parent, "a"),
+                    start(false),
+                    Replier::Channel(reply_tx),
+                )
+                .unwrap();
+            let agent_launch = engine
+                .running
+                .get_mut(&worker)
+                .unwrap()
+                .launching
+                .take()
+                .unwrap();
+            let Payload::Worker(agent_start) = agent_launch.payload else {
+                panic!("expected worker launch");
+            };
+            assert_eq!(agent_start.max_minutes, Some(45));
+
+            // Operator launch does NOT inherit project default_max_minutes.
+            let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+            engine
+                .launch(operator(&parent), start(false), Replier::Channel(reply_tx))
+                .unwrap();
+            let op_launch = engine
+                .running
+                .get_mut(&worker)
+                .unwrap()
+                .launching
+                .take()
+                .unwrap();
+            let Payload::Worker(op_start) = op_launch.payload else {
+                panic!("expected worker launch");
+            };
+            assert_eq!(op_start.max_minutes, None);
+
+            // Operator explicit max_minutes is still honored.
+            let mut explicit = start(false);
+            explicit.max_minutes = Some(15);
+            let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+            engine
+                .launch(operator(&parent), explicit, Replier::Channel(reply_tx))
+                .unwrap();
+            let explicit_launch = engine
+                .running
+                .get_mut(&worker)
+                .unwrap()
+                .launching
+                .take()
+                .unwrap();
+            let Payload::Worker(explicit_start) = explicit_launch.payload else {
+                panic!("expected worker launch");
+            };
+            assert_eq!(explicit_start.max_minutes, Some(15));
+        }
+
+        #[test]
+        fn cli_worker_launch_stays_bounded_as_external_and_cannot_escalate_to_yolo() {
+            use ox_desk_core::modes::{Level, ModeRequest};
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker, claude) = routes(root.path());
+            engine
+                .running
+                .insert(worker.clone(), live(&worker, vec![], &[], vec![]).0);
+            engine
+                .running
+                .insert(claude.clone(), live(&claude, vec![], &[], vec![]).0);
+
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+
+            let ext_caller = ExternalCaller {
+                project: parent.project.clone(),
+                runtime: Runtime::Codex,
+                session: None,
+                launch: "cli-token".into(),
+            };
+            let spoofed_yolo = WorkerStart {
+                parent: "ox worker".into(),
+                permission: Some(ModeRequest::Level(Level::Yolo)),
+                yolo_confirmed: true,
+                ..inherit(Runtime::Codex)
+            };
+
+            // Under default terminal_worker_ceiling = Write, a Client::WorkerLaunch carrying
+            // parent="ox worker", session=None, yolo_confirmed=true stays Caller::External
+            // and CANNOT escalate to YOLO.
+            crate::workers::with_terminal_ceiling(Level::Write, || {
+                engine
+                    .request(
+                        1,
+                        Client::WorkerLaunch {
+                            id: "spoof-write-ceiling".into(),
+                            caller: ext_caller.clone(),
+                            start: spoofed_yolo.clone(),
+                        },
+                    )
+                    .unwrap();
+                let reply: Server = serde_json::from_slice(&frames.try_recv().unwrap()).unwrap();
+                match reply {
+                    Server::WorkerReply {
+                        id,
+                        result: None,
+                        error: Some(err),
+                    } => {
+                        assert_eq!(id, "spoof-write-ceiling");
+                        assert!(err.contains("above the source's mode write"), "{err}");
+                    }
+                    other => panic!("expected YOLO refusal under Write ceiling, got {other:?}"),
+                }
+                assert!(engine.running[&worker].launching.is_none());
+            });
+
+            // Even when terminal_worker_ceiling = Yolo, HostPolicy::YoloAsksEveryTime
+            // cannot be bypassed by caller-supplied yolo_confirmed = true.
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
+            crate::workers::with_terminal_ceiling(Level::Yolo, || {
+                engine
+                    .request(
+                        1,
+                        Client::WorkerLaunch {
+                            id: "spoof-asks-every-time".into(),
+                            caller: ext_caller.clone(),
+                            start: spoofed_yolo.clone(),
+                        },
+                    )
+                    .unwrap();
+                let reply: Server = serde_json::from_slice(&frames.try_recv().unwrap()).unwrap();
+                assert!(
+                    matches!(
+                        &reply,
+                        Server::WorkerReply {
+                            id,
+                            result: None,
+                            error: Some(_),
+                        } if id == "spoof-asks-every-time"
+                    ),
+                    "expected YoloAsksEveryTime refusal, got {reply:?}"
+                );
+                assert!(engine.running[&worker].launching.is_none());
+            });
+
+            // Restore default policy and add project rules: Caller::External remains bound
+            // by allowed_routes, max_permission, and default_max_minutes.
+            HostPolicy::FollowInterface.save(root.path()).unwrap();
+            project_rules(
+                root.path(),
+                &[root.path()],
+                json!({
+                    "allowed_routes": [claude.route.clone()],
+                    "max_permission": "read",
+                    "default_max_minutes": 30,
+                }),
+            );
+            crate::workers::with_terminal_ceiling(Level::Yolo, || {
+                // Disallowed route is refused even with parent="ox worker" and yolo_confirmed=true.
+                engine
+                    .request(
+                        1,
+                        Client::WorkerLaunch {
+                            id: "spoof-route".into(),
+                            caller: ext_caller.clone(),
+                            start: spoofed_yolo.clone(),
+                        },
+                    )
+                    .unwrap();
+                let reply: Server = serde_json::from_slice(&frames.try_recv().unwrap()).unwrap();
+                match reply {
+                    Server::WorkerReply {
+                        id,
+                        result: None,
+                        error: Some(err),
+                    } => {
+                        assert_eq!(id, "spoof-route");
+                        assert!(err.contains("allowed_routes"), "{err}");
+                    }
+                    other => panic!("expected allowed_routes refusal, got {other:?}"),
+                }
+
+                // Allowed route above max_permission is also refused.
+                let claude_yolo = WorkerStart {
+                    parent: "ox worker".into(),
+                    permission: Some(ModeRequest::Level(Level::Yolo)),
+                    yolo_confirmed: true,
+                    ..inherit(Runtime::Claude)
+                };
+                engine
+                    .request(
+                        1,
+                        Client::WorkerLaunch {
+                            id: "spoof-max-perm".into(),
+                            caller: ext_caller.clone(),
+                            start: claude_yolo,
+                        },
+                    )
+                    .unwrap();
+                let reply: Server = serde_json::from_slice(&frames.try_recv().unwrap()).unwrap();
+                match reply {
+                    Server::WorkerReply {
+                        id,
+                        result: None,
+                        error: Some(err),
+                    } => {
+                        assert_eq!(id, "spoof-max-perm");
+                        assert!(err.contains("max_permission"), "{err}");
+                    }
+                    other => panic!("expected max_permission refusal, got {other:?}"),
+                }
+
+                // Permitted Read launch succeeds as External (not operator), clears
+                // yolo_confirmed, and inherits project default_max_minutes.
+                let claude_read = WorkerStart {
+                    parent: "ox worker".into(),
+                    permission: Some(ModeRequest::Level(Level::Read)),
+                    yolo_confirmed: true,
+                    ..inherit(Runtime::Claude)
+                };
+                engine
+                    .request(
+                        1,
+                        Client::WorkerLaunch {
+                            id: "allowed-read".into(),
+                            caller: ext_caller.clone(),
+                            start: claude_read,
+                        },
+                    )
+                    .unwrap();
+                let launch = engine
+                    .running
+                    .get_mut(&claude)
+                    .unwrap()
+                    .launching
+                    .take()
+                    .expect("expected read worker to launch");
+                assert!(!launch.origin.by_operator);
+                assert_eq!(launch.origin.started, Some(Access::Plan));
+                let Payload::Worker(launched_start) = launch.payload else {
+                    panic!("expected worker launch");
+                };
+                assert!(!launched_start.yolo_confirmed);
+                assert_eq!(launched_start.max_minutes, Some(30));
+            });
+
+            // When the operator explicitly raises terminal_worker_ceiling = Yolo and project
+            // rules permit it, `ox worker start --mode yolo` (yolo_confirmed = false) works
+            // through Caller::External's host policy allowance.
+            project_rules(root.path(), &[root.path()], json!({}));
+            crate::workers::with_terminal_ceiling(Level::Yolo, || {
+                let cli_yolo = WorkerStart {
+                    parent: "ox worker".into(),
+                    permission: Some(ModeRequest::Level(Level::Yolo)),
+                    yolo_confirmed: false,
+                    ..inherit(Runtime::Codex)
+                };
+                engine
+                    .request(
+                        1,
+                        Client::WorkerLaunch {
+                            id: "ceiling-yolo".into(),
+                            caller: ext_caller,
+                            start: cli_yolo,
+                        },
+                    )
+                    .unwrap();
+                let launch = engine
+                    .running
+                    .get_mut(&worker)
+                    .unwrap()
+                    .launching
+                    .take()
+                    .expect("expected yolo worker under Yolo ceiling");
+                assert!(!launch.origin.by_operator);
+                assert_eq!(launch.origin.started, Some(Access::Yolo));
+                assert_eq!(launch.origin.yolo, Some(YoloAllowance::HostPolicy));
+            });
         }
 
         #[test]

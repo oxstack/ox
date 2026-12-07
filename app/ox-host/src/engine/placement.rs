@@ -77,7 +77,7 @@ impl Engine {
             let rules = self.launch_rules(&caller, &parent_project)?;
             let max = Self::guard_launch(&caller, rules.as_ref(), &start)?;
             let level = level.map(|l| max.map_or(l, |m| l.min(m)));
-            if let Some(rules) = &rules {
+            if let Some(rules) = Self::agent_rules(&caller, rules.as_ref()) {
                 start.max_minutes = rules.max_minutes(start.max_minutes);
             }
             let project = ox_desk_core::worker_checkout::resolve(

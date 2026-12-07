@@ -121,19 +121,36 @@ impl Engine {
         })
     }
 
-    /// Refuse a worker start when this parent already runs the maximum number of workers:
-    /// the project's `max_per_parent`, else `OX_WORKER_MAX_PER_PARENT`.
+    /// Refuse an agent-initiated worker start when this parent already runs the maximum
+    /// number of workers: the project's `max_per_parent`, else `OX_WORKER_MAX_PER_PARENT`.
+    /// Human operators are never capped by agent limits.
     pub(super) fn check_worker_cap(
         &self,
+        caller: &Caller,
         parent: &ParentRef,
         rules: Option<&crate::project_workers::Governing>,
     ) -> Result<(), String> {
-        match rules.and_then(|g| g.cap()) {
+        self.check_worker_cap_with_env(
+            caller,
+            parent,
+            rules,
+            crate::workers::env_limit("OX_WORKER_MAX_PER_PARENT").map(|c| c as usize),
+        )
+    }
+
+    pub(super) fn check_worker_cap_with_env(
+        &self,
+        caller: &Caller,
+        parent: &ParentRef,
+        rules: Option<&crate::project_workers::Governing>,
+        env_cap: Option<usize>,
+    ) -> Result<(), String> {
+        if caller.is_operator() {
+            return Ok(());
+        }
+        match Self::agent_rules(caller, rules).and_then(|g| g.cap()) {
             Some(cap) => self.check_worker_cap_limit(parent, Some(cap)),
-            None => self.check_worker_cap_with(
-                parent,
-                crate::workers::env_limit("OX_WORKER_MAX_PER_PARENT").map(|c| c as usize),
-            ),
+            None => self.check_worker_cap_with(parent, env_cap),
         }
     }
 

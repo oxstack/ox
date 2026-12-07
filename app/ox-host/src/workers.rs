@@ -180,6 +180,12 @@ pub(crate) enum Caller {
     },
 }
 
+impl Caller {
+    pub(crate) fn is_operator(&self) -> bool {
+        matches!(self, Self::Operator { .. })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Registry {
     sessions: HashMap<(Scope, String), Entry>,
@@ -288,10 +294,32 @@ pub(crate) fn source_level(live: Option<Level>, origin: Option<&Origin>) -> Opti
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TERMINAL_CEILING: std::cell::Cell<Option<Level>> = const { std::cell::Cell::new(None) };
+}
+
 /// Terminal agents start at read and may request a level up to the operator’s saved ceiling.
 pub(crate) fn terminal_ceiling() -> Level {
+    #[cfg(test)]
+    if let Some(level) = TEST_TERMINAL_CEILING.with(std::cell::Cell::get) {
+        return level;
+    }
     ox_desk_core::desktop_behavior::read()
         .map_or(Level::Write, |s| s.behavior.terminal_worker_ceiling)
+}
+
+#[cfg(test)]
+pub(crate) fn with_terminal_ceiling<R>(level: Level, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Level>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TERMINAL_CEILING.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = TEST_TERMINAL_CEILING.with(|cell| cell.replace(Some(level)));
+    let _reset = Reset(previous);
+    f()
 }
 
 /// Decide a worker's starting mode before any process starts. Agents and the
@@ -546,7 +574,7 @@ pub(crate) fn origin(
         relation: Relation::Worker,
         parent: parent_ref(caller, parent),
         launch: launch_identity(caller),
-        by_operator: matches!(caller, Caller::Operator { .. }),
+        by_operator: caller.is_operator(),
         runtime: start.runtime,
         route: start.route(),
         mode: start.mode,
