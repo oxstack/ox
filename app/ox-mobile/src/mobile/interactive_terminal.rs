@@ -2,8 +2,8 @@
 use super::{Mobile, ReviewedAsk, Screen, button};
 use crate::{arcade, terminal::Terminal};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Styled as _, Window, div, px,
+    AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Styled as _, Window, div, px,
 };
 use ox_desk_core::{asks::Ask, host_protocol::Scope};
 use ox_host_web::{terminal_command::approved_sudo, terminal_protocol::OpenTerminal};
@@ -30,8 +30,10 @@ impl Mobile {
     }
 
     pub(super) fn inline_terminal_is_current(&self) -> bool {
-        self.inline_terminal_key()
-            .is_some_and(|key| self.inline_terminals.contains_key(&key))
+        self.inline_terminal_key().is_some_and(|key| {
+            self.composer_over_inline_terminal.as_ref() != Some(&key)
+                && self.inline_terminals.contains_key(&key)
+        })
     }
 
     pub(super) fn hide_inline_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -43,9 +45,14 @@ impl Mobile {
     }
 
     pub(super) fn sync_inline_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self
-            .inline_terminal_key()
-            .filter(|key| self.inline_terminals.contains_key(key));
+        let current = self.inline_terminal_key();
+        if self.composer_over_inline_terminal != current {
+            self.composer_over_inline_terminal = None;
+        }
+        let current = current.filter(|key| {
+            self.composer_over_inline_terminal.as_ref() != Some(key)
+                && self.inline_terminals.contains_key(key)
+        });
         if current == self.visible_inline_terminal {
             return;
         }
@@ -59,15 +66,13 @@ impl Mobile {
     }
 
     fn terminal_review_for(&self, ask: &Ask) -> Option<ReviewedAsk> {
-        if self.screen != Screen::Conversation
-            || self.inline_terminal_is_current()
-            || self.owner()? != ask.thread.as_deref()?
+        let key = self.inline_terminal_key()?;
+        if self.inline_terminals.contains_key(&key)
+            || key.thread != ask.thread.as_deref()?
             || !ask.questions.is_empty()
-            || self.client.is_none()
         {
             return None;
         }
-        self.inline_terminal_key()?;
         approved_sudo(ask.command.as_ref()?)?;
         self.reviewed_ask(&ask.id)
     }
@@ -138,7 +143,26 @@ impl Mobile {
         }
         self.hide_inline_terminal(window, cx);
         self.inline_terminals.remove(key);
+        self.composer_over_inline_terminal = None;
         Self::dismiss_keyboard(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_inline_composer(
+        &mut self,
+        key: &InlineTerminalKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_terminal_key().as_ref() != Some(key)
+            || !self.inline_terminals.contains_key(key)
+        {
+            return;
+        }
+        Self::dismiss_keyboard(window, cx);
+        self.composer_over_inline_terminal =
+            (self.composer_over_inline_terminal.as_ref() != Some(key)).then(|| key.clone());
+        self.sync_inline_terminal(window, cx);
         cx.notify();
     }
 
@@ -150,23 +174,43 @@ impl Mobile {
         let key = self.inline_terminal_key()?;
         let terminal = self.inline_terminals.get(&key)?;
         let height: Pixels = px((window.viewport_size().height.as_f32() * 0.58).clamp(210., 470.));
-        Some(
-            div()
-                .id("inline-command-terminal")
-                .flex()
-                .flex_col()
-                .gap_2()
-                .h(height)
-                .min_h_0()
-                .child(terminal.clone())
-                .child(
-                    button("return-from-command-terminal", "Close command terminal")
-                        .min_h(px(arcade::TOUCH_TARGET))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.dismiss_inline_terminal(&key, window, cx);
-                        })),
+        let showing_composer = self.composer_over_inline_terminal.as_ref() == Some(&key);
+        let toggle_key = key.clone();
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                button(
+                    "toggle-command-terminal-composer",
+                    if showing_composer {
+                        "Show terminal"
+                    } else {
+                        "Show composer"
+                    },
                 )
-                .into_any_element(),
-        )
+                .min_h(px(arcade::TOUCH_TARGET))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.toggle_inline_composer(&toggle_key, window, cx);
+                })),
+            )
+            .child(
+                button("return-from-command-terminal", "Close command terminal")
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.dismiss_inline_terminal(&key, window, cx);
+                    })),
+            );
+        let card = div()
+            .id("inline-command-terminal")
+            .flex()
+            .flex_col()
+            .gap_2();
+        let card = if showing_composer {
+            card
+        } else {
+            card.h(height).min_h_0().child(terminal.clone())
+        };
+        Some(card.child(actions).into_any_element())
     }
 }

@@ -601,6 +601,7 @@ pub(crate) struct Mobile {
     host_terminal: Option<Entity<Terminal>>,
     inline_terminals: HashMap<interactive_terminal::InlineTerminalKey, Entity<Terminal>>,
     visible_inline_terminal: Option<interactive_terminal::InlineTerminalKey>,
+    composer_over_inline_terminal: Option<interactive_terminal::InlineTerminalKey>,
     host_terminal_back: Screen,
     device_protection_request: Option<Task<()>>,
     creating: bool,
@@ -1106,6 +1107,7 @@ impl Mobile {
             host_terminal: None,
             inline_terminals: HashMap::new(),
             visible_inline_terminal: None,
+            composer_over_inline_terminal: None,
             host_terminal_back: Screen::Sessions,
             device_protection_request: None,
             creating: false,
@@ -2424,6 +2426,7 @@ impl Mobile {
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         if screen != Screen::Conversation {
             self.hide_inline_terminal(window, cx);
+            self.composer_over_inline_terminal = None;
         }
         let from = self.screen;
         if screen != Screen::Projects {
@@ -3062,6 +3065,7 @@ impl Mobile {
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hide_inline_terminal(window, cx);
+        self.composer_over_inline_terminal = None;
         #[cfg(target_os = "android")]
         self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
