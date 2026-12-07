@@ -117,6 +117,7 @@ pub(crate) struct Terminal {
     allow_clipboard_reads: bool,
     theme: Option<ClientTheme>,
     focused: bool,
+    visible: bool,
     program_title: Option<String>,
     notice: Option<String>,
     operator: Option<Arc<Operator>>,
@@ -132,7 +133,7 @@ pub(crate) struct Terminal {
     scroll_remainder: f32,
     pinch_remainder: f32,
     #[cfg(target_os = "android")]
-    _pinch: Task<()>,
+    _pinch: Option<Task<()>>,
     opening: Option<Task<()>>,
     pump: Option<Task<()>>,
     _blur: Subscription,
@@ -208,19 +209,7 @@ impl Terminal {
             cx.notify();
         });
         #[cfg(target_os = "android")]
-        let pinch = {
-            let deltas = crate::android_ime::watch_terminal_pinch(focus.clone());
-            cx.spawn_in(window, async move |terminal, cx| {
-                while let Ok(delta) = deltas.recv_async().await {
-                    if terminal
-                        .update_in(cx, |s, _, cx| s.pinch_zoom(delta, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        };
+        let pinch = Some(Self::watch_pinch(&focus, window, cx));
         let mut terminal = Self {
             client,
             request,
@@ -237,6 +226,7 @@ impl Terminal {
             allow_clipboard_reads: false,
             theme: None,
             focused: false,
+            visible: true,
             program_title: None,
             notice: None,
             operator: None,
@@ -260,6 +250,55 @@ impl Terminal {
         let choose = !matches!(terminal.request, OpenTerminal::ReviewedApproval { .. });
         terminal.open(None, choose, window, cx);
         terminal
+    }
+
+    #[cfg(target_os = "android")]
+    fn watch_pinch(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let deltas = crate::android_ime::watch_terminal_pinch(focus.clone());
+        cx.spawn_in(window, async move |terminal, cx| {
+            while let Ok(delta) = deltas.recv_async().await {
+                if terminal
+                    .update_in(cx, |s, _, cx| s.pinch_zoom(delta, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub(crate) fn set_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        #[cfg(target_os = "android")]
+        if visible {
+            self._pinch = Some(Self::watch_pinch(&self.focus, window, cx));
+        } else {
+            self._pinch = None;
+            crate::android_ime::clear_terminal_pinch(&self.focus);
+        }
+        if !visible {
+            self.blur_keyboard(window, cx);
+            if self.focused {
+                self.operate(Input::Focus { focused: false });
+                self.focused = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn blur_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        clear_keyboard_focus(&self.focus);
+        if self.focus.is_focused(window) {
+            crate::mobile::Mobile::dismiss_keyboard(window, cx);
+        }
     }
 
     fn focus_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -460,9 +499,11 @@ impl Terminal {
             Event::Running { running: true } => {
                 self.review = None;
                 self.phase = Phase::Running;
-                self.focus_keyboard(window, cx);
-                if matches!(self.request, OpenTerminal::ReviewedApproval { .. }) {
-                    gpui_mobile::show_keyboard();
+                if self.visible {
+                    self.focus_keyboard(window, cx);
+                    if matches!(self.request, OpenTerminal::ReviewedApproval { .. }) {
+                        gpui_mobile::show_keyboard();
+                    }
                 }
             }
             Event::Running { running: false } => {}
@@ -476,14 +517,14 @@ impl Terminal {
                 self.session = None;
                 self.operator = None;
                 self.phase = Phase::Failed;
-                window.blur(cx);
+                self.blur_keyboard(window, cx);
             }
             Event::Exit { exit } => {
                 self.session = None;
                 self.pending_paste = None;
                 self.operator = None;
                 self.phase = Phase::Exited(exit);
-                window.blur(cx);
+                self.blur_keyboard(window, cx);
             }
             Event::Session { session } => {
                 self.session = Some(session.id);
@@ -551,7 +592,7 @@ impl Terminal {
         self.operator = None;
         self.pending_paste = None;
         self.clipboard_request = None;
-        window.blur(cx);
+        self.blur_keyboard(window, cx);
         if !matches!(self.phase, Phase::Exited(_) | Phase::Failed) {
             self.phase = Phase::Closed;
         }

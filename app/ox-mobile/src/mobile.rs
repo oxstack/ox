@@ -599,7 +599,8 @@ pub(crate) struct Mobile {
     /// scope, thread and turn it was opened for.
     turn_review: Option<turn_review::State>,
     host_terminal: Option<Entity<Terminal>>,
-    inline_terminal: Option<interactive_terminal::InlineTerminal>,
+    inline_terminals: HashMap<interactive_terminal::InlineTerminalKey, Entity<Terminal>>,
+    visible_inline_terminal: Option<interactive_terminal::InlineTerminalKey>,
     host_terminal_back: Screen,
     device_protection_request: Option<Task<()>>,
     creating: bool,
@@ -1103,7 +1104,8 @@ impl Mobile {
             tool_page: None,
             turn_review: None,
             host_terminal: None,
-            inline_terminal: None,
+            inline_terminals: HashMap::new(),
+            visible_inline_terminal: None,
             host_terminal_back: Screen::Sessions,
             device_protection_request: None,
             creating: false,
@@ -2420,8 +2422,8 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
-        if screen != Screen::Conversation && self.inline_terminal.is_some() {
-            self.dismiss_inline_terminal(window, cx);
+        if screen != Screen::Conversation {
+            self.hide_inline_terminal(window, cx);
         }
         let from = self.screen;
         if screen != Screen::Projects {
@@ -3022,6 +3024,8 @@ impl Mobile {
         // Flush and drop the previous host first, while its drafts still have
         // their original pairing and credential identity.
         self.abandon_host(window, cx);
+        self.inline_terminals
+            .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.drafts
             .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
@@ -3057,6 +3061,7 @@ impl Mobile {
     /// into the new host's file.
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_inline_terminal(window, cx);
         #[cfg(target_os = "android")]
         self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
@@ -3316,6 +3321,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(()) => {
+                        app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         app.hosts.retain(|host| host.pairing != removed);
                         if app.hosts.is_empty() && app.client.is_none() {
@@ -5288,6 +5294,7 @@ impl Mobile {
                     Ok((next, warning)) => {
                         app.abandon_host(window, cx);
                         // Only this host's drafts go; the other hosts keep theirs.
+                        app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         let _ = DraftStorage::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
@@ -6044,9 +6051,7 @@ async fn send_review(
 
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.inline_terminal.is_some() && !self.inline_terminal_is_current() {
-            self.dismiss_inline_terminal(window, cx);
-        }
+        self.sync_inline_terminal(window, cx);
         let session_visible = matches!(self.screen, Screen::Sessions | Screen::Conversation);
         if session_visible
             && self.recovery == Recovery::Interrupted
