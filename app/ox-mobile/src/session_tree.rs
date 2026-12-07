@@ -52,7 +52,11 @@ pub(crate) enum ParentLookup {
     /// A native parent shares the child's runtime, and can live in a different checkout.
     NativeSession { runtime: Runtime, id: String },
     /// Project folder + session id recorded in an OX launch origin.
-    ProjectSession { project: PathBuf, id: String },
+    ProjectSession {
+        project: PathBuf,
+        runtime: Option<Runtime>,
+        id: String,
+    },
     /// Lead lives on another linked host; never resolves in the local catalog.
     LinkedHost { host: String },
 }
@@ -70,15 +74,20 @@ impl ParentLookup {
     fn permits(&self, candidate: &Scope) -> bool {
         match self {
             Self::NativeSession { runtime, .. } => candidate.route.runtime == *runtime,
-            Self::ProjectSession { project, .. } => candidate.project == *project,
+            Self::ProjectSession {
+                project, runtime, ..
+            } => {
+                candidate.project == *project
+                    && runtime.is_none_or(|runtime| candidate.route.runtime == runtime)
+            }
             Self::HostScope { scope, .. } => candidate == scope,
             Self::LinkedHost { .. } => false,
         }
     }
 
     /// All candidates carry the requested ID on the currently paired host.
-    /// Prefer the child's scope. A reference without an exact scope must
-    /// identify just one other eligible scope, even across live/history copies.
+    /// Native IDs prefer the child's scope. Project-only launch origins must
+    /// identify one eligible scope, even across live/history copies.
     pub(crate) fn resolve<'a, T>(
         &self,
         child: &Scope,
@@ -90,7 +99,9 @@ impl ParentLookup {
             if !self.permits(scope) {
                 continue;
             }
-            if scope == child || matches!(self, Self::HostScope { .. }) {
+            if matches!(self, Self::HostScope { .. })
+                || (scope == child && matches!(self, Self::NativeSession { .. }))
+            {
                 return Some(item);
             }
             match &first {
@@ -225,6 +236,7 @@ pub(crate) fn parent_lookup(
             },
             None => ParentLookup::ProjectSession {
                 project: origin.parent.project.clone(),
+                runtime: origin.parent.runtime,
                 id: session,
             },
         });
@@ -241,21 +253,20 @@ pub(crate) fn parent_destination_for(
     current_scope: &Scope,
     lookup: &ParentLookup,
     same_scope_title: impl Fn(&str) -> Option<String>,
-    host_parent: impl Fn(&ParentLookup) -> Option<(Scope, Option<String>)>,
+    host_parent: impl Fn(&ParentLookup, Option<&str>) -> Option<(Scope, Option<String>)>,
 ) -> Option<ParentDestination> {
     if let ParentLookup::LinkedHost { host } = lookup {
         return Some(ParentDestination::LinkedHost { host: host.clone() });
     }
     let id = lookup.id()?.to_owned();
-    if lookup.permits(current_scope)
-        && let Some(title) = same_scope_title(&id)
-    {
-        return Some(ParentDestination::SameScope {
-            id,
-            title: Some(title),
-        });
+    let local = lookup
+        .permits(current_scope)
+        .then(|| same_scope_title(&id))
+        .flatten();
+    if !matches!(lookup, ParentLookup::ProjectSession { .. }) && local.is_some() {
+        return Some(ParentDestination::SameScope { id, title: local });
     }
-    let (scope, title) = host_parent(lookup).or_else(|| match lookup {
+    let (scope, title) = host_parent(lookup, local.as_deref()).or_else(|| match lookup {
         // Exact signed coordinates can still open an older, unlisted lead.
         ParentLookup::HostScope { scope, .. } => Some((scope.clone(), None)),
         _ => None,
@@ -854,7 +865,12 @@ mod tests {
         local: impl Fn(&str) -> Option<String>,
         host: impl Fn(&ParentLookup) -> Option<(Scope, Option<String>)>,
     ) -> Option<ParentDestination> {
-        parent_destination_for(current, &parent_lookup(current, origin, id)?, local, host)
+        parent_destination_for(
+            current,
+            &parent_lookup(current, origin, id)?,
+            local,
+            |lookup, _| host(lookup),
+        )
     }
 
     fn worker_origin(
@@ -1210,6 +1226,7 @@ mod tests {
                         "b-ambiguous",
                         Some(ParentLookup::ProjectSession {
                             project: sc.project.clone(),
+                            runtime: None,
                             id: "same".into(),
                         }),
                     ),
@@ -1247,7 +1264,8 @@ mod tests {
             }
         }
 
-        let stamp = worker_origin(None, "/ox", "same", 3, Relation::Worker, None);
+        let mut stamp = worker_origin(None, "/ox", "same", 3, Relation::Worker, None);
+        stamp.parent.runtime = None;
         let child = SessionView {
             id: "child".into(),
             title: "Build".into(),
@@ -1260,7 +1278,7 @@ mod tests {
         let candidates = HashSet::from([&sc, &other]);
         assert!(!is_host_child_of(&remote, &child, &sc, "same", &candidates));
         assert!(!is_host_child_of(&other, &child, &sc, "same", &candidates));
-        assert!(is_host_child_of(&sc, &child, &sc, "same", &candidates));
+        assert!(!is_host_child_of(&sc, &child, &sc, "same", &candidates));
         assert!(is_host_child_of(
             &remote,
             &child,
@@ -1268,6 +1286,193 @@ mod tests {
             "same",
             &HashSet::from([&sc])
         ));
+    }
+
+    #[test]
+    fn all_nine_runtime_pairs_resolve_the_same_lead_in_live_and_saved_mobile_views() {
+        use ox_desk_core::{
+            host_protocol::{Cursor, ScopeState, Server},
+            links::LinkEvent,
+            store::Profile,
+        };
+        const RUNTIMES: [Runtime; 3] = [Runtime::Codex, Runtime::Claude, Runtime::Antigravity];
+        let wire = |frame: Server| {
+            serde_json::from_slice::<Server>(&serde_json::to_vec(&frame).unwrap()).unwrap()
+        };
+        for lead_runtime in RUNTIMES {
+            for worker_runtime in RUNTIMES {
+                let lead = scope("/project", lead_runtime.route(None));
+                let worker = scope("/worktree", worker_runtime.route(None));
+                let wrong_runtime = RUNTIMES
+                    .into_iter()
+                    .find(|runtime| *runtime != lead_runtime)
+                    .unwrap();
+                let wrong_route = scope("/project", wrong_runtime.route(None));
+                for (format, parent_scope, parent_runtime) in [
+                    ("hosted", Some(lead.clone()), Some(lead_runtime)),
+                    ("terminal", None, Some(lead_runtime)),
+                    ("legacy terminal", None, None),
+                ] {
+                    let case = format!("{lead_runtime:?} → {worker_runtime:?} ({format})");
+                    let mut origin =
+                        worker_origin(parent_scope, "/project", "lead", 42, Relation::Worker, None);
+                    origin.parent.runtime = parent_runtime;
+                    origin.runtime = worker_runtime;
+                    origin.route = worker.route.clone();
+                    let mut view = SessionView {
+                        id: "worker".into(),
+                        title: "Build".into(),
+                        parent: Some("native-parent".into()),
+                        status: "running".into(),
+                        updated_at: 1,
+                        capabilities: vec!["open".into()],
+                        detail: serde_json::json!({
+                            "row":{"id":"worker", "cwd":worker.project, "modelProvider":""},
+                            "worker": true, "origin":origin,
+                        }),
+                    };
+                    if parent_runtime.is_none() {
+                        view.detail["origin"]["parent"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("runtime");
+                    }
+                    let mut store = Store::remote_client(
+                        Profile {
+                            project: worker.project.clone(),
+                            route: worker.route.clone(),
+                            provider: String::new(),
+                        },
+                        |_, _| Ok("id".into()),
+                    );
+                    store.apply(LinkEvent::Host(Box::new(wire(Server::Snapshot {
+                        cursor: Cursor {
+                            epoch: "watch".into(),
+                            seq: 1,
+                        },
+                        scopes: vec![ScopeState {
+                            scope: worker.clone(),
+                            connection: "ready".into(),
+                            capabilities: vec![],
+                            sessions: vec![view.clone()],
+                            asks: vec![],
+                            transcripts: Default::default(),
+                            detail: serde_json::json!({}),
+                        }],
+                    }))));
+                    assert_eq!(store.origin("worker"), Some(&origin), "{case}");
+                    let live_role = classify_thread(
+                        store.catalog_row("worker").unwrap(),
+                        store.origin("worker"),
+                    );
+                    let live_lookup =
+                        parent_lookup(&worker, store.origin("worker"), session_parent_id(&view))
+                            .unwrap();
+
+                    let Server::Discovered { rows, .. } = wire(Server::Discovered {
+                        id: "history".into(),
+                        scope: worker.clone(),
+                        rows: vec![view.clone()],
+                    }) else {
+                        unreachable!()
+                    };
+                    let mut sparse = view.clone();
+                    sparse.detail.as_object_mut().unwrap().remove("origin");
+                    let restored = child_record(&worker, Some(&sparse), &rows[0]);
+                    let (saved_role, saved_origin) = classify_session(restored);
+                    let saved_lookup =
+                        parent_lookup(&worker, saved_origin.as_ref(), session_parent_id(restored))
+                            .unwrap();
+                    let mut leads = vec![&worker, &lead]; // A different project reuses the lead ID on the worker's route.
+                    if parent_runtime.is_some() {
+                        leads.push(&wrong_route); // Another runtime reuses the ID inside the lead's project.
+                    }
+                    let candidates = leads.iter().copied().collect();
+                    for (source, record, role, lookup) in [
+                        ("live", &view, live_role, live_lookup),
+                        ("saved", restored, saved_role, saved_lookup),
+                    ] {
+                        let case = format!("{case} {source}");
+                        assert_eq!(role, Role::Worker { job_id: Some(42) }, "{case}");
+                        let mut inputs: Vec<_> = leads
+                            .iter()
+                            .map(|scope| lead_input(scope, "lead", "Lead", 1))
+                            .collect();
+                        inputs.push(TreeInput {
+                            role,
+                            parent: Some(lookup.clone()),
+                            waiting: true,
+                            ..lead_input(&worker, "worker", "Build", 1)
+                        });
+                        let (tree, counts) =
+                            build_tree(inputs, Sort::Recent, false, &FoldState::default());
+                        let idx = tree.iter().position(|node| node.key.1 == "worker").unwrap();
+                        assert_eq!(tree[idx].depth, 1, "{case}");
+                        assert_eq!(tree[idx - 1].key, (lead.clone(), "lead".into()), "{case}");
+                        assert_eq!(counts.first_unattached, None, "{case}");
+                        for candidate in &leads {
+                            assert_eq!(
+                                is_host_child_of(&worker, record, candidate, "lead", &candidates),
+                                *candidate == &lead,
+                                "{case}"
+                            );
+                        }
+                        let dest = parent_destination_for(
+                            &worker,
+                            &lookup,
+                            |_| Some("ID collision in worker checkout".into()),
+                            |lookup, _| {
+                                lookup.resolve(
+                                    &worker,
+                                    leads.iter().map(|&scope| {
+                                        (scope, (scope.clone(), Some("Lead".into())))
+                                    }),
+                                )
+                            },
+                        );
+                        assert_eq!(
+                            dest,
+                            Some(ParentDestination::HostScope {
+                                scope: lead.clone(),
+                                id: "lead".into(),
+                                title: Some("Lead".into())
+                            }),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn project_only_stamp_never_guesses_between_billing_routes_or_uses_another_runtime() {
+        let sub = scope("/project", Runtime::Codex.route(None));
+        let api = scope("/project", Runtime::Codex.route(Some("work".into())));
+        let other = scope("/project", Runtime::Claude.route(None));
+        let lookup = ParentLookup::ProjectSession {
+            project: sub.project.clone(),
+            runtime: Some(Runtime::Codex),
+            id: "lead".into(),
+        };
+        assert_eq!(lookup.resolve(&other, [(&other, ())]), None);
+        assert_eq!(lookup.resolve(&sub, [(&api, ()), (&sub, ())]), None);
+        let dest = parent_destination_for(
+            &sub,
+            &lookup,
+            |_| Some("Subscription".into()),
+            |lookup, local| {
+                assert_eq!(local, Some("Subscription"));
+                lookup.resolve(
+                    &sub,
+                    [
+                        (&sub, (sub.clone(), local.map(str::to_owned))),
+                        (&api, (api.clone(), Some("API".into()))),
+                    ],
+                )
+            },
+        );
+        assert_eq!(dest, None);
     }
 
     #[test]
@@ -1315,7 +1520,7 @@ mod tests {
                 &child_scope,
                 &lookup,
                 |_| None,
-                |lookup| {
+                |lookup, _| {
                     lookup.resolve(
                         &child_scope,
                         scopes

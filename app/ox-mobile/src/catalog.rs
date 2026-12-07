@@ -61,6 +61,7 @@ pub(crate) struct PendingOpen {
 }
 
 struct CachedParent {
+    local_title: Option<String>,
     child_scope: Scope,
     lookup: ParentLookup,
     resolution: Option<(Scope, Option<String>)>,
@@ -184,11 +185,13 @@ impl Catalog {
         &self,
         child_scope: &Scope,
         lookup: &ParentLookup,
+        local_title: Option<&str>,
         history: &[(Scope, SessionView)],
     ) -> Option<(Scope, Option<String>)> {
         if let Some(cached) = self.parent_cache.borrow().as_ref()
             && cached.child_scope == *child_scope
             && cached.lookup == *lookup
+            && cached.local_title.as_deref() == local_title
         {
             return cached.resolution.clone();
         }
@@ -201,20 +204,27 @@ impl Catalog {
             .iter()
             .filter(|(_, row)| row.id == id)
             .map(|(scope, row)| (scope, row));
+        let candidates = local_title
+            .map(|title| (child_scope, title))
+            .into_iter()
+            .chain(
+                live.chain(saved)
+                    .map(|(scope, row)| (scope, row.title.as_str())),
+            )
+            .filter(|(scope, _)| !self.archived_id(scope, id));
         let result = lookup
             .resolve(
                 child_scope,
-                live.chain(saved)
-                    .filter(|(scope, _)| !self.archived_id(scope, id))
-                    .map(|(scope, row)| (scope, (scope, row))),
+                candidates.map(|(scope, title)| (scope, (scope, title))),
             )
-            .map(|(scope, row)| {
+            .map(|(scope, title)| {
                 (
                     scope.clone(),
-                    (!row.title.trim().is_empty()).then(|| row.title.clone()),
+                    (!title.trim().is_empty()).then(|| title.to_owned()),
                 )
             });
         *self.parent_cache.borrow_mut() = Some(CachedParent {
+            local_title: local_title.map(str::to_owned),
             child_scope: child_scope.clone(),
             lookup: lookup.clone(),
             resolution: result.clone(),
