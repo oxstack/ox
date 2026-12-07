@@ -997,12 +997,20 @@ impl Render for Hosts {
                         cx.listener(move |s, _, _, cx| s.edit_policy(Some(mode), cx)),
                     ));
                 }
-                list = list.child("Host mode policy").child(choices);
+                list = list
+                    .child("Default starting mode")
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child("Default mode for new sessions on this host. You can still choose any mode per session."),
+                    )
+                    .child(choices);
             } else {
                 list = list.child(overview::setting(
                     p,
                     "edit-host-mode",
-                    "Host mode policy",
+                    "Default starting mode",
                     "Configure",
                     !self.busy,
                     cx.listener(|s, _, _, cx| s.edit_policy(None, cx)),

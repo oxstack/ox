@@ -15,8 +15,16 @@ pub(super) struct HandoffDraft {
 }
 
 /// Builds the start the sheet sends. It applies the same checks as `/handoff`.
-pub(super) fn handoff_start(choice: &Choice, request: &str) -> Result<HandoffStart, String> {
-    let yolo = yolo_confirmed(choice.permission);
+/// When `source_is_yolo` is true and the operator leaves the permission mode on
+/// `Inherit` (Default) for a same-host handoff, confirming the sheet counts as
+/// confirming YOLO so handing off an active YOLO session does not fail.
+pub(super) fn handoff_start(
+    choice: &Choice,
+    request: &str,
+    source_is_yolo: bool,
+) -> Result<HandoffStart, String> {
+    let yolo = yolo_confirmed(choice.permission)
+        || (choice.permission == ox_desk_core::modes::ModeRequest::Inherit && source_is_yolo);
     let start = HandoffStart {
         host: None,
         source: choice.owner.clone(),
@@ -224,8 +232,12 @@ mod tests {
     #[test]
     fn empty_request_is_refused() {
         for request in ["", "  \n"] {
-            let error = handoff_start(&choice(Runtime::Codex, None, ModeRequest::Inherit), request)
-                .unwrap_err();
+            let error = handoff_start(
+                &choice(Runtime::Codex, None, ModeRequest::Inherit),
+                request,
+                false,
+            )
+            .unwrap_err();
             assert_eq!(error, "Write the request for the new session.");
         }
     }
@@ -235,6 +247,7 @@ mod tests {
         let start = handoff_start(
             &choice(Runtime::Claude, Some(" "), ModeRequest::Level(Level::Read)),
             "  summarise the diff  ",
+            false,
         )
         .unwrap();
         assert_eq!(start.request, "summarise the diff");
@@ -253,9 +266,30 @@ mod tests {
                 ModeRequest::Level(Level::Yolo),
             ),
             "go",
+            false,
         )
         .unwrap();
         assert!(start.yolo_confirmed);
         assert_eq!(start.model.as_deref(), Some("alias"));
+    }
+
+    #[test]
+    fn inheriting_from_a_yolo_session_confirms_yolo_in_the_sheet() {
+        let inherited = handoff_start(
+            &choice(Runtime::Claude, None, ModeRequest::Inherit),
+            "continue",
+            true,
+        )
+        .unwrap();
+        assert!(inherited.yolo_confirmed);
+        assert_eq!(inherited.mode, ModeRequest::Inherit);
+        // Explicitly downgrading does not confirm YOLO.
+        let lowered = handoff_start(
+            &choice(Runtime::Claude, None, ModeRequest::Level(Level::Write)),
+            "continue",
+            true,
+        )
+        .unwrap();
+        assert!(!lowered.yolo_confirmed);
     }
 }

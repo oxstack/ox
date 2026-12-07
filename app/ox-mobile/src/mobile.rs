@@ -332,6 +332,7 @@ struct TappedAlert {
 struct HandoffForm {
     binding: handoff::Binding,
     route: Option<Route>,
+    mode: ox_desk_core::modes::ModeRequest,
     request_id: Option<String>,
     status: Option<String>,
     error: Option<String>,
@@ -5172,6 +5173,7 @@ impl Mobile {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.handoff = Some(HandoffForm {
             route: handoff::default_route(&scope, &self.directory.routes),
+            mode: ox_desk_core::modes::ModeRequest::Inherit,
             binding: handoff::Binding {
                 scope,
                 thread,
@@ -5187,7 +5189,7 @@ impl Mobile {
 
     /// Send the typed, host-side `StartHandoff`. The source is the thread the
     /// form opened on and the destination is one exact configured route; the
-    /// mode stays inherited and YOLO is never confirmed here.
+    /// operator chooses any supported permission mode including YOLO.
     fn start_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.handoff.as_ref() else {
             return;
@@ -5196,6 +5198,7 @@ impl Mobile {
             return;
         }
         let binding = form.binding.clone();
+        let mode = form.mode;
         let Some(route) = form.route.clone() else {
             if let Some(form) = self.handoff.as_mut() {
                 form.error = Some("No model route is available on this host.".into());
@@ -5212,7 +5215,20 @@ impl Mobile {
             return;
         }
         let request = self.handoff_request.read(cx).value().to_string();
-        let start = match handoff::start(&binding, &route, &self.directory.routes, &request) {
+        let source_is_yolo = self.store().is_some_and(|store| {
+            store.applied_ceiling(Some(&binding.thread)) == Some(ox_desk_core::modes::Level::Yolo)
+                || store
+                    .displayed_access(Some(&binding.thread))
+                    .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+        });
+        let start = match handoff::start(
+            &binding,
+            &route,
+            &self.directory.routes,
+            &request,
+            mode,
+            source_is_yolo,
+        ) {
             Ok(start) => start,
             Err(error) => {
                 if let Some(form) = self.handoff.as_mut() {
@@ -10071,6 +10087,12 @@ impl Mobile {
                     return;
                 }
                 if form.route.as_ref() != Some(&route) {
+                    if let ox_desk_core::modes::ModeRequest::Level(level) = form.mode {
+                        let supported = level.for_runtime(route.runtime);
+                        if supported != level {
+                            form.mode = ox_desk_core::modes::ModeRequest::Level(supported);
+                        }
+                    }
                     form.route = Some(route);
                     form.status = None;
                     form.error = None;
@@ -10078,6 +10100,26 @@ impl Mobile {
             }
             cx.notify();
         });
+        let target_runtime = form
+            .route
+            .as_ref()
+            .map_or(source.runtime, |route| route.runtime);
+        let source_is_yolo = self.store().is_some_and(|store| {
+            store.applied_ceiling(Some(&form.binding.thread))
+                == Some(ox_desk_core::modes::Level::Yolo)
+                || store
+                    .displayed_access(Some(&form.binding.thread))
+                    .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+        });
+        let mut permission_choices = vec![ox_desk_core::modes::ModeRequest::Inherit];
+        for level in ox_desk_core::modes::Level::ALL {
+            if level == level.for_runtime(target_runtime) {
+                permission_choices.push(ox_desk_core::modes::ModeRequest::Level(level));
+            }
+        }
+        let handoff_in_yolo = form.mode
+            == ox_desk_core::modes::ModeRequest::Level(ox_desk_core::modes::Level::Yolo)
+            || (form.mode == ox_desk_core::modes::ModeRequest::Inherit && source_is_yolo);
         let (source_title, source_sub) = route_picker::compact_route_parts(&source);
         let source_cartridge = arcade::cartridge_for_route(&source);
 
@@ -10111,12 +10153,6 @@ impl Mobile {
                             .text_xs()
                             .text_color(rgb(palette.muted))
                             .child(format!("{source_title} · {source_sub}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(palette.muted))
-                            .child("Permission mode: inherited from this session."),
                     ),
             )
             .child(self.route_selector(
@@ -10130,6 +10166,53 @@ impl Mobile {
                 on_pick,
                 cx,
             ))
+            .child(arcade::section_rule(palette, "PERMISSIONS", cx))
+            .child(
+                arcade::card(palette)
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        permission_choices.into_iter().enumerate().map(|(index, mode)| {
+                            let label = match mode {
+                                ox_desk_core::modes::ModeRequest::Inherit => "Default",
+                                ox_desk_core::modes::ModeRequest::Level(level) => {
+                                    level.label(target_runtime)
+                                }
+                            };
+                            button(("handoff-permission", index), label)
+                                .selected(form.mode == mode)
+                                .disabled(locked)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(form) = app.handoff.as_mut()
+                                        && form.request_id.is_none()
+                                        && !form.done
+                                    {
+                                        arcade::haptics::trigger(
+                                            if mode
+                                                == ox_desk_core::modes::ModeRequest::Level(
+                                                    ox_desk_core::modes::Level::Yolo,
+                                                )
+                                            {
+                                                arcade::haptics::Haptic::Warning
+                                            } else {
+                                                arcade::haptics::Haptic::Light
+                                            },
+                                        );
+                                        form.mode = mode;
+                                        form.error = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ))
+                    .when(handoff_in_yolo, |card| {
+                        card.child(arcade::banner(
+                            palette,
+                            Tone::Warning,
+                            "YOLO",
+                            "The continued session will run without permission prompts.",
+                            cx,
+                        ))
+                    }),
+            )
             .when_some(provider_notice, |view, notice| {
                 view.child(arcade::banner(
                     palette,

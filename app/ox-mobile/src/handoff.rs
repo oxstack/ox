@@ -2,17 +2,15 @@
 //! they can be tested on the host.
 //!
 //! The form starts the same typed `Action::StartHandoff(HandoffStart)` the
-//! desktop sheet and the web phone send. This first slice is deliberately
-//! narrow: the destination is this host (`host: None`), the mode is the stock
-//! inherited one, and the form never confirms YOLO. The destination is one of
-//! the host's configured routes from the signed directory, never a route the
-//! phone invents.
+//! desktop sheet and the web phone send. The destination is one of the host's
+//! configured routes from the signed directory, never a route the phone invents,
+//! and the operator can choose any supported permission mode including YOLO.
 
 use ox_desk_core::{
     handoff::HandoffStart,
     host_protocol::{Scope, Server},
     links::LinkEvent,
-    modes::ModeRequest,
+    modes::{Level, ModeRequest},
     runtime::{Billing, Route, Runtime},
 };
 
@@ -54,28 +52,31 @@ pub(crate) fn default_route(scope: &Scope, routes: &[Route]) -> Option<Route> {
         .cloned()
 }
 
-/// Build the start request from the form. Every field but the request is
-/// fixed by this slice: local host, the chosen configured route, the stock
-/// default mode (the saved start mode, else the source's), and no YOLO confirmation.
+/// Build the start request from the form. Confirms YOLO when the operator
+/// explicitly picks YOLO or hands off an active YOLO session without downgrading.
 pub(crate) fn start(
     binding: &Binding,
     route: &Route,
     routes: &[Route],
     request: &str,
+    mode: ModeRequest,
+    source_is_yolo: bool,
 ) -> Result<HandoffStart, String> {
     if !routes.iter().any(|configured| configured == route) {
         return Err(
             "That model is no longer configured on this host. Choose another route.".into(),
         );
     }
+    let yolo_confirmed =
+        mode == ModeRequest::Level(Level::Yolo) || (mode == ModeRequest::Inherit && source_is_yolo);
     let start = HandoffStart {
         host: None,
         source: binding.thread.clone(),
         runtime: route.runtime,
         model: model_of(route),
-        mode: ModeRequest::default(),
+        mode,
         request: request.trim().to_owned(),
-        yolo_confirmed: false,
+        yolo_confirmed,
     };
     start.validate()?;
     Ok(start)
@@ -156,17 +157,70 @@ mod tests {
     }
 
     #[test]
-    fn the_start_is_local_inherited_and_never_confirms_yolo() {
+    fn the_start_uses_the_chosen_mode_and_confirms_yolo_only_when_applicable() {
         let source = scope(Runtime::Claude, None);
         let route = Runtime::Codex.route(Some("openai/gpt-5".into()));
-        let start = start(&binding(source), &route, &routes(), "  review this  ").unwrap();
-        assert_eq!(start.host, None);
-        assert_eq!(start.source, "source-thread");
-        assert_eq!(start.runtime, Runtime::Codex);
-        assert_eq!(start.model.as_deref(), Some("openai/gpt-5"));
-        assert_eq!(start.mode, ModeRequest::Inherit);
-        assert_eq!(start.request, "review this");
-        assert!(!start.yolo_confirmed);
+        let inherited = start(
+            &binding(source.clone()),
+            &route,
+            &routes(),
+            "  review this  ",
+            ModeRequest::Inherit,
+            false,
+        )
+        .unwrap();
+        assert_eq!(inherited.host, None);
+        assert_eq!(inherited.source, "source-thread");
+        assert_eq!(inherited.runtime, Runtime::Codex);
+        assert_eq!(inherited.model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(inherited.mode, ModeRequest::Inherit);
+        assert_eq!(inherited.request, "review this");
+        assert!(!inherited.yolo_confirmed);
+
+        // Explicit YOLO confirms across all 4 runtimes.
+        let all_routes = vec![
+            Runtime::Codex.route(None),
+            Runtime::Claude.route(None),
+            Runtime::Antigravity.route(None),
+            Runtime::OpenCode.route(Some("openai/gpt-5".into())),
+        ];
+        for target in &all_routes {
+            let explicit_yolo = start(
+                &binding(source.clone()),
+                target,
+                &all_routes,
+                "ship it",
+                ModeRequest::Level(Level::Yolo),
+                false,
+            )
+            .unwrap();
+            assert!(explicit_yolo.yolo_confirmed, "{target:?}");
+            assert_eq!(explicit_yolo.mode, ModeRequest::Level(Level::Yolo));
+
+            let inherited_yolo = start(
+                &binding(source.clone()),
+                target,
+                &all_routes,
+                "keep going",
+                ModeRequest::Inherit,
+                true,
+            )
+            .unwrap();
+            assert!(inherited_yolo.yolo_confirmed, "{target:?}");
+            assert_eq!(inherited_yolo.mode, ModeRequest::Inherit);
+
+            let downgraded = start(
+                &binding(source.clone()),
+                target,
+                &all_routes,
+                "safer now",
+                ModeRequest::Level(Level::Write),
+                true,
+            )
+            .unwrap();
+            assert!(!downgraded.yolo_confirmed, "{target:?}");
+            assert_eq!(downgraded.mode, ModeRequest::Level(Level::Write));
+        }
     }
 
     #[test]
@@ -177,6 +231,8 @@ mod tests {
             &Runtime::Claude.route(None),
             &routes(),
             "continue",
+            ModeRequest::default(),
+            false,
         )
         .unwrap();
         assert_eq!(start.runtime, Runtime::Claude);
@@ -189,7 +245,15 @@ mod tests {
     fn a_route_the_host_no_longer_configures_is_refused() {
         let source = scope(Runtime::Codex, None);
         let stale = Runtime::Claude.route(Some("gone/model".into()));
-        let error = start(&binding(source), &stale, &routes(), "continue").unwrap_err();
+        let error = start(
+            &binding(source),
+            &stale,
+            &routes(),
+            "continue",
+            ModeRequest::default(),
+            false,
+        )
+        .unwrap_err();
         assert!(error.contains("no longer configured"), "{error}");
     }
 
@@ -201,6 +265,8 @@ mod tests {
             &Runtime::Codex.route(None),
             &routes(),
             "   ",
+            ModeRequest::default(),
+            false,
         )
         .unwrap_err();
         assert_eq!(error, "Write the request for the new session.");
@@ -210,10 +276,26 @@ mod tests {
     fn opencode_is_a_target_on_an_api_model_only() {
         let source = scope(Runtime::Codex, None);
         let opencode = Runtime::OpenCode.route(None);
-        let error = start(&binding(source.clone()), &opencode, &routes(), "continue").unwrap_err();
+        let error = start(
+            &binding(source.clone()),
+            &opencode,
+            &routes(),
+            "continue",
+            ModeRequest::default(),
+            false,
+        )
+        .unwrap_err();
         assert!(error.contains("opencode:ALIAS"), "{error}");
         let api = Runtime::OpenCode.route(Some("openai/gpt-5".into()));
-        let start = start(&binding(source), &api, &routes(), "continue").unwrap();
+        let start = start(
+            &binding(source),
+            &api,
+            &routes(),
+            "continue",
+            ModeRequest::default(),
+            false,
+        )
+        .unwrap();
         assert_eq!(start.runtime, Runtime::OpenCode);
         assert_eq!(start.model.as_deref(), Some("openai/gpt-5"));
         assert!(supported_routes(&routes()).all(|route| route != &opencode));

@@ -188,13 +188,26 @@ impl Engine {
         };
         // The receiving host's own saved start mode applies, as it does to an incoming move.
         let saved = self.saved_handoff_start(&packet.start);
-        let resolved = if let Some(fixed) = policy.starting_level() {
-            let level = match packet.start.mode {
-                modes::ModeRequest::Level(l) => l.min(fixed),
-                modes::ModeRequest::Inherit => fixed,
+        let resolved = if let Some(default_level) = policy.starting_level() {
+            let ceiling = packet.child_ceiling.unwrap_or(Level::Yolo);
+            match packet.start.mode {
+                modes::ModeRequest::Inherit => modes::Resolved::new(
+                    default_level.min(ceiling),
+                    packet.start.runtime,
+                    Decision::HostPolicy,
+                ),
+                modes::ModeRequest::Level(requested) => {
+                    let level = requested.min(ceiling);
+                    let decision = if level < requested {
+                        Decision::Capped
+                    } else if Some(level) == packet.source.source_level {
+                        Decision::Inherited
+                    } else {
+                        Decision::Operator
+                    };
+                    modes::Resolved::new(level, packet.start.runtime, decision)
+                }
             }
-            .min(packet.child_ceiling.unwrap_or(Level::Yolo));
-            modes::Resolved::new(level, packet.start.runtime, Decision::HostPolicy)
         } else {
             match modes::resolve_handoff(
                 packet.source.source_level,
