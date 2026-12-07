@@ -666,7 +666,7 @@ pub(crate) fn status(
                 .iter()
                 .rev()
                 .find(|i| i.role == "assistant" && stopped_turn.is_none_or(|turn| i.turn == turn))
-                .map(|i| i.text[..i.text.floor_char_boundary(24 * 1024)].to_owned())
+                .map(|i| i.text[..i.text.floor_char_boundary(64 * 1024)].to_owned())
         })
         .or_else(|| {
             recorded

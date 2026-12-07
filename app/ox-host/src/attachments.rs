@@ -24,7 +24,7 @@ pub(super) fn stage(state: &Path, action: &Action) -> io::Result<Option<(Action,
     {
         return Ok(None);
     }
-    let invalid = || io::Error::other("Choose up to four files or images totaling 6 MiB or less.");
+    let invalid = || io::Error::other("Choose up to 10 files or images totaling 24 MiB or less.");
     if inputs.len() > MAX_UPLOAD_FILES {
         return Err(invalid());
     }
@@ -155,6 +155,24 @@ mod tests {
         }
         let data = "A".repeat(MAX_UPLOAD_BYTES / 3 * 4);
         assert!(send(vec![doc("large", &data), doc("also", "YQ==")]).is_err());
+        assert!(
+            send(
+                (0..MAX_UPLOAD_FILES)
+                    .map(|i| doc(&format!("f{i}.txt"), "YQ=="))
+                    .collect()
+            )
+            .is_ok()
+        );
+        assert!(
+            send(
+                (0..=MAX_UPLOAD_FILES)
+                    .map(|i| doc(&format!("f{i}.txt"), "YQ=="))
+                    .collect()
+            )
+            .is_err()
+        );
+        let seven_mib = "A".repeat((7 * 1024 * 1024) / 3 * 4);
+        assert!(send(vec![doc("seven.bin", &seven_mib)]).is_ok());
         assert_eq!(
             fs::read_dir(state.path().join("uploads")).unwrap().count(),
             0

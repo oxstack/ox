@@ -27,7 +27,7 @@ public final class OXImagePickerActivity extends Activity {
     private static final int CANCELLED = 1;
     private static final int TOO_LARGE = 2;
     private static final int FAILED = 3;
-    private static final int MAX_BYTES = 6 * 1024 * 1024;
+    private static final int MAX_BYTES = 24 * 1024 * 1024;
     private static final String[] IMAGE_TYPES = {
         "image/png", "image/jpeg", "image/gif", "image/webp"
     };

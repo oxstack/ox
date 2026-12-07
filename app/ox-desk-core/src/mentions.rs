@@ -110,8 +110,8 @@ pub fn valid_upload_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-pub const MAX_UPLOAD_BYTES: usize = 6 * 1024 * 1024;
-pub const MAX_UPLOAD_FILES: usize = 4;
+pub const MAX_UPLOAD_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_UPLOAD_FILES: usize = 10;
 
 /// Size of canonical padded base64. The host decodes the document before publishing it.
 pub fn upload_bytes(data: &str) -> Option<usize> {

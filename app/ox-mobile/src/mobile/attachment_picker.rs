@@ -159,7 +159,7 @@ fn report(request: u64, status: i32, bytes: Option<Picked>) {
     let result = match status {
         0 => bytes.map(Some).ok_or(failed),
         1 => Ok(None),
-        2 => Err("Choose up to four attachments totaling 6 MiB or less."),
+        2 => Err("Choose up to 10 attachments totaling 24 MiB or less."),
         _ => Err(failed),
     };
     if let Some(sender) = EVENTS

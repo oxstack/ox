@@ -5,7 +5,7 @@ use ox_desk_core::mentions::{
 };
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Arc};
 
-const LIMIT: &str = "Choose up to four attachments totaling 6 MiB or less.";
+const LIMIT: &str = "Choose up to 10 attachments totaling 24 MiB or less.";
 
 pub(crate) fn check_limits(count: usize, bytes: usize) -> Result<(), String> {
     if count > MAX_UPLOAD_FILES || bytes > MAX_UPLOAD_BYTES {
@@ -172,6 +172,6 @@ mod tests {
             )
             .is_err()
         );
-        assert!(check_draft(&vec![images[0].clone(); 4], &images).is_err());
+        assert!(check_draft(&vec![images[0].clone(); MAX_UPLOAD_FILES], &images).is_err());
     }
 }

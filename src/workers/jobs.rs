@@ -22,8 +22,10 @@ fn env_limit(name: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
 }
-const MAX_RETAINED: usize = 24;
-const MAX_TEXT: usize = 24 * 1024;
+const MAX_RETAINED: usize = 128;
+const MAX_TEXT: usize = 64 * 1024;
+const MAX_TASK_BYTES: usize = 128 * 1024;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
@@ -235,8 +237,9 @@ impl State {
         if self.messages.len() == 32 {
             self.messages.pop_front();
         }
-        self.messages
-            .push_back(json!({"role":role,"text":&text[..text.floor_char_boundary(4096)]}));
+        self.messages.push_back(
+            json!({"role":role,"text":&text[..text.floor_char_boundary(MAX_MESSAGE_BYTES)]}),
+        );
     }
 
     fn summary(&self, job_id: u64) -> Value {
@@ -288,7 +291,7 @@ impl Jobs {
         }
         let text = request.text.trim();
         if text.is_empty() || text.len() > MAX_TEXT {
-            return Err("Send a nonempty worker message of at most 24 KiB.".into());
+            return Err("Send a nonempty worker message of at most 64 KiB.".into());
         }
         let (reply, received) = oneshot::channel();
         job.sender
@@ -554,8 +557,8 @@ impl Start {
         if let Some(mode) = &self.permission_mode {
             permission_level(mode)?;
         }
-        if self.task.trim().is_empty() || self.task.len() > 32 * 1024 {
-            return Err("Provide a task of up to 32 KiB.".into());
+        if self.task.trim().is_empty() || self.task.len() > MAX_TASK_BYTES {
+            return Err("Provide a task of up to 128 KiB.".into());
         }
         if self.runtime == Runtime::OpenCode && self.model.is_none() {
             return Err(
@@ -2113,5 +2116,48 @@ for line in sys.stdin:
         ]);
         let status = command.status().await.expect("check allowlisted env");
         assert!(status.success());
+    }
+
+    #[test]
+    fn raised_task_text_message_and_retention_caps_work_as_expected() {
+        assert_eq!(MAX_RETAINED, 128);
+        assert_eq!(MAX_TEXT, 64 * 1024);
+
+        let max_task = "a".repeat(128 * 1024);
+        assert_eq!(
+            start(json!({
+                "runtime": "claude", "mode": "session", "task": max_task
+            }))
+            .validate(),
+            Ok(())
+        );
+        let over_task = "a".repeat(128 * 1024 + 1);
+        assert!(
+            start(json!({
+                "runtime": "claude", "mode": "session", "task": over_task
+            }))
+            .validate()
+            .is_err()
+        );
+
+        let mut state = State {
+            checkout: ".".into(),
+            runtime: Runtime::Codex,
+            mode: Mode::Session,
+            can_steer: false,
+            messages: VecDeque::new(),
+            status: "running",
+            native_session: None,
+            progress: String::new(),
+            result: None,
+            error: None,
+            model: String::new(),
+            started: std::time::Instant::now(),
+            max_minutes: None,
+            warning: None,
+            models: Models::default(),
+        };
+        state.record("assistant", &"b".repeat(16 * 1024 + 500));
+        assert_eq!(state.messages[0]["text"].as_str().unwrap().len(), 16 * 1024);
     }
 }

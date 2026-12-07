@@ -224,8 +224,8 @@ fn serve(
 ) -> io::Result<()> {
     same_user(&socket)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    // An 8 KiB peer message can grow up to sixfold when JSON escapes its text.
-    match frame(&mut socket, 128 * 1024)? {
+    // Worker launch tasks (up to 128 KiB) and peer messages can expand when JSON-escaped.
+    match frame(&mut socket, 512 * 1024)? {
         Request::WorkerPlacement => socket.write_all(&[1])?,
         Request::AntigravityMcp { token } => return antigravity_mcp(socket, runtime, token),
         Request::Lease { id, parent } => {
@@ -319,7 +319,7 @@ fn serve(
             socket.set_read_timeout(Some(Duration::from_secs(30)))?;
             let outcome: ox_memory::Receipt = frame(&mut socket, 512)?;
             if groups.lock().unwrap().0.contains_key(&lease)
-                && !matches!(outcome, ox_memory::Receipt::Recalled { count } if count > 20)
+                && !matches!(outcome, ox_memory::Receipt::Recalled { count } if count > 50)
             {
                 tx.send(Message::MemoryFinish(turn, outcome))
                     .map_err(io::Error::other)?;

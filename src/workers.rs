@@ -29,12 +29,45 @@ use crate::{App, Mode, RelayBody};
 
 const TOKEN_ENV: &str = "OX_WORKER_SESSION";
 pub(crate) const SERVER: &str = "ox_workers";
-const MAX_CALL_BYTES: usize = 128 * 1024;
+const MAX_CALL_BYTES: usize = 512 * 1024;
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_ANSWER_BYTES: usize = 64 * 1024;
+const MAX_ANSWER_BYTES: usize = 256 * 1024;
 const PAGE_SIZE: usize = 40;
+const DEFAULT_DELEGATE_CONCURRENCY: usize = 16;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(90);
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+fn parse_positive_usize(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+}
+
+fn delegate_concurrency_from(value: Option<&str>) -> usize {
+    parse_positive_usize(value)
+        .unwrap_or(DEFAULT_DELEGATE_CONCURRENCY)
+        .min(Semaphore::MAX_PERMITS)
+}
+
+fn delegate_concurrency() -> usize {
+    delegate_concurrency_from(std::env::var("OX_DELEGATE_CONCURRENCY").ok().as_deref())
+}
+
+fn consult_timeout_from(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(WORKER_TIMEOUT)
+}
+
+pub(super) fn consult_timeout() -> Duration {
+    consult_timeout_from(
+        std::env::var("OX_WORKER_CONSULT_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
 
 pub(crate) struct Relay {
     listener: TcpListener,
@@ -118,7 +151,10 @@ impl Relay {
             ClientKind::Codex => [
                 ("url", json!(url)),
                 ("bearer_token_env_var", json!(TOKEN_ENV)),
-                ("tool_timeout_sec", json!(120)),
+                (
+                    "tool_timeout_sec",
+                    json!(consult_timeout().as_secs().saturating_add(30).max(120)),
+                ),
             ]
             .into_iter()
             .flat_map(|(field, value)| {
@@ -187,8 +223,7 @@ impl Tools {
         }
         match self {
             Self::Memory => false,
-            Self::All => true,
-            Self::Hosted => name != "delegate_to_ox_model",
+            Self::All | Self::Hosted => true,
             Self::Consultation => matches!(name, "ask_ox_antigravity" | "list_ox_models"),
         }
     }
@@ -443,7 +478,7 @@ impl Service {
             // Private to this launch. The host stores only a digest of it.
             launch: crate::random_token()?,
             client,
-            slots: Semaphore::new(4),
+            slots: Semaphore::new(delegate_concurrency()),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools,
         })
@@ -479,7 +514,7 @@ impl Service {
                 .map(ox_memory::Kind::parse)
                 .transpose()
                 .map_err(|e| e.to_string())?;
-            let limit = req.limit.unwrap_or(6).clamp(1, 20);
+            let limit = req.limit.unwrap_or(6).clamp(1, 50);
             let hits = store
                 .recall(&ox_memory::RecallQuery {
                     text: req.query,
@@ -639,6 +674,15 @@ struct ReadThread {
 struct Delegate {
     model: String,
     task: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegateModel {
+    model: String,
+    task: String,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
 }
 
 impl Service {
@@ -1421,13 +1465,16 @@ impl Service {
         }))
     }
 
-    async fn delegate(&self, input: Delegate) -> Result<Value, String> {
+    async fn delegate(&self, input: DelegateModel) -> Result<Value, String> {
         let model = input.model.trim();
         let task = input.task.trim();
         if model.is_empty() || model.len() > 256 || task.is_empty() || task.len() > 96 * 1024 {
             return Err(
                 "Supply a model alias of up to 256 bytes and a task of up to 96 KiB.".into(),
             );
+        }
+        if input.max_output_tokens == Some(0) {
+            return Err("max_output_tokens must be a positive integer.".into());
         }
         let _slot = self
             .slots
@@ -1437,18 +1484,12 @@ impl Service {
             "No API provider is configured. Use start_ox_worker for a subscription worker, or configure an API provider in OX Settings.",
         )?;
         let task = crate::upstream::redact(task, &app.secrets);
-        let payload = json!({
-            "model": model,
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": task}]}],
-            "stream": true,
-            "store": false,
-            "max_output_tokens": 2000,
-        });
+        let payload = delegate_payload(model, &task, input.max_output_tokens);
         let request = Request::post("/v1/responses")
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(payload.to_string())))
             .expect("static worker request");
-        let text = tokio::time::timeout(WORKER_TIMEOUT, async {
+        let text = tokio::time::timeout(consult_timeout(), async {
             let reply = app.inference(request).await;
             if !reply.status().is_success() {
                 return Err(format!("ox model request returned HTTP {}. Check the alias with list_ox_models or run ox doctor.", reply.status().as_u16()));
@@ -1460,6 +1501,19 @@ impl Service {
         let text = crate::upstream::redact(&text, &app.secrets);
         Ok(json!({"model": model, "answer": text}))
     }
+}
+
+fn delegate_payload(model: &str, task: &str, max_output_tokens: Option<u32>) -> Value {
+    let mut payload = json!({
+        "model": model,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": task}]}],
+        "stream": true,
+        "store": false,
+    });
+    if let Some(limit) = max_output_tokens {
+        payload["max_output_tokens"] = json!(limit);
+    }
+    payload
 }
 
 fn redact_value(value: Value, secrets: &[String]) -> Value {
@@ -1558,12 +1612,13 @@ fn tools() -> Value {
             },
             {
                 "name": "delegate_to_ox_model",
-                "description": "Send one independent text request to the named API model, which the provider bills. Include the context it needs. Times out after 90 seconds; task up to 96 KiB. No files or shell: for multi-step work or files, use start_ox_worker.",
+                "description": "Send one independent text request to the named API model, which the provider bills. Include the context it needs. Defaults to a 90 second timeout (override with OX_WORKER_CONSULT_TIMEOUT_SECS); task up to 96 KiB. No files or shell: for multi-step work or files, use start_ox_worker.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "model": {"type": "string", "description": "Exact ox model alias returned by list_ox_models."},
-                        "task": {"type": "string", "description": "Task and only the context the chosen provider needs. Up to 96 KiB."}
+                        "task": {"type": "string", "description": "Task and only the context the chosen provider needs. Up to 96 KiB."},
+                        "max_output_tokens": {"type": "integer", "minimum": 1, "description": "Optional output token limit. Omit to use the provider or model default."}
                     },
                     "required": ["model", "task"],
                     "additionalProperties": false
@@ -1572,7 +1627,7 @@ fn tools() -> Value {
             },
             {
                 "name": "start_ox_worker",
-                "description": "Start a background coding job in this project and return its job ID at once. Choose by fit: a Codex or Antigravity goal for one long objective with a checkable stop condition; a Claude workflow for work Claude Code splits into steps with its Workflow tool and subagents; a session for ordinary coding on Codex, Claude Code, or Antigravity. Task up to 32 KiB. There is no time or count limit by default; set max_minutes per job, or OX_WORKER_MAX_MINUTES and OX_WORKER_MAX_PER_PARENT, to add one. With the session host, the project's worker rules (see project_rules in list_ox_hosts) can set a default time limit, a per-session count, the allowed routes and the highest mode; follow them. A write worker starting while another writes in the same project returns a warning: consider a separate git worktree. Without the OX session host they stop when this launch exits. Inherit uses your mode only with the session host; without it, inherit is read. Lower with permission_mode, never raise it. For ordinary work, omit permission_mode to inherit the hosted parent’s verified mode, including YOLO. Request read for a read-only review. Explicit YOLO requests can require operator acceptance. Pin a Claude or Antigravity account model with subscription_model. Status reports the actual_model that answered.",
+                "description": "Start a background coding job in this project and return its job ID at once. Choose by fit: a Codex or Antigravity goal for one long objective with a checkable stop condition; a Claude workflow for work Claude Code splits into steps with its Workflow tool and subagents; a session for ordinary coding on Codex, Claude Code, or Antigravity. Task up to 128 KiB. There is no time or count limit by default; set max_minutes per job, or OX_WORKER_MAX_MINUTES and OX_WORKER_MAX_PER_PARENT, to add one. With the session host, the project's worker rules (see project_rules in list_ox_hosts) can set a default time limit, a per-session count, the allowed routes and the highest mode; follow them. A write worker starting while another writes in the same project returns a warning: consider a separate git worktree. Without the OX session host they stop when this launch exits. Inherit uses your mode only with the session host; without it, inherit is read. Lower with permission_mode, never raise it. For ordinary work, omit permission_mode to inherit the hosted parent’s verified mode, including YOLO. Request read for a read-only review. Explicit YOLO requests can require operator acceptance. Pin a Claude or Antigravity account model with subscription_model. Status reports the actual_model that answered.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1656,7 +1711,7 @@ fn tools() -> Value {
                     "project_dir":{"type":"string","description":"Checkout path, absolute or relative to the session directory. Omit to recall for the session workspace."},
                     "scope":{"enum":["all","global","project","host"],"description":"Omit for global, current project and current host together. Use all only to search other projects or hosts deliberately. Hits with applies_here=false belong elsewhere."},
                     "kind":{"enum":["routing_policy","preference","fact"]},
-                    "limit":{"type":"integer","minimum":1,"maximum":20,"default":6}
+                    "limit":{"type":"integer","minimum":1,"maximum":50,"default":6}
                 },"additionalProperties":false},
                 "annotations": {"readOnlyHint":true,"openWorldHint":false},
             },
@@ -2043,7 +2098,7 @@ mod tests {
     async fn memory_mcp_tools_save_recall_and_forget() {
         let dir = tempfile::tempdir().unwrap();
         let store_path = dir.path().join("memory.json");
-        let _guard = EnvGuard::set("OX_MEMORY_PATH", store_path.to_str().unwrap());
+        let _guard = EnvGuard::set("OX_MEMORY_PATH", store_path.to_str().unwrap()).await;
 
         let service = Service {
             home: dir.path().to_path_buf(),
@@ -2145,16 +2200,116 @@ mod tests {
         assert!(after["memories"].as_array().unwrap().is_empty());
     }
 
+    #[test]
+    fn hosted_tools_allow_delegate_and_limits_honor_env_overrides() {
+        assert!(Tools::Hosted.allows("delegate_to_ox_model"));
+        assert!(Tools::All.allows("delegate_to_ox_model"));
+        assert!(!Tools::Consultation.allows("delegate_to_ox_model"));
+        assert!(!Tools::Memory.allows("delegate_to_ox_model"));
+
+        assert_eq!(delegate_concurrency_from(None), 16);
+        assert_eq!(delegate_concurrency_from(Some("0")), 16);
+        assert_eq!(delegate_concurrency_from(Some("invalid")), 16);
+        assert_eq!(delegate_concurrency_from(Some("32")), 32);
+        assert_eq!(
+            delegate_concurrency_from(Some(&usize::MAX.to_string())),
+            Semaphore::MAX_PERMITS
+        );
+
+        assert_eq!(consult_timeout_from(None), Duration::from_secs(90));
+        assert_eq!(consult_timeout_from(Some("0")), Duration::from_secs(90));
+        assert_eq!(consult_timeout_from(Some("bad")), Duration::from_secs(90));
+        assert_eq!(consult_timeout_from(Some("300")), Duration::from_secs(300));
+
+        let default_payload = delegate_payload("alpha/model", "summarize", None);
+        assert!(default_payload.get("max_output_tokens").is_none());
+        let custom_payload = delegate_payload("alpha/model", "summarize", Some(16384));
+        assert_eq!(custom_payload["max_output_tokens"], 16384);
+    }
+
+    #[tokio::test]
+    async fn delegate_rejects_zero_max_output_tokens_and_recall_accepts_up_to_50() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("memory.json");
+        let _guard = EnvGuard::set("OX_MEMORY_PATH", store_path.to_str().unwrap()).await;
+
+        let service = Service {
+            home: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            app: OnceCell::new(),
+            token: "secret".to_owned(),
+            local_auth: HeaderValue::from_static("Bearer secret"),
+            origin: "http://127.0.0.1:1".to_owned(),
+            session: None,
+            observed: Mutex::new(None),
+            unbound: std::sync::atomic::AtomicBool::new(false),
+            host_policy: Default::default(),
+            launch: "launch".to_owned(),
+            client: Some(ClientKind::Codex),
+            slots: Semaphore::new(delegate_concurrency_from(None)),
+            jobs: Mutex::new(jobs::Jobs::default()),
+            tools: Tools::Hosted,
+        };
+
+        let err = service
+            .delegate(DelegateModel {
+                model: "alpha/model".into(),
+                task: "hello".into(),
+                max_output_tokens: Some(0),
+            })
+            .await
+            .expect_err("zero max_output_tokens is rejected");
+        assert!(err.contains("positive integer"), "{err}");
+
+        for i in 0..25 {
+            service
+                .save_memory(
+                    SaveMemory {
+                        text: Some(format!("Project convention number {i} for recall test.")),
+                        id: None,
+                        forget: false,
+                        project_dir: None,
+                        scope: Some("project".to_owned()),
+                        kind: Some("fact".to_owned()),
+                        sensitivity: Some("private".to_owned()),
+                        pin: false,
+                        tags: vec!["batch".to_owned()],
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let recalled = service
+            .recall_memory(
+                RecallMemory {
+                    query: "Project convention".to_owned(),
+                    project_dir: None,
+                    scope: Some("project".to_owned()),
+                    kind: None,
+                    limit: Some(50),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recalled["memories"].as_array().unwrap().len(), 25);
+    }
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     struct EnvGuard {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
         key: &'static str,
         prev: Option<OsString>,
     }
 
     impl EnvGuard {
-        fn set(key: &'static str, val: &str) -> Self {
+        async fn set(key: &'static str, val: &str) -> Self {
+            let _lock = ENV_LOCK.lock().await;
             let prev = std::env::var_os(key);
             unsafe { std::env::set_var(key, val) };
-            Self { key, prev }
+            Self { _lock, key, prev }
         }
     }
 

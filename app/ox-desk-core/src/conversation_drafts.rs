@@ -18,16 +18,16 @@ use std::{
 
 pub const VERSION: u32 = 1;
 /// The most drafts kept across every project and route on this phone.
-pub const MAX_DRAFTS: usize = 32;
+pub const MAX_DRAFTS: usize = 64;
 /// The most host restore identities remembered for this pairing.
 pub const MAX_RESTORES: usize = 32;
 /// A longer composer is not persisted rather than truncated into different text.
-pub const MAX_TEXT_BYTES: usize = 8 * 1024;
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// A host identity is a session message id or a generation stamp. Anything
 /// longer is not one, so it is dropped rather than remembered forever.
 pub const MAX_MARKER_BYTES: usize = 256;
 /// The on-disk JSON is trimmed to this size before it is written.
-pub const MAX_FILE_BYTES: usize = 512 * 1024;
+pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
