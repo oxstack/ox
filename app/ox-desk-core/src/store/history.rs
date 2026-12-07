@@ -188,6 +188,11 @@ impl Store {
     }
 
     pub fn load_older(&mut self, id: &str) -> io::Result<()> {
+        if self.remote().is_some() {
+            return self
+                .dispatch_remote(crate::actions::Action::LoadOlder(id.into()))
+                .map(|_| ());
+        }
         let Some(t) = self.transcripts.get(id) else {
             return Ok(());
         };
@@ -197,6 +202,9 @@ impl Store {
         let Some(cursor) = t.cursor.clone() else {
             return Ok(());
         };
+        if self.is_session_scoped() {
+            return self.claude_load_older(id, &cursor);
+        }
         self.request_history(id, Some(cursor))
     }
 

@@ -58,6 +58,12 @@ pub struct Project {
     serial: u64,
     native: native::Native,
     failed_before_send: HashMap<String, String>,
+    /// Discovered subagent metadata keyed by `child_key(owner, tool)` for lazy loading.
+    children: HashMap<String, history::ChildSource>,
+    /// Active background `load_older` or lazy child loads, keyed by thread ID -> serial.
+    history_loads: HashMap<String, u64>,
+    /// Source stock session ID when a forked session's history lives in its parent's `.jsonl`.
+    history_sources: HashMap<String, String>,
 }
 #[derive(Default)]
 struct Process {
@@ -121,6 +127,12 @@ enum Data {
     History(history::Batch),
     /// Appended journal rows of a read-only viewer, to apply in place.
     Tail(history::Tail),
+    /// Earlier byte-range page of a parent or child journal, to prepend in place.
+    Older(history::OlderPage),
+    /// Lazily opened subagent transcript.
+    ChildLoaded(Box<history::ChildLoaded>),
+    /// Background history page or lazy child read failed without closing a live session.
+    HistoryFailed(String),
     /// A viewer's read finished; the follower resumes from where it stopped.
     Viewed(Option<Box<history::Follower>>),
     Failed(String),
@@ -131,6 +143,8 @@ impl Update {
             self.data,
             Data::History(_)
                 | Data::Tail(_)
+                | Data::Older(_)
+                | Data::ChildLoaded(_)
                 | Data::Stock(pipe::Event::Frame(
                     wire::Event::Delta { .. } | wire::Event::Item { .. }
                 ))
@@ -667,6 +681,9 @@ impl Store {
             serial: 0,
             native: Default::default(),
             failed_before_send: Default::default(),
+            children: Default::default(),
+            history_loads: Default::default(),
+            history_sources: Default::default(),
         };
         let mut store = Self::with_link(profile, links::Link::Claude(Box::new(project)));
         store.claude_list();
@@ -937,6 +954,10 @@ impl Store {
             .as_ref()
             .and_then(|(uuid, _)| Some((uuid.clone(), self.worker_notice_id()?)));
         let p = self.claude_mut();
+        if let Session::Fork { source, .. } = &session {
+            p.history_sources.insert(owner.clone(), source.clone());
+        }
+        p.history_loads.remove(&owner);
         p.serial += 1;
         let generation = p.serial;
         let launcher = p.launcher.clone();
@@ -1023,7 +1044,7 @@ impl Store {
     }
     pub(super) fn claude_open_alias(&mut self, id: &str, confirm: bool) -> io::Result<()> {
         if id.contains('/') {
-            return Ok(());
+            return self.claude_open_child(id);
         }
         stock_id(id)?;
         if confirm {
@@ -1031,6 +1052,103 @@ impl Store {
         }
         self.native_live_now(id);
         self.view_native(id)
+    }
+
+    fn claude_history_source<'a>(&'a self, owner: &'a str) -> io::Result<&'a str> {
+        if let Some(source) = self.claude().history_sources.get(owner) {
+            return Ok(source.as_str());
+        }
+        stock_id(owner)
+    }
+
+    fn claude_open_child(&mut self, id: &str) -> io::Result<()> {
+        let Some(source) = self.claude().children.get(id).cloned() else {
+            let t = self.transcripts.entry(id.into()).or_default();
+            t.loading = false;
+            t.ready = true;
+            t.verified = true;
+            self.changed.transcript(id);
+            return Ok(());
+        };
+        let source_raw = self.claude_history_source(&source.owner)?.to_owned();
+        let profile = self.profile.clone();
+        let p = self.claude_mut();
+        p.serial += 1;
+        let generation = p.serial;
+        p.history_loads.insert(id.to_owned(), generation);
+        let launcher = p.launcher.clone();
+        let receive = p.deliver.clone();
+        self.mark_loading(id);
+        self.changed.transcript(id);
+        let key = id.to_owned();
+        thread::spawn(move || {
+            let loaded = launcher
+                .saved_session(&profile, &source_raw, false)
+                .and_then(|saved| history::load_child(&profile, &source.owner, &saved, &source));
+            let data = match loaded {
+                Ok(child) => Data::ChildLoaded(Box::new(child)),
+                Err(e) => Data::HistoryFailed(e.to_string()),
+            };
+            receive(LinkEvent::Claude(Update {
+                owner: key,
+                generation,
+                data,
+            }));
+        });
+        Ok(())
+    }
+
+    pub(super) fn claude_load_older(&mut self, id: &str, cursor: &str) -> io::Result<()> {
+        let older_offset = cursor.parse::<u64>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Invalid Claude history cursor")
+        })?;
+        if older_offset == 0 {
+            if let Some(t) = self.transcripts.get_mut(id) {
+                t.cursor = None;
+                self.changed.transcript(id);
+            }
+            return Ok(());
+        }
+        let (owner, child) = if id.contains('/') {
+            let Some(source) = self.claude().children.get(id).cloned() else {
+                if let Some(t) = self.transcripts.get_mut(id) {
+                    t.cursor = None;
+                    self.changed.transcript(id);
+                }
+                return Ok(());
+            };
+            (source.owner.clone(), Some(source))
+        } else {
+            (id.to_owned(), None)
+        };
+        let source_raw = self.claude_history_source(&owner)?.to_owned();
+        let profile = self.profile.clone();
+        let p = self.claude_mut();
+        p.serial += 1;
+        let generation = p.serial;
+        p.history_loads.insert(id.to_owned(), generation);
+        let launcher = p.launcher.clone();
+        let receive = p.deliver.clone();
+        self.mark_loading(id);
+        self.changed.transcript(id);
+        let key = id.to_owned();
+        thread::spawn(move || {
+            let loaded = launcher
+                .saved_session(&profile, &source_raw, false)
+                .and_then(|saved| {
+                    history::load_older(&profile, &owner, &saved, child.as_ref(), older_offset)
+                });
+            let data = match loaded {
+                Ok(page) => Data::Older(page),
+                Err(e) => Data::HistoryFailed(e.to_string()),
+            };
+            receive(LinkEvent::Claude(Update {
+                owner: key,
+                generation,
+                data,
+            }));
+        });
+        Ok(())
     }
 
     /// Explicitly resume an existing conversation, without sending any input.
@@ -1392,6 +1510,9 @@ impl Store {
             .collect();
         self.asks.retain(|a| !removed.contains(&a.id));
         self.claude_mut().asks.retain(|k, _| !removed.contains(k));
+        self.claude_mut()
+            .history_loads
+            .retain(|k, _| k != id && !k.strip_prefix(id).is_some_and(|s| s.starts_with('/')));
         for (key, t) in &mut self.transcripts {
             if key == id || key.strip_prefix(id).is_some_and(|s| s.starts_with('/')) {
                 t.verified = false;

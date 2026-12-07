@@ -3,11 +3,69 @@
 use super::*;
 use crate::transcript::Transcript;
 use std::{
-    collections::hash_map::Entry,
+    collections::{HashSet, hash_map::Entry},
     sync::{Mutex, Weak, mpsc},
     time::Duration,
 };
 const THREADS_PER_BATCH: usize = 8;
+
+/// Lightweight metadata needed to lazily open and page a subagent `.jsonl` on demand.
+#[derive(Clone, Debug)]
+pub(super) struct ChildSource {
+    pub(super) owner: String,
+    pub(super) tool: String,
+    pub(super) parent_tool: Option<String>,
+    pub(super) agent: Option<String>,
+    pub(super) description: Value,
+}
+
+fn child_sources(owner: &str, chunk: &wire::catalog::Chunk) -> Vec<(String, ChildSource)> {
+    let mut out = Vec::with_capacity(chunk.children.len() + chunk.pending.len());
+    for c in &chunk.children {
+        out.push((
+            child_key(owner, &c.tool),
+            ChildSource {
+                owner: owner.to_owned(),
+                tool: c.tool.clone(),
+                parent_tool: c.parent_tool.clone(),
+                agent: Some(c.agent.clone()),
+                description: c.description.clone(),
+            },
+        ));
+    }
+    for (tool, parent_tool) in &chunk.pending {
+        out.push((
+            child_key(owner, tool),
+            ChildSource {
+                owner: owner.to_owned(),
+                tool: tool.clone(),
+                parent_tool: parent_tool.clone(),
+                agent: None,
+                description: Value::Null,
+            },
+        ));
+    }
+    out
+}
+
+fn register_children(store: &mut Store, children: Vec<(String, ChildSource)>) {
+    let map = &mut store.claude_mut().children;
+    for (key, source) in children {
+        match map.entry(key) {
+            Entry::Occupied(mut e) => {
+                if e.get().agent.is_none() && source.agent.is_some() {
+                    e.get_mut().agent = source.agent;
+                }
+                if e.get().description.is_null() && !source.description.is_null() {
+                    e.get_mut().description = source.description;
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(source);
+            }
+        }
+    }
+}
 
 pub(super) struct Snapshot {
     id: String,
@@ -15,6 +73,9 @@ pub(super) struct Snapshot {
     transcript: Transcript,
     turn: String,
     pending: HashMap<String, String>,
+    /// True for subagent threads discovered from parent tool calls whose own `.jsonl`
+    /// has not been loaded yet; selecting the thread triggers a lazy read.
+    lazy: bool,
     /// A follower keeps no transcript: it records what to apply to the one the UI holds.
     log: Option<Vec<Op>>,
 }
@@ -34,6 +95,7 @@ impl Snapshot {
             transcript: Default::default(),
             turn: String::new(),
             pending: Default::default(),
+            lazy: false,
             log: None,
         }
     }
@@ -69,23 +131,25 @@ struct Projection {
     owner: String,
     profile: Profile,
     updated: i64,
+    lazy_children: bool,
     threads: HashMap<String, Snapshot>,
     /// Children first seen while following: their rows go to the UI with the next tail.
     born: Vec<ThreadRow>,
 }
 impl Projection {
-    fn new(owner: &str, profile: &Profile, updated: i64) -> Self {
+    fn new(owner: &str, profile: &Profile, updated: i64, lazy_children: bool) -> Self {
         let mut root = Snapshot::new(owner);
         root.transcript.loading = true;
         Self {
             owner: owner.into(),
             profile: profile.clone(),
             updated,
+            lazy_children,
             threads: HashMap::from([(owner.into(), root)]),
             born: Vec::new(),
         }
     }
-    /// After the first full load: keep only the turn and pending state, and record from now on.
+    /// After the first load: keep only the turn and pending state, and record from now on.
     fn follow(self) -> Self {
         let threads = self
             .threads
@@ -97,17 +161,24 @@ impl Projection {
                     transcript: Default::default(),
                     turn: s.turn,
                     pending: s.pending,
+                    lazy: false,
                     log: Some(Vec::new()),
                 };
                 (k, kept)
             })
             .collect();
-        Self { threads, ..self }
+        Self {
+            lazy_children: false,
+            threads,
+            ..self
+        }
     }
     fn child(&mut self, id: &str, parent: &str, label: &str) {
         let recording = self.threads.values().any(|s| s.log.is_some());
+        let lazy_default = self.lazy_children && !recording;
         let snapshot = self.threads.entry(id.into()).or_insert_with(|| {
             let mut s = Snapshot::new(id);
+            s.lazy = lazy_default;
             s.log = recording.then(Vec::new);
             s
         });
@@ -117,10 +188,12 @@ impl Projection {
         r.parent_thread_id = Some(parent.into());
         r.agent_nickname = Some(label.into());
         r.worker = true;
-        // Cold child histories are read-only. The project, session and parent journal have
-        // already been verified, and Store::can_send never permits sending into a child.
-        snapshot.transcript.ready = true;
-        snapshot.transcript.verified = true;
+        if !snapshot.lazy {
+            // Cold child histories are read-only. The project, session and parent journal have
+            // already been verified, and Store::can_send never permits sending into a child.
+            snapshot.transcript.ready = true;
+            snapshot.transcript.verified = true;
+        }
         if snapshot.log.is_some()
             && let Some(row) = snapshot.row.take()
         {
@@ -146,8 +219,16 @@ impl Projection {
             .as_deref()
             .map(|tool| child_key(owner, tool))
             .unwrap_or_else(|| owner.into());
-        if display != owner && !self.threads.contains_key(&display) {
-            self.child(&display, owner, "Claude agent");
+        if display != owner {
+            if !self.threads.contains_key(&display) {
+                self.child(&display, owner, "Claude agent");
+            }
+            if let Some(s) = self.threads.get_mut(&display) {
+                // This child's own journal records are being projected directly.
+                s.lazy = false;
+                s.transcript.ready = true;
+                s.transcript.verified = true;
+            }
         }
         super::events::rebase_agents(owner, &display, &mut item, |child, label, _| {
             self.child(child, &display, label)
@@ -163,6 +244,7 @@ type Retired = (Transcript, Option<HashMap<String, String>>);
 pub(super) struct Batch {
     snapshots: Arc<Mutex<Vec<Snapshot>>>,
     removed: Vec<String>,
+    children: Vec<(String, ChildSource)>,
     applied: mpsc::Sender<Vec<Retired>>,
 }
 impl Batch {
@@ -170,22 +252,40 @@ impl Batch {
         let snapshots = std::mem::take(&mut *self.snapshots.lock().unwrap());
         let viewing = store.is_viewer(owner);
         let mut retired = Vec::with_capacity(snapshots.len());
+        register_children(store, self.children);
         for snapshot in snapshots {
             let Snapshot {
                 id,
                 row,
                 mut transcript,
                 pending,
+                lazy,
                 ..
             } = snapshot;
+            if let Some(row) = row {
+                store.remember_claude(row);
+            }
+            if lazy {
+                // Keep any already-loaded child transcript intact; otherwise insert an
+                // unloaded placeholder so selecting the child triggers a lazy read.
+                match store.transcripts.entry(id.clone()) {
+                    Entry::Occupied(_) => {}
+                    Entry::Vacant(e) => {
+                        transcript.loading = false;
+                        transcript.ready = false;
+                        transcript.verified = false;
+                        e.insert(transcript);
+                        store.changed.transcript(&id);
+                    }
+                }
+                continue;
+            }
+            store.claude_mut().history_loads.remove(&id);
             if viewing {
                 // A foreign client owns the process: the journal is all there is to read.
                 transcript.loading = false;
                 transcript.ready = true;
                 transcript.verified = true;
-            }
-            if let Some(row) = row {
-                store.remember_claude(row);
             }
             let old_pending = store
                 .claude_mut()
@@ -210,6 +310,8 @@ impl Batch {
         for id in self.removed {
             let p = store.claude_mut();
             p.catalog.remove(&id);
+            p.children.remove(&id);
+            p.history_loads.remove(&id);
             let pending = p
                 .sessions
                 .get_mut(owner)
@@ -241,9 +343,11 @@ pub(super) fn load(
     alive: &Weak<()>,
     emit: impl FnMut(Batch),
 ) -> io::Result<()> {
-    let mut projection = Projection::new(owner, profile, saved.updated_at);
+    let mut projection = Projection::new(owner, profile, saved.updated_at, true);
     let mut decoder = wire::Decoder::default();
-    saved.history(|record| {
+    let mut cursor = wire::catalog::HistoryCursor::default();
+    let eager = HashSet::new();
+    let chunk = saved.history_tail_from(&mut cursor, &eager, |record| {
         if alive.strong_count() == 0 {
             return Err(io::Error::other("Claude history was closed"));
         }
@@ -252,12 +356,217 @@ pub(super) fn load(
         }
         Ok(())
     })?;
+    if let Some(root) = projection.threads.get_mut(owner) {
+        root.transcript.cursor = (chunk.start > 0).then(|| chunk.start.to_string());
+    }
+    let children = child_sources(owner, &chunk);
     publish(
         projection.threads.into_values(),
         std::iter::empty(),
+        children,
         alive,
         emit,
     )
+}
+
+/// An older byte-range chunk decoded on a background reader to prepend to an open
+/// parent or child transcript.
+pub(super) struct OlderPage {
+    id: String,
+    items: Vec<(crate::transcript::ItemKey, Item, Option<String>)>,
+    cursor: Option<String>,
+    child_rows: Vec<ThreadRow>,
+    children: Vec<(String, ChildSource)>,
+}
+
+impl OlderPage {
+    pub(super) fn apply(self, store: &mut Store) {
+        let had_children = !self.child_rows.is_empty();
+        for row in self.child_rows {
+            let child_id = row.id.clone();
+            if !store.claude().catalog.contains_key(&child_id) {
+                store.remember_claude(row);
+            }
+            store.transcripts.entry(child_id).or_default();
+        }
+        register_children(store, self.children);
+        let t = store.transcripts.entry(self.id.clone()).or_default();
+        t.prepend_history_page(self.items);
+        t.cursor = self.cursor;
+        t.loading = false;
+        t.error = None;
+        store.changed.transcript(&self.id);
+        if had_children {
+            store.changed.mark(Changed::THREADS);
+        }
+    }
+}
+
+pub(super) fn load_older(
+    profile: &Profile,
+    owner: &str,
+    saved: &wire::catalog::Session,
+    child: Option<&ChildSource>,
+    older_offset: u64,
+) -> io::Result<OlderPage> {
+    let mut projection = Projection::new(owner, profile, saved.updated_at, true);
+    let mut decoder = wire::Decoder::default();
+    let (target_id, chunk) = match child {
+        None => {
+            let chunk = saved.history_older(older_offset, |record| {
+                for e in decoder.decode_value(record)? {
+                    projection.observe(e);
+                }
+                Ok(())
+            })?;
+            (owner.to_owned(), chunk)
+        }
+        Some(source) => {
+            let target = child_key(owner, &source.tool);
+            let chunk = match source.agent.as_deref() {
+                Some(agent) => {
+                    saved.child_history_older(&source.tool, agent, older_offset, |record| {
+                        for e in decoder.decode_value(record)? {
+                            projection.observe(e);
+                        }
+                        Ok(())
+                    })?
+                }
+                None => wire::catalog::Chunk {
+                    start: 0,
+                    children: Vec::new(),
+                    pending: Vec::new(),
+                },
+            };
+            (target, chunk)
+        }
+    };
+    let items = projection
+        .threads
+        .remove(&target_id)
+        .map(|s| s.transcript.into_ordered_items())
+        .unwrap_or_default();
+    let child_rows: Vec<ThreadRow> = projection
+        .threads
+        .into_iter()
+        .filter(|(id, _)| id != owner && id != &target_id)
+        .filter_map(|(_, s)| s.row)
+        .collect();
+    let children = child_sources(owner, &chunk);
+    Ok(OlderPage {
+        id: target_id,
+        items,
+        cursor: (chunk.start > 0).then(|| chunk.start.to_string()),
+        child_rows,
+        children,
+    })
+}
+
+/// Result of lazily opening one subagent `.jsonl` (tail-first).
+pub(super) struct ChildLoaded {
+    owner: String,
+    id: String,
+    agent: Option<String>,
+    transcript: Transcript,
+    turn: String,
+    pending: HashMap<String, String>,
+    watched: Option<wire::catalog::WatchedChild>,
+    child_rows: Vec<ThreadRow>,
+    children: Vec<(String, ChildSource)>,
+}
+
+impl ChildLoaded {
+    pub(super) fn apply(self, store: &mut Store) {
+        if let Some(agent) = self.agent
+            && let Some(source) = store.claude_mut().children.get_mut(&self.id)
+        {
+            source.agent = Some(agent);
+        }
+        let had_children = !self.child_rows.is_empty();
+        for row in self.child_rows {
+            let child_id = row.id.clone();
+            if !store.claude().catalog.contains_key(&child_id) {
+                store.remember_claude(row);
+            }
+            store.transcripts.entry(child_id).or_default();
+        }
+        register_children(store, self.children);
+        if let Some(session) = store.claude_mut().sessions.get_mut(&self.owner) {
+            session
+                .events
+                .pending
+                .insert(self.id.clone(), self.pending.clone());
+            if let Some(viewer) = session.viewer.as_mut()
+                && let Some(watched) = self.watched
+            {
+                viewer.watch_child(watched, self.id.clone(), self.turn, self.pending);
+            }
+        }
+        let mut transcript = self.transcript;
+        transcript.loading = false;
+        transcript.ready = true;
+        transcript.verified = true;
+        transcript.error = None;
+        store.transcripts.insert(self.id.clone(), transcript);
+        store.changed.transcript(&self.id);
+        if had_children {
+            store.changed.mark(Changed::THREADS);
+        }
+    }
+}
+
+pub(super) fn load_child(
+    profile: &Profile,
+    owner: &str,
+    saved: &wire::catalog::Session,
+    source: &ChildSource,
+) -> io::Result<ChildLoaded> {
+    let target_id = child_key(owner, &source.tool);
+    let mut projection = Projection::new(owner, profile, saved.updated_at, true);
+    let mut decoder = wire::Decoder::default();
+    let tail = saved.child_history_tail(
+        &source.tool,
+        source.parent_tool.as_deref(),
+        source.agent.as_deref(),
+        &source.description,
+        |record| {
+            for e in decoder.decode_value(record)? {
+                projection.observe(e);
+            }
+            Ok(())
+        },
+    )?;
+    let (agent, watched, cursor, children) = match tail {
+        Some(tail) => (
+            Some(tail.agent),
+            Some(tail.watched),
+            (tail.chunk.start > 0).then(|| tail.chunk.start.to_string()),
+            child_sources(owner, &tail.chunk),
+        ),
+        None => (None, None, None, Vec::new()),
+    };
+    let mut snapshot = projection
+        .threads
+        .remove(&target_id)
+        .unwrap_or_else(|| Snapshot::new(&target_id));
+    snapshot.transcript.cursor = cursor;
+    let child_rows: Vec<ThreadRow> = projection
+        .threads
+        .into_iter()
+        .filter(|(id, _)| id != owner && id != &target_id)
+        .filter_map(|(_, s)| s.row)
+        .collect();
+    Ok(ChildLoaded {
+        owner: owner.to_owned(),
+        id: target_id,
+        agent,
+        transcript: snapshot.transcript,
+        turn: snapshot.turn,
+        pending: snapshot.pending,
+        watched,
+        child_rows,
+        children,
+    })
 }
 
 /// What a read-only viewer keeps between ticks so only appended journal bytes are parsed:
@@ -299,8 +608,29 @@ impl Follower {
     pub(super) fn watches_children(&self) -> bool {
         self.cursor.watches_children()
     }
+    pub(super) fn attach_child(
+        &mut self,
+        watched: wire::catalog::WatchedChild,
+        id: String,
+        turn: String,
+        pending: HashMap<String, String>,
+    ) {
+        self.cursor.attach_child(watched);
+        self.projection.threads.insert(
+            id.clone(),
+            Snapshot {
+                id,
+                row: None,
+                transcript: Default::default(),
+                turn,
+                pending,
+                lazy: false,
+                log: Some(Vec::new()),
+            },
+        );
+    }
 
-    /// Read the whole journal, publish it, and keep what following needs.
+    /// Read the journal tail window, publish it, and keep what following needs.
     pub(super) fn load(
         profile: &Profile,
         owner: &str,
@@ -309,10 +639,13 @@ impl Follower {
         alive: &Weak<()>,
         emit: impl FnMut(Batch),
     ) -> io::Result<Self> {
-        let mut projection = Projection::new(owner, profile, saved.updated_at);
+        let eager: HashSet<String> = previous
+            .map(|f| f.cursor.watched_children())
+            .unwrap_or_default();
+        let mut projection = Projection::new(owner, profile, saved.updated_at, true);
         let mut decoder = wire::Decoder::default();
         let mut cursor = wire::catalog::HistoryCursor::default();
-        saved.history_from(&mut cursor, |record| {
+        let chunk = saved.history_tail_from(&mut cursor, &eager, |record| {
             if alive.strong_count() == 0 {
                 return Err(io::Error::other("Claude history was closed"));
             }
@@ -321,6 +654,10 @@ impl Follower {
             }
             Ok(())
         })?;
+        if let Some(root) = projection.threads.get_mut(owner) {
+            root.transcript.cursor = (chunk.start > 0).then(|| chunk.start.to_string());
+        }
+        let children = child_sources(owner, &chunk);
         // The snapshots are consumed by the UI; a follower keeps copies of their state.
         let kept: Vec<(String, String, HashMap<String, String>)> = projection
             .threads
@@ -338,10 +675,11 @@ impl Follower {
         publish(
             projection.threads.into_values(),
             removed.into_iter(),
+            children,
             alive,
             emit,
         )?;
-        let mut follow = Projection::new(owner, profile, saved.updated_at);
+        let mut follow = Projection::new(owner, profile, saved.updated_at, false);
         follow.threads = kept
             .into_iter()
             .map(|(id, turn, pending)| {
@@ -402,9 +740,11 @@ impl Follower {
 fn publish(
     mut snapshots: impl Iterator<Item = Snapshot>,
     mut removed: impl Iterator<Item = String>,
+    children: Vec<(String, ChildSource)>,
     alive: &Weak<()>,
     mut emit: impl FnMut(Batch),
 ) -> io::Result<()> {
+    let mut children = Some(children);
     loop {
         let contents: Vec<_> = snapshots.by_ref().take(THREADS_PER_BATCH).collect();
         let removed: Vec<_> = removed
@@ -419,6 +759,7 @@ fn publish(
         emit(Batch {
             snapshots: contents.clone(),
             removed,
+            children: children.take().unwrap_or_default(),
             applied: tx,
         });
         loop {
@@ -437,7 +778,7 @@ fn publish(
 
 #[cfg(test)]
 pub(super) fn fixture(profile: &Profile, owner: &str, events: Vec<wire::Event>) -> Batch {
-    let mut projection = Projection::new(owner, profile, 0);
+    let mut projection = Projection::new(owner, profile, 0, false);
     for event in events {
         projection.observe(event);
     }
@@ -446,6 +787,7 @@ pub(super) fn fixture(profile: &Profile, owner: &str, events: Vec<wire::Event>) 
         snapshots: Arc::new(Mutex::new(projection.threads.into_values().collect())),
         applied,
         removed: Vec::new(),
+        children: Vec::new(),
     }
 }
 
@@ -459,7 +801,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let reader = std::thread::spawn(move || {
             let snapshots = (0..(THREADS_PER_BATCH * 3)).map(|i| Snapshot::new(&i.to_string()));
-            publish(snapshots, std::iter::empty(), &alive, |batch| {
+            publish(snapshots, std::iter::empty(), Vec::new(), &alive, |batch| {
                 tx.send(batch).unwrap()
             })
         });

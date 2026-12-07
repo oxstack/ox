@@ -534,7 +534,7 @@ impl Profiles {
 }
 
 mod history;
-pub(crate) use history::HistoryCursor;
+pub(crate) use history::{Chunk, HistoryCursor, WatchedChild};
 mod sidecars;
 
 mod bindings;

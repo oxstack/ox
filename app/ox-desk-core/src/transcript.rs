@@ -763,6 +763,50 @@ impl Transcript {
             self.prepended = self.len().saturating_sub(previous);
         }
     }
+    /// Drain all items in chronological (oldest-first) order.
+    pub(crate) fn into_ordered_items(mut self) -> Vec<(ItemKey, Item, Option<String>)> {
+        let mut items = Vec::with_capacity(self.entries.len());
+        for row in self.order {
+            match row {
+                Row::Message(key) => {
+                    if let Some(entry) = self.entries.remove(&key) {
+                        let output = (!entry.output.is_empty()).then_some(entry.output);
+                        items.push((key, entry.item, output));
+                    }
+                }
+                Row::Tools(group) => {
+                    for key in group {
+                        if let Some(entry) = self.entries.remove(&key) {
+                            let output = (!entry.output.is_empty()).then_some(entry.output);
+                            items.push((key, entry.item, output));
+                        }
+                    }
+                }
+            }
+        }
+        items
+    }
+    /// Prepend an earlier chronological (oldest-first) page of items in front of
+    /// what this transcript already holds, updating turn reviews and viewport
+    /// prepended count.
+    pub(crate) fn prepend_history_page(&mut self, items: Vec<(ItemKey, Item, Option<String>)>) {
+        if items.is_empty() {
+            return;
+        }
+        // Reviews keep turns newest-first; register older turns newest-first so they
+        // append behind already-loaded turns.
+        for (key, _, _) in items.iter().rev() {
+            self.reviews.turn(&key.turn, true);
+        }
+        for (key, item, _) in &items {
+            self.reviews
+                .turn(&key.turn, true)
+                .observe_item(&key.item, item, true);
+        }
+        for (key, item, output) in items.into_iter().rev() {
+            self.prepend_host_item(key, item, output, 0);
+        }
+    }
 }
 
 #[cfg(test)]

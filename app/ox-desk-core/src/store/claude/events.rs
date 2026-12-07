@@ -33,6 +33,45 @@ impl Store {
             generation,
             data,
         } = update;
+        match data {
+            Data::Older(page) => {
+                if self.claude().history_loads.get(&owner).copied() != Some(generation) {
+                    return Ok(());
+                }
+                self.claude_mut().history_loads.remove(&owner);
+                page.apply(self);
+                Ok(())
+            }
+            Data::ChildLoaded(child) => {
+                if self.claude().history_loads.get(&owner).copied() != Some(generation) {
+                    return Ok(());
+                }
+                self.claude_mut().history_loads.remove(&owner);
+                child.apply(self);
+                Ok(())
+            }
+            Data::HistoryFailed(reason) => {
+                if self.claude().history_loads.get(&owner).copied() != Some(generation) {
+                    return Ok(());
+                }
+                self.claude_mut().history_loads.remove(&owner);
+                if let Some(t) = self.transcripts.get_mut(&owner) {
+                    t.loading = false;
+                    t.error = Some(reason);
+                    self.changed.transcript(&owner);
+                }
+                Ok(())
+            }
+            other => self.claude_session_event(owner, generation, other),
+        }
+    }
+
+    fn claude_session_event(
+        &mut self,
+        owner: String,
+        generation: u64,
+        data: Data,
+    ) -> io::Result<()> {
         if !self
             .claude()
             .sessions
@@ -109,6 +148,9 @@ impl Store {
             Data::Viewed(follower) => {
                 self.viewed(&owner, follower);
                 Ok(())
+            }
+            Data::Older(_) | Data::ChildLoaded(_) | Data::HistoryFailed(_) => {
+                unreachable!("handled before session check")
             }
             Data::Stock(pipe::Event::Frame(event)) => self.claude_frame(&owner, event),
         };
@@ -984,6 +1026,9 @@ mod tests {
             serial: 2,
             native: Default::default(),
             failed_before_send: Default::default(),
+            children: Default::default(),
+            history_loads: Default::default(),
+            history_sources: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project)));
         for k in [&a, &b] {
