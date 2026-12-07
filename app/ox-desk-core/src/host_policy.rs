@@ -35,10 +35,10 @@ impl HostPolicy {
     pub fn label(self) -> &'static str {
         match self {
             Self::FollowInterface => "Follow interface",
-            Self::AlwaysRead => "Always read",
-            Self::AlwaysWrite => "Always write",
-            Self::AlwaysClassifier => "Always auto-review",
-            Self::AlwaysYolo => "Always YOLO",
+            Self::AlwaysRead => "Default: Read",
+            Self::AlwaysWrite => "Default: Write",
+            Self::AlwaysClassifier => "Default: Auto-review",
+            Self::AlwaysYolo => "Default: YOLO",
             Self::YoloAsksEveryTime => "YOLO asks every time",
         }
     }
@@ -51,12 +51,12 @@ impl HostPolicy {
             Self::YoloAsksEveryTime => {
                 "YOLO workers from this link ask for approval here before starting."
             }
-            Self::AlwaysRead => "This host starts workers from this link in Read mode.",
+            Self::AlwaysRead => "This host starts workers from this link in Read mode by default.",
             Self::AlwaysWrite => {
-                "This host starts workers from this link in Write or a lower permitted mode."
+                "This host starts workers from this link in Write or a lower permitted mode by default."
             }
             Self::AlwaysClassifier => {
-                "This host starts workers from this link in Auto-review or a lower permitted mode."
+                "This host starts workers from this link in Auto-review or a lower permitted mode by default."
             }
         }
     }
@@ -64,12 +64,22 @@ impl HostPolicy {
         let name = input.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         let name = match name.as_str() {
             "follow" => "follow_interface",
-            "always_auto_review" | "always_auto" => "always_classifier",
-            "always_workspace" | "always_accept_edits" => "always_write",
+            "default_read" => "always_read",
+            "default_write"
+            | "default_workspace"
+            | "default_accept_edits"
+            | "always_workspace"
+            | "always_accept_edits" => "always_write",
+            "default_classifier"
+            | "default_auto_review"
+            | "default_auto"
+            | "always_auto_review"
+            | "always_auto" => "always_classifier",
+            "default_yolo" => "always_yolo",
             other => other,
         };
         serde_json::from_value(serde_json::Value::String(name.into())).map_err(|_| io::Error::other(
-            "Choose follow-interface, always-read, always-write, always-classifier, always-yolo or yolo-asks-every-time."
+            "Choose follow-interface, default-read, default-write, default-classifier, default-yolo or yolo-asks-every-time (or always-* aliases)."
         ))
     }
     pub fn save(self, dir: &Path) -> io::Result<()> {
@@ -212,5 +222,82 @@ mod tests {
         };
         assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(HostPolicy::read(dir).unwrap(), applied);
+    }
+
+    #[test]
+    fn parse_accepts_both_default_and_legacy_always_aliases_with_stable_wire_format() {
+        for (input, expected, wire, label) in [
+            (
+                "follow-interface",
+                HostPolicy::FollowInterface,
+                "\"follow_interface\"",
+                "Follow interface",
+            ),
+            (
+                "default-read",
+                HostPolicy::AlwaysRead,
+                "\"always_read\"",
+                "Default: Read",
+            ),
+            (
+                "always-read",
+                HostPolicy::AlwaysRead,
+                "\"always_read\"",
+                "Default: Read",
+            ),
+            (
+                "default-write",
+                HostPolicy::AlwaysWrite,
+                "\"always_write\"",
+                "Default: Write",
+            ),
+            (
+                "always-write",
+                HostPolicy::AlwaysWrite,
+                "\"always_write\"",
+                "Default: Write",
+            ),
+            (
+                "default-classifier",
+                HostPolicy::AlwaysClassifier,
+                "\"always_classifier\"",
+                "Default: Auto-review",
+            ),
+            (
+                "default-auto-review",
+                HostPolicy::AlwaysClassifier,
+                "\"always_classifier\"",
+                "Default: Auto-review",
+            ),
+            (
+                "always-classifier",
+                HostPolicy::AlwaysClassifier,
+                "\"always_classifier\"",
+                "Default: Auto-review",
+            ),
+            (
+                "default-yolo",
+                HostPolicy::AlwaysYolo,
+                "\"always_yolo\"",
+                "Default: YOLO",
+            ),
+            (
+                "always-yolo",
+                HostPolicy::AlwaysYolo,
+                "\"always_yolo\"",
+                "Default: YOLO",
+            ),
+            (
+                "yolo-asks-every-time",
+                HostPolicy::YoloAsksEveryTime,
+                "\"yolo_asks_every_time\"",
+                "YOLO asks every time",
+            ),
+        ] {
+            let parsed = HostPolicy::parse(input).unwrap();
+            assert_eq!(parsed, expected, "{input}");
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), wire, "{input}");
+            assert_eq!(parsed.label(), label, "{input}");
+        }
     }
 }

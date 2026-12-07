@@ -228,9 +228,15 @@ impl Mobile {
                         && !inventory.choices(&target, linked.review.needs()).is_empty()
                 })
         {
+            let ceiling = linked
+                .review
+                .snapshot()
+                .map(|(_, inventory)| inventory.ceiling(&target, linked.review.needs()))
+                .unwrap_or(Level::Read);
             linked.target = Some(target);
             linked.route = None;
             linked.mode = WorkerMode::Session;
+            linked.permission = linked.permission.min(ceiling);
             self.route_picker.seed(None, window, cx);
             cx.notify();
         }
@@ -443,6 +449,8 @@ impl Mobile {
                                 .contains(&route)
                     })
             {
+                let supported = linked.permission.for_runtime(route.runtime);
+                linked.permission = supported;
                 linked.route = Some(route);
                 linked.mode = WorkerMode::Session;
                 cx.notify();
@@ -462,10 +470,12 @@ impl Mobile {
         let Some(choice) = linked.choice() else {
             return view;
         };
-        let permission = match choice.permission {
-            Level::Write => "Write",
-            _ => "Read",
-        };
+        let ceiling = inventory.ceiling(&choice.target, needs);
+        let levels: Vec<Level> = Level::ALL
+            .into_iter()
+            .filter(|&level| level == level.for_runtime(choice.route.runtime) && level <= ceiling)
+            .collect();
+        let permission = choice.permission.label(choice.route.runtime);
         view.child(arcade::section_rule(p, "RUN AS", cx))
             .child(
                 arcade::card(p).child(div().flex().flex_wrap().gap_2().children(
@@ -489,23 +499,41 @@ impl Mobile {
                 )),
             )
             .child(arcade::section_rule(p, "PERMISSIONS", cx))
-            .child(arcade::card(p).child(div().flex().flex_wrap().gap_2().children(
-                [(Level::Read, "Read only"), (Level::Write, "Allow edits")].into_iter().enumerate().map(
-                    |(index, (level, label))| {
-                        let rendered = choice.clone();
-                        button(("linked-worker-permission", index), label)
-                            .selected(level == rendered.permission)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if let Some(linked) = app.editable_worker_form().and_then(|form| form.linked.as_mut())
-                                    && linked.choice().as_ref() == Some(&rendered)
-                                {
-                                    linked.permission = level;
-                                    cx.notify();
-                                }
-                            }))
-                    },
-                ),
-            )))
+            .child(
+                arcade::card(p)
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        levels.into_iter().enumerate().map(|(index, level)| {
+                            let rendered = choice.clone();
+                            let label = level.label(choice.route.runtime);
+                            button(("linked-worker-permission", index), label)
+                                .selected(level == rendered.permission)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(linked) = app
+                                        .editable_worker_form()
+                                        .and_then(|form| form.linked.as_mut())
+                                        && linked.choice().as_ref() == Some(&rendered)
+                                    {
+                                        arcade::haptics::trigger(if level == Level::Yolo {
+                                            arcade::haptics::Haptic::Warning
+                                        } else {
+                                            arcade::haptics::Haptic::Light
+                                        });
+                                        linked.permission = level;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ))
+                    .when(choice.permission == Level::Yolo, |card| {
+                        card.child(arcade::banner(
+                            p,
+                            Tone::Warning,
+                            "YOLO",
+                            "This linked worker will run without permission prompts.",
+                            cx,
+                        ))
+                    }),
+            )
             .child(
                 arcade::card(p)
                     .border_color(rgb(p.accent))
