@@ -1153,7 +1153,7 @@ def claude_gate(f):
         thread = "claude:api:" + ident
         # Sending moves the previous row into today's group. Resolve the intended
         # sidebar control at click time instead of clicking old screenshot coordinates.
-        row = f"thread-{f.project}-true-{thread}"
+        row = f"thread-{f.project}-Claude-true-{thread}"
         f.wait_for(f"Claude sidebar row {thread}", lambda: f.control(row))
         f.press(row)
         f.wait_for(f"Claude session {thread} to be selected", lambda: f.stats()["selected_thread"] == thread)
