@@ -2349,6 +2349,7 @@ impl Mobile {
                         // the legacy file or one validated pairing reference are
                         // touched, so the reset cannot reach another path.
                         app.abandon_host(window, cx);
+                        app.inline_terminals.clear();
                         let _ = DraftStorage::reset_all();
                         app.drafts.clear();
                         app.hosts.clear();
@@ -2390,6 +2391,7 @@ impl Mobile {
         self.error = None;
         self.notice = None;
         window.blur(cx);
+        let removed = damaged.pairing().to_owned();
         let task = cx.background_spawn(async move { remote::discard_damaged(damaged) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -2397,6 +2399,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(true) => {
+                        app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.damaged_pairing = None;
                         app.open_hosts(window, cx);
                         app.notice = Some(
