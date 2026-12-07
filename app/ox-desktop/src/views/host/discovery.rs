@@ -1053,7 +1053,7 @@ impl Host {
     /// Find a session by its recorded identity, even when a search or status
     /// filter keeps it out of the rendered catalog. Discovery rows cover every
     /// project; open workbenches cover rows a scope has already loaded.
-    fn find_row(
+    pub(super) fn find_row(
         &self,
         project: &Path,
         id: &str,

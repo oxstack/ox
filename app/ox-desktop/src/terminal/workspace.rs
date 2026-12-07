@@ -307,36 +307,7 @@ impl Workspace {
             return;
         }
         let host = self.host.clone();
-        let panel = cx.new(|cx| {
-            let focus = cx.focus_handle();
-            let mut panel = Panel {
-                focus,
-                input: None,
-                session,
-                finished: false,
-                preview: None,
-                running: false,
-                grid: None,
-                grid_sequence: 0,
-                display: super::display::Display::default(),
-                scroll_remainder: 0.,
-                status: "Connecting…".into(),
-                size: None,
-                pending_paste: None,
-                clipboard_request: None,
-                clipboard_expiry: None,
-                allow_clipboard_reads: false,
-                theme: None,
-                focused: None,
-                reporting_focus: None,
-                title: None,
-                pointer: Default::default(),
-                split: false,
-                managed: self.persisted(),
-            };
-            panel.connect(host, request, window, cx);
-            panel
-        });
+        let panel = cx.new(|cx| Panel::new(host, request, self.persisted(), false, window, cx));
         cx.observe(&panel, |_, _, cx| cx.notify()).detach();
         self.tabs.push(panel);
         self.available.clear();

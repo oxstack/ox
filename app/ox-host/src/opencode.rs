@@ -29,7 +29,7 @@ use std::{
     fmt,
     io::{self, Read as _},
     net::{Ipv4Addr, SocketAddrV4},
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -174,6 +174,45 @@ pub struct PermissionRequest {
     pub tool: Option<Value>,
     #[serde(default)]
     pub metadata: Value,
+    #[serde(skip)]
+    pub(super) reviewed_workdir: Option<PathBuf>,
+}
+
+fn shell_directory(input: &Value, default: Option<&Path>) -> Option<PathBuf> {
+    let path = match input.get("workdir") {
+        None => default?,
+        Some(workdir) => Path::new(workdir.as_str()?),
+    };
+    (path.is_absolute() && !path.components().any(|part| part == Component::ParentDir))
+        .then(|| path.to_owned())
+}
+
+fn v1_shell_directory(
+    ask: &PermissionRequest,
+    message: &str,
+    call: &str,
+    found: &HistoryEntry,
+    project: &Path,
+) -> Option<PathBuf> {
+    if found.info["id"] != message || found.info["sessionID"] != ask.session_id {
+        return None;
+    }
+    let mut parts = found
+        .parts
+        .iter()
+        .filter(|part| part["type"] == "tool" && (part["callID"] == call || part["id"] == call));
+    let part = parts.next()?;
+    let input = &part["state"]["input"];
+    let command = ask.metadata["command"].as_str()?;
+    if parts.next().is_some()
+        || part["tool"] != "bash"
+        || part["sessionID"] != ask.session_id
+        || part["messageID"] != message
+        || input["command"] != command
+    {
+        return None;
+    }
+    shell_directory(input, Some(project))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -706,6 +745,32 @@ impl Adapter {
             &[],
             None,
         )
+    }
+
+    fn verify_v1_shell_directory(&self, ask: &mut PermissionRequest) {
+        let Some((message, call)) = ask
+            .tool
+            .as_ref()
+            .and_then(|tool| Some((tool["messageID"].as_str()?, tool["callID"].as_str()?)))
+        else {
+            return;
+        };
+        if ask.permission != "bash"
+            || check_id(&ask.session_id, "ses_").is_err()
+            || check_id(message, "msg_").is_err()
+        {
+            return;
+        }
+        if let Ok(found) = self.json::<HistoryEntry>(
+            "read the tool call of a permission",
+            Method::GET,
+            &["session", &ask.session_id, "message", message],
+            &[],
+            None,
+        ) {
+            ask.reviewed_workdir =
+                v1_shell_directory(ask, message, call, &found, self.profile.owner().project());
+        }
     }
 
     fn reply(&self, session: &str, request: &str, decision: Decision) -> Result<()> {

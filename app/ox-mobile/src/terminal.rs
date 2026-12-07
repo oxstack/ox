@@ -96,6 +96,7 @@ enum Phase {
 struct Review {
     command: String,
     cwd: PathBuf,
+    cancels_turn: bool,
 }
 
 /// One terminal on the paired host, bound to the selected target.
@@ -120,6 +121,7 @@ pub(crate) struct Terminal {
     allow_clipboard_reads: bool,
     theme: Option<ClientTheme>,
     focused: bool,
+    visible: bool,
     program_title: Option<String>,
     notice: Option<String>,
     operator: Option<Arc<Operator>>,
@@ -135,7 +137,7 @@ pub(crate) struct Terminal {
     scroll_remainder: f32,
     pinch_remainder: f32,
     #[cfg(target_os = "android")]
-    _pinch: Task<()>,
+    _pinch: Option<Task<()>>,
     opening: Option<Task<()>>,
     pump: Option<Task<()>>,
     _blur: Subscription,
@@ -154,9 +156,20 @@ impl Terminal {
         let copied_command = initial_command.map(|command| Review {
             command,
             cwd: scope.project.clone(),
+            cancels_turn: false,
         });
         let request = OpenTerminal::NativeSession { scope, thread };
         Self::with_request(client, request, context, copied_command, window, cx)
+    }
+
+    pub(crate) fn reviewed_approval(
+        client: PairedClient,
+        request: OpenTerminal,
+        host: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_request(client, request, host, None, window, cx)
     }
 
     pub(crate) fn new_project(
@@ -200,19 +213,7 @@ impl Terminal {
             cx.notify();
         });
         #[cfg(target_os = "android")]
-        let pinch = {
-            let deltas = crate::android_ime::watch_terminal_pinch(focus.clone());
-            cx.spawn_in(window, async move |terminal, cx| {
-                while let Ok(delta) = deltas.recv_async().await {
-                    if terminal
-                        .update_in(cx, |s, _, cx| s.pinch_zoom(delta, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        };
+        let pinch = Some(Self::watch_pinch(&focus, window, cx));
         let mut terminal = Self {
             client,
             request,
@@ -230,6 +231,7 @@ impl Terminal {
             allow_clipboard_reads: false,
             theme: None,
             focused: false,
+            visible: true,
             program_title: None,
             notice: None,
             operator: None,
@@ -250,8 +252,58 @@ impl Terminal {
             pump: None,
             _blur: blur,
         };
-        terminal.open(None, true, window, cx);
+        let choose = !matches!(terminal.request, OpenTerminal::ReviewedApproval { .. });
+        terminal.open(None, choose, window, cx);
         terminal
+    }
+
+    #[cfg(target_os = "android")]
+    fn watch_pinch(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let deltas = crate::android_ime::watch_terminal_pinch(focus.clone());
+        cx.spawn_in(window, async move |terminal, cx| {
+            while let Ok(delta) = deltas.recv_async().await {
+                if terminal
+                    .update_in(cx, |s, _, cx| s.pinch_zoom(delta, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub(crate) fn set_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        #[cfg(target_os = "android")]
+        if visible {
+            self._pinch = Some(Self::watch_pinch(&self.focus, window, cx));
+        } else {
+            self._pinch = None;
+            crate::android_ime::clear_terminal_pinch(&self.focus);
+        }
+        if !visible {
+            self.blur_keyboard(window, cx);
+            if self.focused {
+                self.operate(Input::Focus { focused: false });
+                self.focused = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn blur_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        clear_keyboard_focus(&self.focus);
+        if self.focus.is_focused(window) {
+            crate::mobile::Mobile::dismiss_keyboard(window, cx);
+        }
     }
 
     fn focus_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -438,17 +490,27 @@ impl Terminal {
 
     fn observe(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Review { review, cwd } => {
+            Event::Review {
+                review,
+                cwd,
+                cancels_turn,
+            } => {
                 self.review = Some(Review {
                     command: review,
                     cwd,
+                    cancels_turn,
                 });
                 self.phase = Phase::Review;
             }
             Event::Running { running: true } => {
                 self.review = None;
                 self.phase = Phase::Running;
-                self.focus_keyboard(window, cx);
+                if self.visible {
+                    self.focus_keyboard(window, cx);
+                    if matches!(self.request, OpenTerminal::ReviewedApproval { .. }) {
+                        gpui_mobile::show_keyboard();
+                    }
+                }
             }
             Event::Running { running: false } => {}
             Event::Viewport(viewport) => {
@@ -461,14 +523,14 @@ impl Terminal {
                 self.session = None;
                 self.operator = None;
                 self.phase = Phase::Failed;
-                window.blur(cx);
+                self.blur_keyboard(window, cx);
             }
             Event::Exit { exit } => {
                 self.session = None;
                 self.pending_paste = None;
                 self.operator = None;
                 self.phase = Phase::Exited(exit);
-                window.blur(cx);
+                self.blur_keyboard(window, cx);
             }
             Event::Session { session } => {
                 self.session = Some(session.id);
@@ -552,7 +614,7 @@ impl Terminal {
         self.pending_paste = None;
         self.clipboard_request = None;
         self.clipboard_expiry = None;
-        window.blur(cx);
+        self.blur_keyboard(window, cx);
         if !matches!(self.phase, Phase::Exited(_) | Phase::Failed) {
             self.phase = Phase::Closed;
         }
@@ -601,11 +663,7 @@ impl Terminal {
             return;
         }
         match input::key(event, false, self.sticky_control, self.sticky_alt) {
-            input::Input::Paste => {
-                if let Some(text) = input::clipboard(cx) {
-                    self.paste(text, false, cx);
-                }
-            }
+            input::Input::Paste => self.paste_clipboard(cx),
             input::Input::Key(key) => {
                 self.send_key(key);
             }
@@ -624,6 +682,12 @@ impl Terminal {
         }
     }
 
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = input::clipboard(cx) {
+            self.paste(text, false, cx);
+        }
+    }
+
     fn paste(&mut self, text: String, from_review: bool, cx: &mut Context<Self>) {
         if self.phase != Phase::Running || self.operator.is_none() {
             return;
@@ -637,6 +701,7 @@ impl Terminal {
         ) {
             self.pending_paste = Some((text, from_review));
         } else {
+            self.pending_paste = None;
             self.send_paste(&text, from_review);
         }
         cx.notify();
@@ -1405,8 +1470,9 @@ impl Render for Terminal {
         }
         let (status, danger) = self.status();
         let running = self.phase == Phase::Running;
-        let reconnect = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
-        let active = !reconnect && self.phase != Phase::Choosing;
+        let ended = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
+        let reconnect = ended && !matches!(self.request, OpenTerminal::ReviewedApproval { .. });
+        let active = !ended && self.phase != Phase::Choosing;
         let review = self.review.clone().filter(|_| self.phase == Phase::Review);
         let reviewing = review.is_some();
         div()
@@ -1439,7 +1505,17 @@ impl Render for Terminal {
                                 .role(gpui::Role::Status)
                                 .text_color(rgb(if danger { palette.error } else { palette.muted }))
                                 .child(status),
-                        ),
+                        )
+                        .when(running, |card| {
+                            card.child(
+                                button("terminal-paste", "Paste")
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(|terminal, _, _, cx| {
+                                        terminal.paste_clipboard(cx);
+                                    })),
+                            )
+                        }),
                 )
             })
             .when(self.phase == Phase::Choosing, |view| {
@@ -1631,13 +1707,6 @@ impl Render for Terminal {
                                         },
                                     )),
                                 )
-                                .child(button("terminal-paste", "Paste").on_click(cx.listener(
-                                    |terminal, _, _, cx| {
-                                        if let Some(text) = input::clipboard(cx) {
-                                            terminal.paste(text, false, cx);
-                                        }
-                                    },
-                                )))
                                 .flex_shrink_0(),
                         )
                     })
@@ -1686,8 +1755,10 @@ impl Render for Terminal {
                             .gap(px(2.))
                             .when(reviewing, |row| {
                                 row.child(
-                                    arcade::primary_keycap(button("terminal-run", "Run"), palette)
-                                        .accessibility_label("Run the reviewed command")
+                                    arcade::primary_keycap(
+                                        button("terminal-run", if self.review.as_ref().is_some_and(|review| review.cancels_turn) { "Cancel turn and run" } else { "Run" }),
+                                        palette,
+                                    )
                                         .on_click(cx.listener(|terminal, _, _, cx| {
                                             arcade::haptics::trigger(
                                                 arcade::haptics::Haptic::Medium,

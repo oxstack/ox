@@ -1,6 +1,7 @@
 //! Turn-scoped changes and plans shared by conversation runtimes.
 use super::item::{FileChange, Item};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Reviews {
@@ -32,6 +33,42 @@ pub struct TurnReview {
     pub explanation: Option<String>,
     pub steps: Vec<Step>,
     pub plan_text: String,
+    #[serde(skip)]
+    summary: OnceLock<Option<ChangeSummary>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChangeSummary {
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub partial: bool,
+}
+
+impl ChangeSummary {
+    pub fn files_label(self) -> String {
+        match self.files {
+            1 => "1 file".into(),
+            n => format!("{n} files"),
+        }
+    }
+
+    pub fn accessibility_label(self) -> String {
+        let files = self.files_label();
+        if self.partial && self.added == 0 && self.removed == 0 {
+            return format!("Review this turn. {files} changed. Line counts unavailable.");
+        }
+        format!(
+            "Review this turn. {files} changed. {} added, {} removed.{}",
+            self.added,
+            self.removed,
+            if self.partial {
+                " Partial line counts."
+            } else {
+                ""
+            },
+        )
+    }
 }
 
 impl Reviews {
@@ -91,9 +128,6 @@ impl Reviews {
                         .get(*turn)
                         .into_iter()
                         .flat_map(TurnReview::file_patches)
-                        .filter(|change| {
-                            change.diff.bytes().any(|byte| !byte.is_ascii_whitespace())
-                        })
                 };
                 !patches(self).eq(patches(next))
             })
@@ -118,15 +152,18 @@ impl TurnReview {
     }
 
     pub(crate) fn diff(&mut self, diff: String) {
+        self.summary.take();
         self.aggregate = Some(split_patch(&diff));
     }
 
     pub(crate) fn files(&mut self, item: &str, changes: &[FileChange], historical: bool) {
         if let Some((_, previous)) = self.items.iter_mut().find(|(id, _)| id == item) {
-            if !historical {
+            if !historical && previous.as_slice() != changes {
+                self.summary.take();
                 changes.clone_into(previous);
             }
         } else {
+            self.summary.take();
             self.items.push((item.into(), changes.to_owned()));
         }
     }
@@ -172,6 +209,32 @@ impl TurnReview {
             .into_iter()
             .flatten()
             .chain(items.take_while(|_| self.aggregate.is_none()))
+    }
+
+    /// Counts only the patches recorded for this turn. An aggregate patch takes
+    /// precedence over tool patches, as it does in the review view.
+    pub fn change_summary(&self) -> Option<ChangeSummary> {
+        *self.summary.get_or_init(|| {
+            let mut paths = HashSet::new();
+            let (mut added, mut removed, mut partial) = (0, 0, false);
+            for patch in self.file_patches() {
+                if patch.path.trim().is_empty() {
+                    partial = true;
+                    continue;
+                }
+                paths.insert(patch.path.as_str());
+                let (a, r, complete) = patch_counts(&patch.diff);
+                added += a;
+                removed += r;
+                partial |= !complete;
+            }
+            (!paths.is_empty()).then_some(ChangeSummary {
+                files: paths.len(),
+                added,
+                removed,
+                partial,
+            })
+        })
     }
 
     /// File groups borrow their patches so an unopened/closed file need not copy its text.
@@ -226,14 +289,71 @@ fn section_name(section: &str) -> String {
 fn hunk_size(line: &str) -> Option<(usize, usize)> {
     let mut fields = line.strip_prefix("@@ ")?.split_ascii_whitespace();
     fn count(field: &str) -> Option<usize> {
-        field
-            .split_once(',')
-            .map_or(Some(1), |(_, length)| length.parse().ok())
+        let (start, length) = field.split_once(',').unwrap_or((field, "1"));
+        start.parse::<usize>().ok()?;
+        length.parse().ok()
     }
-    Some((
-        count(fields.next()?.strip_prefix('-')?)?,
-        count(fields.next()?.strip_prefix('+')?)?,
-    ))
+    let old = count(fields.next()?.strip_prefix('-')?)?;
+    let new = count(fields.next()?.strip_prefix('+')?)?;
+    (fields.next()? == "@@").then_some((old, new))
+}
+
+fn metadata_only_patch(diff: &str) -> bool {
+    let binary = diff.lines().any(|line| {
+        line.strip_prefix("Binary files ")
+            .and_then(|paths| paths.strip_suffix(" differ"))
+            .is_some_and(|paths| paths.contains(" and "))
+    });
+    if binary {
+        return true;
+    }
+    let has = |prefix: &str| diff.lines().any(|line| line.starts_with(prefix));
+    has("diff --git ")
+        && ((has("rename from ") && has("rename to "))
+            || (has("copy from ") && has("copy to "))
+            || (has("old mode ") && has("new mode "))
+            || diff.lines().any(|line| line == "GIT binary patch"))
+}
+
+fn patch_counts(diff: &str) -> (usize, usize, bool) {
+    let (mut added, mut removed) = (0, 0);
+    let (mut unified, mut complete) = (false, true);
+    let mut remaining = (0usize, 0usize);
+    for line in diff.lines() {
+        if let Some(size) = hunk_size(line) {
+            complete &= remaining == (0, 0);
+            remaining = size;
+            unified = true;
+        } else if remaining != (0, 0) {
+            match line.as_bytes().first() {
+                Some(b' ') if remaining.0 > 0 && remaining.1 > 0 => {
+                    remaining.0 -= 1;
+                    remaining.1 -= 1;
+                }
+                Some(b'-') if remaining.0 > 0 => {
+                    remaining.0 -= 1;
+                    removed += 1;
+                }
+                Some(b'+') if remaining.1 > 0 => {
+                    remaining.1 -= 1;
+                    added += 1;
+                }
+                _ if line == r"\ No newline at end of file" => {}
+                _ => complete = false,
+            }
+        } else if line.starts_with("@@")
+            || (line.starts_with('+') && !line.starts_with("+++ "))
+            || (line.starts_with('-') && !line.starts_with("--- "))
+        {
+            // Raw text and malformed hunks cannot provide reliable line counts.
+            complete = false;
+        }
+    }
+    (
+        added,
+        removed,
+        complete && remaining == (0, 0) && (unified || metadata_only_patch(diff)),
+    )
 }
 
 fn split_patch(diff: &str) -> Vec<FileChange> {
@@ -346,6 +466,78 @@ mod tests {
         assert_eq!(
             patches.iter().map(|p| p.diff.as_ref()).collect::<Vec<_>>(),
             [add, delete, rename]
+        );
+    }
+
+    #[test]
+    fn line_counts_require_a_unified_hunk_or_a_non_text_patch_record() {
+        assert_eq!(patch_counts("# Notes\n- one\n- two\n"), (0, 0, false));
+        assert_eq!(patch_counts("-old\n+new\n"), (0, 0, false));
+        assert_eq!(patch_counts("@@ -1 +1\n-old\n+new\n"), (0, 0, false));
+        assert_eq!(patch_counts("@@ -x +y @@\n-old\n+new\n"), (0, 0, false));
+        assert_eq!(
+            patch_counts("@@ -1 +1 @@ heading\n-old\n+new\n"),
+            (1, 1, true)
+        );
+        assert_eq!(
+            patch_counts("@@ -1 +1 @@\n-old\n+new\n+extra\n"),
+            (1, 1, false)
+        );
+        for record in [
+            "diff --git a/a b/b\nrename from a\nrename to b\n",
+            "diff --git a/a b/a\nold mode 100644\nnew mode 100755\n",
+            "diff --git a/a b/a\nGIT binary patch\nliteral 0\nHcmV?d00001\n",
+            "Binary files a/a and b/a differ\n",
+        ] {
+            assert_eq!(patch_counts(record), (0, 0, true), "{record}");
+        }
+        assert_eq!(patch_counts("rename to b\n"), (0, 0, false));
+    }
+
+    #[test]
+    fn change_summary_counts_exact_patches_and_marks_missing_or_truncated_text() {
+        let mut turn = TurnReview::default();
+        turn.files(
+            "first",
+            &[
+                FileChange {
+                    path: "a.rs".into(),
+                    diff: "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n----removed\n++++added\n".into(),
+                },
+                FileChange {
+                    path: "unavailable.rs".into(),
+                    diff: "".into(),
+                },
+            ],
+            false,
+        );
+        turn.files(
+            "second",
+            &[FileChange {
+                path: "a.rs".into(),
+                diff: "@@ -1,0 +1,2 @@\n+another\n".into(),
+            }],
+            false,
+        );
+        assert_eq!(
+            turn.change_summary(),
+            Some(ChangeSummary {
+                files: 2,
+                added: 2,
+                removed: 1,
+                partial: true,
+            })
+        );
+
+        turn.diff("diff --git a/c b/c\n--- a/c\n+++ b/c\n@@ -1 +1,0 @@\n-old\n".into());
+        assert_eq!(
+            turn.change_summary(),
+            Some(ChangeSummary {
+                files: 1,
+                added: 0,
+                removed: 1,
+                partial: false,
+            })
         );
     }
 }

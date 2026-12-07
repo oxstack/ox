@@ -1805,8 +1805,38 @@
       ],
       "title": "Client"
     },
+    "CodexApprovalExecution": {
+      "description": "Execution metadata from a native Codex command approval.",
+      "properties": {
+        "action": {
+          "description": "A sole native unknown command action that can corroborate the command.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cancels_turn": {
+          "description": "Whether the offered decision that stops execution also cancels the turn.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cancels_turn"
+      ],
+      "type": "object"
+    },
     "CommandApproval": {
       "properties": {
+        "codex_execution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodexApprovalExecution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "command": {
           "type": "string"
         },

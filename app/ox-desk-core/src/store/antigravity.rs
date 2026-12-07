@@ -1789,16 +1789,6 @@ impl Store {
         let turn = session.stream.turn.to_string();
         self.seq += 1;
         let ask_id = RequestId::Text(format!("antigravity-{}", self.seq));
-        let decline = p.choices.iter().position(|choice| choice.reject);
-        let command =
-            p.command
-                .zip(decline)
-                .filter(|_| !p.is_question)
-                .map(|((command, cwd), decline)| crate::asks::CommandApproval {
-                    command,
-                    cwd,
-                    decline,
-                });
         let decisions = p
             .choices
             .into_iter()
@@ -1821,7 +1811,7 @@ impl Store {
             item: Some(p.tool_id),
             title: p.title,
             detail: p.detail,
-            command,
+            command: p.command,
             questions: vec![],
             decisions,
             lock_screen: None,
