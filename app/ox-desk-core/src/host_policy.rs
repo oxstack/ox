@@ -35,10 +35,10 @@ impl HostPolicy {
     pub fn label(self) -> &'static str {
         match self {
             Self::FollowInterface => "Follow interface",
-            Self::AlwaysRead => "Always read",
-            Self::AlwaysWrite => "Always write",
-            Self::AlwaysClassifier => "Always auto-review",
-            Self::AlwaysYolo => "Always YOLO",
+            Self::AlwaysRead => "Default: Read",
+            Self::AlwaysWrite => "Default: Write",
+            Self::AlwaysClassifier => "Default: Auto-review",
+            Self::AlwaysYolo => "Default: YOLO",
             Self::YoloAsksEveryTime => "YOLO asks every time",
         }
     }
@@ -51,12 +51,14 @@ impl HostPolicy {
             Self::YoloAsksEveryTime => {
                 "YOLO workers from this link ask for approval here before starting."
             }
-            Self::AlwaysRead => "This host starts workers from this link in Read mode.",
+            Self::AlwaysRead => {
+                "This host defaults inherited workers from this link to Read; explicit YOLO requests run when the link and parent permit YOLO."
+            }
             Self::AlwaysWrite => {
-                "This host starts workers from this link in Write or a lower permitted mode."
+                "This host defaults inherited workers from this link to Write; explicit YOLO requests run when the link and parent permit YOLO."
             }
             Self::AlwaysClassifier => {
-                "This host starts workers from this link in Auto-review or a lower permitted mode."
+                "This host defaults inherited workers from this link to Auto-review; explicit YOLO requests run when the link and parent permit YOLO."
             }
         }
     }
@@ -64,12 +66,22 @@ impl HostPolicy {
         let name = input.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         let name = match name.as_str() {
             "follow" => "follow_interface",
-            "always_auto_review" | "always_auto" => "always_classifier",
-            "always_workspace" | "always_accept_edits" => "always_write",
+            "default_read" => "always_read",
+            "default_write"
+            | "default_workspace"
+            | "default_accept_edits"
+            | "always_workspace"
+            | "always_accept_edits" => "always_write",
+            "default_classifier"
+            | "default_auto_review"
+            | "default_auto"
+            | "always_auto_review"
+            | "always_auto" => "always_classifier",
+            "default_yolo" => "always_yolo",
             other => other,
         };
         serde_json::from_value(serde_json::Value::String(name.into())).map_err(|_| io::Error::other(
-            "Choose follow-interface, always-read, always-write, always-classifier, always-yolo or yolo-asks-every-time."
+            "Choose follow-interface, default-read, default-write, default-classifier, default-yolo or yolo-asks-every-time (or always-* aliases)."
         ))
     }
     pub fn save(self, dir: &Path) -> io::Result<()> {
@@ -125,8 +137,9 @@ impl HostPolicy {
         }
     }
 
-    /// The caller's authority has already been checked. A policy can set the
-    /// starting mode within that authority, and an explicit lower request stands.
+    /// The caller's authority has already been checked (`original` is already
+    /// bounded by `ceiling`). A policy sets the default starting mode when the
+    /// request is `Inherit`; an explicit `ModeRequest::Level(_)` stands.
     pub fn child_start(
         self,
         original: Resolved,
@@ -134,13 +147,13 @@ impl HostPolicy {
         ceiling: Level,
         runtime: Runtime,
     ) -> Resolved {
+        if matches!(request, ModeRequest::Level(_)) {
+            return original;
+        }
         let Some(start) = self.starting_level() else {
             return original;
         };
         let start = start.min(ceiling);
-        if matches!(request, ModeRequest::Level(level) if level < start) {
-            return original;
-        }
         Resolved::new(start, runtime, Decision::HostPolicy)
     }
 }
@@ -179,6 +192,58 @@ mod tests {
     }
 
     #[test]
+    fn explicit_requests_within_ceiling_stand_over_default_host_policies() {
+        for rt in Runtime::ALL {
+            for policy in [
+                HostPolicy::AlwaysRead,
+                HostPolicy::AlwaysWrite,
+                HostPolicy::AlwaysClassifier,
+                HostPolicy::AlwaysYolo,
+            ] {
+                // Inherit uses the host default (bounded by ceiling).
+                let inherited =
+                    modes::resolve(Some(Level::Yolo), ModeRequest::Inherit, rt).unwrap();
+                let defaulted =
+                    policy.child_start(inherited, ModeRequest::Inherit, Level::Yolo, rt);
+                assert_eq!(
+                    defaulted.level,
+                    policy.starting_level().unwrap().for_runtime(rt),
+                    "inherit on {rt:?} under {policy:?}"
+                );
+                assert_eq!(
+                    defaulted.decision,
+                    if defaulted.level == policy.starting_level().unwrap() {
+                        Decision::HostPolicy
+                    } else {
+                        Decision::Capped
+                    }
+                );
+
+                // An explicit request within the ceiling (including YOLO) is preserved.
+                let explicit =
+                    modes::resolve(Some(Level::Yolo), ModeRequest::Level(Level::Yolo), rt).unwrap();
+                let resolved =
+                    policy.child_start(explicit, ModeRequest::Level(Level::Yolo), Level::Yolo, rt);
+                assert_eq!(
+                    resolved, explicit,
+                    "explicit YOLO on {rt:?} under {policy:?}"
+                );
+
+                // A lower link/parent ceiling still caps inherited AlwaysYolo.
+                let capped_inherit =
+                    modes::resolve(Some(Level::Write), ModeRequest::Inherit, rt).unwrap();
+                let capped = HostPolicy::AlwaysYolo.child_start(
+                    capped_inherit,
+                    ModeRequest::Inherit,
+                    Level::Write,
+                    rt,
+                );
+                assert_eq!(capped.level, Level::Write);
+            }
+        }
+    }
+
+    #[test]
     fn only_a_missing_policy_defaults_to_follow_interface() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -212,5 +277,82 @@ mod tests {
         };
         assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(HostPolicy::read(dir).unwrap(), applied);
+    }
+
+    #[test]
+    fn parse_accepts_both_default_and_legacy_always_aliases_with_stable_wire_format() {
+        for (input, expected, wire, label) in [
+            (
+                "follow-interface",
+                HostPolicy::FollowInterface,
+                "\"follow_interface\"",
+                "Follow interface",
+            ),
+            (
+                "default-read",
+                HostPolicy::AlwaysRead,
+                "\"always_read\"",
+                "Default: Read",
+            ),
+            (
+                "always-read",
+                HostPolicy::AlwaysRead,
+                "\"always_read\"",
+                "Default: Read",
+            ),
+            (
+                "default-write",
+                HostPolicy::AlwaysWrite,
+                "\"always_write\"",
+                "Default: Write",
+            ),
+            (
+                "always-write",
+                HostPolicy::AlwaysWrite,
+                "\"always_write\"",
+                "Default: Write",
+            ),
+            (
+                "default-classifier",
+                HostPolicy::AlwaysClassifier,
+                "\"always_classifier\"",
+                "Default: Auto-review",
+            ),
+            (
+                "default-auto-review",
+                HostPolicy::AlwaysClassifier,
+                "\"always_classifier\"",
+                "Default: Auto-review",
+            ),
+            (
+                "always-classifier",
+                HostPolicy::AlwaysClassifier,
+                "\"always_classifier\"",
+                "Default: Auto-review",
+            ),
+            (
+                "default-yolo",
+                HostPolicy::AlwaysYolo,
+                "\"always_yolo\"",
+                "Default: YOLO",
+            ),
+            (
+                "always-yolo",
+                HostPolicy::AlwaysYolo,
+                "\"always_yolo\"",
+                "Default: YOLO",
+            ),
+            (
+                "yolo-asks-every-time",
+                HostPolicy::YoloAsksEveryTime,
+                "\"yolo_asks_every_time\"",
+                "YOLO asks every time",
+            ),
+        ] {
+            let parsed = HostPolicy::parse(input).unwrap();
+            assert_eq!(parsed, expected, "{input}");
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), wire, "{input}");
+            assert_eq!(parsed.label(), label, "{input}");
+        }
     }
 }

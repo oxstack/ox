@@ -155,7 +155,7 @@ def check_fleet(harness, gui, root, project, env, stack, log, launch, command, k
     selected = root / "home/.local/state/ox/desktop/selected-host.json"
     host_id = (state / "host-id").read_text().strip()
     wait_for("Studio's policy and resources in the host header",
-             lambda: "GiB available" in (control("tree-host", "Always read") or {}).get("label", ""))
+             lambda: "GiB available" in (control("tree-host", "Default: Read") or {}).get("label", ""))
     press_tree("tree-host", "Studio · collapsed")
     press_tree("tree-project", str(remote_project))
     wait_for("the keyboard destination in Studio", lambda: control("tree-thread","Inspect the remote"))

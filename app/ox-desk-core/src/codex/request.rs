@@ -3,6 +3,8 @@ use super::{ask::Answer, frame::RequestId, names::Method};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+pub(crate) const HISTORY_LIMIT: usize = 12;
+
 pub enum Call {
     FindFile {
         project: std::path::PathBuf,
@@ -37,6 +39,10 @@ pub enum Call {
     WorkspaceList(Option<String>),
     Read(String),
     ReadFullHistory(String),
+    GuardianHistory {
+        thread: String,
+        before: Option<String>,
+    },
     Fork {
         preset: Option<super::access::Access>,
         thread: String,
@@ -158,7 +164,7 @@ impl Call {
             Self::Limits => Method::Limits,
             Self::List { .. } | Self::WorkspaceList(_) | Self::Descendants { .. } => Method::List,
             Self::Unsubscribe(_) => Method::Unsubscribe,
-            Self::Read(_) | Self::ReadFullHistory(_) => Method::Read,
+            Self::Read(_) | Self::ReadFullHistory(_) | Self::GuardianHistory { .. } => Method::Read,
             Self::Fork { .. } => Method::Fork,
             Self::Archive(_) => Method::Archive,
             Self::Resume { .. } => Method::Resume,
@@ -172,7 +178,6 @@ impl Call {
         }
     }
     fn params(self) -> Value {
-        const TURNS: usize = 12;
         match self {
             Self::Features(cursor) => json!({"limit":100,"cursor":cursor}),
             Self::Models { provider, cursor } => {
@@ -222,7 +227,9 @@ impl Call {
             }
             Self::Archive(thread) => json!({"threadId":thread}),
             Self::Read(thread) => json!({"threadId":thread,"includeTurns":false}),
-            Self::ReadFullHistory(thread) => json!({"threadId":thread,"includeTurns":true}),
+            Self::ReadFullHistory(thread) | Self::GuardianHistory { thread, .. } => {
+                json!({"threadId":thread,"includeTurns":true})
+            }
             Self::Resume {
                 preset,
                 thread,
@@ -233,7 +240,7 @@ impl Call {
                 apply_preset(&mut params, preset);
                 if !full_history {
                     params["initialTurnsPage"] =
-                        json!({"limit":TURNS,"sortDirection":"desc","itemsView":"full"});
+                        json!({"limit":HISTORY_LIMIT,"sortDirection":"desc","itemsView":"full"});
                 }
                 if let Some(project) = project {
                     params["cwd"] = json!(project);
@@ -241,7 +248,7 @@ impl Call {
                 params
             }
             Self::History { thread, cursor } => {
-                json!({"threadId":thread,"limit":TURNS,"sortDirection":"desc","itemsView":"full","cursor":cursor})
+                json!({"threadId":thread,"limit":HISTORY_LIMIT,"sortDirection":"desc","itemsView":"full","cursor":cursor})
             }
             Self::New {
                 project,

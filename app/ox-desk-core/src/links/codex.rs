@@ -1,7 +1,6 @@
 //! One owned stdio process group. Only its writer thread touches stdin.
 use crate::codex::{
     frame::{Frame, RequestId},
-    names::Method,
     request::{Call, Outgoing},
 };
 use std::{
@@ -28,7 +27,7 @@ pub use super::LinkEvent;
 pub struct Link {
     _credential: Option<crate::helper_identity::Credential>,
     group: u32,
-    methods: Arc<Mutex<HashMap<i64, Method>>>,
+    methods: Arc<Mutex<HashMap<i64, crate::codex::frame::ReplyTarget>>>,
     writes: mpsc::Sender<Outgoing>,
     close: mpsc::Sender<String>,
 }
@@ -78,7 +77,7 @@ impl Link {
                     if output.read_until(b'\n', &mut bytes)? == 0 {
                         return Ok(());
                     }
-                    output_event(LinkEvent::Frame(Frame::decode_local(
+                    output_event(LinkEvent::Frame(Frame::decode_local_reply(
                         &bytes,
                         |id| match id {
                             RequestId::Number(n) => reading.lock().unwrap().remove(n),
@@ -151,7 +150,14 @@ impl Link {
     }
 
     pub fn request(&self, seq: i64, call: Call) -> io::Result<()> {
-        self.methods.lock().unwrap().insert(seq, call.method());
+        use crate::codex::frame::ReplyTarget;
+        let target = match &call {
+            Call::GuardianHistory { before, .. } => ReplyTarget::GuardianPage {
+                before: before.clone(),
+            },
+            _ => ReplyTarget::Method(call.method()),
+        };
+        self.methods.lock().unwrap().insert(seq, target);
         let result = self.send(Outgoing::Request(seq, call));
         if result.is_err() {
             self.forget(seq);

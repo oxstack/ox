@@ -2,6 +2,8 @@
 //! until the same thread’s turn or steer has been accepted.
 use serde::Deserialize;
 use std::{
+    fs::File,
+    io::{self, Read as _},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -112,6 +114,100 @@ pub fn valid_upload_name(name: &str) -> bool {
 
 pub const MAX_UPLOAD_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_UPLOAD_FILES: usize = 10;
+const MAX_LOCAL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+impl ImageInput {
+    /// Decode a clipboard data URL or read a local image file into `(mime_type, base64_data)`.
+    pub fn read_base64(&self) -> io::Result<(String, String)> {
+        match self {
+            Self::Clipboard(mime, url) => {
+                let data = url
+                    .strip_prefix(&format!("data:{mime};base64,"))
+                    .filter(|data| !data.is_empty() && mime.starts_with("image/"))
+                    .ok_or_else(|| io::Error::other("Could not read the attached image."))?;
+                Ok((mime.clone(), data.to_owned()))
+            }
+            Self::File(path) => {
+                let file = File::open(path).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Could not read attached image {}: {error}", path.display()),
+                    )
+                })?;
+                let mut bytes = Vec::new();
+                file.take(MAX_LOCAL_IMAGE_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.is_empty() {
+                    return Err(io::Error::other("Attached image file is empty."));
+                }
+                if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
+                    return Err(io::Error::other("Attached image exceeds the 20 MiB limit."));
+                }
+                let mime = detect_image_mime(&bytes, path).ok_or_else(|| {
+                    io::Error::other(format!(
+                        "Unsupported image format for {}. Use PNG, JPEG, GIF, or WebP.",
+                        path.display()
+                    ))
+                })?;
+                Ok((mime.to_owned(), encode_base64(&bytes)))
+            }
+            Self::Document { .. } => Err(io::Error::other(
+                "Upload files through the OX session host.",
+            )),
+        }
+    }
+}
+
+fn detect_image_mime(bytes: &[u8], path: &Path) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
 
 /// Size of canonical padded base64. The host decodes the document before publishing it.
 pub fn upload_bytes(data: &str) -> Option<usize> {
@@ -172,5 +268,27 @@ mod tests {
         assert_eq!(v[0]["text"], "look");
         assert_eq!(v[1]["type"], "localImage");
         assert_eq!(v[2]["url"], "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn read_base64_encodes_local_files_and_clipboard_images() {
+        let clip =
+            ImageInput::Clipboard("image/png".into(), Arc::from("data:image/png;base64,AQID"));
+        assert_eq!(
+            clip.read_base64().unwrap(),
+            ("image/png".into(), "AQID".into())
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("shot.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\nabc";
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let (mime, encoded) = ImageInput::File(png_path).read_base64().unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(encoded, "iVBORw0KGgphYmM=");
+
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&txt_path, b"not an image").unwrap();
+        assert!(ImageInput::File(txt_path).read_base64().is_err());
     }
 }

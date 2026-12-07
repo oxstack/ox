@@ -11,6 +11,7 @@
         "auto",
         "accept_edits",
         "plan",
+        "dont_ask",
         "bypass_permissions"
       ],
       "type": "string"
@@ -1761,6 +1762,10 @@
           "properties": {
             "id": {
               "type": "string"
+            },
+            "include_png": {
+              "description": "Include bounded still PNG bytes. Send only if the host advertises `WORKSPACE_FILE_PNG`.",
+              "type": "boolean"
             },
             "literal_path": {
               "description": "Literal path before stripping a `:line` suffix, when a suffix was stripped.\nHosts check this path first before falling back to `path`.",
@@ -5366,6 +5371,13 @@
         "path": {
           "description": "Canonical path on the owning host.",
           "type": "string"
+        },
+        "png": {
+          "description": "A complete, bounded still PNG. Older hosts return only binary metadata.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "total_bytes": {
           "default": 0,

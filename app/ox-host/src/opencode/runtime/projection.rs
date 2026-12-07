@@ -88,8 +88,12 @@ pub(super) fn snapshot(
     transcript.detail["last_finished"] = json!(record.turn.as_ref().and_then(|turn| {
         matches!(turn.phase, Phase::Completed | Phase::Failed).then_some(&turn.native_message)
     }));
-    if receipt.is_some_and(|receipt| receipt.phase == Phase::Failed) {
-        transcript.detail["error"] = json!("OpenCode reported a turn failure.");
+    if let Some(turn) = record
+        .turn
+        .as_ref()
+        .filter(|turn| turn.phase == Phase::Failed)
+    {
+        transcript.detail["error"] = json!(turn_error(&page, &turn.native_message));
     }
     Snapshot {
         session: session_view(id, &record, idle, !asks.is_empty()),
@@ -165,6 +169,16 @@ pub(super) fn timeline(page: &HistoryPage) -> Timeline {
                     }
                     ("text", Some("assistant")) if part["synthetic"] != true => {
                         ("assistant", part["text"].as_str()?.to_owned(), Value::Null)
+                    }
+                    ("reasoning", Some("assistant")) if part["synthetic"] != true => {
+                        let text = part["text"]
+                            .as_str()
+                            .filter(|text| !text.is_empty())?
+                            .to_owned();
+                        let item = Item::Reasoning {
+                            summary: vec![text.clone()],
+                        };
+                        ("thinking", text, json!(item))
                     }
                     ("tool", Some("assistant")) => {
                         let tool = part["tool"].as_str()?;
@@ -251,14 +265,19 @@ pub(super) fn asks(
                                 .map(|command| CommandApproval {
                                     command: command.into(),
                                     cwd: ask.reviewed_workdir,
-                                    decline: 1,
+                                    decline: 2,
                                     codex_execution: None,
                                 });
                     }
                     view.title = format!("Allow {}?", ask.permission);
                     view.detail = ask.patterns.join("\n");
-                    view.choices = vec!["Allow once".into(), "Reject".into()];
-                    view.choice_details = vec![None, None];
+                    view.choices =
+                        vec!["Allow once".into(), "Allow always".into(), "Reject".into()];
+                    view.choice_details = vec![
+                        None,
+                        Some("Allow matching requests for this session".into()),
+                        None,
+                    ];
                 }
                 NativeAsk::Question(ask) => {
                     view.title = "OpenCode has a question".into();
@@ -283,4 +302,118 @@ pub(super) fn asks(
             view
         })
         .collect()
+}
+
+fn turn_error(page: &HistoryPage, user: &str) -> String {
+    let fallback = "OpenCode reported a turn failure.";
+    let Some(error) = latest_assistant(page, user).map(|entry| &entry.info["error"]) else {
+        return fallback.into();
+    };
+    if let Some(message) = error["data"]["message"]
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .or_else(|| error.as_str())
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        return message.to_owned();
+    }
+    if let Some(name) = error["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "UnknownError")
+    {
+        return format!("OpenCode error: {name}");
+    }
+    fallback.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opencode::{PermissionRequest, Session};
+
+    #[test]
+    fn projection_surfaces_reasoning_parts_real_errors_and_allow_always() {
+        let page = HistoryPage {
+            entries: vec![
+                HistoryEntry {
+                    info: json!({"id": "msg_1", "sessionID": "ses_1", "role": "user"}),
+                    parts: vec![json!({
+                        "id": "prt_1", "sessionID": "ses_1", "messageID": "msg_1",
+                        "type": "text", "text": "Why did tests fail?"
+                    })],
+                },
+                HistoryEntry {
+                    info: json!({
+                        "id": "msg_2", "sessionID": "ses_1", "role": "assistant",
+                        "parentID": "msg_1",
+                        "error": {"name": "APIError", "data": {"message": "Upstream quota exhausted"}}
+                    }),
+                    parts: vec![
+                        json!({
+                            "id": "prt_2_r", "sessionID": "ses_1", "messageID": "msg_2",
+                            "type": "reasoning", "text": "Checking cargo output"
+                        }),
+                        json!({
+                            "id": "prt_2_t", "sessionID": "ses_1", "messageID": "msg_2",
+                            "type": "text", "text": "Unable to continue."
+                        }),
+                    ],
+                },
+            ],
+            before: None,
+        };
+        let record = Record {
+            native: "ses_1".into(),
+            title: "Test".into(),
+            updated_at: 10,
+            turn: Some(Turn {
+                sequence: 1,
+                digest: "d".into(),
+                native_message: "msg_1".into(),
+                phase: Phase::Failed,
+            }),
+            access: None,
+        };
+        let snap = snapshot(Uuid::new_v4(), record, page, true, vec![]);
+        assert_eq!(snap.transcript.detail["error"], "Upstream quota exhausted");
+        assert_eq!(snap.transcript.items.len(), 3);
+        assert_eq!(snap.transcript.items[1].role, "thinking");
+        assert_eq!(snap.transcript.items[1].text, "Checking cargo output");
+        assert_eq!(
+            snap.transcript.items[1].detail,
+            json!(Item::Reasoning {
+                summary: vec!["Checking cargo output".into()]
+            })
+        );
+
+        let mut live = Live::new(Session::test_stub("ses_1"));
+        let turn = Turn {
+            sequence: 2,
+            digest: "d2".into(),
+            native_message: "msg_3".into(),
+            phase: Phase::Pending,
+        };
+        let views = asks(
+            Uuid::new_v4(),
+            Some(&turn),
+            &mut live,
+            vec![NativeAsk::Permission(PermissionRequest {
+                id: "per_1".into(),
+                session_id: "ses_1".into(),
+                permission: "bash".into(),
+                patterns: vec!["cargo test".into()],
+                tool: None,
+                metadata: json!({"command": "cargo test"}),
+                reviewed_workdir: None,
+            })],
+        );
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].choices, ["Allow once", "Allow always", "Reject"]);
+        assert!(views[0].choice_details[0].is_none());
+        assert!(views[0].choice_details[1].is_some());
+        assert!(views[0].choice_details[2].is_none());
+        assert_eq!(views[0].command.as_ref().unwrap().decline, 2);
+    }
 }

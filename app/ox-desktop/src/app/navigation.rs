@@ -11,7 +11,19 @@ impl Workspace {
         self.search_return = None;
         self.page = None;
         if self.settings.is_none() {
-            self.settings = Some(cx.new(|cx| crate::preferences::Hosts::new(window, cx)));
+            let selected = cx
+                .global::<crate::preferences::HostDirectory>()
+                .0
+                .iter()
+                .find(|host| self.active.as_ref() == Some(&host.id))
+                .cloned();
+            self.settings = Some(cx.new(|cx| {
+                let mut hosts = crate::preferences::Hosts::new(window, cx);
+                if selected.is_some() {
+                    hosts.select(selected, cx);
+                }
+                hosts
+            }));
         }
         cx.notify();
     }

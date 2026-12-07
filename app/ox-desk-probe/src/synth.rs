@@ -46,17 +46,58 @@ fn row(id: &str, cwd: &std::path::Path, provider: &str, model: &str) -> Value {
         .unwrap_or_default();
     json!({"id":id,"cwd":cwd,"modelProvider":provider,"model":model,"preview":format!("Thread {n:04}"),"updatedAt":1_700_000_000-n as i64})
 }
+/// A historical edit between ordinary conversations, with a plan on an older page.
+fn review_history(older: bool) -> Value {
+    let numbers = if older { 1..=1 } else { 2..=13 };
+    let turns: Vec<_> = numbers.rev().map(|n| {
+        let items = match n {
+            1 => vec![json!({"id":"plan","type":"plan","text":"Restore the archive."})],
+            // Five editing operations touched eight paths; three paths were edited twice.
+            9 => [
+                &["ledger", "account"][..], &["entry", "cache"], &["journal", "report"],
+                &["rate", "audit"], &["ledger", "entry", "report"],
+            ].iter().enumerate().map(|(i, paths)| {
+                let changes: Vec<_> = paths.iter().map(|name| json!({
+                    "kind":{"type":"update"},"path":format!("src/{name}.rs"),
+                    "diff":format!("@@ -1 +1 @@\n-old {name}\n+new {name} {i}\n"),
+                })).collect();
+                json!({"id":format!("edit-{i}"),"type":"fileChange","status":"completed","changes":changes})
+            }).collect(),
+            _ => vec![json!({"id":"message","type":"agentMessage","text":format!("Conversation turn {n}")})],
+        };
+        json!({"id":format!("t{n}"),"status":"completed","items":items})
+    }).collect();
+    json!({"data":turns,"nextCursor":(!older).then_some("earlier")})
+}
+
 fn admin(pipe: Pipe, opened: Arc<Mutex<HashSet<String>>>) -> io::Result<()> {
     let Some(path) = env::var_os("OX_DESK_SYNTH_CONTROL") else {
         return Ok(());
     };
     let socket = UnixDatagram::bind(PathBuf::from(path))?;
-    thread::spawn(move || {
+    thread::spawn(move || -> io::Result<()> {
         let mut input = [0; 64];
         while let Ok((n, _)) = socket.recv_from(&mut input) {
             let mut ids: Vec<_> = opened.lock().unwrap().iter().cloned().collect();
             ids.sort();
             let stream = match &input[..n] {
+                b"review-plan" => {
+                    event(
+                        &pipe,
+                        "turn/plan/updated",
+                        json!({"threadId":"desk-0000","turnId":"live",
+                        "plan":[{"step":"Verify the new balance","status":"inProgress"}]}),
+                    )?;
+                    // The next, ordinary turn reaches the visible workbench after the plan.
+                    // That state change lets the window test synchronize on the client.
+                    event(
+                        &pipe,
+                        "turn/started",
+                        json!({"threadId":"desk-0000",
+                        "turn":{"id":"followup","status":"inProgress"}}),
+                    )?;
+                    continue;
+                }
                 b"stream" => true,
                 b"busy" => false,
                 b"output" => {
@@ -109,6 +150,7 @@ fn admin(pipe: Pipe, opened: Arc<Mutex<HashSet<String>>>) -> io::Result<()> {
                 Ok(())
             });
         }
+        Ok(())
     });
     Ok(())
 }
@@ -216,6 +258,7 @@ pub fn run() -> io::Result<()> {
     let cwd = env::current_dir()?;
     let size = number("OX_DESK_SYNTH_THREADS", 30);
     let long = number("OX_DESK_SYNTH_ITEMS", 1);
+    let review_fixture = env::var_os("OX_DESK_SYNTH_REVIEW").is_some();
     let mut new_id = size;
     trace("spawn", provider);
     for line in io::stdin().lock().lines() {
@@ -223,7 +266,24 @@ pub fn run() -> io::Result<()> {
         let p = &q["params"];
         let seq = &q["id"];
         let id = p["threadId"].as_str().unwrap_or_default();
-        let row = |thread: &str| row(thread, &cwd, provider, model);
+        let row = |thread: &str| {
+            let mut row = row(thread, &cwd, provider, model);
+            if review_fixture && matches!(thread, "desk-0003" | "desk-0004") {
+                row["parentThreadId"] = json!("desk-0000");
+                row["preview"] = json!(if thread == "desk-0003" {
+                    "Guardian review"
+                } else {
+                    "Pending Guardian review"
+                });
+                row["source"] = json!({"subAgent":{"other":"guardian"}});
+                row["path"] = json!(
+                    PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap())
+                        .join(format!("{thread}.jsonl"))
+                );
+                row["turns"] = json!([]);
+            }
+            row
+        };
         let result = match q["method"].as_str() {
             Some("initialize") => json!({}),
             Some("initialized") => continue,
@@ -269,6 +329,22 @@ pub fn run() -> io::Result<()> {
                 json!({"data":rows,"nextCursor":(next<size).then(||next.to_string())})
             }
             Some("thread/read") => json!({"thread":row(id)}),
+            Some("thread/resume") if review_fixture && matches!(id, "desk-0003" | "desk-0004") => {
+                json!({"thread":row(id),"modelProvider":provider,"model":model,"initialTurnsPage":{"data":[]}})
+            }
+            Some("thread/turns/list")
+                if review_fixture && matches!(id, "desk-0003" | "desk-0004") =>
+            {
+                json!({"data":[]})
+            }
+            Some("thread/resume") if review_fixture && id == "desk-0000" => {
+                opened.lock().unwrap().insert(id.into());
+                json!({"thread":row(id),"modelProvider":provider,"model":model,
+                    "initialTurnsPage":review_history(false)})
+            }
+            Some("thread/turns/list") if review_fixture && id == "desk-0000" => {
+                review_history(p["cursor"] == "earlier")
+            }
             Some("thread/resume") => {
                 opened.lock().unwrap().insert(id.into());
                 let n = if id == "desk-0000" { long } else { 1 };

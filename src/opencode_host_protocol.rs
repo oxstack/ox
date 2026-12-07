@@ -13,6 +13,9 @@ pub struct Launch {
     /// How the route's sessions reach the OX tools through the session host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Tools>,
+    /// Extra operator arguments from stock-clients.json (`opencode.args`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
