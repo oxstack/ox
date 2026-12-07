@@ -3,10 +3,8 @@ use crate::{host_lifetime::HostLink, provider::RelayError};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    io::{self, BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
+    io::{self, Write},
     path::PathBuf,
-    time::Duration,
 };
 
 pub(crate) const USAGE: &str = "\
@@ -76,70 +74,22 @@ fn launch_token() -> Result<String, RelayError> {
     Ok(token)
 }
 
-async fn send_worker_hosts(socket: PathBuf, project: PathBuf) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || {
-        let mut stream = UnixStream::connect(&socket).map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(50)))
-            .map_err(|e| e.to_string())?;
-        let id = format!(
-            "worker-{}",
-            crate::random_token().map_err(|e| e.to_string())?
-        );
-        stream
-            .write_all(b"{\"type\":\"hello\",\"version\":1}\n")
-            .map_err(|e| e.to_string())?;
-        let frame = json!({"type":"worker_hosts","id":id,"project":project});
-        let mut bytes = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        stream.write_all(&bytes).map_err(|e| e.to_string())?;
-        let reader = BufReader::new(stream);
-        for line in reader.lines() {
-            let line = line.map_err(|_| "The session host did not answer the worker request.")?;
-            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            match frame["type"].as_str() {
-                Some("worker_reply") if frame["id"] == id.as_str() => {
-                    return match frame.get("error").and_then(Value::as_str) {
-                        Some(error) => Err(error.to_owned()),
-                        None => Ok(frame.get("result").cloned().unwrap_or(Value::Null)),
-                    };
-                }
-                Some("error") if frame["id"].is_null() || frame["id"] == id.as_str() => {
-                    return Err(frame["message"]
-                        .as_str()
-                        .unwrap_or("The session host refused the worker request.")
-                        .into());
-                }
-                _ => continue,
-            }
-        }
-        Err("The session host closed the worker request.".into())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
     let args: Vec<_> = args
         .iter()
         .map(|arg| arg.to_str().ok_or("Worker arguments must be UTF-8."))
         .collect::<Result<_, _>>()?;
-    enum Command {
-        Hosts,
-        Start(Value),
-        Call(Value),
-    }
-    let (command, json_output) = match args.as_slice() {
+    let (start, call, json_output) = match args.as_slice() {
         [] | ["--help" | "-h"] | ["hosts" | "start" | "status" | "cancel", "--help" | "-h"] => {
             println!("{USAGE}");
             return Ok(0);
         }
-        ["hosts"] | ["hosts", "--json"] => (Command::Hosts, args.len() == 2),
+        ["hosts"] | ["hosts", "--json"] => {
+            (None, Some(json!({"op":"list_hosts"})), args.len() == 2)
+        }
         ["start", rest @ ..] => {
             let (payload, json_output) = parse_start(rest)?;
-            (Command::Start(payload), json_output)
+            (Some(payload), None, json_output)
         }
         [op @ ("status" | "cancel"), id, rest @ ..]
             if rest.is_empty() || (*op == "status" && rest == ["--json"]) =>
@@ -149,42 +99,22 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
                 .ok()
                 .filter(|id| *id > 0)
                 .ok_or("Provide a worker job number.")?;
-            (
-                Command::Call(json!({"op":op,"job_id":job})),
-                !rest.is_empty(),
-            )
+            (None, Some(json!({"op":op,"job_id":job})), !rest.is_empty())
         }
         _ => return Err(USAGE.into()),
     };
     let project = std::env::current_dir()?.canonicalize()?;
     let socket = crate::ps::socket_path().ok_or("Could not locate the OX host socket.")?;
-    let output = match command {
-        Command::Hosts => send_worker_hosts(socket, project).await?,
-        Command::Start(payload) => {
-            let launch = launch_token()?;
-            let caller = json!({
-                "project": project,
-                "runtime": "codex",
-                "launch": launch,
-                "session": null
-            });
-            HostLink::External { socket }
-                .send(launch, caller, None, Some(payload), None)
-                .await?
-        }
-        Command::Call(call) => {
-            let launch = launch_token()?;
-            let caller = json!({
-                "project": project,
-                "runtime": "codex",
-                "launch": launch,
-                "session": null
-            });
-            HostLink::External { socket }
-                .send(launch, caller, None, None, Some(call))
-                .await?
-        }
-    };
+    let launch = launch_token()?;
+    let caller = json!({
+        "project": project,
+        "runtime": "codex",
+        "launch": launch,
+        "session": null
+    });
+    let output = HostLink::External { socket }
+        .send(launch, caller, None, start, call)
+        .await?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else if args[0] == "hosts" {
@@ -434,12 +364,10 @@ fn parse_start(args: &[&str]) -> Result<(Value, bool), RelayError> {
         "mode": job_mode,
         "task": task,
         "permission": permission,
+        "yolo_confirmed": false,
         "host": host,
         "placement": opts.placement,
     });
-    if permission == "yolo" {
-        payload["yolo_confirmed"] = json!(true);
-    }
     if let Some(checkout) = opts.checkout {
         payload["checkout"] = json!(checkout);
     }
@@ -539,7 +467,7 @@ mod tests {
         assert_eq!(local["host"], "parent");
         assert_eq!(local["permission"], "read");
         assert_eq!(local["mode"], "session");
-        assert!(local.get("yolo_confirmed").is_none());
+        assert_eq!(local["yolo_confirmed"], false);
         let background = start(&[
             "--placement",
             "background",
@@ -639,7 +567,7 @@ mod tests {
         ] {
             let payload = start(&["--mode", input, "codex", "do work"]).unwrap();
             assert_eq!(payload["permission"], expected, "mode {input}");
-            assert_eq!(payload["yolo_confirmed"] == true, expected == "yolo");
+            assert_eq!(payload["yolo_confirmed"], false, "mode {input}");
         }
         assert!(start(&["--mode", "invalid", "codex", "do work"]).is_err());
         assert!(start(&["--mode", "", "codex", "do work"]).is_err());
@@ -659,7 +587,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(full["permission"], "yolo");
-        assert_eq!(full["yolo_confirmed"], true);
+        assert_eq!(full["yolo_confirmed"], false);
         assert_eq!(full["checkout"], "../sibling-wt");
         assert_eq!(full["max_minutes"], 90);
         assert_eq!(full["mode"], "goal");
