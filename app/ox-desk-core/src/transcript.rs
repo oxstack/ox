@@ -40,6 +40,7 @@ pub struct Entry {
 
 #[derive(Default)]
 pub struct Transcript {
+    pub(crate) guardian_review: bool,
     pub reviews: review::Reviews,
     pub usage: Option<crate::usage::TokenUsage>,
     order: VecDeque<Row>,
@@ -224,6 +225,37 @@ impl Transcript {
             })
             .count()
     }
+    pub fn is_guardian_review(&self) -> bool {
+        self.guardian_review
+    }
+
+    pub fn empty_guardian_history(&self) -> bool {
+        self.guardian_review
+            && self.is_ready()
+            && !self.is_loading()
+            && self.error().is_none()
+            && !self.has_older()
+            && self.active_turn().is_none()
+            && self.is_empty()
+    }
+    pub fn guardian_history_notice(&self) -> Option<&'static str> {
+        if !self.guardian_review || !self.is_empty() || self.error().is_some() || self.has_older() {
+            return None;
+        }
+        if self.is_loading() || !self.is_ready() {
+            return Some("Loading review history…");
+        }
+        if self.active_turn().is_some() {
+            return Some("Review in progress. The decision will appear here.");
+        }
+        self.empty_guardian_history()
+            .then_some("This review has no recorded decision.")
+    }
+
+    pub(crate) fn oldest_paged_turn(&self) -> Option<&str> {
+        self.oldest_paged_turn.as_deref()
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready && self.verified
     }
@@ -255,7 +287,12 @@ impl Transcript {
         Ok(())
     }
 
-    pub(crate) fn add_history(&mut self, page: TurnPage) -> io::Result<()> {
+    pub(crate) fn add_history(&mut self, mut page: TurnPage) -> io::Result<()> {
+        if self.guardian_review {
+            for row in page.data.iter_mut().flat_map(|turn| &mut turn.items) {
+                crate::codex::guardian::format_decision(&mut row.item);
+            }
+        }
         self.item_log().reshape();
         let already_open = self.ready;
         self.loading = false;
@@ -525,10 +562,13 @@ impl Transcript {
         &mut self,
         turn: String,
         id: String,
-        item: Item,
+        mut item: Item,
         completed: bool,
         output: Option<String>,
     ) {
+        if self.guardian_review && completed {
+            crate::codex::guardian::format_decision(&mut item);
+        }
         let key = ItemKey { turn, item: id };
         if item.is_blank_reasoning() {
             if completed {

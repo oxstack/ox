@@ -10,6 +10,8 @@ use std::{
 
 #[derive(Debug, Deserialize)]
 pub struct ReadThread {
+    #[serde(skip)]
+    pub guardian: bool,
     #[serde(deserialize_with = "native_thread")]
     pub thread: Box<ThreadRow>,
 }

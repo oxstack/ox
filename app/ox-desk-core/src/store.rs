@@ -84,6 +84,7 @@ enum Pending {
     Resume(String),
     History(String),
     ReadFullHistory(String),
+    GuardianHistory(String),
     ResumeFullHistory(String),
 }
 
@@ -93,6 +94,7 @@ impl Pending {
             Self::Read(thread)
             | Self::Resume(thread)
             | Self::History(thread)
+            | Self::GuardianHistory(thread)
             | Self::ReadFullHistory(thread)
             | Self::ResumeFullHistory(thread) => thread == id,
             _ => false,
@@ -681,6 +683,7 @@ impl Store {
             Pending::Read(id)
             | Pending::Resume(id)
             | Pending::History(id)
+            | Pending::GuardianHistory(id)
             | Pending::ReadFullHistory(id)
             | Pending::ResumeFullHistory(id) => {
                 let transcript = self.transcripts.entry(id).or_default();
@@ -722,6 +725,7 @@ impl Store {
             | Pending::Read(id)
             | Pending::Resume(id)
             | Pending::History(id)
+            | Pending::GuardianHistory(id)
             | Pending::ReadFullHistory(id)
             | Pending::ResumeFullHistory(id) => self.changed.transcript(id),
         }
@@ -920,7 +924,18 @@ impl Store {
                             "Codex did not return the requested thread history".into(),
                         );
                     }
-                    (Pending::History(id), Reply::Turns(page)) => self.history_page(&id, page),
+                    (Pending::History(id), Reply::Turns(page)) => {
+                        self.stock_history_page(&id, page)?
+                    }
+                    (Pending::GuardianHistory(id), Reply::Read(read, Some(page)))
+                        if read.guardian =>
+                    {
+                        if let Err(error) = self.verify_identity(&id, &read.thread) {
+                            self.failed(Pending::History(id), error.to_string());
+                        } else {
+                            self.history_page(&id, page);
+                        }
+                    }
                     (Pending::Mention(version), Reply::Files(files)) => {
                         if version == self.mention.version {
                             self.mention.paths = files

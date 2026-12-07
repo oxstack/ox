@@ -3,6 +3,7 @@ pub mod access;
 pub mod activity;
 pub mod ask;
 pub mod frame;
+pub(crate) mod guardian;
 pub mod history;
 pub mod installed;
 pub mod items;
