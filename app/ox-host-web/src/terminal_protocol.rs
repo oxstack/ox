@@ -279,7 +279,7 @@ pub fn normalize_keyboard_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {
@@ -291,6 +291,13 @@ pub enum OpenTerminal {
     NativeSession {
         scope: ox_desk_core::host_protocol::Scope,
         thread: String,
+    },
+    /// Execute a live Codex approval's exact reviewed command on its host.
+    ReviewedApproval {
+        scope: ox_desk_core::host_protocol::Scope,
+        thread: String,
+        ask: ox_desk_core::runtime::RequestId,
+        token: String,
     },
     List,
     ShellFrom {

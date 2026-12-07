@@ -35,6 +35,7 @@ pub mod session_message;
 pub mod slash;
 pub mod store;
 pub mod surface;
+pub mod terminal_command;
 pub mod transcript;
 
 pub mod keys;
