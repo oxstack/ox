@@ -261,6 +261,7 @@ fn terminal_shortcut<V: 'static>(
 
 #[derive(Clone, Copy)]
 enum DisplayAction {
+    Paste,
     Find,
     Font,
     ApplyFont,
@@ -296,7 +297,7 @@ impl DisplayAction {
                 focus.focus(window, cx);
             }
             Self::Zoom(delta) => display.zoom(delta),
-            Self::FindMatch(_) | Self::Prompt(_) | Self::CopyOutput => {}
+            Self::Paste | Self::FindMatch(_) | Self::Prompt(_) | Self::CopyOutput => {}
         }
         cx.notify();
     }
@@ -305,9 +306,11 @@ impl DisplayAction {
 fn terminal_toolbar(
     p: Palette,
     display: &display::Display,
+    can_paste: bool,
     trailing: Option<AnyElement>,
     handle: impl Fn(DisplayAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let paste = handle.clone();
     let handle_font = handle.clone();
     let handle_search = handle.clone();
     let font_label = if display.font_field().is_some() {
@@ -322,6 +325,13 @@ fn terminal_toolbar(
             row()
                 .flex_wrap()
                 .gap_1()
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "terminal-paste",
+                    "Paste",
+                    can_paste,
+                    move |_, w, cx| paste(DisplayAction::Paste, w, cx),
+                ))
                 .child(crate::kit::toolbar_button(
                     p,
                     "terminal-find",
@@ -573,6 +583,11 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, DisplayAction::Paste) {
+            self.focus.focus(window, cx);
+            self.paste_clipboard(cx);
+            return;
+        }
         if let Some(screen) = &self.screen {
             let mut screen = screen.lock().unwrap();
             match action {
@@ -620,19 +635,7 @@ impl Panel {
             return;
         };
         match input::key(event, behavior.terminal_option_as_alt, false, false) {
-            input::Input::Paste => {
-                let Some(text) = input::clipboard(cx) else {
-                    return;
-                };
-                let bracketed = screen.lock().unwrap().input_modes().bracketed_paste;
-                if input::confirm_paste(behavior.terminal_confirm_multiline_paste, bracketed, &text)
-                {
-                    self.pending_paste = Some(text);
-                    cx.notify();
-                } else {
-                    self.paste(&text, cx);
-                }
-            }
+            input::Input::Paste => self.paste_clipboard(cx),
             input::Input::Key(key) => {
                 let bytes = screen.lock().unwrap().encode_key(pty::KeyEvent {
                     key: &key.name,
@@ -651,6 +654,22 @@ impl Panel {
             input::Input::Copy | input::Input::Ignore => return,
         }
         cx.stop_propagation();
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        let (Some(_), Some(screen), Some(text)) =
+            (&self.terminal, &self.screen, input::clipboard(cx))
+        else {
+            return;
+        };
+        let behavior = cx.global::<crate::preferences::behavior::Active>().0;
+        let bracketed = screen.lock().unwrap().input_modes().bracketed_paste;
+        if input::confirm_paste(behavior.terminal_confirm_multiline_paste, bracketed, &text) {
+            self.pending_paste = Some(text);
+            cx.notify();
+        } else {
+            self.paste(&text, cx);
+        }
     }
 
     fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -735,9 +754,15 @@ impl Render for Panel {
                 .into_any_element()
             };
             let entity = cx.entity();
-            let toolbar = terminal_toolbar(p, &self.display, None, move |action, w, cx| {
-                entity.update(cx, |s, cx| s.display_action(action, w, cx));
-            });
+            let toolbar = terminal_toolbar(
+                p,
+                &self.display,
+                self.terminal.is_some(),
+                None,
+                move |action, w, cx| {
+                    entity.update(cx, |s, cx| s.display_action(action, w, cx));
+                },
+            );
             let resize = cx.entity().downgrade();
             body = body
                 .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {

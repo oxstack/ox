@@ -593,11 +593,7 @@ impl Terminal {
             return;
         }
         match input::key(event, false, self.sticky_control, self.sticky_alt) {
-            input::Input::Paste => {
-                if let Some(text) = input::clipboard(cx) {
-                    self.paste(text, false, cx);
-                }
-            }
+            input::Input::Paste => self.paste_clipboard(cx),
             input::Input::Key(key) => {
                 self.send_key(key);
             }
@@ -613,6 +609,12 @@ impl Terminal {
         if self.send_input(|operator| operator.key(key)) {
             self.sticky_control = false;
             self.sticky_alt = false;
+        }
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = input::clipboard(cx) {
+            self.paste(text, false, cx);
         }
     }
 
@@ -1432,7 +1434,17 @@ impl Render for Terminal {
                                 .role(gpui::Role::Status)
                                 .text_color(rgb(if danger { palette.error } else { palette.muted }))
                                 .child(status),
-                        ),
+                        )
+                        .when(running, |card| {
+                            card.child(
+                                button("terminal-paste", "Paste")
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(|terminal, _, _, cx| {
+                                        terminal.paste_clipboard(cx);
+                                    })),
+                            )
+                        }),
                 )
             })
             .when(self.phase == Phase::Choosing, |view| {
@@ -1624,13 +1636,6 @@ impl Render for Terminal {
                                         },
                                     )),
                                 )
-                                .child(button("terminal-paste", "Paste").on_click(cx.listener(
-                                    |terminal, _, _, cx| {
-                                        if let Some(text) = input::clipboard(cx) {
-                                            terminal.paste(text, false, cx);
-                                        }
-                                    },
-                                )))
                                 .flex_shrink_0(),
                         )
                     })

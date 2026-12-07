@@ -274,6 +274,11 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, DisplayAction::Paste) {
+            self.focus.focus(window, cx);
+            self.paste_clipboard(cx);
+            return;
+        }
         let input = match action {
             DisplayAction::FindMatch(backwards) => {
                 self.display.query(cx).map(|query| Input::Find {
@@ -329,6 +334,26 @@ impl Panel {
             .as_ref()
             .is_some_and(|tx| tx.try_send(frame).is_ok())
     }
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.running {
+            return;
+        }
+        let Some(text) = input::clipboard(cx) else {
+            return;
+        };
+        let behavior = cx.global::<crate::preferences::behavior::Active>().0;
+        let bracketed = self
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.presentation.bracketed_paste);
+        if input::confirm_paste(behavior.terminal_confirm_multiline_paste, bracketed, &text) {
+            self.pending_paste = Some(text);
+            cx.notify();
+        } else {
+            self.paste(text, cx);
+        }
+    }
+
     fn paste(&mut self, text: String, cx: &mut Context<Self>) {
         if self.send(Input::Paste { text }) {
             self.scroll_remainder = 0.;
@@ -356,22 +381,7 @@ impl Panel {
         let behavior = cx.global::<crate::preferences::behavior::Active>().0;
         let frame = match input::key(e, behavior.terminal_option_as_alt, false, false) {
             input::Input::Paste => {
-                let Some(text) = input::clipboard(cx) else {
-                    return;
-                };
-                if input::confirm_paste(
-                    behavior.terminal_confirm_multiline_paste,
-                    self.grid
-                        .as_ref()
-                        .is_some_and(|grid| grid.presentation.bracketed_paste),
-                    &text,
-                ) {
-                    self.pending_paste = Some(text);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                self.paste(text, cx);
+                self.paste_clipboard(cx);
                 cx.stop_propagation();
                 return;
             }
@@ -552,6 +562,7 @@ impl Render for Panel {
             content = content.child(terminal_toolbar(
                 p,
                 &self.display,
+                self.running,
                 close,
                 move |action, w, cx| {
                     entity.update(cx, |s, cx| s.display_action(action, w, cx));

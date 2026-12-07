@@ -45,6 +45,8 @@ def run(gui, root):
         assert not terminal(state)["reviewing"], terminal(state)
         assert len(state["windows"]) == 1, state["windows"]
         window.command("xdotool", "windowfocus", window.window("OX Desktop"))
+        # Paste is visible even on an empty desktop clipboard, and returns focus to the shell.
+        window.press("terminal-paste", "OX Desktop")
         # A direct file operation proves that the PTY owns a real shell in the chosen project.
         window.text("test -t 0 && test -t 1 && pwd -P > ox-terminal-working-directory")
         window.key("Return")
