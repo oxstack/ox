@@ -227,7 +227,7 @@ impl RecentRow {
         match self {
             Self::Section(label, _) => HomeKey::Section(label),
             Self::Thread(node) => HomeKey::Recent(node.key.0.clone(), node.key.1.clone()),
-            Self::OtherWorkers(_) => HomeKey::Section("OTHER WORKERS"),
+            Self::OtherWorkers { .. } => HomeKey::Section("OTHER WORKERS"),
         }
     }
 }
@@ -1547,8 +1547,8 @@ impl Mobile {
             RecentRow::Section(label, count) => {
                 arcade::section_rule(palette, format!("{label} · {count}"), cx).into_any_element()
             }
-            RecentRow::OtherWorkers(count) => {
-                let caption = format!("Other workers · {count}");
+            RecentRow::OtherWorkers { count, waiting } => {
+                let caption = session_tree::other_workers_label(*count, *waiting);
                 if searching {
                     return arcade::section_rule(palette, caption, cx).into_any_element();
                 }

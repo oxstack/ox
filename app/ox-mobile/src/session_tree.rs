@@ -470,8 +470,17 @@ pub(crate) struct TreeCounts {
     pub(crate) first_unattached: Option<usize>,
     /// Includes descendants folded under an unattached worker.
     pub(crate) unattached: usize,
+    pub(crate) unattached_waiting: usize,
     /// Rows that matched the current filter/search directly (excludes non-matching parent anchors).
     pub(crate) matched: usize,
+}
+
+pub(crate) fn other_workers_label(total: usize, waiting: usize) -> String {
+    if waiting == 0 {
+        format!("Other workers · {total}")
+    } else {
+        format!("Other workers · {total} · Needs you: {waiting}")
+    }
 }
 
 /// Cache signature for a single-scope session tree so approval arrivals (`Changed::ASK`)
@@ -782,12 +791,12 @@ pub(crate) fn build_tree<T>(
     let mut slots: Vec<Option<TreeInput<T>>> = inputs.into_iter().map(Some).collect();
     let mut rows = Vec::new();
     for root in roots {
-        if slots[root]
-            .as_ref()
-            .is_some_and(|node| node.role.is_subordinate())
+        if let Some(node) = slots[root].as_ref()
+            && node.role.is_subordinate()
         {
             counts.first_unattached.get_or_insert(rows.len());
             counts.unattached += 1 + rollups[root].descendants;
+            counts.unattached_waiting += usize::from(node.waiting) + rollups[root].waiting;
         }
         let mut stack = vec![(root, 0usize, true)];
         while let Some((idx, depth, is_last_sibling)) = stack.pop() {
@@ -1098,6 +1107,7 @@ mod tests {
                 matched: 2,
                 first_unattached: Some(1),
                 unattached: 1,
+                unattached_waiting: 0,
             }
         );
         assert_eq!(rows.len(), 2);

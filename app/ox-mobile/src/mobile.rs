@@ -8734,8 +8734,11 @@ impl Mobile {
                     return button(
                         "sessions-other-workers",
                         format!(
-                            "{action} other workers · {}",
-                            app.sessions_counts.unattached
+                            "{action} {}",
+                            session_tree::other_workers_label(
+                                app.sessions_counts.unattached,
+                                app.sessions_counts.unattached_waiting
+                            )
                         ),
                     )
                     .min_h(px(arcade::TOUCH_TARGET))

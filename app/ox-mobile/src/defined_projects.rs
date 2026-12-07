@@ -290,13 +290,13 @@ pub(crate) fn recent_activity(rows: impl IntoIterator<Item = Recent>) -> Vec<Rec
 pub(crate) enum RecentRow {
     Section(&'static str, usize),
     Thread(TreeRow<usize>),
-    OtherWorkers(usize),
+    OtherWorkers { count: usize, waiting: usize },
 }
 
 impl RecentRow {
     pub(crate) fn starts_family(&self) -> bool {
         match self {
-            Self::OtherWorkers(_) => true,
+            Self::OtherWorkers { .. } => true,
             Self::Thread(node) => node.depth == 0 && !node.role.is_subordinate(),
             Self::Section(..) => false,
         }
@@ -337,6 +337,7 @@ pub(crate) fn recent_rows(
     );
     let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut roots = [0; 4];
+    let mut detached_waiting = 0;
     let mut group = 0;
     let mut include = true;
     for node in tree {
@@ -356,6 +357,8 @@ pub(crate) fn recent_rows(
             };
             if include {
                 roots[group] += if group == 3 {
+                    detached_waiting +=
+                        usize::from(thread.status == Status::NeedsApproval) + node.rollup.waiting;
                     1 + node.rollup.descendants
                 } else {
                     1
@@ -368,6 +371,19 @@ pub(crate) fn recent_rows(
     }
     let mut rows = Vec::new();
     let [waiting, live, recent, others] = groups;
+    let mut other_rows = Vec::new();
+    if !others.is_empty() {
+        other_rows.push(RecentRow::OtherWorkers {
+            count: roots[3],
+            waiting: detached_waiting,
+        });
+        if show_other_workers || !query.is_empty() {
+            other_rows.extend(others.into_iter().map(RecentRow::Thread));
+        }
+    }
+    if detached_waiting > 0 {
+        rows.append(&mut other_rows);
+    }
     for ((label, group), count) in [("NEEDS YOU", waiting), ("LIVE", live), ("RECENT", recent)]
         .into_iter()
         .zip(roots)
@@ -377,12 +393,7 @@ pub(crate) fn recent_rows(
         }
         rows.extend(group.into_iter().map(RecentRow::Thread));
     }
-    if !others.is_empty() {
-        rows.push(RecentRow::OtherWorkers(roots[3]));
-        if show_other_workers || !query.is_empty() {
-            rows.extend(others.into_iter().map(RecentRow::Thread));
-        }
-    }
+    rows.append(&mut other_rows);
     rows
 }
 
@@ -846,7 +857,13 @@ mod tests {
                         ("Guardian review".into(), 0)
                     ]
                 );
-                assert!(matches!(rows.last(), Some(RecentRow::OtherWorkers(1))));
+                assert!(matches!(
+                    rows.last(),
+                    Some(RecentRow::OtherWorkers {
+                        count: 1,
+                        waiting: 0
+                    })
+                ));
                 if project_id.is_some() {
                     assert!(matches!(
                         rows.first(),
@@ -869,11 +886,59 @@ mod tests {
                 );
                 let others = recent_rows(&activity, &projects, project_id, "", &fold, true);
                 assert!(
-                    matches!(&others[others.len()-2..], [RecentRow::OtherWorkers(1), RecentRow::Thread(node)] if node.key.1=="unresolved")
+                    matches!(&others[others.len()-2..], [RecentRow::OtherWorkers { count: 1, waiting: 0 }, RecentRow::Thread(node)] if node.key.1=="unresolved")
                 );
                 assert_eq!(others.iter().filter(|row| row.starts_family()).count(), 3);
                 fold.clear();
             }
+        }
+    }
+
+    #[test]
+    fn an_unattached_approval_is_actionable_on_the_first_page_of_home_and_projects() {
+        let projects = [project("OX", &["/work/ox"])];
+        let mut orphan = recent("/work/ox", "orphan", 1, true);
+        orphan.role = session_tree::Role::Subagent;
+        let mut child = recent("/work/ox", "review", 0, true);
+        child.role = session_tree::Role::Subagent;
+        child.status = Status::NeedsApproval;
+        child.parent = Some(ParentLookup::HostScope {
+            scope: orphan.scope.clone(),
+            id: orphan.id.clone(),
+        });
+        let activity = recent_activity(
+            (0..12)
+                .map(|i| recent("/work/ox", &format!("lead-{i}"), i + 5, true))
+                .chain([orphan, child]),
+        );
+        for project in [None, Some("OX")] {
+            let rows = recent_rows(
+                &activity,
+                &projects,
+                project,
+                "",
+                &FoldState::default(),
+                false,
+            );
+            assert!(matches!(
+                rows.first(),
+                Some(RecentRow::OtherWorkers {
+                    count: 2,
+                    waiting: 1
+                })
+            ));
+            let expanded = recent_rows(
+                &activity,
+                &projects,
+                project,
+                "",
+                &FoldState::default(),
+                true,
+            );
+            assert!(
+                matches!(&expanded[..3], [RecentRow::OtherWorkers { waiting: 1, .. }, RecentRow::Thread(parent), RecentRow::Thread(child)] if parent.key.1 == "orphan" && child.key.1 == "review" && child.depth == 1)
+            );
+            assert!(session_tree::other_workers_label(2, 1).contains("Needs you"));
         }
     }
 

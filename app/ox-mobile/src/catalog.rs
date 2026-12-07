@@ -799,7 +799,10 @@ impl Catalog {
         window: &Window,
         cx: &App,
     ) -> gpui::AnyElement {
-        let caption = format!("Other workers · {}", self.counts.unattached);
+        let caption = session_tree::other_workers_label(
+            self.counts.unattached,
+            self.counts.unattached_waiting,
+        );
         let view = column().px(px(12.)).py(px(4.));
         if self.filter != Filter::All || !self.query.trim().is_empty() {
             return view
