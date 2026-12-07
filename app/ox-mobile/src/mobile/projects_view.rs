@@ -209,7 +209,11 @@ pub(super) struct ProjectsUi {
     /// The open project's worktrees, and a removal awaiting confirmation.
     worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
     worktrees_for: Option<String>,
+    /// Why the listing failed; cleared by the next successful listing.
     worktree_error: Option<String>,
+    /// Why the last removal failed; kept until the next removal, so the reload
+    /// that follows a failure does not wipe the explanation.
+    worktree_action_error: Option<String>,
     confirming_worktree: Option<PathBuf>,
 }
 
@@ -572,6 +576,7 @@ impl Mobile {
         self.projects_ui.worktrees.clear();
         self.projects_ui.worktrees_for = None;
         self.projects_ui.worktree_error = None;
+        self.projects_ui.worktree_action_error = None;
         self.projects_ui.confirming_worktree = None;
         self.projects_ui.open = Some(id);
         self.projects_ui.rules_picker = None;
@@ -635,6 +640,7 @@ impl Mobile {
             return;
         };
         self.projects_ui.confirming_worktree = None;
+        self.projects_ui.worktree_action_error = None;
         self.busy = true;
         let task = cx
             .background_spawn(async move { remote::remove_worktree(client, source, path, force) });
@@ -643,7 +649,7 @@ impl Mobile {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 if let Err(error) = result {
-                    app.projects_ui.worktree_error = Some(error.to_string());
+                    app.projects_ui.worktree_action_error = Some(error.to_string());
                 }
                 app.load_worktrees(project.clone(), window, cx);
                 cx.notify();
@@ -671,6 +677,9 @@ impl Mobile {
         let busy = self.busy;
         let mut card =
             arcade::card(palette).child(arcade::eyebrow(palette, Tone::Muted, "WORKTREES", cx));
+        if let Some(error) = &self.projects_ui.worktree_action_error {
+            card = card.child(note(error.clone(), palette));
+        }
         if let Some(error) = &self.projects_ui.worktree_error {
             card = card.child(note(error.clone(), palette));
         }

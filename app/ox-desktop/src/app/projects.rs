@@ -862,27 +862,85 @@ impl Workspace {
             Ok(remote) => {
                 let route = choice.route.expect("validated project route");
                 let Checkout { host, path } = choice.checkout;
-                if let Some(remote) = remote
-                    && !self.hosts.contains_key(&remote.id)
-                {
-                    self.show_project(remote, path.clone(), route.clone(), w, cx);
+                // The Projects page is another way to start a session, so it follows
+                // the project's policy too; a checkout already inside `.worktrees`
+                // is an existing worktree the person chose to join.
+                let policy = self
+                    .inventory
+                    .get(&host)
+                    .and_then(|entry| entry.read(cx).defined.as_ref())
+                    .and_then(|d| ox_desk_core::projects::owner(&d.projects, &path))
+                    .is_some_and(|p| {
+                        p.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
+                    });
+                let isolated = path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .is_some_and(|name| name == ".worktrees");
+                if policy && !isolated {
+                    let host_name = choice.host_name.clone();
+                    let link = self
+                        .inventory
+                        .get(&host)
+                        .map(|entry| entry.read(cx).link.clone());
+                    let source = path.clone();
+                    let task = cx.background_spawn(async move {
+                        match link {
+                            Some(link) => link.new_worktree(&source, None),
+                            None => Err(std::io::Error::other(
+                                "The host pairing changed. Choose the host again.",
+                            )),
+                        }
+                    });
+                    cx.spawn_in(w, async move |this, cx| {
+                        let result = task.await;
+                        let _ = this.update_in(cx, |s, w, cx| {
+                            match result {
+                                Ok(path) => s.open_draft(host, remote, path, route, w, cx),
+                                Err(error) => {
+                                    s.error = Some(format!("{host_name}: {error}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    return;
                 }
-                let view = match &host {
-                    None => self.local.clone(),
-                    Some(id) => self.hosts.get(id).cloned(),
-                };
-                if let Some(view) = view {
-                    self.set_active(host);
-                    self.page = None;
-                    self.settings = None;
-                    view.update(cx, |h, cx| h.new_project_draft(path.clone(), route, w, cx));
-                    self.remember_project(&path, cx);
-                } else if let Some(picker) = &mut self.chooser {
-                    picker.error = Some("The host pairing changed. Choose the host again.".into());
-                }
+                self.open_draft(host, remote, path, route, w, cx);
             }
         }
         cx.notify();
+    }
+    /// Open a draft in `path`, on `route`, for the chosen host. A paired host this
+    /// desktop has not opened yet is registered first.
+    fn open_draft(
+        &mut self,
+        host: Option<String>,
+        remote: Option<crate::platform::hosts::SavedHost>,
+        path: PathBuf,
+        route: Route,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(remote) = remote
+            && !self.hosts.contains_key(&remote.id)
+        {
+            self.show_project(remote, path.clone(), route.clone(), w, cx);
+        }
+        let view = match &host {
+            None => self.local.clone(),
+            Some(id) => self.hosts.get(id).cloned(),
+        };
+        if let Some(view) = view {
+            self.set_active(host);
+            self.page = None;
+            self.settings = None;
+            view.update(cx, |h, cx| h.new_project_draft(path.clone(), route, w, cx));
+            self.remember_project(&path, cx);
+        } else if let Some(picker) = &mut self.chooser {
+            picker.error = Some("The host pairing changed. Choose the host again.".into());
+        }
     }
     fn cancel_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(focus) = self.chooser.take().and_then(|p| p.previous_focus) {

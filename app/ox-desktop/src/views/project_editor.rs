@@ -93,7 +93,11 @@ struct Editor {
     creating: bool,
     /// The repository's worktrees, and what each holds.
     worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
+    /// Why the listing failed; cleared by the next successful listing.
     worktrees_error: Option<String>,
+    /// Why the last removal failed; kept until the next removal, so the reload
+    /// that follows a failure does not wipe the explanation.
+    worktree_action_error: Option<String>,
     /// A worktree the person asked to remove that holds files Git would delete with it.
     confirming: Option<PathBuf>,
     /// Ask before such a removal; the setting that turns this off is in Settings.
@@ -195,6 +199,7 @@ impl Editor {
             error: None,
             worktrees: Vec::new(),
             worktrees_error: None,
+            worktree_action_error: None,
             confirming: None,
             confirm_worktree_removal: crate::workspace_state::confirm_worktree_removal(),
             saved,
@@ -248,6 +253,7 @@ impl Editor {
         }
         self.busy = true;
         self.confirming = None;
+        self.worktree_action_error = None;
         let link = self.target.link.clone();
         let task = cx.background_spawn(async move { link.remove_worktree(&source, &path, force) });
         cx.spawn_in(w, async move |this, cx| {
@@ -255,7 +261,7 @@ impl Editor {
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = false;
                 if let Err(e) = result {
-                    s.worktrees_error = Some(e.to_string());
+                    s.worktree_action_error = Some(e.to_string());
                 }
                 s.reload_worktrees(w, cx);
                 cx.notify();
@@ -683,6 +689,9 @@ impl Render for Editor {
                     "A worktree starts from HEAD on a branch ox/… under .worktrees/. Uncommitted changes are not copied into it.",
                 ));
             let linked: Vec<_> = self.worktrees.iter().filter(|w| !w.main).cloned().collect();
+            if let Some(error) = &self.worktree_action_error {
+                panel = panel.child(div().text_color(rgb(p.error)).child(error.clone()));
+            }
             if let Some(error) = &self.worktrees_error {
                 panel = panel.child(div().text_color(rgb(p.error)).child(error.clone()));
             }
