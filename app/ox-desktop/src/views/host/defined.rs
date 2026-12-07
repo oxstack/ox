@@ -241,15 +241,21 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         // A project that starts new sessions in a worktree does so from every entry
-        // point, not only the sidebar's "+".
-        let worktree = self
-            .discovery
-            .defined
-            .as_ref()
-            .and_then(|d| ox_desk_core::projects::owner(&d.projects, &folder))
-            .is_some_and(|p| {
-                p.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
-            });
+        // point, not only the sidebar's "+". A checkout this flow already made is
+        // opened as it is when the chosen route reaches here.
+        let isolated = folder
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == ".worktrees");
+        let worktree = !isolated
+            && self
+                .discovery
+                .defined
+                .as_ref()
+                .and_then(|d| ox_desk_core::projects::owner(&d.projects, &folder))
+                .is_some_and(|p| {
+                    p.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
+                });
         if worktree {
             self.start_worktree_thread(folder, route, w, cx);
             return;
