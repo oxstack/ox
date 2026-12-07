@@ -332,6 +332,7 @@ struct TappedAlert {
 struct HandoffForm {
     binding: handoff::Binding,
     route: Option<Route>,
+    mode: ox_desk_core::modes::ModeRequest,
     request_id: Option<String>,
     status: Option<String>,
     error: Option<String>,
@@ -510,8 +511,9 @@ pub(crate) struct Mobile {
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
     access_picker: access_picker::AccessPicker,
-    file_preview: crate::file_preview::FilePreviewState,
+    file_preview: crate::file_preview::FilePreviewState<Entity<std::sync::Arc<gpui::RenderImage>>>,
     file_preview_task: Option<Task<()>>,
+    preview_access: preview_access::Access,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -1051,6 +1053,7 @@ impl Mobile {
             access_picker: access_picker::AccessPicker::default(),
             file_preview: crate::file_preview::FilePreviewState::default(),
             file_preview_task: None,
+            preview_access: preview_access::Access::default(),
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -2704,6 +2707,7 @@ impl Mobile {
         if screen == Screen::Settings {
             self.interrupt_tap();
             host_details::service::refresh_in_background(self, window, cx);
+            self.refresh_preview_access(window, cx);
         }
         if leaving_project_memory && screen == Screen::Conversation {
             self.refresh_conversation(window, cx);
@@ -3040,6 +3044,9 @@ impl Mobile {
         self.pairing = Some(pairing);
         self.origin = origin;
         self.client = Some(client);
+        if self.screen == Screen::Settings {
+            self.refresh_preview_access(window, cx);
+        }
         if matches!(self.screen, Screen::Settings | Screen::HostDetails) {
             host_details::service::read_if_needed(self, window, cx);
         }
@@ -3147,6 +3154,7 @@ impl Mobile {
         self.updates.reset();
         self.devices = devices::Devices::default();
         self.details.reset(window, cx);
+        self.preview_access.reset();
         self.provider_keys = None;
         self.providers = None;
         self.handoff = None;
@@ -5172,6 +5180,7 @@ impl Mobile {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.handoff = Some(HandoffForm {
             route: handoff::default_route(&scope, &self.directory.routes),
+            mode: ox_desk_core::modes::ModeRequest::Inherit,
             binding: handoff::Binding {
                 scope,
                 thread,
@@ -5187,7 +5196,7 @@ impl Mobile {
 
     /// Send the typed, host-side `StartHandoff`. The source is the thread the
     /// form opened on and the destination is one exact configured route; the
-    /// mode stays inherited and YOLO is never confirmed here.
+    /// operator chooses any supported permission mode including YOLO.
     fn start_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.handoff.as_ref() else {
             return;
@@ -5196,6 +5205,7 @@ impl Mobile {
             return;
         }
         let binding = form.binding.clone();
+        let mode = form.mode;
         let Some(route) = form.route.clone() else {
             if let Some(form) = self.handoff.as_mut() {
                 form.error = Some("No model route is available on this host.".into());
@@ -5212,7 +5222,20 @@ impl Mobile {
             return;
         }
         let request = self.handoff_request.read(cx).value().to_string();
-        let start = match handoff::start(&binding, &route, &self.directory.routes, &request) {
+        let source_is_yolo = self.store().is_some_and(|store| {
+            store.applied_ceiling(Some(&binding.thread)) == Some(ox_desk_core::modes::Level::Yolo)
+                || store
+                    .displayed_access(Some(&binding.thread))
+                    .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+        });
+        let start = match handoff::start(
+            &binding,
+            &route,
+            &self.directory.routes,
+            &request,
+            mode,
+            source_is_yolo,
+        ) {
             Ok(start) => start,
             Err(error) => {
                 if let Some(form) = self.handoff.as_mut() {
@@ -6115,7 +6138,7 @@ impl Render for Mobile {
                 })
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or("New conversation"),
-            Screen::TurnReview => "Turn review",
+            Screen::TurnReview => "Changes & plan",
             Screen::StarredModels => "Starred models",
             Screen::Terminal => self
                 .host_terminal
@@ -9949,6 +9972,7 @@ impl Mobile {
         scroll("host-settings")
             .child(switch_host)
             .child(arcade::section_rule(palette, "HOST & FLEET", cx))
+            .child(self.outside_preview_setting(cx))
             .child(host_details::service::settings_card(self, cx))
             .child(host_details_row)
             .child(host_connection_row)
@@ -10071,6 +10095,12 @@ impl Mobile {
                     return;
                 }
                 if form.route.as_ref() != Some(&route) {
+                    if let ox_desk_core::modes::ModeRequest::Level(level) = form.mode {
+                        let supported = level.for_runtime(route.runtime);
+                        if supported != level {
+                            form.mode = ox_desk_core::modes::ModeRequest::Level(supported);
+                        }
+                    }
                     form.route = Some(route);
                     form.status = None;
                     form.error = None;
@@ -10078,6 +10108,26 @@ impl Mobile {
             }
             cx.notify();
         });
+        let target_runtime = form
+            .route
+            .as_ref()
+            .map_or(source.runtime, |route| route.runtime);
+        let source_is_yolo = self.store().is_some_and(|store| {
+            store.applied_ceiling(Some(&form.binding.thread))
+                == Some(ox_desk_core::modes::Level::Yolo)
+                || store
+                    .displayed_access(Some(&form.binding.thread))
+                    .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+        });
+        let mut permission_choices = vec![ox_desk_core::modes::ModeRequest::Inherit];
+        for level in ox_desk_core::modes::Level::ALL {
+            if level == level.for_runtime(target_runtime) {
+                permission_choices.push(ox_desk_core::modes::ModeRequest::Level(level));
+            }
+        }
+        let handoff_in_yolo = form.mode
+            == ox_desk_core::modes::ModeRequest::Level(ox_desk_core::modes::Level::Yolo)
+            || (form.mode == ox_desk_core::modes::ModeRequest::Inherit && source_is_yolo);
         let (source_title, source_sub) = route_picker::compact_route_parts(&source);
         let source_cartridge = arcade::cartridge_for_route(&source);
 
@@ -10111,12 +10161,6 @@ impl Mobile {
                             .text_xs()
                             .text_color(rgb(palette.muted))
                             .child(format!("{source_title} · {source_sub}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(palette.muted))
-                            .child("Permission mode: inherited from this session."),
                     ),
             )
             .child(self.route_selector(
@@ -10130,6 +10174,53 @@ impl Mobile {
                 on_pick,
                 cx,
             ))
+            .child(arcade::section_rule(palette, "PERMISSIONS", cx))
+            .child(
+                arcade::card(palette)
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        permission_choices.into_iter().enumerate().map(|(index, mode)| {
+                            let label = match mode {
+                                ox_desk_core::modes::ModeRequest::Inherit => "Default",
+                                ox_desk_core::modes::ModeRequest::Level(level) => {
+                                    level.label(target_runtime)
+                                }
+                            };
+                            button(("handoff-permission", index), label)
+                                .selected(form.mode == mode)
+                                .disabled(locked)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(form) = app.handoff.as_mut()
+                                        && form.request_id.is_none()
+                                        && !form.done
+                                    {
+                                        arcade::haptics::trigger(
+                                            if mode
+                                                == ox_desk_core::modes::ModeRequest::Level(
+                                                    ox_desk_core::modes::Level::Yolo,
+                                                )
+                                            {
+                                                arcade::haptics::Haptic::Warning
+                                            } else {
+                                                arcade::haptics::Haptic::Light
+                                            },
+                                        );
+                                        form.mode = mode;
+                                        form.error = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ))
+                    .when(handoff_in_yolo, |card| {
+                        card.child(arcade::banner(
+                            palette,
+                            Tone::Warning,
+                            "YOLO",
+                            "The continued session will run without permission prompts.",
+                            cx,
+                        ))
+                    }),
+            )
             .when_some(provider_notice, |view, notice| {
                 view.child(arcade::banner(
                     palette,
@@ -11337,6 +11428,11 @@ impl Mobile {
     }
 
     fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(sheet) = self.file_preview_sheet(cx) {
+            // On small screens the centered empty-chat sprite can extend past
+            // its flex row. Give the open sheet its own visible touch surface.
+            return column().flex_1().min_h_0().child(sheet);
+        }
         let inline_terminal = self.inline_terminal_is_current();
         let store = self.store();
         let owner = self.owner();
@@ -11427,6 +11523,7 @@ impl Mobile {
             || self.can_start_worker();
         let tools_open = self.conversation_tools_open && has_tools;
         let has_transcript = transcript.is_some_and(|transcript| !transcript.is_empty());
+        let guardian = transcript.filter(|t| t.is_guardian_review());
         let route_control = self.route_control(model_btn.is_some(), cx);
         let project_label = self.scope.as_ref().map(|scope| {
             let path = std::path::Path::new(&scope.project);
@@ -11459,6 +11556,9 @@ impl Mobile {
                 cx.notify();
             }))
         });
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let tools_button =
+            tools_button.map(|b| scroll_test::find::review_control("conversation-tools", b));
         let header_card = column()
             .gap(px(4.))
             .when_some(worker_eyebrow, |card, eyebrow| {
@@ -11582,6 +11682,16 @@ impl Mobile {
                     );
             let edit_rows = self.session_edit_rows(cx);
             let terminal_row = self.session_terminal_row(cx);
+            if let Some(binding) = self.turn_review_binding(None) {
+                let entry = button("conversation-changes-plan", "Changes & plan")
+                    .w_full()
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_turn_review(&binding, window, cx);
+                    }));
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                let entry = scroll_test::find::review_control("conversation-changes-plan", entry);
+                drawer = drawer.child(entry);
+            }
             if has_transcript {
                 drawer = drawer.child(button("find-transcript", "Find").w_full().on_click(
                     cx.listener(|app, _, window, cx| {
@@ -11775,7 +11885,6 @@ impl Mobile {
             .when_some(self.access_picker_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
-            .when_some(self.file_preview_sheet(cx), |view, sheet| view.child(sheet))
             .when_some(
                 store
                     .and_then(Store::notice)
@@ -11829,7 +11938,19 @@ impl Mobile {
                         })),
                 )
             })
-            .when(!has_transcript, |view| {
+            .when_some(
+                guardian.and_then(Transcript::guardian_history_notice),
+                |view, status| {
+                    view.child(arcade::banner(
+                        palette,
+                        Tone::Muted,
+                        "GUARDIAN REVIEW",
+                        status,
+                        cx,
+                    ))
+                },
+            )
+            .when(!has_transcript && guardian.is_none(), |view| {
                 let player = if owner.is_none() {
                     self.catalog.next_player()
                 } else {
@@ -12697,7 +12818,7 @@ impl Mobile {
         let Some((turn, summary)) = transcript.turn_change_summary(index) else {
             return body;
         };
-        let Some(binding) = self.turn_review_binding(turn) else {
+        let Some(binding) = self.turn_review_binding(Some(turn)) else {
             return body;
         };
         let palette = Palette::get(cx);
@@ -12740,12 +12861,12 @@ impl Mobile {
             .into_any_element()
     }
 
-    fn turn_review_binding(&self, turn: &str) -> Option<turn_review::Binding> {
+    fn turn_review_binding(&self, turn: Option<&str>) -> Option<turn_review::Binding> {
         Some(turn_review::Binding {
             scope: self.scope.clone()?,
             thread: self.owner()?.to_owned(),
             origin: self.origin.clone(),
-            turn: turn.to_owned(),
+            turn: turn.map(str::to_owned),
         })
     }
 
@@ -12759,6 +12880,7 @@ impl Mobile {
             && binding.is_current(self.scope.as_ref(), self.owner(), &self.origin)
         {
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            self.conversation_tools_open = false;
             self.turn_review = Some(turn_review::State::new(binding.clone()));
             self.navigate(Screen::TurnReview, window, cx);
         }
@@ -13187,7 +13309,7 @@ impl Mobile {
                 .map(|review| review.file_groups())
                 .unwrap_or_default()
         };
-        if let Some(binding) = self.turn_review_binding(&key.turn) {
+        if let Some(binding) = self.turn_review_binding(Some(&key.turn)) {
             card = card.child(
                 button(
                     SharedString::from(format!("review-turn-{}", key.item)),
@@ -13531,19 +13653,11 @@ impl Mobile {
             })
     }
 
-    /// A review of the changed files already projected for the turn the
-    /// person opened. Copy is local and requires an explicit tap.
-    fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn turn_review_screen(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let view = scroll("turn-review");
+        let mut view = scroll("turn-review");
         let Some(state) = self.turn_review.as_ref() else {
-            return view.child(arcade::banner(
-                palette,
-                Tone::Muted,
-                "TURN REVIEW",
-                "Open a turn review from a change summary or file edit in the conversation.",
-                cx,
-            ));
+            return view;
         };
         if !state
             .binding
@@ -13553,44 +13667,178 @@ impl Mobile {
                 palette,
                 Tone::Warning,
                 "CONVERSATION CHANGED",
-                "This review belongs to a conversation that is no longer selected. Go back and open the turn’s change summary again.",
+                "Go back and open Changes & plan in the current conversation.",
                 cx,
             ));
         }
-        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+        // Pin the first substantive turn as soon as it arrives. Live updates and
+        // older pages must never replace the turn someone is reading or copying.
+        let thread = state.binding.thread.clone();
+        if let Some(latest) = self
+            .store()
+            .and_then(|s| s.transcript(&thread))
+            .and_then(|t| state.initial_turn(&t.reviews))
+            .map(str::to_owned)
+        {
+            self.turn_review.as_mut().unwrap().select_turn(&latest);
+        }
+        let state = self.turn_review.as_ref().unwrap();
+        let Some(transcript) = self.store().and_then(|s| s.transcript(&thread)) else {
             return view.child(arcade::banner(
                 palette,
                 Tone::Muted,
-                "UNAVAILABLE",
-                "The transcript is not available yet. Go back and try again.",
+                "LOADING",
+                "Waiting for conversation history…",
                 cx,
             ));
         };
-        let Some(files) = turn_review::changed_files(&transcript.reviews, &state.binding.turn)
+        let turn = state.binding.turn.as_deref();
+        let neighbors = turn.and_then(|turn| turn_review::neighbors(&transcript.reviews, turn));
+        if let Some(error) = transcript.error() {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "HISTORY",
+                error.to_owned(),
+                cx,
+            ));
+        }
+        if let Some(nav) = neighbors.as_ref() {
+            view = view.child(arcade::section_rule(
+                palette,
+                format!("TURN {}", nav.ordinal),
+                cx,
+            ));
+        }
+        let mut controls = div().flex().flex_wrap().gap_2();
+        let latest = if neighbors.is_none() && turn.is_some() {
+            transcript
+                .reviews
+                .content_turns()
+                .next()
+                .map(|(_, id, _)| id)
+        } else {
+            None
+        };
+        for (id, label, dest) in [
+            ("review-latest", "Latest review", latest),
+            (
+                "review-older",
+                "Older review",
+                neighbors.as_ref().and_then(|n| n.older),
+            ),
+            (
+                "review-newer",
+                "Newer review",
+                neighbors.as_ref().and_then(|n| n.newer),
+            ),
+        ] {
+            if let Some(dest) = dest {
+                let dest = dest.to_owned();
+                let binding = state.binding.clone();
+                let entry = button(id, label).on_click(cx.listener(move |app, _, _, cx| {
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
+                        && let Some(state) =
+                            app.turn_review.as_mut().filter(|s| s.binding == binding)
+                    {
+                        state.select_turn(&dest);
+                        cx.notify();
+                    }
+                }));
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                let entry = scroll_test::find::review_control(id, entry);
+                controls = controls.child(entry);
+            }
+        }
+        if transcript.has_older() && neighbors.as_ref().is_none_or(|n| n.older.is_none()) {
+            let binding = state.binding.clone();
+            controls = controls.child(
+                button(
+                    "review-load-older",
+                    if transcript.is_loading() {
+                        "Loading history…"
+                    } else {
+                        "Load older turns"
+                    },
+                )
+                .disabled(transcript.is_loading())
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin) {
+                        app.action(Action::LoadOlder(binding.thread.clone()), window, cx);
+                    }
+                })),
+            );
+        }
+        view = view.child(controls);
+        let Some(review) = turn
+            .and_then(|id| transcript.reviews.get(id))
+            .filter(|r| r.has_content())
         else {
-            return view.child(arcade::banner(
-                palette,
-                Tone::Accent,
-                "WAITING",
-                "No changed files reported for this turn yet. This page updates when the host sends the patch.",
-                cx,
-            ));
-        };
-        if files.is_empty() {
+            if transcript.error().is_some() {
+                return view;
+            }
+            let message = if transcript.is_loading() || !transcript.is_ready() {
+                "Loading conversation history…"
+            } else if turn.is_some() {
+                "This turn has no reported changes or plan yet."
+            } else if transcript.has_older() {
+                "No changes or plans in the loaded turns."
+            } else {
+                "This conversation has no reported changes or plans."
+            };
             return view.child(arcade::banner(
                 palette,
                 Tone::Muted,
-                "NO FILES",
-                "No changed files in this turn.",
+                "CHANGES & PLAN",
+                message,
+                cx,
+            ));
+        };
+        if review.has_plan() {
+            view = view.child(arcade::section_rule(palette, "PLAN", cx));
+            let mut plan = arcade::card(palette)
+                .flex_col()
+                .gap_2()
+                .text_color(rgb(palette.fg));
+            if let Some(text) = review.explanation.as_ref().filter(|s| !s.trim().is_empty()) {
+                plan = plan.child(text.clone());
+            }
+            for step in review
+                .steps
+                .iter()
+                .filter(|step| !step.text.trim().is_empty())
+            {
+                let (label, tone) = match step.status.as_str() {
+                    "completed" => ("Done", Tone::Success),
+                    "inProgress" | "in_progress" => ("In progress", Tone::Accent),
+                    "pending" => ("Pending", Tone::Muted),
+                    status => (status, Tone::Muted),
+                };
+                plan = plan.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1()
+                        .when(!label.is_empty(), |row| {
+                            row.child(arcade::status_pill(palette, tone, label.to_owned(), cx))
+                        })
+                        .child(step.text.clone()),
+                );
+            }
+            if !review.plan_text.trim().is_empty() {
+                plan = plan.child(review.plan_text.clone());
+            }
+            view = view.child(plan);
+        }
+        let files = review.file_groups();
+        if !files.is_empty() {
+            view = view.child(arcade::section_rule(
+                palette,
+                format!("CHANGED FILES · {}", files.len()),
                 cx,
             ));
         }
-
-        let mut view = view.child(arcade::section_rule(
-            palette,
-            format!("CHANGED FILES · {}", files.len()),
-            cx,
-        ));
 
         for (index, (path, patches)) in files.into_iter().enumerate() {
             let label = if path.is_empty() {
@@ -13629,12 +13877,9 @@ impl Mobile {
 
             let open = shown.is_some();
             let toggle_path = path.to_owned();
-            view = view.child(
-                arcade::tappable_card(
-                    SharedString::from(format!("review-file-{index}")),
-                    palette,
-                    open,
-                )
+            let binding = state.binding.clone();
+            let row_id = SharedString::from(format!("review-file-{index}"));
+            let file = arcade::tappable_card(row_id.clone(), palette, open)
                 .child(
                     div()
                         .flex()
@@ -13682,12 +13927,17 @@ impl Mobile {
                 )
                 .on_click(cx.listener(move |app, _, _, cx| {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    if let Some(state) = app.turn_review.as_mut() {
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
+                        && let Some(state) =
+                            app.turn_review.as_mut().filter(|s| s.binding == binding)
+                    {
                         state.toggle(&toggle_path);
                     }
                     cx.notify();
-                })),
-            );
+                }));
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            let file = scroll_test::find::review_control(&row_id, file);
+            view = view.child(file);
 
             let Some(offset) = shown else {
                 continue;
@@ -14013,6 +14263,15 @@ mod access_picker;
 mod file_preview;
 mod interactive_terminal;
 mod model_picker;
+mod preview_access;
+#[cfg(all(
+    feature = "paired-terminal-smoke",
+    any(
+        all(target_os = "ios", target_abi = "sim"),
+        all(target_os = "android", debug_assertions)
+    )
+))]
+pub(crate) mod preview_smoke;
 mod session_actions;
 mod session_details;
 mod usage;

@@ -233,10 +233,27 @@ impl LockScreenDecisions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElicitKind {
+    String,
+    Boolean,
+    Integer,
+    Number,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ElicitField {
+    pub(crate) id: String,
+    pub(crate) kind: ElicitKind,
+    pub(crate) required: bool,
+}
+
 #[derive(Debug)]
 pub struct Ask {
     /// A reply to an asynchronous Codex message is sent as ordinary user input.
     pub(crate) reply_as_message: bool,
+    /// Non-empty when this form answers an MCP `ServerMethod::Elicit` request.
+    pub(crate) elicit_fields: Vec<ElicitField>,
     pub command: Option<CommandApproval>,
     pub id: RequestId,
     pub thread: Option<String>,
@@ -279,6 +296,49 @@ impl Ask {
         };
         if self.questions.is_empty() || self.questions.len() != values.len() {
             return Err(invalid());
+        }
+        if !self.elicit_fields.is_empty() {
+            if self.elicit_fields.len() != values.len() {
+                return Err(invalid());
+            }
+            let mut content = serde_json::Map::new();
+            for ((field, q), value) in self.elicit_fields.iter().zip(&self.questions).zip(values) {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    if field.required {
+                        return Err(invalid());
+                    }
+                    continue;
+                }
+                let encoded = match field.kind {
+                    ElicitKind::String => {
+                        if !q.is_other
+                            && q.options.as_ref().is_some_and(|opts| {
+                                !opts.is_empty() && !opts.iter().any(|opt| opt.label == *value)
+                            })
+                        {
+                            return Err(invalid());
+                        }
+                        Value::String(value.clone())
+                    }
+                    ElicitKind::Boolean => match trimmed {
+                        "true" => Value::Bool(true),
+                        "false" => Value::Bool(false),
+                        _ => return Err(invalid()),
+                    },
+                    ElicitKind::Integer => json!(trimmed.parse::<i64>().map_err(|_| invalid())?),
+                    ElicitKind::Number => {
+                        let parsed = trimmed
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|n| n.is_finite())
+                            .ok_or_else(invalid)?;
+                        json!(parsed)
+                    }
+                };
+                content.insert(field.id.clone(), encoded);
+            }
+            return Ok(Answer(json!({"action": "accept", "content": content})));
         }
         let mut answers = BTreeMap::new();
         for (q, value) in self.questions.iter().zip(values) {

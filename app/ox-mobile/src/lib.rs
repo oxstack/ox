@@ -267,7 +267,15 @@ fn launch(cx: &mut App) {
                 all(target_os = "android", debug_assertions)
             )
         ))]
-        if let Some(config) = paired_terminal_smoke::requested() {
+        if let Some(mut config) = paired_terminal_smoke::requested() {
+            if let Some(fixture) = config.preview.take() {
+                let app = cx.new(|cx| {
+                    let mut app = mobile::Mobile::new(window, cx);
+                    app.start_preview_smoke(config, fixture, window, cx);
+                    app
+                });
+                return cx.new(|cx| Root::new(app, window, cx));
+            }
             let app = cx.new(|cx| paired_terminal_smoke::Smoke::new(config, window, cx));
             return cx.new(|cx| Root::new(app, window, cx));
         }

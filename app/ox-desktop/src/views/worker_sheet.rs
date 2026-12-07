@@ -467,10 +467,21 @@ impl Workbench {
 
     /// Dispatches the same action the command would, or shows why the fields cannot start it.
     pub(super) fn submit_launch(&mut self, cx: &mut Context<Self>) {
+        let source_is_yolo = |owner: &str| {
+            self.store.as_ref().is_some_and(|store| {
+                store.applied_ceiling(Some(owner)) == Some(Level::Yolo)
+                    || store
+                        .displayed_access(Some(owner))
+                        .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+            })
+        };
         let result = match self.launch.as_ref() {
             Some(Launch::Worker(draft)) => {
                 let task = draft.task.read(cx).value().to_string();
                 let c = &draft.choice;
+                let inherit_yolo = c.permission == ModeRequest::Inherit
+                    && draft.hosts.same_as_parent()
+                    && source_is_yolo(&c.owner);
                 worker_start(
                     &c.owner,
                     c.runtime,
@@ -480,13 +491,19 @@ impl Workbench {
                     &task,
                 )
                 .and_then(|mut start| {
+                    if inherit_yolo {
+                        start.yolo_confirmed = true;
+                    }
                     draft.hosts.apply(&mut start, cx)?;
                     Ok(DeskAction::StartWorker(start))
                 })
             }
             Some(Launch::Handoff(draft)) => {
                 let request = draft.request.read(cx).value().to_string();
-                handoff_sheet::handoff_start(&draft.choice, &request).map(DeskAction::StartHandoff)
+                let same_host_yolo =
+                    draft.destination.is_none() && source_is_yolo(&draft.choice.owner);
+                handoff_sheet::handoff_start(&draft.choice, &request, same_host_yolo)
+                    .map(DeskAction::StartHandoff)
             }
             None => return,
         };
@@ -611,14 +628,27 @@ impl Workbench {
                 cx.listener(move |s, _, _, cx| s.set_launch_permission(request, cx)),
             ));
         }
-        let note_color = if choice.permission == ModeRequest::Level(Level::Yolo) {
+        let source_is_yolo = self.store.as_ref().is_some_and(|store| {
+            store.applied_ceiling(Some(&choice.owner)) == Some(Level::Yolo)
+                || store
+                    .displayed_access(Some(&choice.owner))
+                    .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
+        });
+        let inherits_yolo = choice.permission == ModeRequest::Inherit
+            && source_is_yolo
+            && match &self.launch {
+                Some(Launch::Handoff(draft)) => draft.destination.is_none(),
+                Some(Launch::Worker(draft)) => draft.hosts.same_as_parent(),
+                None => false,
+            };
+        let note_color = if choice.permission == ModeRequest::Level(Level::Yolo) || inherits_yolo {
             p.warning
         } else {
             p.muted
         };
         crate::preferences::layout::field(
             p,
-            "Permission ceiling",
+            "Permission mode",
             col().gap_1().child(chips).child(
                 div()
                     .text_size(p.text(Step::Meta))

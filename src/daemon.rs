@@ -48,10 +48,9 @@ pub(crate) async fn run(args: &[OsString], home: &Path) -> Result<u8, RelayError
             "set OX_GATEWAY_KEY to a random 32–256 character ASCII secret (openssl rand -hex 32)",
         )?;
     let path = CodeoxConfig::path(home);
-    if !path.is_file() {
+    let Some(config) = CodeoxConfig::load_optional(&path)? else {
         return Err("no ox provider configured. Run `ox setup` before starting `ox serve`".into());
-    }
-    let config = CodeoxConfig::load(&path)?;
+    };
     let saved = SavedKeys::for_config(home, &config)?;
     let env = |name: &str| saved.get(name);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))

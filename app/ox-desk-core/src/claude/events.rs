@@ -185,6 +185,7 @@ pub struct Permission {
     pub description: Option<String>,
     pub input: Box<Value>,
     pub questions: Vec<Question>,
+    pub permission_suggestions: Vec<Value>,
     // Set only from the transport's matching native PermissionRequest hook.
     pub(crate) cwd: Option<std::path::PathBuf>,
 }
@@ -229,6 +230,13 @@ impl Permission {
                 });
             }
         }
+        let permission_suggestions: Vec<Value> = r["permission_suggestions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.is_object())
+            .cloned()
+            .collect();
         Ok(Self {
             request_id,
             tool_use_id: required(r, "tool_use_id")?,
@@ -241,11 +249,19 @@ impl Permission {
                 .map(str::to_owned),
             input: Box::new(input),
             questions,
+            permission_suggestions,
             cwd: None,
         })
     }
     pub fn allow(&self) -> Value {
         json!({"behavior":"allow","updatedInput":self.input})
+    }
+    pub fn allow_with_permissions(&self) -> Value {
+        json!({
+            "behavior": "allow",
+            "updatedInput": self.input,
+            "updatedPermissions": self.permission_suggestions
+        })
     }
     pub fn deny(&self, reason: &str) -> Value {
         json!({"behavior":"deny","message":reason})
@@ -276,30 +292,36 @@ impl Permission {
             detail.push('\n');
             detail.push_str(&serde_json::to_string_pretty(&self.input).unwrap_or_default());
         }
-        // The two decisions are built here, in this order, for every stock tool
-        // request. Questions take a different path and never get a pair.
         let decisions = if self.questions.is_empty() {
-            vec![
-                Decision::new("Allow once", self.allow()),
-                Decision::new("Deny", self.deny("Denied by user")),
-            ]
+            let mut choices = vec![Decision::new("Allow once", self.allow())];
+            if !self.permission_suggestions.is_empty() {
+                let (label, scope_detail) =
+                    permission_suggestion_summary(&self.permission_suggestions);
+                let mut persistent = Decision::new(label, self.allow_with_permissions());
+                persistent.detail = Some(scope_detail);
+                choices.push(persistent);
+            }
+            choices.push(Decision::new("Deny", self.deny("Denied by user")));
+            choices
         } else {
             vec![Decision::new("Deny", self.deny("Denied by user"))]
         };
+        let deny_index = decisions.len() - 1;
         let lock_screen = LockScreenDecisions {
             allow_once: 0,
-            deny: 1,
+            deny: deny_index,
         }
         .validate(decisions.len(), self.questions.len());
         Ask {
             reply_as_message: false,
+            elicit_fields: Vec::new(),
             command: (self.tool == "Bash")
                 .then(|| self.input["command"].as_str())
                 .flatten()
                 .map(|command| crate::asks::CommandApproval {
                     command: command.to_owned(),
                     cwd: self.cwd.clone(),
-                    decline: 1,
+                    decline: deny_index,
                     codex_execution: None,
                 }),
             id: scoped_id,
@@ -318,6 +340,49 @@ impl Permission {
             lock_screen,
         }
     }
+}
+
+fn permission_suggestion_summary(suggestions: &[Value]) -> (&'static str, String) {
+    let persistent_destination = suggestions.iter().any(|entry| {
+        matches!(
+            entry["destination"].as_str(),
+            Some("localSettings" | "projectSettings" | "userSettings")
+        )
+    });
+    let label = if persistent_destination {
+        "Allow always"
+    } else {
+        "Allow for session"
+    };
+    let mut parts = Vec::new();
+    for entry in suggestions {
+        if let Some(rules) = entry["rules"].as_array() {
+            for rule in rules {
+                if let Some(tool) = rule["toolName"].as_str() {
+                    match rule["ruleContent"].as_str().filter(|s| !s.is_empty()) {
+                        Some(content) => parts.push(format!("{tool}({content})")),
+                        None => parts.push(tool.to_owned()),
+                    }
+                }
+            }
+        } else if let Some(mode) = entry["mode"].as_str() {
+            parts.push(format!("mode: {mode}"));
+        } else if let Some(dirs) = entry["directories"].as_array() {
+            for dir in dirs.iter().filter_map(Value::as_str) {
+                parts.push(dir.to_owned());
+            }
+        }
+    }
+    let detail = if parts.is_empty() {
+        if persistent_destination {
+            "Apply Claude's suggested permission rule".into()
+        } else {
+            "Allow matching tool calls for this session".into()
+        }
+    } else {
+        parts.join(", ")
+    };
+    (label, detail)
 }
 
 #[cfg(test)]
@@ -357,5 +422,67 @@ mod window_tests {
         }))
         .unwrap();
         assert_eq!(max.error_message(), "limit");
+    }
+
+    #[test]
+    fn permission_suggestions_add_persistent_allow_choice_and_shift_deny_index() {
+        let suggestions = json!([{
+            "type": "addRules",
+            "rules": [{"toolName": "Bash", "ruleContent": "cargo test:*"}],
+            "behavior": "allow",
+            "destination": "session"
+        }]);
+        let row = json!({
+            "type": "control_request",
+            "request_id": "perm-2",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_use_id": "toolu_2",
+                "tool_name": "Bash",
+                "input": {"command": "cargo test --locked"},
+                "permission_suggestions": suggestions
+            }
+        });
+        let perm = Permission::parse(&row, "perm-2".into()).unwrap();
+        let ask = perm.as_ask(RequestId::Text("scoped".into()), "thread-1".into());
+        assert_eq!(ask.decisions().len(), 3);
+        assert_eq!(ask.decisions()[0].label, "Allow once");
+        assert!(ask.decisions()[0].detail.is_none());
+        assert_eq!(ask.decisions()[1].label, "Allow for session");
+        assert_eq!(
+            ask.decisions()[1].detail.as_deref(),
+            Some("Bash(cargo test:*)")
+        );
+        assert_eq!(
+            ask.decisions()[1].answer.0["updatedPermissions"],
+            suggestions
+        );
+        assert_eq!(ask.decisions()[2].label, "Deny");
+        assert_eq!(ask.command.as_ref().unwrap().decline, 2);
+        assert!(ask.lock_screen().is_none());
+
+        let always_row = json!({
+            "type": "control_request",
+            "request_id": "perm-3",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_use_id": "toolu_3",
+                "tool_name": "Edit",
+                "input": {"file_path": "/tmp/a.rs"},
+                "permission_suggestions": [{
+                    "type": "setMode",
+                    "mode": "acceptEdits",
+                    "destination": "localSettings"
+                }]
+            }
+        });
+        let always = Permission::parse(&always_row, "perm-3".into())
+            .unwrap()
+            .as_ask(RequestId::Text("scoped-2".into()), "thread-1".into());
+        assert_eq!(always.decisions()[1].label, "Allow always");
+        assert_eq!(
+            always.decisions()[1].detail.as_deref(),
+            Some("mode: acceptEdits")
+        );
     }
 }

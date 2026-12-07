@@ -235,8 +235,9 @@ def run(host, cli, harness, stock=None):
         def host_cli(command, *args):
             return subprocess.check_output([package / "ox", "host", command, *args],
                                            env=env, text=True, timeout=10).strip()
-        assert host_cli("policy", "set", "always-write") == "Always write"
-        assert host_cli("policy") == "Always write"
+        assert host_cli("policy", "set", "always-write") == "Default: Write"
+        assert host_cli("policy") == "Default: Write"
+        assert host_cli("policy", "set", "default-write") == "Default: Write"
         assert host_cli("policy", "set", "follow-interface") == "Follow interface"
         stack.enter_context(session_host(package / "ox-host", root, env))
         host_state = Path(env["OX_HOST_STATE_DIR"])

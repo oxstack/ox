@@ -9,7 +9,7 @@ fn read(stream: &mut std::io::BufReader<UnixStream>) -> Server {
     ox_desk_core::host_protocol::read_frame(stream).unwrap()
 }
 
-fn handshake(client: &PairedClient) -> (String, std::io::BufReader<UnixStream>) {
+fn handshake(client: &PairedClient) -> (String, std::io::BufReader<UnixStream>, Vec<String>) {
     let socket = runtime().unwrap().block_on(client.session()).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -24,12 +24,68 @@ fn handshake(client: &PairedClient) -> (String, std::io::BufReader<UnixStream>) 
     let Server::Hello {
         host: Some(host),
         version: VERSION,
+        capabilities,
         ..
     } = read(&mut stream)
     else {
         panic!("expected compatible host");
     };
-    (host.id.unwrap(), stream)
+    (host.id.unwrap(), stream, capabilities)
+}
+
+#[test]
+#[ignore = "launched by the signed desktop and phone file preview fixture"]
+fn paired_phone_file_preview() {
+    use ox_desk_core::host_protocol::{WORKSPACE_FILE_PNG, read_workspace_file};
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let invite =
+        Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap()).unwrap();
+    let phone = runtime()
+        .unwrap()
+        .block_on(register_phone(
+            invite,
+            "Preview phone",
+            &ClientIdentity::new(Some("ios"), None),
+        ))
+        .unwrap();
+    let client = PairedClient::new(&origin, &phone).unwrap();
+    let modern = env::var("OX_TEST_PNG_CAPABILITY").unwrap() == "1";
+    let project = root.join("Beta");
+    for name in ["sample.md", ".", "input.png"] {
+        let (_, mut input, caps) = handshake(&client);
+        assert_eq!(caps.iter().any(|cap| cap == WORKSPACE_FILE_PNG), modern);
+        let mut output = input.get_ref().try_clone().unwrap();
+        let file = read_workspace_file(
+            &mut input,
+            &mut output,
+            &caps,
+            "mobile-file",
+            project.clone(),
+            project.join(name),
+            None,
+        )
+        .unwrap();
+        match name {
+            "sample.md" => assert_eq!(file.content.as_deref(), Some("Gilded observations.")),
+            "." => {
+                assert!(file.is_directory);
+                assert!(
+                    file.content
+                        .unwrap()
+                        .lines()
+                        .any(|entry| entry == "sample.md")
+                );
+            }
+            _ => {
+                assert!(file.is_binary);
+                assert_eq!(
+                    file.png.map(|png| png.into_bytes()),
+                    modern.then(|| fs::read(project.join("input.png")).unwrap())
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -43,7 +99,7 @@ fn native_desktop() {
     let credential = rt.block_on(register(invite, "Native fixture")).unwrap();
     let client = PairedClient::new(&origin, &credential).unwrap();
     let handshake = || handshake(&client);
-    let (id, mut stream) = handshake();
+    let (id, mut stream, _) = handshake();
     assert_eq!(id, fs::read_to_string(root.join("host-id")).unwrap().trim());
     writeln!(
         stream.get_mut(),
@@ -69,7 +125,7 @@ fn native_desktop() {
         std::io::ErrorKind::AlreadyExists,
         "stale host edit"
     );
-    let (_, mut catalog) = handshake();
+    let (_, mut catalog, _) = handshake();
     writeln!(
         catalog.get_mut(),
         "{}",
@@ -102,6 +158,7 @@ fn native_desktop() {
         settings(json!({"action":"choose_project","route":route,"path":project}))["project"],
         project.to_str().unwrap()
     );
+    check_workspace_preview(&client, &root, &project);
     if env::var_os("OX_TEST_STOCK_TURNS").is_some() {
         for (runtime, alias) in [("claude", "fixture/demo"), ("codex", "garden/demo")] {
             let path = root.join("workspace").join(runtime);
@@ -427,7 +484,86 @@ fn native_desktop() {
     drop(claude);
     rt.block_on(client.revoke_self()).unwrap();
     assert!(rt.block_on(client.session()).is_err());
+    assert!(
+        rt.block_on(
+            client.settings(ox_desk_core::settings_protocol::workspace_preview::request(
+                Some(true)
+            ))
+        )
+        .is_err()
+    );
     credential.discard_key().unwrap();
+}
+
+fn check_workspace_preview(
+    client: &PairedClient,
+    root: &std::path::Path,
+    project: &std::path::Path,
+) {
+    use ox_desk_core::host_protocol::ProjectEdit;
+    use ox_desk_core::settings_protocol::workspace_preview as policy;
+    let rt = runtime().unwrap();
+    rt.block_on(client.edit_project(
+        &ProjectEdit::Create {
+            name: "Preview fixture".into(),
+            repository: None,
+            folders: vec![project.to_owned()],
+        },
+        None,
+    ))
+    .unwrap();
+    let status = |enabled| {
+        policy::parse_reply(
+            rt.block_on(client.settings(policy::request(enabled)))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let (_, mut stream, capabilities) = handshake(client);
+    assert!(
+        capabilities
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::WORKSPACE_FILE_PNG),
+        "the signed peer must receive the host's PNG-read capability"
+    );
+    let mut preview = |project: &std::path::Path, path: &std::path::Path| {
+        writeln!(
+            stream.get_mut(),
+            "{}",
+            json!({"type": "read_workspace_file", "id": "outside-preview", "project": project, "path": path, "include_png": true})
+        )
+        .unwrap();
+        read(&mut stream)
+    };
+    let outside = root.join("outside.png");
+    let image = include_bytes!("../../../packaging/ox-desktop.png");
+    fs::write(&outside, image).unwrap();
+    let protected = PathBuf::from(env::var_os("CODEX_HOME").unwrap()).join("ox-api-keys.json");
+    assert!(protected.exists());
+    assert!(!status(None).enabled());
+    assert!(
+        matches!(preview(project, &outside), Server::Error { message, .. } if policy::is_outside_workspace(&message))
+    );
+    assert!(
+        matches!(preview(project, &protected), Server::Error { message, .. } if message.contains("credential"))
+    );
+    assert!(status(Some(true)).configured);
+    assert!(status(None).enabled());
+    let Server::WorkspaceFile { file, .. } = preview(project, &outside) else {
+        panic!("file preview did not succeed after enabling access");
+    };
+    assert_eq!(file.path, outside.canonicalize().unwrap());
+    assert_eq!(file.png.unwrap().into_bytes(), image.as_slice());
+    assert!(
+        matches!(preview(project, &protected), Server::Error { message, .. } if message.contains("credential"))
+    );
+    assert!(
+        matches!(preview(&root.join("unregistered"), &outside), Server::Error { message, .. } if message.contains("project is not available"))
+    );
+    assert!(!status(Some(false)).enabled());
+    assert!(
+        matches!(preview(project, &outside), Server::Error { message, .. } if policy::is_outside_workspace(&message))
+    );
 }
 
 /// Copy one reviewed key from a real source host to an already verified
@@ -608,7 +744,7 @@ fn native_pairing_restart() {
     };
 
     let client = PairedClient::new(&origin, &credential).unwrap();
-    let (id, catalog) = handshake(&client);
+    let (id, catalog, _) = handshake(&client);
     assert_eq!(id, fs::read_to_string(root.join("host-id")).unwrap().trim());
     drop(catalog);
     let response = rt

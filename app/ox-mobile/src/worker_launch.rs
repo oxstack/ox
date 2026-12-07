@@ -49,13 +49,24 @@ pub(crate) fn start(
     task: &str,
     mode: WorkerMode,
     permission: ModeRequest,
+    yolo_confirmed: bool,
 ) -> Result<WorkerStart, String> {
     if !routes(configured).any(|offered| offered == route) {
         return Err("Choose a worker route offered by this host.".into());
     }
-    build("parent".into(), None, parent, route, task, mode, permission)
+    build(
+        "parent".into(),
+        None,
+        parent,
+        route,
+        task,
+        mode,
+        permission,
+        yolo_confirmed,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     host: String,
     needs: Option<WorkerNeeds>,
@@ -64,6 +75,7 @@ fn build(
     task: &str,
     mode: WorkerMode,
     permission: ModeRequest,
+    yolo_confirmed: bool,
 ) -> Result<WorkerStart, String> {
     let model = match &route.billing {
         Billing::Api(alias) => Some(alias.clone()),
@@ -81,7 +93,7 @@ fn build(
         task: task.trim().to_owned(),
         write: None,
         permission: Some(permission),
-        yolo_confirmed: false,
+        yolo_confirmed: yolo_confirmed || permission == ModeRequest::Level(Level::Yolo),
         max_minutes: None,
         subscription_model: None,
     };
@@ -101,6 +113,7 @@ pub(crate) struct Destination {
     pub name: String,
     pub unavailable: Option<&'static str>,
     pub routes: Vec<Route>,
+    pub ceiling: Level,
     pub resources: Option<HostResources>,
     live_name: String,
     labels: Vec<String>,
@@ -180,16 +193,19 @@ impl Inventory {
                 let runtime = match route.runtime {
                     Runtime::Codex => "codex",
                     Runtime::Claude => "claude",
-                    _ => continue,
+                    Runtime::Antigravity => "antigravity",
+                    Runtime::OpenCode => "opencode",
                 };
                 if runtimes.is_some_and(|items| items.iter().any(|item| item == runtime))
                     && (route != Route::CODEX_SUBSCRIPTION
                         || row["codex_subscription_workers"] == true)
+                    && (route.runtime != Runtime::OpenCode || route.is_api())
                     && !eligible.contains(&route)
                 {
                     eligible.push(route);
                 }
             }
+            let ceiling = serde_json::from_value::<Level>(row["grant"]["ceiling"].clone()).ok();
             let unavailable = match row["status"].as_str() {
                 Some("needs_update") => Some("OX update needed"),
                 Some("access_denied") => Some("Worker link denied"),
@@ -199,12 +215,7 @@ impl Inventory {
                 Some("online") if row["grant"]["may_launch"] != true => {
                     Some("Worker launches are disabled")
                 }
-                Some("online")
-                    if serde_json::from_value::<Level>(row["grant"]["ceiling"].clone())
-                        .is_err() =>
-                {
-                    Some("Worker permissions are unknown")
-                }
+                Some("online") if ceiling.is_none() => Some("Worker permissions are unknown"),
                 Some("online") if row["has_project"] == false => Some("Checkout needed"),
                 Some("online") if row["has_project"] != true => Some("Project match unknown"),
                 Some("online") if row["routes_known"] != true => Some("Model routes are unknown"),
@@ -219,6 +230,7 @@ impl Inventory {
                 labels: serde_json::from_value(row["host"]["labels"].clone()).unwrap_or_default(),
                 unavailable,
                 routes: eligible,
+                ceiling: ceiling.unwrap_or(Level::Read),
                 resources: serde_json::from_value(row["host"]["resources"].clone()).ok(),
             });
         }
@@ -323,6 +335,71 @@ impl Inventory {
         }
     }
 
+    pub(crate) fn ceiling(&self, target: &Target, needs: Option<&WorkerNeeds>) -> Level {
+        match target {
+            Target::Host(id) => self
+                .matching_destination(*id, needs)
+                .map_or(Level::Read, |host| host.ceiling),
+            Target::Placement(rule) if needs.is_none() => {
+                let Some(selector) = self.named_placements.get(rule) else {
+                    return Level::Read;
+                };
+                let matches_os = |os: Option<&str>| {
+                    self.placement_os.as_ref().is_none_or(|required| {
+                        os.is_some_and(|os| os.eq_ignore_ascii_case(required))
+                    })
+                };
+                let matches =
+                    |parent: bool, id: Option<Uuid>, names: &[&str], labels: &[String]| {
+                        if let Some(label) = selector.strip_prefix("label:") {
+                            return labels.iter().any(|item| item.eq_ignore_ascii_case(label));
+                        }
+                        if let Ok(selected) = Uuid::parse_str(selector) {
+                            return id == Some(selected);
+                        }
+                        match selector.as_str() {
+                            "auto" => true,
+                            "parent" => parent,
+                            _ => names.iter().any(|name| name.eq_ignore_ascii_case(selector)),
+                        }
+                    };
+                if matches(
+                    true,
+                    self.parent_id,
+                    &[self.parent_name.as_deref().unwrap_or_default()],
+                    &self.parent_labels,
+                ) && matches_os(self.parent_os.as_deref())
+                    && self
+                        .parent_routes
+                        .iter()
+                        .any(|route| route.runtime.supports_workers())
+                {
+                    return Level::Yolo;
+                }
+                self.destinations
+                    .iter()
+                    .filter(|row| {
+                        row.unavailable.is_none()
+                            && matches(
+                                false,
+                                Some(row.id),
+                                &[&row.name, &row.live_name],
+                                &row.labels,
+                            )
+                            && matches_os(
+                                row.resources
+                                    .as_ref()
+                                    .map(|resources| resources.os.as_str()),
+                            )
+                    })
+                    .map(|row| row.ceiling)
+                    .max()
+                    .unwrap_or(Level::Read)
+            }
+            Target::Placement(_) => Level::Read,
+        }
+    }
+
     pub(crate) fn destination(&self, id: Uuid) -> Option<&Destination> {
         self.destinations
             .iter()
@@ -423,23 +500,25 @@ impl Review {
         task: &str,
         hardware_supported: bool,
     ) -> Result<WorkerStart, String> {
-        if !matches!(choice.permission, Level::Read | Level::Write) {
-            return Err("Choose read or write access for this worker.".into());
-        }
         if self.needs.is_some() && !hardware_supported {
             return Err("Update the source host to launch with hardware requirements.".into());
         }
+        let Some((_, inventory)) = self.snapshot().filter(|(id, _)| *id == choice.snapshot) else {
+            return Err("Check the linked host and choose an available model route.".into());
+        };
         if choice.needs != self.needs
-            || !self
-                .snapshot()
-                .filter(|(id, _)| *id == choice.snapshot)
-                .is_some_and(|(_, inventory)| {
-                    inventory
-                        .choices(&choice.target, self.needs())
-                        .contains(&choice.route)
-                })
+            || !inventory
+                .choices(&choice.target, self.needs())
+                .contains(&choice.route)
         {
             return Err("Check the linked host and choose an available model route.".into());
+        }
+        let ceiling = inventory.ceiling(&choice.target, self.needs());
+        if choice.permission > ceiling {
+            return Err(format!(
+                "This link allows up to {} access for workers.",
+                ceiling.label(choice.route.runtime)
+            ));
         }
         let mut start = build(
             match &choice.target {
@@ -452,6 +531,7 @@ impl Review {
             task,
             choice.mode,
             ModeRequest::Level(choice.permission),
+            choice.permission == Level::Yolo,
         )?;
         if let Target::Placement(rule) = &choice.target {
             start.host = None;
@@ -790,6 +870,7 @@ mod tests {
             " Review the output ",
             WorkerMode::Workflow,
             permission,
+            false,
         )
         .unwrap();
         assert_eq!(start.parent, "parent");
@@ -806,9 +887,81 @@ mod tests {
                 &[],
                 "Review",
                 WorkerMode::Session,
-                permission
+                permission,
+                false,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn local_and_linked_workers_support_yolo_across_runtimes_within_link_ceiling() {
+        for route in [
+            Runtime::Codex.route(None),
+            Runtime::Claude.route(None),
+            Runtime::Antigravity.route(None),
+            Runtime::OpenCode.route(Some("openai/gpt-5".into())),
+        ] {
+            let explicit = start(
+                "parent",
+                &route,
+                std::slice::from_ref(&route),
+                "run tests",
+                WorkerMode::Session,
+                ModeRequest::Level(Level::Yolo),
+                false,
+            )
+            .unwrap();
+            assert!(explicit.yolo_confirmed, "{route:?}");
+            assert_eq!(explicit.permission, Some(ModeRequest::Level(Level::Yolo)));
+
+            let inherited = start(
+                "parent",
+                &route,
+                std::slice::from_ref(&route),
+                "run tests",
+                WorkerMode::Session,
+                ModeRequest::Inherit,
+                true,
+            )
+            .unwrap();
+            assert!(inherited.yolo_confirmed, "{route:?}");
+            assert_eq!(inherited.permission, Some(ModeRequest::Inherit));
+        }
+
+        // Linked worker: YOLO allowed when grant ceiling is yolo, refused when below yolo.
+        let id = Uuid::parse_str(LINK).unwrap();
+        let mut yolo_host = destination();
+        yolo_host["grant"]["ceiling"] = "yolo".into();
+        let mut review = Review::default();
+        let snap = review.begin();
+        assert!(review.finish(snap, Ok(inventory(yolo_host))));
+        let choice = Choice {
+            snapshot: snap,
+            target: Target::Host(id),
+            permission: Level::Yolo,
+            route: Runtime::Claude.route(Some("build/only".into())),
+            mode: WorkerMode::Session,
+            needs: None,
+        };
+        let launched = review.start(&choice, "parent", "ship", false).unwrap();
+        assert!(launched.yolo_confirmed);
+        assert_eq!(launched.permission, Some(ModeRequest::Level(Level::Yolo)));
+
+        // Lower link ceiling blocks YOLO cleanly.
+        let mut write_host = destination();
+        write_host["grant"]["ceiling"] = "write".into();
+        let mut restricted = Review::default();
+        let snap2 = restricted.begin();
+        assert!(restricted.finish(snap2, Ok(inventory(write_host))));
+        let over_limit = Choice {
+            snapshot: snap2,
+            ..choice
+        };
+        assert!(
+            restricted
+                .start(&over_limit, "parent", "ship", false)
+                .is_err()
         );
     }
 
@@ -980,6 +1133,7 @@ mod tests {
     fn a_background_selection_keeps_the_named_rule_and_write_choice() {
         let snapshot = Uuid::new_v4();
         let mut server = destination();
+        server["grant"]["ceiling"] = "write".into();
         server["host"]["labels"] = json!(["background"]);
         let list = Inventory::read(json!({
             "hosts": [server],

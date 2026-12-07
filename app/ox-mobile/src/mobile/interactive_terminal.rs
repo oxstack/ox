@@ -50,7 +50,8 @@ impl Mobile {
             self.composer_over_inline_terminal = None;
         }
         let current = current.filter(|key| {
-            self.composer_over_inline_terminal.as_ref() != Some(key)
+            self.file_preview.current().is_none()
+                && self.composer_over_inline_terminal.as_ref() != Some(key)
                 && self.inline_terminals.contains_key(key)
         });
         if current == self.visible_inline_terminal {

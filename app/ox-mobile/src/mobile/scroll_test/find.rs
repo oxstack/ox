@@ -1,21 +1,34 @@
 //! Simulator checks for the Model return route, transcript Find, and Project Hub.
 use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD};
 use crate::mobile::{Mobile, Screen, model_picker};
-use gpui::{Context, Div, ListOffset, ListState, Pixels, Point, Window, px};
+use gpui::{
+    AnyElement, Context, Div, IntoElement, ListOffset, ListState, ParentElement, Pixels,
+    PlatformInput, Point, TouchEvent, TouchId, TouchPhase, WeakEntity, Window, div, px,
+};
 use ox_desk_core::{
     host_protocol::{Cursor, Scope, Server, SessionView},
     links::LinkEvent,
     transcript::ItemKey,
 };
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const PROJECT: &str = "scroll-project";
 const LEAD: &str = "release-lead";
 const GUARDIAN: &str = "review-thread";
+const FILE: &str = "edit-turn";
+const PLAN: &str = "plan-turn";
+const REVIEW_TAPS: [&str; 5] = [
+    "conversation-tools",
+    "conversation-changes-plan",
+    "review-older",
+    "review-file-0",
+    "review-newer",
+];
 
 thread_local! {
     static MEASURE_ROW: Cell<Option<usize>> = const { Cell::new(None) };
+    static REVIEW_TAP: RefCell<Option<(usize, WeakEntity<Mobile>)>> = const { RefCell::new(None) };
     static ROW_CENTER: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
 }
 
@@ -26,6 +39,46 @@ pub(in crate::mobile) fn observe_highlight(index: usize, row: Div) -> Div {
         return row;
     }
     row.on_children_prepainted(|children, _, _| ROW_CENTER.set(Some(children[0].center())))
+}
+
+/// Use the real button's laid-out hitbox, including on small simulators.
+pub(in crate::mobile) fn review_control(id: &str, control: impl IntoElement) -> AnyElement {
+    if !REVIEW_TAP.with_borrow(|tap| {
+        tap.as_ref()
+            .is_some_and(|(step, _)| REVIEW_TAPS[*step] == id)
+    }) {
+        return control.into_any_element();
+    }
+    div()
+        .child(control)
+        .on_children_prepainted(|bounds, window, _| {
+            let Some((step, entity)) = REVIEW_TAP.take() else {
+                return;
+            };
+            let position = bounds.first().expect("review control laid out").center();
+            assert!(window.fully_visible_bounds().contains(&position));
+            window.on_next_frame(move |window, cx| {
+                for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                    window.dispatch_event(
+                        PlatformInput::Touch(TouchEvent {
+                            id: TouchId(1),
+                            position,
+                            phase,
+                            ..TouchEvent::default()
+                        }),
+                        cx,
+                    );
+                }
+                window.on_next_frame(move |window, cx| {
+                    entity
+                        .upgrade()
+                        .unwrap()
+                        .update(cx, |app, cx| app.check_review_step(step + 1, window, cx))
+                });
+                window.refresh();
+            });
+        })
+        .into_any_element()
 }
 
 pub(super) fn fixture_models() -> ox_desk_core::slash::Capabilities {
@@ -142,10 +195,91 @@ impl Mobile {
                     let viewport = app.list.viewport_bounds();
                     assert!(viewport.contains(&center), "command center {center:?} outside {viewport:?}");
                     eprintln!("OX Mobile open Find gained a streamed output match and jumped to its command");
-                    app.check_project_hub(window, cx);
+                    app.check_review_navigation(window, cx);
                 }));
             });
         });
+    }
+
+    fn check_review_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use ox_desk_core::host_protocol::{Change, TimelineItem};
+        let items = [
+            (
+                FILE,
+                "tool",
+                "",
+                json!({"item": {"FileChange": {"status": "completed",
+                "changes": [{"path":"src/review.rs","diff":"+an edit"}]}}}),
+            ),
+            (PLAN, "plan", "Exercise mobile review", Value::Null),
+            ("plain-turn", "assistant", "Finished.", Value::Null),
+        ]
+        .into_iter()
+        .map(|(turn, role, text, detail)| TimelineItem {
+            turn: turn.into(),
+            id: role.into(),
+            role: role.into(),
+            text: text.into(),
+            detail,
+            revision: 1,
+        })
+        .collect();
+        let delta = Server::Delta {
+            scope: self.scope.clone().unwrap(),
+            cursor: Cursor {
+                epoch: "scroll-fixture".into(),
+                seq: 3,
+            },
+            changes: vec![Change::Items {
+                thread: THREAD.into(),
+                items,
+            }],
+        };
+        self.store_mut().unwrap().drain(
+            vec![LinkEvent::Host(Box::new(delta))],
+            std::time::Instant::now(),
+        );
+        self.refresh_conversation(window, cx);
+        self.check_review_step(0, window, cx);
+    }
+
+    fn check_review_step(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
+        assert_eq!(self.owner(), Some(THREAD));
+        if step < 2 {
+            assert!(self.screen == Screen::Conversation);
+            assert_eq!(self.conversation_tools_open, step == 1);
+        } else {
+            assert!(self.screen == Screen::TurnReview && !self.conversation_tools_open);
+            let state = self.turn_review.as_ref().unwrap();
+            assert!(
+                state
+                    .binding
+                    .is_current(self.scope.as_ref(), Some(THREAD), &self.origin)
+            );
+            let expected = if matches!(step, 3 | 4) { FILE } else { PLAN };
+            assert_eq!(state.binding.turn.as_deref(), Some(expected));
+            let reviews = &self.store().unwrap().transcript(THREAD).unwrap().reviews;
+            assert_eq!(reviews.turns().next().unwrap().0, "plain-turn");
+            let review = reviews.get(expected).unwrap();
+            if expected == FILE {
+                assert_eq!(review.file_groups()[0].0, "src/review.rs");
+                assert_eq!(state.shown("src/review.rs"), (step == 4).then_some(0));
+            } else {
+                assert_eq!(review.plan_text, "Exercise mobile review");
+                assert!(review.file_groups().is_empty());
+            }
+        }
+        if step == REVIEW_TAPS.len() {
+            self.handle_edge_back(window, cx);
+            assert!(self.screen == Screen::Conversation && self.owner() == Some(THREAD));
+            eprintln!(
+                "OX Mobile tapped Tools, Changes & plan, earlier file, patch and later plan on the selected conversation"
+            );
+            self.check_project_hub(window, cx);
+        } else {
+            REVIEW_TAP.replace(Some((step, cx.weak_entity())));
+            cx.notify();
+        }
     }
 
     fn check_project_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -347,7 +481,7 @@ impl Mobile {
                     "unarchived history row stayed hidden"
                 );
                 eprintln!("OX Mobile Project Hub applied archive and restore to cached history");
-                eprintln!("OX Mobile verified Find and Project Hub navigation");
+                eprintln!("OX Mobile verified Find, Changes & plan and Project Hub navigation");
             });
         });
     }

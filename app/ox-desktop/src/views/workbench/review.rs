@@ -3,18 +3,28 @@ use super::Workbench;
 use crate::appearance::Step;
 use crate::{
     appearance::Palette,
-    kit::{button, col, row, small},
+    kit::{DropdownMenu, button, col, row, small},
 };
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::input::RopeExt;
-use ox_desk_core::{
-    actions::Action, host_protocol::Scope, origin::LinkedWorkerSummary, store::Store,
-};
+use gpui_component::{input::RopeExt, menu::PopupMenu};
+use ox_desk_core::actions::Action;
 use std::collections::HashMap;
 mod patch;
 use patch::{Cursor, Excerpt, Selection};
 
 type FileKey = (String, String, String);
+
+fn turn_label(ordinal: usize, partial: bool, files: usize, plan: bool) -> String {
+    let turn = if partial { "Loaded turn" } else { "Turn" };
+    match files {
+        0 => format!("{turn} {ordinal} · Plan"),
+        count => {
+            let noun = if count == 1 { "file" } else { "files" };
+            let plan = if plan { " + plan" } else { "" };
+            format!("{turn} {ordinal} · {count} {noun}{plan}")
+        }
+    }
+}
 
 /// One review diff line's ink and row tint, matching the transcript's diff.
 fn diff_line_style(line: &str, p: Palette) -> (Option<u32>, Option<u32>) {
@@ -88,7 +98,71 @@ impl ReviewPane {
     }
 }
 
+fn review_turn_menu(
+    mut menu: PopupMenu,
+    owner: &str,
+    selected: &str,
+    view: &WeakEntity<Workbench>,
+    cx: &App,
+) -> PopupMenu {
+    let Some(entity) = view.upgrade() else {
+        return menu;
+    };
+    let Some(transcript) = entity
+        .read(cx)
+        .store
+        .as_ref()
+        .filter(|store| store.selected() == Some(owner))
+        .and_then(|store| store.transcript(owner))
+    else {
+        return menu;
+    };
+    menu = menu.scrollable(true);
+    for (ordinal, id, review) in transcript.reviews.content_turns() {
+        let label = turn_label(
+            ordinal,
+            transcript.has_older(),
+            review.file_groups().len(),
+            review.has_plan(),
+        );
+        let thread = owner.to_owned();
+        let turn = id.to_owned();
+        let view = view.clone();
+        menu = menu.item(
+            crate::kit::menu_item(label)
+                .checked(id == selected)
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |s, cx| {
+                        s.select_review_turn(&thread, &turn, cx);
+                    });
+                }),
+        );
+    }
+    menu
+}
+
 impl Workbench {
+    fn select_review_turn(&mut self, owner: &str, turn: &str, cx: &mut Context<Self>) {
+        let Some((_, latest, _)) = self
+            .store
+            .as_ref()
+            .filter(|store| store.selected() == Some(owner))
+            .and_then(|store| store.transcript(owner))
+            .and_then(|transcript| transcript.reviews.content_turns().next())
+        else {
+            return;
+        };
+        // A newer review may have arrived while the menu was open. Honor the
+        // row the user clicked, and follow live changes when it is still latest.
+        if latest == turn {
+            self.review.pinned.remove(owner);
+        } else {
+            self.review.pinned.insert(owner.to_owned(), turn.to_owned());
+        }
+        self.review.selection = None;
+        cx.notify();
+    }
+
     pub(super) fn review_layout_changed(&self, cx: &mut Context<Self>) {
         cx.emit(super::CatalogChanged);
     }
@@ -163,100 +237,6 @@ impl Workbench {
         )
     }
 
-    fn review_workers(
-        &self,
-        store: &Store,
-        owner: &str,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let scope = Scope {
-            project: self.project.clone(),
-            route: self.route.clone(),
-        };
-        let key = (scope, owner.to_owned());
-        let workers = self
-            .workers
-            .read(cx)
-            .results
-            .get(&key)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let linked: Vec<LinkedWorkerSummary> = store
-            .session_mark(owner, "linked_workers")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .unwrap_or_default();
-        let represented: std::collections::HashSet<_> = workers
-            .iter()
-            .filter(|worker| worker.target.route.as_ref() == Some(&self.route))
-            .map(|worker| (worker.target.project.as_path(), worker.target.id.as_str()))
-            .collect();
-        let mut active = Vec::new();
-        let mut other = Vec::new();
-        for (position, worker) in workers.iter().enumerate() {
-            let rows = if worker.active {
-                &mut active
-            } else {
-                &mut other
-            };
-            rows.push(Self::worker_result(worker, position, p, cx));
-        }
-        for worker in linked {
-            let rows = if matches!(
-                worker.status.as_str(),
-                "preparing" | "starting" | "running" | "waiting_for_operator" | "returning_result"
-            ) {
-                &mut active
-            } else {
-                &mut other
-            };
-            rows.push(self.linked_worker_result(worker, p, cx));
-        }
-        for child in store.threads().iter().filter(|row| {
-            row.parent_thread_id.as_deref() == Some(owner)
-                && !represented.contains(&(row.cwd.as_path(), row.id.as_str()))
-        }) {
-            let id = child.id.clone();
-            let status = child.status.as_ref().and_then(|status| status.label());
-            let rows = if matches!(status, Some("Running" | "Needs you")) {
-                &mut active
-            } else {
-                &mut other
-            };
-            rows.push(
-                col()
-                    .gap_1()
-                    .child(button(
-                        p,
-                        SharedString::from(format!("review-native-worker-{id}")),
-                        child.title().to_owned(),
-                        false,
-                        true,
-                        cx.listener(move |s, _, _, cx| {
-                            s.action(cx, Action::SelectThread(id.clone()))
-                        }),
-                    ))
-                    .children(status.map(|status| small(p, status)))
-                    .into_any_element(),
-            );
-        }
-        if active.is_empty() && other.is_empty() {
-            return None;
-        }
-        Some(
-            col()
-                .id("review-workers")
-                .gap_2()
-                .when(!active.is_empty(), |section| {
-                    section.child(small(p, "Active workers")).children(active)
-                })
-                .when(!other.is_empty(), |section| {
-                    section.child(small(p, "Other workers")).children(other)
-                })
-                .into_any_element(),
-        )
-    }
-
     pub(super) fn review_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let body = self.review_body(cx)?;
         Some(
@@ -325,7 +305,6 @@ impl Workbench {
             .gap_3()
             .p_3()
             .text_color(rgb(p.fg));
-        let workers = self.review_workers(store, owner, p, cx);
         if transcript.has_older() {
             let id = owner.to_owned();
             pane = pane.child(button(
@@ -337,73 +316,69 @@ impl Workbench {
                 cx.listener(move |s, _, _, cx| s.action(cx, Action::LoadOlder(id.clone()))),
             ));
         }
-        let turns = transcript.reviews.turns().collect::<Vec<_>>();
-        let selected = self
+        let mut turns = transcript.reviews.content_turns().peekable();
+        let Some(latest) = turns.next() else {
+            let message = if let Some(error) = transcript.error() {
+                error
+            } else if transcript.is_loading() || !transcript.is_ready() {
+                "Loading changes and plan…"
+            } else if transcript.has_older() {
+                "No changes or plan in the loaded turns."
+            } else {
+                "No file changes or plan recorded for this session."
+            };
+            return Some(pane.child(small(p, message)).into_any_element());
+        };
+        let multiple = turns.peek().is_some();
+        let (ordinal, turn, review) = self
             .review
             .pinned
             .get(owner)
-            .and_then(|pin| turns.iter().position(|(id, _)| id == pin))
-            .unwrap_or(0);
-        let Some(&(turn, review)) = turns.get(selected) else {
-            return Some(
-                pane.child(small(p, "No changes or plan in the loaded turns."))
-                    .children(workers)
-                    .into_any_element(),
-            );
-        };
-        if turns.len() > 1 {
-            let navigation = |id: &'static str, label: &'static str, target: Option<usize>| {
-                let thread = owner.to_owned();
-                let pin = target.filter(|&i| i != 0).map(|i| turns[i].0.to_owned());
-                button(
+            .and_then(|pin| turns.find(|(_, id, _)| id == pin))
+            .unwrap_or(latest);
+        let files = review.file_groups();
+        let label = turn_label(
+            ordinal,
+            transcript.has_older(),
+            files.len(),
+            review.has_plan(),
+        );
+        if multiple {
+            let view = cx.weak_entity();
+            let owner = owner.to_owned();
+            let selected = turn.to_owned();
+            pane = pane.child(
+                crate::kit::chip(
                     p,
-                    id,
+                    "choose-review-turn",
+                    "",
                     label,
                     false,
-                    target.is_some(),
-                    cx.listener(move |s, _, _, cx| {
-                        s.review.selection = None;
-                        match &pin {
-                            Some(turn) => {
-                                s.review.pinned.insert(thread.clone(), turn.clone());
-                            }
-                            None => {
-                                s.review.pinned.remove(&thread);
-                            }
-                        }
-                        cx.notify();
-                    }),
+                    true,
+                    |_, _, _| {},
                 )
-            };
-            pane = pane.child(
-                row()
-                    .gap_2()
-                    .child(navigation(
-                        "earlier-review",
-                        "Earlier",
-                        (selected + 1 < turns.len()).then_some(selected + 1),
-                    ))
-                    .child(small(
-                        p,
-                        format!("{} of {}", turns.len() - selected, turns.len()),
-                    ))
-                    .child(navigation("later-review", "Later", selected.checked_sub(1))),
+                .tooltip("Choose a turn with changes or a plan")
+                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                    review_turn_menu(menu, &owner, &selected, &view, cx)
+                }),
             );
+        } else {
+            pane = pane.child(small(p, label));
         }
-        if !review.has_content() {
-            return Some(
-                pane.child(small(p, "No changes or plan in this turn."))
-                    .children(workers)
-                    .into_any_element(),
-            );
-        }
-        if !review.steps.is_empty() || review.explanation.is_some() || !review.plan_text.is_empty()
-        {
+        if review.has_plan() {
             pane = pane.child(div().text_size(p.text(Step::Title)).child("Plan"));
-            if let Some(text) = &review.explanation {
+            if let Some(text) = review
+                .explanation
+                .as_ref()
+                .filter(|text| !text.trim().is_empty())
+            {
                 pane = pane.child(text.clone());
             }
-            for step in &review.steps {
+            for step in review
+                .steps
+                .iter()
+                .filter(|step| !step.text.trim().is_empty())
+            {
                 let (label, color) = match step.status.as_str() {
                     "completed" => ("Done", p.accent),
                     "inProgress" | "in_progress" => ("In progress", p.fg),
@@ -416,17 +391,19 @@ impl Workbench {
                         .child(step.text.clone()),
                 );
             }
-            if !review.plan_text.is_empty() {
+            if !review.plan_text.trim().is_empty() {
                 pane = pane.child(review.plan_text.clone());
             }
         }
-        let files = review.file_groups();
         if !files.is_empty() {
             let thread = owner.to_owned();
             let turn = turn.to_owned();
             let copy_key = format!("copy-turn-patch:{thread}:{turn}");
             let copied = crate::kit::copied_recently(&copy_key);
             let mark_key = copy_key.clone();
+            let has_patch = files
+                .iter()
+                .any(|(_, patches)| patches.iter().any(|file| !file.diff.trim().is_empty()));
             pane = pane.child(
                 row()
                     .justify_between()
@@ -444,7 +421,7 @@ impl Workbench {
                             "Copy turn patch"
                         },
                         false,
-                        true,
+                        has_patch,
                         cx.listener(move |s, _, _, cx| {
                             if let Some(review) = s
                                 .store
@@ -471,6 +448,7 @@ impl Workbench {
                 .and_then(|p| p.to_str())
                 .unwrap_or(path);
             let bodies = patches.iter().map(|p| p.diff.clone()).collect::<Vec<_>>();
+            let has_patch = bodies.iter().any(|body| !body.trim().is_empty());
             let file_copy_key = format!("copy-file-patch:{owner}:{turn}:{index}");
             let file_copied = crate::kit::copied_recently(&file_copy_key);
             let file_mark_key = file_copy_key.clone();
@@ -534,7 +512,7 @@ impl Workbench {
                                 "Copy patch"
                             },
                             false,
-                            bodies.iter().any(|s| !s.is_empty()),
+                            has_patch,
                             move |_, _, cx| {
                                 let mut text = String::new();
                                 for body in &bodies {
@@ -549,6 +527,9 @@ impl Workbench {
                         )),
                 );
             if let Some(pages) = pages {
+                if !has_patch {
+                    file = file.child(small(p, "The runtime recorded this file without a patch."));
+                }
                 let page = patch::page(&patches, pages.last().cloned().unwrap_or_default());
                 let selecting = self.review.selection.as_ref().filter(|s| s.key == key);
                 if let Some(selection) = selecting {
@@ -723,7 +704,6 @@ impl Workbench {
             }
             pane = pane.child(file);
         }
-        let pane = pane.children(workers);
         Some(
             col()
                 .size_full()
