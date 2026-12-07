@@ -599,6 +599,7 @@ pub(crate) struct Mobile {
     /// scope, thread and turn it was opened for.
     turn_review: Option<turn_review::State>,
     host_terminal: Option<Entity<Terminal>>,
+    inline_terminal: Option<interactive_terminal::InlineTerminal>,
     host_terminal_back: Screen,
     device_protection_request: Option<Task<()>>,
     creating: bool,
@@ -1102,6 +1103,7 @@ impl Mobile {
             tool_page: None,
             turn_review: None,
             host_terminal: None,
+            inline_terminal: None,
             host_terminal_back: Screen::Sessions,
             device_protection_request: None,
             creating: false,
@@ -2044,6 +2046,9 @@ impl Mobile {
 
     #[cfg(target_os = "ios")]
     fn current_composer_owner(&self) -> ComposerOwner {
+        if self.inline_terminal_is_current() {
+            return ComposerOwner::Hidden;
+        }
         match self.screen {
             // The sheet carries its own editor; the message composer would cover
             // it and its draft stays in the store until the sheet closes.
@@ -2415,6 +2420,9 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if screen != Screen::Conversation && self.inline_terminal.is_some() {
+            self.dismiss_inline_terminal(window, cx);
+        }
         let from = self.screen;
         if screen != Screen::Projects {
             self.cancel_invitation_open();
@@ -6036,6 +6044,9 @@ async fn send_review(
 
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.inline_terminal.is_some() && !self.inline_terminal_is_current() {
+            self.dismiss_inline_terminal(window, cx);
+        }
         let session_visible = matches!(self.screen, Screen::Sessions | Screen::Conversation);
         if session_visible
             && self.recovery == Recovery::Interrupted
@@ -11225,6 +11236,7 @@ impl Mobile {
     }
 
     fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let inline_terminal = self.inline_terminal_is_current();
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
@@ -11747,7 +11759,11 @@ impl Mobile {
                     )
                 }))
             })
-            .when_some(self.ask(), |view, ask| {
+            .when_some(
+                self.inline_command_terminal(window, cx),
+                |view, terminal| view.child(terminal),
+            )
+            .when_some(self.ask().filter(|_| !inline_terminal), |view, ask| {
                 view.child(self.approval(ask, window, cx))
             })
             .children({
@@ -11841,7 +11857,7 @@ impl Mobile {
                         )
                         .into_any_element(),
                 );
-                controls
+                controls.into_iter().filter(move |_| !inline_terminal)
             })
     }
 
@@ -12160,6 +12176,9 @@ impl Mobile {
                     .overflow_y_scroll()
                     .child(pane),
             )
+            .when_some(self.interactive_terminal_button(ask, cx), |view, button| {
+                view.child(button)
+            })
             .when_some(answers_footer, |view, answers| view.child(answers))
             .when(!ask.decisions().is_empty(), |view| {
                 view.child(arcade::card(palette).child(decisions))
@@ -13810,6 +13829,7 @@ fn excerpt(text: &str) -> String {
 
 mod access_picker;
 mod file_preview;
+mod interactive_terminal;
 mod model_picker;
 mod session_actions;
 mod session_details;

@@ -155,6 +155,16 @@ impl Terminal {
         Self::with_request(client, request, context, copied_command, window, cx)
     }
 
+    pub(crate) fn reviewed_approval(
+        client: PairedClient,
+        request: OpenTerminal,
+        host: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_request(client, request, host, None, window, cx)
+    }
+
     pub(crate) fn new_project(
         client: PairedClient,
         project: PathBuf,
@@ -245,7 +255,8 @@ impl Terminal {
             pump: None,
             _blur: blur,
         };
-        terminal.open(None, true, window, cx);
+        let choose = !matches!(terminal.request, OpenTerminal::ReviewedApproval { .. });
+        terminal.open(None, choose, window, cx);
         terminal
     }
 
@@ -443,6 +454,9 @@ impl Terminal {
                 self.review = None;
                 self.phase = Phase::Running;
                 self.focus_keyboard(window, cx);
+                if matches!(self.request, OpenTerminal::ReviewedApproval { .. }) {
+                    gpui_mobile::show_keyboard();
+                }
             }
             Event::Running { running: false } => {}
             Event::Viewport(viewport) => {
@@ -1383,8 +1397,9 @@ impl Render for Terminal {
         }
         let (status, danger) = self.status();
         let running = self.phase == Phase::Running;
-        let reconnect = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
-        let active = !reconnect && self.phase != Phase::Choosing;
+        let ended = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
+        let reconnect = ended && !matches!(self.request, OpenTerminal::ReviewedApproval { .. });
+        let active = !ended && self.phase != Phase::Choosing;
         let review = self.review.clone().filter(|_| self.phase == Phase::Review);
         let reviewing = review.is_some();
         div()
