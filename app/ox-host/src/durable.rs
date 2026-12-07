@@ -64,8 +64,14 @@ pub(crate) fn record_window(windows: &mut Vec<Window>, window: Window) {
     windows.drain(..excess);
 }
 
-/// An API handoff names its model. Subscription handoffs let the stock
-/// client select a model, so an observed window can only lower the fallback.
+/// Maximum context window accepted from an observed runtime report for handoff
+/// budgeting, so a bogus report cannot request an unbounded allocation.
+pub(crate) const MAX_HANDOFF_CONTEXT: u64 = 2_000_000;
+
+/// An API handoff names its model (and may also have a catalog window).
+/// Subscription handoffs use the tightest observed context window for that route
+/// (up to `MAX_HANDOFF_CONTEXT`), falling back to `DEFAULT_CONTEXT` only when no
+/// window has been observed yet.
 pub(crate) fn handoff_window(
     windows: &[Window],
     route: &ox_desk_core::runtime::Route,
@@ -84,7 +90,7 @@ pub(crate) fn handoff_window(
     reports
         .map(|w| w.tokens)
         .min()
-        .map(|limit| limit.min(ox_desk_core::handoff::DEFAULT_CONTEXT))
+        .map(|limit| limit.min(MAX_HANDOFF_CONTEXT))
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Grant {
@@ -608,13 +614,14 @@ mod tests {
                 tokens: 200_000,
             },
         );
-        assert_eq!(handoff_window(&windows, &sub, None), Some(64_000));
+        assert_eq!(handoff_window(&windows, &sub, None), Some(200_000));
         assert_eq!(
             handoff_window(&windows, &api, None),
             None,
             "windows are per route"
         );
-        // A subscription can launch yet another model, independent of report order.
+        // A subscription uses the tightest observed window across its reported models,
+        // without artificially clamping to the 64k fallback.
         record_window(
             &mut windows,
             Window {
@@ -632,7 +639,31 @@ mod tests {
             },
         );
         assert_eq!(windows.len(), 2);
-        assert_eq!(handoff_window(&windows, &sub, None), Some(64_000));
+        assert_eq!(handoff_window(&windows, &sub, None), Some(180_000));
+        // A single 1M subscription route preserves its full 1M observed context window,
+        // while bogus huge reports stay bounded by MAX_HANDOFF_CONTEXT.
+        let big_sub = Runtime::Antigravity.route(None);
+        record_window(
+            &mut windows,
+            Window {
+                route: big_sub.clone(),
+                model: Some("gemini-4-neon".into()),
+                tokens: 1_000_000,
+            },
+        );
+        assert_eq!(handoff_window(&windows, &big_sub, None), Some(1_000_000));
+        record_window(
+            &mut windows,
+            Window {
+                route: big_sub.clone(),
+                model: Some("gemini-4-neon".into()),
+                tokens: 10_000_000,
+            },
+        );
+        assert_eq!(
+            handoff_window(&windows, &big_sub, None),
+            Some(MAX_HANDOFF_CONTEXT)
+        );
         // Reported and catalog windows together: the tighter one.
         record_window(
             &mut windows,

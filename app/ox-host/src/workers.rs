@@ -173,11 +173,19 @@ pub(crate) enum Caller {
         launch: String,
     },
     External(ExternalCaller),
+    /// A direct `ox worker start` CLI invocation by the local operator on the host socket.
+    CliOperator(ExternalCaller),
     Operator {
         scope: Scope,
         parent: String,
         device: String,
     },
+}
+
+impl Caller {
+    pub(crate) fn is_operator(&self) -> bool {
+        matches!(self, Self::Operator { .. } | Self::CliOperator(_))
+    }
 }
 
 #[derive(Default)]
@@ -513,7 +521,7 @@ pub(crate) fn parent_ref(caller: &Caller, session: Option<String>) -> ParentRef 
             session: None,
             runtime: stamp.parent.runtime,
         },
-        Caller::External(c) => ParentRef {
+        Caller::External(c) | Caller::CliOperator(c) => ParentRef {
             project: c.project.clone(),
             scope: None,
             session: c.session.clone().filter(|s| valid_session(s)),
@@ -526,7 +534,7 @@ pub(crate) fn launch_identity(caller: &Caller) -> String {
     match caller {
         Caller::Hosted { launch, .. } => launch_digest("helper", launch),
         Caller::Linked { stamp, .. } => format!("link:{}", stamp.device),
-        Caller::External(c) => launch_digest("terminal", &c.launch),
+        Caller::External(c) | Caller::CliOperator(c) => launch_digest("terminal", &c.launch),
         Caller::Operator { device, .. } => format!("operator:{device}"),
     }
 }
@@ -546,7 +554,7 @@ pub(crate) fn origin(
         relation: Relation::Worker,
         parent: parent_ref(caller, parent),
         launch: launch_identity(caller),
-        by_operator: matches!(caller, Caller::Operator { .. }),
+        by_operator: caller.is_operator(),
         runtime: start.runtime,
         route: start.route(),
         mode: start.mode,

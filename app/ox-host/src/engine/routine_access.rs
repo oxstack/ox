@@ -369,13 +369,14 @@ impl Engine {
             return Err("This owner has not granted routine access to the worker link.".into());
         }
         let level = grant.ceiling.min(*level);
-        let identity = format!("linked:{}:{}:{agent}", job.request.source, job.device);
         let Some(repository) = repository else {
             // An authorized operator using a linked host still obeys the link's
             // permission ceiling, even when the operation isn't project-scoped.
             self.check_linked_routine_authority(request, level)?;
+            let identity = linked_routine_identity(&job.request.source, &job.device, agent, false);
             return serialize(self.routine_request(request.clone(), &identity));
         };
+        let identity = linked_routine_identity(&job.request.source, &job.device, agent, true);
         let projects = crate::projects::read(&self.state_dir).map_err(|e| e.to_string())?;
         let mut matching = projects
             .into_iter()
@@ -442,6 +443,15 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+fn linked_routine_identity(source: &str, device: &str, agent: &str, scoped: bool) -> String {
+    let role = if scoped && (agent == "local-operator" || agent.ends_with(":local-operator")) {
+        "agent:linked"
+    } else {
+        agent
+    };
+    format!("linked:{source}:{device}:{role}")
 }
 
 fn serialize(response: RoutineResponse) -> Result<Value, String> {
@@ -527,5 +537,21 @@ mod tests {
         assert!(scope.bind_definition(&mut paused, Some(&original)).is_ok());
         paused.instructions = "Changed instruction".into();
         assert!(scope.bind_definition(&mut paused, Some(&original)).is_err());
+    }
+
+    #[test]
+    fn linked_routine_identity_distinguishes_remote_operator_from_scoped_agents() {
+        assert_eq!(
+            linked_routine_identity("host-a", "dev-1", "local-operator", false),
+            "linked:host-a:dev-1:local-operator"
+        );
+        assert_eq!(
+            linked_routine_identity("host-a", "dev-1", "agent:sess-1", true),
+            "linked:host-a:dev-1:agent:sess-1"
+        );
+        assert_eq!(
+            linked_routine_identity("host-a", "dev-1", "local-operator", true),
+            "linked:host-a:dev-1:agent:linked"
+        );
     }
 }
