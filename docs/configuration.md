@@ -812,8 +812,15 @@ the worker keeps running after you close the terminal, its approvals reach
 your desktop and paired phone, and a resumed parent can still read its status.
 The parent agent can answer its workers' questions with `answer_ox_worker`. It
 can also approve their actions when its own mode runs without asking you (Auto,
-Auto-review or YOLO), except for read-only workers. Explicit YOLO requests use a stored grant or go to the operator. To answer every worker request yourself, choose **I answer**
-under Settings › Accounts › Agents › Worker requests. A read-only Claude worker
+Auto-review or YOLO), except for read-only workers. Explicit YOLO requests use a stored grant or go to the operator. A parent in a mode
+that asks you before acting can answer questions but not approvals, so those
+come to you. The host sends an open request to the parent as a message, which
+starts a turn if the parent is idle or waits for the end of its current turn.
+For a request the parent may answer, your alert waits 90 seconds and is
+dropped if the parent answers first. To answer every worker request yourself, choose **I answer**
+under Worker requests: in OX Desktop at Settings › Accounts › Agents, on the
+phone at Settings › Host details › Per-agent defaults. The setting belongs to
+the host and a project's `approvals` rule overrides it. A read-only Claude worker
 that finishes its plan reports back without waiting for anyone.
 The status includes the stock client's session ID when available.
 Work already written to the project stays there if you cancel.

@@ -351,7 +351,7 @@ pub(crate) fn parent_may_answer(
 ) -> Result<(), &'static str> {
     if setting == ox_desk_core::desktop_behavior::WorkerApprovals::Operator {
         return Err(
-            "The operator answers worker requests (Settings › Accounts › Worker requests).",
+            "The operator answers worker requests (Worker requests setting or the project's approvals rule).",
         );
     }
     if ask.waits_for_yolo() {
