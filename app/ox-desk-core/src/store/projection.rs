@@ -657,11 +657,8 @@ impl Store {
                 // A turn on a thread this scope has not projected yet can finish before the
                 // first projection sees its transcript, so no later change
                 // would ever carry its alert. Only a completion this host
-                // watched live counts; a history read never sets one.
-                if t.last_result
-                    .as_ref()
-                    .is_some_and(|r| Some(r.turn.as_str()) == t.last_finished())
-                {
+                // watched live counts; a history read, whatever harness, never sets one.
+                if t.live_result.is_some() && t.live_result.as_deref() == t.last_finished() {
                     out.extend(self.finish_note(id, t));
                 }
                 state.transcripts.insert(id.clone(), timeline.clone());
@@ -1623,6 +1620,10 @@ mod session_change_tests {
             let t = store.transcripts.entry(id.into()).or_default();
             t.last_finished = Some("turn".into());
         }
+        // A result restored from history (as OpenCode does) never alerts.
+        let restored = store.transcripts.get_mut("history").unwrap();
+        restored.record_result("turn", false, false);
+        restored.live_result = None;
         // Only the thread whose completion this host watched alerts.
         store
             .transcripts
