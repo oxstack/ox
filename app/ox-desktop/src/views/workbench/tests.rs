@@ -415,13 +415,16 @@ fn stock_reopen() {
     ] {
         store.set_access(&id, preset).unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
+        let began = Instant::now(); // DBG528
+        let mut dbg528 = Vec::new(); // DBG528
         while store.transcript(&id).unwrap().access() != Some(preset)
             || !store.can_change_access(&id)
         {
-            store.apply(
-                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("missing applied permission settings"),
-            );
+            let ev = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())); // DBG528
+            let t = store.transcript(&id).unwrap(); // DBG528
+            dbg528.push(format!("DBG528 {:?} {preset:?} notice={:?} access={:?} can={} active={:?} sending={} err={:?} ev={}", began.elapsed(), store.notice(), t.access(), store.can_change_access(&id), t.active_turn(), store.sending(Some(&id)), t.error(), format!("{ev:?}").chars().take(3000).collect::<String>())); // DBG528
+            if ev.is_err() { for l in &dbg528 { eprintln!("{l}"); } } // DBG528
+            store.apply(ev.expect("missing applied permission settings"));
         }
     }
     while !store.has_command_schema() || store.commands_loading() {

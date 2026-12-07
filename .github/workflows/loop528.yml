@@ -1,0 +1,95 @@
+name: Loop 528 (throwaway)
+on:
+  push:
+    branches: [loop-528]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_TARGET_DIR: app/target
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            app/target/release
+            !app/target/release/incremental
+            !app/target/release/ox
+            !app/target/release/ox-desktop
+            !app/target/release/ox-host
+          key: ox-desktop-v1-ubuntu-24.04-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: |
+            ox-desktop-v1-ubuntu-24.04-rust1.100-
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - uses: ./.github/actions/apt-index
+      - run: app/ci/linux-deps.sh bubblewrap
+      - uses: ./.github/actions/ghostty-vt
+      - name: Build
+        run: |
+          cargo build --release --locked --bin ox
+          cargo build --release --locked --manifest-path app/Cargo.toml -p ox-host
+          cargo test --release --locked --manifest-path app/Cargo.toml -p ox-desktop --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/t.json"
+          exe=$(python3 -c 'import json,sys; print([j["executable"] for j in map(json.loads, open(sys.argv[1])) if j.get("reason")=="compiler-artifact" and j.get("executable") and j["target"]["name"]=="ox-desktop" and j["profile"]["test"]][0])' "$RUNNER_TEMP/t.json")
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp app/target/release/ox app/target/release/ox-host "$RUNNER_TEMP/bin/"
+          cp "$exe" "$RUNNER_TEMP/bin/desktop-test"
+          tar -C "$RUNNER_TEMP/bin" -cf "$RUNNER_TEMP/bin.tar" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loop528-bin
+          path: ${{ runner.temp }}/bin.tar
+          retention-days: 1
+  loop:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: loop528-bin
+          path: ${{ runner.temp }}/dl
+      - run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -C "$RUNNER_TEMP/bin" -xf "$(find "$RUNNER_TEMP/dl" -name bin.tar)"
+      - uses: ./.github/actions/apt-index
+      - run: app/ci/linux-deps.sh bubblewrap
+      - run: |
+          probe() { bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc true; }
+          if ! probe && [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          probe
+      - uses: ./.github/actions/stock-client-downloads
+      - run: app/ci/npm.sh install --prefix "$RUNNER_TEMP/stock" --no-audit --no-fund "@openai/codex@0.171.0"
+      - name: Loop stock_reopen
+        working-directory: app/ox-desktop
+        env:
+          OX_DESKTOP_TEST_CASE: native
+          LOOP528: '130'
+          PYTHONPATH: ../tests
+        run: |
+          export OX_TEST_OX_BIN="$RUNNER_TEMP/bin/ox" CODEOX_TEST_CODEX_BIN="$RUNNER_TEMP/stock/node_modules/.bin/codex"
+          export LOOP528_FAILDIR="$RUNNER_TEMP/fails"
+          mkdir -p "$LOOP528_FAILDIR"
+          python3 ../tests/loop528.py "$RUNNER_TEMP/bin/desktop-test" | grep -v '^OK ' || true
+          echo "rounds ok: $(python3 -c 'print(0)')"
+          for f in "$LOOP528_FAILDIR"/*; do [ -f "$f" ] && cat "$f"; done
+          if grep -l 'missing applied permission settings' "$LOOP528_FAILDIR"/* 2>/dev/null; then exit 1; fi
