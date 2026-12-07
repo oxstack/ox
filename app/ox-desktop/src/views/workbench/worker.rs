@@ -17,19 +17,20 @@ impl Workbench {
     /// return to the conversation that started it even in another project.
     fn parent_link(&self, id: &str, cx: &App) -> Option<ParentLink> {
         let store = self.store.as_ref()?;
-        if let Some(origin) = store.origin(id) {
+        let index = self.workers.read(cx);
+        let identity = (self.project.clone(), id.to_owned());
+        let origin = store.origin(id).or_else(|| index.origins.get(&identity));
+        if let Some(origin) = origin {
             if origin.relation == ox_desk_core::origin::Relation::Handoff
                 || origin.handoff.is_some()
+                || origin.linked.is_some()
             {
                 return None;
             }
-            let session = origin.parent.session.clone()?;
-            let from_store = store
-                .threads()
-                .iter()
-                .find(|row| row.id == session)
-                .map(|row| row.title().to_owned());
-            let fallback = ParentLink {
+            if let Some(link) = index.parents.get(&identity) {
+                return Some(link.clone());
+            }
+            return Some(ParentLink {
                 project: origin.parent.scope.as_ref().map_or_else(
                     || origin.parent.project.clone(),
                     |scope| scope.project.clone(),
@@ -39,41 +40,23 @@ impl Workbench {
                     .scope
                     .as_ref()
                     .map(|scope| scope.route.clone()),
-                id: session,
-                title: from_store,
-            };
-            return Some(
-                self.workers
-                    .read(cx)
-                    .parents
-                    .get(&(self.project.clone(), id.to_owned()))
-                    .cloned()
-                    .unwrap_or(fallback),
-            );
+                id: origin.parent.session.clone()?,
+                title: None,
+            });
         }
-        // Native subagents carry `parent_thread_id` without a host-owned origin stamp.
-        let parent_id = store
-            .catalog_row(id)
-            .and_then(|row| row.parent_thread_id.clone())?;
-        let from_store = store
-            .threads()
-            .iter()
-            .find(|row| row.id == parent_id)
-            .map(|row| row.title().to_owned());
-        let fallback = ParentLink {
+        if let Some(link) = index.parents.get(&identity) {
+            return link.title.is_some().then(|| link.clone());
+        }
+        let parent_id = store.catalog_row(id)?.parent_thread_id.as_deref()?;
+        let parent = store
+            .catalog_row(parent_id)
+            .filter(|row| row.cwd == self.project)?;
+        Some(ParentLink {
             project: self.project.clone(),
-            route: Some(self.route.clone()),
-            id: parent_id,
-            title: from_store,
-        };
-        Some(
-            self.workers
-                .read(cx)
-                .parents
-                .get(&(self.project.clone(), id.to_owned()))
-                .cloned()
-                .unwrap_or(fallback),
-        )
+            route: Some(store.thread_route(Some(parent_id))),
+            id: parent_id.to_owned(),
+            title: Some(parent.title().to_owned()),
+        })
     }
 
     /// The subordinate banner under the title of an open worker or native subagent:
@@ -81,13 +64,19 @@ impl Workbench {
     pub(super) fn worker_crumb(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.as_ref()?;
         let id = store.selected()?;
-        let origin = store.origin(id).filter(|origin| {
-            origin.relation != ox_desk_core::origin::Relation::Handoff && origin.handoff.is_none()
-        });
+        let index = self.workers.read(cx);
+        let identity = (self.project.clone(), id.to_owned());
+        let recorded = store.origin(id).or_else(|| index.origins.get(&identity));
+        if recorded.is_some_and(|origin| {
+            origin.relation == ox_desk_core::origin::Relation::Handoff || origin.handoff.is_some()
+        }) {
+            return None;
+        }
+        let origin = recorded;
         let row_ref = store.catalog_row(id);
-        let is_subagent =
-            origin.is_none() && row_ref.is_some_and(|row| row.parent_thread_id.is_some());
-        if origin.is_none() && !is_subagent {
+        let worker = row_ref.is_some_and(|row| row.worker);
+        let is_subagent = row_ref.is_some_and(|row| row.parent_thread_id.is_some());
+        if origin.is_none() && !worker && !is_subagent && !index.parents.contains_key(&identity) {
             return None;
         }
         let parent = origin
@@ -101,6 +90,7 @@ impl Workbench {
                 .and_then(|workspace| workspace.read(cx).linked_worker_lead(lead, cx))
                 .unwrap_or_else(|| ("Lead on another host".into(), None))
         });
+        let lead_missing = parent.is_none() && linked_lead.is_none();
         let parent_label = parent.as_ref().map(|parent| {
             let name = parent
                 .title
@@ -131,6 +121,8 @@ impl Workbench {
                     .map_or("this computer", |host| host.name.as_str());
                 format!("WORKER #{} · {host}", origin.job_id)
             }
+        } else if worker {
+            "WORKER".into()
         } else {
             "SUBAGENT".into()
         };
@@ -224,6 +216,9 @@ impl Workbench {
                         )
                     },
                 )
+                .when(lead_missing, |line| {
+                    line.child(crate::small(p, "Lead unavailable"))
+                })
                 .when_some(ceiling, |line, ceiling| {
                     line.child(crate::small(p, ceiling))
                 })
@@ -268,12 +263,18 @@ impl Workbench {
             .session_mark(id, "linked_workers")
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
-        let subagents: Vec<WorkerRow> = store
+        let index = self.workers.read(cx);
+        let mut subagents: Vec<WorkerRow> = store
             .threads()
             .iter()
             .filter(|row| {
                 row.parent_thread_id.as_deref() == Some(id)
-                    && !workers.iter().any(|w| w.target.id == row.id)
+                    && !index
+                        .origins
+                        .contains_key(&(self.project.clone(), row.id.clone()))
+                    && !workers
+                        .iter()
+                        .any(|w| w.target.project == self.project && w.target.id == row.id)
             })
             .map(|row| {
                 let active = store
@@ -306,6 +307,13 @@ impl Workbench {
                 }
             })
             .collect();
+        if let Some(native) = index
+            .native_results
+            .get(&(self.project.clone(), owner.clone()))
+        {
+            // The host index also sees native children that run in another checkout.
+            subagents.extend(native.iter().cloned());
+        }
         let count = workers.len() + subagents.len() + linked.len();
         if count > 0 {
             let is_open = self.worker_results_open.as_deref() == Some(id);

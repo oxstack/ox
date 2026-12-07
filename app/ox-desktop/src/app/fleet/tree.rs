@@ -35,6 +35,7 @@ enum Action {
     Project(Group, bool),
     Session(Destination),
     Message,
+    Detached,
 }
 pub(crate) struct TreeRow {
     host: Option<String>,
@@ -48,6 +49,7 @@ pub(crate) struct TreeRow {
     muted: bool,
     enabled: bool,
     new_project: Option<crate::app::projects::TreeStart>,
+    depth: usize,
 }
 
 fn project_name(path: &Path) -> String {
@@ -164,6 +166,7 @@ impl Workspace {
                 muted: !inv.online,
                 enabled: true,
                 new_project: None,
+                depth: 0,
             });
             if !open {
                 continue;
@@ -273,6 +276,7 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
     } else {
         inv.rows(false)
     };
+    let mut candidates = Vec::new();
     for (scope, thread, mut title) in sessions {
         let Some(thread) = thread else {
             continue;
@@ -290,19 +294,95 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
         }
         let updated = inv.native_row(&scope, &thread).map_or(0, |r| r.updated_at);
         let route = scope.route.label();
+        let lineage = inv.lineage(&scope, &thread);
         let target = Destination {
             host: id.clone(),
             registration: reg,
             scope: Some(scope.clone()),
             thread: Some(thread),
         };
-        projects
-            .entry(crate::defined::group(defined, &scope.project))
-            .or_default()
-            .push((std::cmp::Reverse(updated), title, route, target));
+        candidates.push((std::cmp::Reverse(updated), title, route, target, lineage));
     }
     let query = filter.trim().to_lowercase();
-    let message = if projects.is_empty() && !native {
+    candidates
+        .sort_by(|a, b| (&a.0, &a.1, &a.2, &a.3.thread).cmp(&(&b.0, &b.1, &b.2, &b.3.thread)));
+    let exact: HashMap<_, _> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, _, _, target, _))| {
+            Some(((target.scope.as_ref()?, target.thread.as_deref()?), i))
+        })
+        .collect();
+    let mut by_project = HashMap::new();
+    let mut by_runtime = HashMap::new();
+    let groups: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, _, target, _))| {
+            let scope = target.scope.as_ref().expect("session scope");
+            let id = target.thread.as_deref().expect("session id");
+            crate::session_forest::record_candidate(&mut by_runtime, (scope.route.runtime, id), i);
+            by_project
+                .entry((&scope.project, id, Some(scope.route.runtime)))
+                .or_insert(i);
+            by_project.entry((&scope.project, id, None)).or_insert(i);
+            crate::defined::group(defined, &scope.project)
+        })
+        .collect();
+    let label = |group: &Group| match group {
+        Group::Folder(path) => project_name(path),
+        Group::Project(id) => defined
+            .and_then(|d| d.find(id))
+            .map_or_else(|| id.clone(), |p| p.name.clone()),
+        Group::Recent => crate::defined::UNASSIGNED.to_owned(),
+    };
+    let forest: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (_, title, route, target, lineage))| {
+            let scope = target.scope.as_ref().expect("session scope");
+            let matched = query.is_empty()
+                || format!(
+                    "{} {} {title} {route}",
+                    label(&groups[i]),
+                    scope.project.display()
+                )
+                .to_lowercase()
+                .contains(&query);
+            let parent = lineage
+                .parent
+                .as_ref()
+                .filter(|p| p.host.is_none())
+                .and_then(|p| {
+                    p.scope
+                        .as_ref()
+                        .and_then(|scope| exact.get(&(scope, p.id.as_str())))
+                        .or_else(|| {
+                            if p.native_fallback {
+                                by_runtime.get(&(p.runtime?, p.id.as_str()))?.as_ref()
+                            } else if p.scope.is_none() {
+                                by_project.get(&(&p.project, p.id.as_str(), p.runtime))
+                            } else {
+                                None
+                            }
+                        })
+                        .copied()
+                });
+            (i, parent, lineage.role().is_some(), matched)
+        })
+        .collect();
+    let mut detached = Vec::new();
+    for node in crate::session_forest::project(&forest) {
+        if node.detached {
+            detached.push(node);
+        } else {
+            projects
+                .entry(groups[node.root].clone())
+                .or_default()
+                .push(node);
+        }
+    }
+    let message = if projects.is_empty() && detached.is_empty() && !native {
         Some(if inv.scanning {
             "Loading sessions…"
         } else if inv.online {
@@ -313,19 +393,45 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
     } else {
         None
     };
-    let label = |group: &Group| match group {
-        Group::Folder(path) => project_name(path),
-        Group::Project(id) => defined
-            .and_then(|d| d.find(id))
-            .map_or_else(|| id.clone(), |p| p.name.clone()),
-        Group::Recent => crate::defined::UNASSIGNED.to_owned(),
+    let session_row = |node: crate::session_forest::Row, detached: bool| {
+        let (_, title, route, target, lineage) = &candidates[node.index];
+        let selected = current.is_some_and(|c| {
+            target.thread.as_deref() == c.thread
+                && target
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| c.project == scope.project && c.route == &scope.route)
+        });
+        let title = if selected {
+            format!("● {title}")
+        } else {
+            title.clone()
+        };
+        let route = lineage.role().map_or_else(
+            || route.clone(),
+            |role| format!("{role} on {} · {route}", inv.display_name()),
+        );
+        TreeRow {
+            host: id.clone(),
+            registration: reg,
+            tooltip: format!("{title} · {route}"),
+            title,
+            detail: route,
+            action: Action::Session(target.clone()),
+            status: None,
+            policy: None,
+            muted: !inv.online,
+            enabled: inv.online,
+            new_project: None,
+            depth: node.depth.saturating_sub(usize::from(detached)),
+        }
     };
     let mut names = HashMap::new();
     for group in projects.keys() {
         *names.entry(label(group)).or_insert(0usize) += 1;
     }
     let single = projects.len() == 1;
-    for (group, mut sessions) in projects {
+    for (group, sessions) in projects {
         let name = label(&group);
         let project = match &group {
             Group::Project(id) => defined.and_then(|d| d.find(id)),
@@ -338,9 +444,6 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
         };
         let searched = format!("{name} {display}").to_lowercase();
         let project_matches = query.is_empty() || searched.contains(&query);
-        sessions.retain(|(_, title, route, _)| {
-            project_matches || format!("{title} {route}").to_lowercase().contains(&query)
-        });
         if !project_matches && sessions.is_empty() {
             continue;
         }
@@ -427,50 +530,28 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             muted: !inv.online,
             enabled: true,
             new_project,
+            depth: 0,
         });
         if open {
-            sessions.sort_by(|a, b| {
-                (&a.0, &a.1, &a.2, &a.3.thread).cmp(&(&b.0, &b.1, &b.2, &b.3.thread))
-            });
-            for (_, title, route, target) in sessions {
-                let selected = current.is_some_and(|c| {
-                    target.thread.as_deref() == c.thread
-                        && target.scope.as_ref().is_some_and(|scope| {
-                            c.project == scope.project && c.route == &scope.route
-                        })
-                });
-                let title = if selected {
-                    format!("● {title}")
-                } else {
-                    title
-                };
-                let route = if target
-                    .scope
-                    .as_ref()
-                    .zip(target.thread.as_deref())
-                    .and_then(|(scope, thread)| inv.native_row(scope, thread))
-                    .is_some_and(|row| row.worker)
-                {
-                    format!("Worker on {} · {route}", inv.display_name())
-                } else {
-                    route
-                };
-
-                output.push(TreeRow {
-                    host: id.clone(),
-                    registration: reg,
-                    tooltip: format!("{title} · {route}"),
-                    title,
-                    detail: route,
-                    action: Action::Session(target),
-                    status: None,
-                    policy: None,
-                    muted: !inv.online,
-                    enabled: inv.online,
-                    new_project: None,
-                });
-            }
+            output.extend(sessions.into_iter().map(|node| session_row(node, false)));
         }
+    }
+    if !detached.is_empty() {
+        output.push(TreeRow {
+            host: id.clone(),
+            registration: reg,
+            title: "Workers without a visible lead".into(),
+            detail: String::new(),
+            tooltip: String::new(),
+            action: Action::Detached,
+            status: None,
+            policy: None,
+            muted: !inv.online,
+            enabled: false,
+            new_project: None,
+            depth: 0,
+        });
+        output.extend(detached.into_iter().map(|node| session_row(node, true)));
     }
     if let Some(message) = message {
         output.push(TreeRow {
@@ -485,6 +566,7 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             muted: !inv.online,
             enabled: false,
             new_project: None,
+            depth: 0,
         });
     }
     output
@@ -506,6 +588,7 @@ impl TreeRow {
             Action::Project(Group::Recent, _) => format!("tree-project-{reg:?}-recent"),
             Action::Session(t) => format!("tree-thread-{reg:?}-{:?}-{:?}", t.scope, t.thread),
             Action::Message => format!("tree-empty-{reg:?}"),
+            Action::Detached => format!("tree-detached-{reg:?}"),
         }
     }
     pub(crate) fn render(
@@ -523,7 +606,7 @@ impl TreeRow {
         let (indent, arrow) = match &self.action {
             Action::Host(open) => (0., Some(*open)),
             Action::Project(_, open) => (8., Some(*open)),
-            _ => (19., None),
+            _ => (19. + 10. * self.depth.min(8) as f32, None),
         };
         let id = self.id();
         let action = self.action.clone();
@@ -621,7 +704,7 @@ impl TreeRow {
                             s.open_destination(target, w, cx);
                             return;
                         }
-                        Action::Message => return,
+                        Action::Message | Action::Detached => return,
                     }
                     s.fleet_changed(cx);
                 });
@@ -710,6 +793,7 @@ mod tests {
             muted: false,
             enabled: true,
             new_project: None,
+            depth: 0,
         };
         let ids: Vec<_> = [
             Group::Folder("/w/ox".into()),

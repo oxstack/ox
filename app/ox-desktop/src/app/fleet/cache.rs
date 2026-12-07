@@ -1,5 +1,5 @@
 //! Desktop-owned last-seen navigation metadata for unavailable paired machines.
-use super::Inventory;
+use super::{Inventory, Lineage};
 use crate::platform::HostLink;
 use gpui::{AppContext, Context};
 use ox_desk_core::host_protocol::{HostInfo, ProjectDirectory, Scope};
@@ -19,6 +19,8 @@ pub(super) struct Snapshot {
     info: Option<HostInfo>,
     directory: Option<ProjectDirectory>,
     rows: Vec<Row>,
+    #[serde(default)]
+    lineage: Vec<(Scope, String, Lineage)>,
 }
 
 impl Snapshot {
@@ -48,6 +50,11 @@ impl Snapshot {
         inv.directory = self.directory;
         inv.info = self.info;
         inv.previous = self.rows;
+        inv.previous_lineage = self
+            .lineage
+            .into_iter()
+            .map(|(scope, id, lineage)| ((scope, id), lineage))
+            .collect();
     }
 }
 impl Inventory {
@@ -103,7 +110,19 @@ impl Inventory {
         if self.online && !self.complete_library {
             self.add_last_seen(&mut rows);
         }
+        let lineage: Vec<_> = rows
+            .iter()
+            .filter_map(|(scope, id, _)| {
+                let id = id.as_ref()?;
+                let lineage = self.lineage(scope, id);
+                lineage.role().map(|_| (scope.clone(), id.clone(), lineage))
+            })
+            .collect();
         self.previous.clone_from(&rows);
+        self.previous_lineage = lineage
+            .iter()
+            .map(|(scope, id, lineage)| ((scope.clone(), id.clone()), lineage.clone()))
+            .collect();
         let value = Snapshot {
             origin: host.origin.clone(),
             pairing: host.pairing_id().to_owned(),
@@ -117,6 +136,7 @@ impl Inventory {
             }),
             directory: self.directory.clone(),
             rows,
+            lineage,
         };
         self.last_write = Some(Instant::now());
         cx.background_spawn(async move {
