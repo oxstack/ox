@@ -6043,6 +6043,8 @@ mod tests {
     }
 
     mod workers {
+        mod lineage;
+
         use super::*;
         use ox_desk_core::{
             host_protocol::{AskView, Timeline},
