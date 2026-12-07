@@ -47,17 +47,19 @@ def check_grid(grid, label):
 
 
 class Simulator:
-    def __init__(self, args, artifacts, config):
+    def __init__(self, args, artifacts, config, container=None):
         self.args = args
         self.artifacts = artifacts
         self.ios = args.device is not None
         self.adb = [os.environ.get("ADB", "adb")]
         self.simctl = ["xcrun", "simctl", "--set", args.device_set] if self.ios else None
         self.stderr = artifacts / "app-stderr.log"
+        self.container = Path(container) if container is not None else None
         if self.ios:
-            self.container = Path(self.command(
-                self.simctl, "get_app_container", args.device, args.bundle, "data"
-            ).strip())
+            if self.container is None:
+                self.container = Path(self.command(
+                    self.simctl, "get_app_container", args.device, args.bundle, "data"
+                ).strip())
             for index in range(2):
                 self.input_file(index).unlink(missing_ok=True)
             self.stderr.write_bytes(b"")
@@ -162,7 +164,7 @@ class Simulator:
             print("Timed out stopping the paired terminal app", file=sys.stderr)
 
 
-def check_preview(args, artifacts, root, env, state, origin, port):
+def check_preview(args, artifacts, root, env, state, origin, port, container=None):
     project = root / "project"
     project.mkdir()
     outside = root / "outside.png"
@@ -179,7 +181,7 @@ def check_preview(args, artifacts, root, env, state, origin, port):
                              preview=dict(project=str(project), path=str(outside))), separators=(",", ":"))
     directory = artifacts / "file-preview"
     directory.mkdir()
-    screen = Simulator(args, directory, config)
+    screen = Simulator(args, directory, config, container=container)
     try:
         screen.checkpoint("preview image")
         assert configured(), "Enable did not persist on the paired host"
@@ -190,10 +192,7 @@ def check_preview(args, artifacts, root, env, state, origin, port):
         screen.screenshot("disabled")
         print("PASS signed phone opened and displayed the outside PNG, then disabled the paired host setting.")
     finally:
-        try:
-            screen.diagnostics()
-        finally:
-            screen.close()
+        screen.diagnostics()
 
 
 def run(args):
@@ -239,6 +238,10 @@ def run(args):
         config = json.dumps(dict(origin=origin, port=port, code=invitation["short_code"]),
                             separators=(",", ":"))
         simulator = Simulator(args, artifacts, config)
+        # Keep the app lifecycle owned by run() so check_preview replaces it
+        # atomically with --terminate-running-process / am start -S instead of
+        # racing a separate simctl terminate against CoreSimulator IPC.
+        stack.callback(simulator.close)
         try:
             for index, (label, name) in enumerate([("READY", "ready"), ("INPUT OK", "input-ok")]):
                 grid = simulator.checkpoint(label)
@@ -253,11 +256,9 @@ def run(args):
             assert device["class"] == "phone", device["class"]
             admin(state, {"type": "revoke", "id": device["id"]})
         finally:
-            try:
-                simulator.diagnostics()
-            finally:
-                simulator.close()
-        check_preview(args, artifacts, root, env, state, origin, port)
+            simulator.diagnostics()
+        check_preview(args, artifacts, root, env, state, origin, port,
+                      container=simulator.container)
     print("PASS signed mobile pairing, live terminal grids, native view input and PTY exit 0")
 
 
