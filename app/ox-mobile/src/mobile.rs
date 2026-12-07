@@ -10893,7 +10893,7 @@ impl Mobile {
                     && store.profile().route == scope.route
             })
             .into_iter()
-            .flat_map(|((store, scope), parent)| {
+            .flat_map(move |((store, scope), parent)| {
                 store.threads().iter().filter(move |row| {
                     !row.id.is_empty()
                         && row.id != parent

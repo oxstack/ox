@@ -1,5 +1,5 @@
 //! Simulator checks for the Model return route, transcript Find, and Project Hub.
-use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD, TOOL_TURNS};
+use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD};
 use crate::mobile::{Mobile, Screen, model_picker};
 use gpui::{Context, Div, ListOffset, ListState, Pixels, Point, Window, px};
 use ox_desk_core::{
