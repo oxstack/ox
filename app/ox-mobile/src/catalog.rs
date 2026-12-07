@@ -12,7 +12,7 @@ use crate::{
         scroll_rows::{ScrollRows, mobile_list},
     },
     remote::{self, CatalogEvent},
-    session_tree::{self, FoldState, Role, TreeCounts, TreeInput, TreeRow},
+    session_tree::{self, FoldState, ParentLookup, Role, TreeCounts, TreeInput, TreeRow},
 };
 use gpui::{
     App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -29,13 +29,14 @@ use ox_desk_core::{
 };
 use ox_host_web::client::PairedClient;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     io,
 };
 
 pub(crate) use crate::defined_projects::Status as ProjectStatus;
 
-/// A host-local worker or subagent discovered across scopes in the live catalog.
+/// A host-local worker or subagent in the live catalog or saved session history.
 #[derive(Clone)]
 pub(crate) struct HostChild {
     pub(crate) scope: Scope,
@@ -59,6 +60,19 @@ pub(crate) struct PendingOpen {
     pub(crate) from_screen: Screen,
 }
 
+struct CachedParent {
+    local_title: Option<String>,
+    child_scope: Scope,
+    lookup: ParentLookup,
+    resolution: Option<(Scope, Option<String>)>,
+}
+
+struct CachedChildren {
+    scope: Scope,
+    thread: String,
+    children: Vec<HostChild>,
+}
+
 pub(crate) struct Catalog {
     token: u64,
     data_revision: u64,
@@ -75,8 +89,11 @@ pub(crate) struct Catalog {
     search: Entity<InputState>,
     /// Shared with Home. Materialize the input rope only when its value changes.
     pub(crate) query: gpui::SharedString,
-    scrolling: ScrollRows<(Scope, String)>,
+    scrolling: ScrollRows<Option<(Scope, String)>>,
     display_rows: Vec<TreeRow<Row>>,
+    detached_expanded: bool,
+    parent_cache: RefCell<Option<CachedParent>>,
+    children_cache: RefCell<Option<CachedChildren>>,
     counts: TreeCounts,
     rows_dirty: bool,
     has_sessions: bool,
@@ -120,6 +137,9 @@ impl Catalog {
             fold: FoldState::default(),
             scrolling: ScrollRows::new(Some(search.read(cx).focus_handle(cx))),
             display_rows: Vec::new(),
+            detached_expanded: false,
+            parent_cache: RefCell::default(),
+            children_cache: RefCell::default(),
             counts: TreeCounts::default(),
             rows_dirty: true,
             has_sessions: false,
@@ -157,53 +177,121 @@ impl Catalog {
     }
 
     pub(crate) fn title_for(&self, scope: &Scope, id: &str) -> Option<String> {
-        if !self.archived_id(scope, id)
-            && let Some(row) = self.sessions.get(scope).and_then(|map| map.get(id))
-            && !row.title.trim().is_empty()
-        {
-            return Some(row.title.clone());
-        }
-        // Fallback across scopes in the same project when the parent runs on another route.
-        for (candidate_scope, sessions) in &self.sessions {
-            if candidate_scope.project == scope.project
-                && !self.archived_id(candidate_scope, id)
-                && let Some(row) = sessions.get(id)
-                && !row.title.trim().is_empty()
-            {
-                return Some(row.title.clone());
-            }
-        }
-        None
+        let row = self.sessions.get(scope)?.get(id)?;
+        (!self.archived_id(scope, id) && !row.title.trim().is_empty()).then(|| row.title.clone())
     }
 
-    pub(crate) fn host_children_of(&self, parent_scope: &Scope, parent_id: &str) -> Vec<HostChild> {
+    pub(crate) fn resolve_parent(
+        &self,
+        child_scope: &Scope,
+        lookup: &ParentLookup,
+        local_title: Option<&str>,
+        history: &[(Scope, SessionView)],
+    ) -> Option<(Scope, Option<String>)> {
+        if let Some(cached) = self.parent_cache.borrow().as_ref()
+            && cached.child_scope == *child_scope
+            && cached.lookup == *lookup
+            && cached.local_title.as_deref() == local_title
+        {
+            return cached.resolution.clone();
+        }
+        let id = lookup.id()?;
+        let live = self
+            .sessions
+            .iter()
+            .filter_map(|(scope, sessions)| sessions.get(id).map(|row| (scope, row)));
+        let saved = history
+            .iter()
+            .filter(|(_, row)| row.id == id)
+            .map(|(scope, row)| (scope, row));
+        let candidates = local_title
+            .map(|title| (child_scope, title))
+            .into_iter()
+            .chain(
+                live.chain(saved)
+                    .map(|(scope, row)| (scope, row.title.as_str())),
+            )
+            .filter(|(scope, _)| !self.archived_id(scope, id));
+        let result = lookup
+            .resolve(
+                child_scope,
+                candidates.map(|(scope, title)| (scope, (scope, title))),
+            )
+            .map(|(scope, title)| {
+                (
+                    scope.clone(),
+                    (!title.trim().is_empty()).then(|| title.to_owned()),
+                )
+            });
+        *self.parent_cache.borrow_mut() = Some(CachedParent {
+            local_title: local_title.map(str::to_owned),
+            child_scope: child_scope.clone(),
+            lookup: lookup.clone(),
+            resolution: result.clone(),
+        });
+        result
+    }
+
+    pub(crate) fn host_children_of(
+        &self,
+        parent_scope: &Scope,
+        parent_id: &str,
+        history: &[(Scope, SessionView)],
+    ) -> Vec<HostChild> {
+        if let Some(cached) = self.children_cache.borrow().as_ref()
+            && cached.scope == *parent_scope
+            && cached.thread == parent_id
+        {
+            return cached.children.clone();
+        }
+        let saved = session_tree::saved_sessions(history);
+        let historical = saved.iter().map(|(&(scope, _), &row)| (scope, row));
+        let live = self
+            .sessions
+            .iter()
+            .flat_map(|(scope, sessions)| sessions.values().map(move |session| (scope, session)));
+        // Resolve project-only and native parent references against every scope with this ID.
+        let mut candidates: HashSet<_> = historical
+            .clone()
+            .chain(live.clone())
+            .filter(|(scope, row)| row.id == parent_id && !self.archived_id(scope, parent_id))
+            .map(|(scope, _)| scope)
+            .collect();
+        candidates.insert(parent_scope);
+
         let mut out = Vec::new();
-        for (scope, sessions) in &self.sessions {
-            for (id, session) in sessions {
-                if self.archived_id(scope, id)
-                    || !session_tree::is_host_child_of(scope, session, parent_scope, parent_id)
-                {
-                    continue;
-                }
-                let (role, _) = session_tree::classify_session(session);
-                let waiting = self
-                    .waiting
-                    .get(scope)
-                    .is_some_and(|waiting| waiting.contains(id));
-                let title = if session.title.trim().is_empty() {
-                    id.clone()
-                } else {
-                    session.title.clone()
-                };
-                out.push(HostChild {
-                    scope: scope.clone(),
-                    id: id.clone(),
-                    title,
-                    role,
-                    status: session.status.clone(),
-                    waiting,
-                });
+        let live_only = live.filter(|(scope, row)| !saved.contains_key(&(*scope, row.id.as_str())));
+        for (scope, row) in historical.chain(live_only) {
+            if self.archived_id(scope, &row.id) {
+                continue;
             }
+            let current = self
+                .sessions
+                .get(scope)
+                .and_then(|sessions| sessions.get(&row.id));
+            let lineage = session_tree::child_record(scope, current, row);
+            if !session_tree::is_host_child_of(scope, lineage, parent_scope, parent_id, &candidates)
+            {
+                continue;
+            }
+            let active = current.unwrap_or(row);
+            let title = [&active.title, &row.title]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| row.id.clone());
+            out.push(HostChild {
+                scope: scope.clone(),
+                id: row.id.clone(),
+                title,
+                role: session_tree::classify_session(lineage).0,
+                status: active.status.clone(),
+                waiting: current.is_some()
+                    && self
+                        .waiting
+                        .get(scope)
+                        .is_some_and(|ids| ids.contains(&row.id)),
+            });
         }
         out.sort_by(|a, b| {
             b.waiting
@@ -211,6 +299,11 @@ impl Catalog {
                 .then_with(|| (b.status == "running").cmp(&(a.status == "running")))
                 .then_with(|| a.title.cmp(&b.title))
                 .then_with(|| a.id.cmp(&b.id))
+        });
+        *self.children_cache.borrow_mut() = Some(CachedChildren {
+            scope: parent_scope.clone(),
+            thread: parent_id.to_owned(),
+            children: out.clone(),
         });
         out
     }
@@ -332,6 +425,11 @@ impl Catalog {
                 .get(scope)
                 .is_some_and(|ids| ids.contains(&row.id));
         let (role, origin) = session_tree::classify_session(row);
+        let native_parent = session_tree::session_parent_id(row);
+        let parent = session_tree::parent_lookup(scope, origin.as_ref(), native_parent);
+        let handoff = origin.as_ref().is_some_and(|stamp| {
+            stamp.relation == ox_desk_core::origin::Relation::Handoff || stamp.handoff.is_some()
+        });
         let parent_hint = role
             .is_subordinate()
             .then(|| {
@@ -357,8 +455,7 @@ impl Catalog {
                         .unwrap_or_else(|| origin.parent.project.display().to_string());
                     return Some(format!("Lead in {leaf}"));
                 }
-                row.parent
-                    .as_deref()
+                native_parent
                     .and_then(|parent_id| self.title_for(scope, parent_id))
                     .map(|title| format!("Under {title}"))
             })
@@ -375,6 +472,8 @@ impl Catalog {
             status: crate::defined_projects::session_status(&row.status, waiting),
             live,
             role,
+            parent,
+            handoff,
             parent_hint,
         }
     }
@@ -452,9 +551,12 @@ impl Catalog {
 
     pub(crate) fn invalidate_rows(&mut self) {
         self.rows_dirty = true;
+        self.parent_cache.take();
+        self.children_cache.take();
     }
 
     fn reset_query(&mut self) {
+        self.detached_expanded = false;
         self.invalidate_rows();
         self.scrolling.scroll_to_start();
     }
@@ -624,6 +726,7 @@ impl Catalog {
     pub(crate) fn screen(
         &mut self,
         projects: Option<&[Project]>,
+        history: &[(Scope, SessionView)],
         cx: &Context<Mobile>,
     ) -> impl IntoElement {
         if self.rows_dirty {
@@ -644,19 +747,27 @@ impl Catalog {
                 })
                 .collect();
             let (display_rows, counts) = if matches!(self.state, State::Ready) {
-                self.rows(projects)
+                self.rows(projects, history)
             } else {
                 (Vec::new(), TreeCounts::default())
             };
             self.display_rows = display_rows;
             self.counts = counts;
             self.has_sessions = self.has_sessions();
-            self.scrolling.replace(
-                self.display_rows
-                    .iter()
-                    .map(|row| (row.item.scope.clone(), row.item.id.clone()))
-                    .collect(),
-            );
+            if let Some(split) = counts.first_unattached
+                && !self.detached_open()
+            {
+                self.display_rows.truncate(split);
+            }
+            let mut keys = self
+                .display_rows
+                .iter()
+                .map(|row| Some(row.key.clone()))
+                .collect::<Vec<_>>();
+            if let Some(split) = counts.first_unattached {
+                keys.insert(split, None);
+            }
+            self.scrolling.replace(keys);
             self.rows_dirty = false;
         }
         let view = cx.weak_entity();
@@ -668,14 +779,70 @@ impl Catalog {
             let catalog = &app.catalog;
             if index == 0 {
                 catalog.header(&entity, window, cx)
-            } else if let Some(row) = catalog.display_rows.get(index - 1) {
-                catalog
-                    .session_row(index, row, &entity, window, cx)
-                    .into_any_element()
             } else {
-                catalog.footer(&entity, window, cx)
+                let mut row_index = index - 1;
+                if let Some(split) = catalog.counts.first_unattached {
+                    if row_index == split {
+                        return catalog.detached_heading(&entity, window, cx);
+                    }
+                    if row_index > split {
+                        row_index -= 1;
+                    }
+                }
+                match catalog.display_rows.get(row_index) {
+                    Some(node) => catalog
+                        .session_row(index, node, &entity, window, cx)
+                        .into_any_element(),
+                    None => catalog.footer(&entity, window, cx),
+                }
             }
         })
+    }
+
+    fn detached_open(&self) -> bool {
+        self.detached_expanded || self.filter != Filter::All || !self.query.trim().is_empty()
+    }
+
+    fn detached_heading(
+        &self,
+        entity: &Entity<Mobile>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let caption = session_tree::other_workers_label(
+            self.counts.unattached,
+            self.counts.unattached_waiting,
+        );
+        let view = column().px(px(12.)).py(px(4.));
+        if self.filter != Filter::All || !self.query.trim().is_empty() {
+            return view
+                .child(arcade::section_rule(Palette::get(cx), caption, cx))
+                .into_any_element();
+        }
+        let arrow = if self.detached_expanded { "▾" } else { "▸" };
+        view.child(
+            button("catalog-detached-workers", format!("{arrow} {caption}"))
+                .min_h(px(arcade::TOUCH_TARGET))
+                .w_full()
+                .on_click(window.listener_for(entity, |app, _, _, cx| {
+                    app.catalog.detached_expanded = !app.catalog.detached_expanded;
+                    app.catalog.invalidate_rows();
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+    }
+
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(crate) fn fixture_search(
+        &self,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Mobile>,
+    ) {
+        self.search.update(cx, |input, cx| {
+            input.replace_all(value.to_owned(), window, cx)
+        });
     }
 
     pub(crate) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
@@ -826,7 +993,7 @@ impl Catalog {
                             app.open_catalog_draft_approval(scope.clone(), window, cx);
                         }))
                 }));
-                if rows.is_empty() && no_drafts {
+                if self.counts.first_unattached.is_none() && rows.is_empty() && no_drafts {
                     let searching = !self.query.trim().is_empty();
                     let filtered = self.filter != Filter::All || searching;
                     view = view.child(
@@ -1304,80 +1471,108 @@ impl Catalog {
         column().child(filters).child(sorts)
     }
 
-    fn rows(&self, projects: &[Project]) -> (Vec<TreeRow<Row>>, TreeCounts) {
+    fn rows(
+        &self,
+        projects: &[Project],
+        history: &[(Scope, SessionView)],
+    ) -> (Vec<TreeRow<Row>>, TreeCounts) {
+        // Browse starts from live matches. Their parents may exist only in Discover history.
+        let saved = session_tree::saved_sessions(history);
         let needle = self.query.trim().to_lowercase();
         let filtering = !needle.is_empty() || self.filter != Filter::All;
+        let make_row = |scope: &Scope, session: &SessionView, lineage: &SessionView, live: bool| {
+            let id = &session.id;
+            let project_path = scope.project.display().to_string();
+            let title = if session.title.is_empty() {
+                id.clone()
+            } else {
+                session.title.clone()
+            };
+            // A defined project's name says more than its folder's.
+            let owner = ox_desk_core::projects::owner(projects, &scope.project);
+            let project = owner
+                .map(|project| project.name.clone())
+                .or_else(|| {
+                    scope
+                        .project
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| project_path.clone());
+            let route = scope.route.label();
+            let waiting = live
+                && self
+                    .waiting
+                    .get(scope)
+                    .is_some_and(|waiting| waiting.contains(id));
+            let text_matches = catalog_rows::activity_matches(
+                &needle,
+                [
+                    title.as_str(),
+                    id.as_str(),
+                    &project_path,
+                    &project,
+                    owner.and_then(|p| p.repository.as_deref()).unwrap_or(""),
+                    &route,
+                    scope.route.runtime.name(),
+                ],
+            );
+            // The filter reads the same signed status and waiting set the row
+            // draws, never anything this screen inferred.
+            let matched = live && text_matches && self.filter.keeps(&session.status, waiting);
+            let (role, origin) = session_tree::classify_session(lineage);
+            let parent = session_tree::parent_lookup(
+                scope,
+                origin.as_ref(),
+                session_tree::session_parent_id(lineage),
+            );
+            let running = !waiting && session.status == "running";
+            let row = Row {
+                scope: scope.clone(),
+                id: id.clone(),
+                title: title.clone(),
+                project,
+                route,
+                status: session.status.clone(),
+                updated_at: session.updated_at,
+                waiting,
+            };
+            let updated_at = row.updated_at;
+            TreeInput {
+                key: (scope.clone(), id.clone()),
+                item: row,
+                title,
+                role,
+                parent,
+                updated_at,
+                running,
+                waiting,
+                matched,
+            }
+        };
         let mut inputs = Vec::new();
         for (scope, sessions) in &self.sessions {
             for (id, session) in sessions {
                 if self.archived_id(scope, id) {
                     continue;
                 }
-                let project_path = scope.project.display().to_string();
-                let title = if session.title.is_empty() {
-                    id.clone()
-                } else {
-                    session.title.clone()
-                };
-                // A defined project's name says more than its folder's.
-                let owner = ox_desk_core::projects::owner(projects, &scope.project);
-                let project = owner
-                    .map(|project| project.name.clone())
-                    .or_else(|| {
-                        scope
-                            .project
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_else(|| project_path.clone());
-                let route = scope.route.label();
-                let waiting = self
-                    .waiting
-                    .get(scope)
-                    .is_some_and(|waiting| waiting.contains(id));
-                let text_matches = catalog_rows::activity_matches(
-                    &needle,
-                    [
-                        title.as_str(),
-                        id.as_str(),
-                        &project_path,
-                        &project,
-                        owner.and_then(|p| p.repository.as_deref()).unwrap_or(""),
-                        &route,
-                        scope.route.runtime.name(),
-                    ],
-                );
-                // The filter reads the same signed status and waiting set the row
-                // draws, never anything this screen inferred.
-                let matched = text_matches && self.filter.keeps(&session.status, waiting);
-                let (role, origin) = session_tree::classify_session(session);
-                let parent =
-                    session_tree::parent_lookup(scope, origin.as_ref(), session.parent.as_deref());
-                let running = !waiting && session.status == "running";
-                let row = Row {
-                    scope: scope.clone(),
-                    id: id.clone(),
-                    title: title.clone(),
-                    project,
-                    route,
-                    status: session.status.clone(),
-                    updated_at: session.updated_at,
-                    waiting,
-                };
-                let updated_at = row.updated_at;
-                inputs.push(TreeInput {
-                    key: (scope.clone(), id.clone()),
-                    item: row,
-                    title,
-                    role,
-                    parent,
-                    updated_at,
-                    running,
-                    waiting,
-                    matched,
-                });
+                let lineage = saved
+                    .get(&(scope, id.as_str()))
+                    .map_or(session, |previous| {
+                        session_tree::child_record(scope, Some(session), previous)
+                    });
+                inputs.push(make_row(scope, session, lineage, true));
             }
         }
+        session_tree::add_anchors(
+            &mut inputs,
+            saved,
+            |scope, row| {
+                !self.archived_id(scope, &row.id)
+                    && row.capabilities.iter().any(|cap| cap == "open")
+            },
+            |scope, row| Some(make_row(scope, row, row, false)),
+        );
         session_tree::build_tree(inputs, self.sort, filtering, &self.fold)
     }
 }

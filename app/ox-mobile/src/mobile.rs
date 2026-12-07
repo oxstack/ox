@@ -606,7 +606,8 @@ pub(crate) struct Mobile {
     host_terminal_back: Screen,
     device_protection_request: Option<Task<()>>,
     creating: bool,
-    sessions_list: scroll_rows::ScrollRows<String>,
+    sessions_list: scroll_rows::ScrollRows<Option<String>>,
+    sessions_other_workers_open: bool,
     sessions_signature: Option<session_tree::StoreTreeSignature>,
     sessions_fold: FoldState,
     sessions_rows: Vec<TreeRow<ThreadRow>>,
@@ -1114,6 +1115,7 @@ impl Mobile {
             device_protection_request: None,
             creating: false,
             sessions_list: scroll_rows::ScrollRows::new(None),
+            sessions_other_workers_open: false,
             sessions_signature: None,
             sessions_fold: FoldState::default(),
             sessions_rows: Vec::new(),
@@ -3164,6 +3166,8 @@ impl Mobile {
         self.directory = Directory::default();
         self.projects_refresh = ProjectsRefresh::Idle;
         self.projects_ui.reset();
+        self.catalog.invalidate_rows();
+        self.conversation_worker_count.set(None);
         self.favorite_models.clear();
         self.favorites_task = None;
         self.last_route = None;
@@ -3173,6 +3177,7 @@ impl Mobile {
         self.sessions_list.scroll_to_start();
         self.sessions_signature = None;
         self.sessions_fold.clear();
+        self.sessions_other_workers_open = false;
         self.sessions_rows.clear();
         self.sessions_counts = TreeCounts::default();
         self.list.reset(0);
@@ -3957,6 +3962,7 @@ impl Mobile {
                     app.sessions_list.replace(Vec::new());
                     app.sessions_list.scroll_to_start();
                     app.sessions_fold.clear();
+                    app.sessions_other_workers_open = false;
                     app.sessions_rows.clear();
                     app.sessions_counts = TreeCounts::default();
                 }
@@ -6359,7 +6365,11 @@ impl Render for Mobile {
             Screen::Routines => self.routines_screen(cx).into_any_element(),
             Screen::Catalog => self
                 .catalog
-                .screen(self.directory.defined.as_deref(), cx)
+                .screen(
+                    self.directory.defined.as_deref(),
+                    self.projects_ui.history(),
+                    cx,
+                )
                 .into_any_element(),
             Screen::Sessions => {
                 let approval = self
@@ -6601,29 +6611,22 @@ impl Render for Mobile {
                         },
                     )
                     .when_some(self.error.as_ref(), |root, error| {
-                        root.child(
-                            arcade::error_banner(
-                                palette,
-                                ("global-error", "Error"),
-                                error,
-                                (&error_location, None),
-                                self.client.is_some() && !self.busy,
-                                cx,
-                            )
-                            .child(
-                                div().flex().items_center().pr(px(8.)).child(
-                                    button("dismiss-global-error", "Dismiss").ghost().on_click(
-                                        cx.listener(|app, _, _, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            app.error = None;
-                                            cx.notify();
-                                        }),
-                                    ),
+                        root.child(arcade::error_banner_dismiss(
+                            palette,
+                            ("global-error", "Error"),
+                            error,
+                            (&error_location, None),
+                            self.client.is_some() && !self.busy,
+                            (
+                                "dismiss-global-error",
+                                Box::new(
+                                    |app: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                                        app.error = None;
+                                    },
                                 ),
                             ),
-                        )
+                            cx,
+                        ))
                     })
                     .when_some(self.notice.as_ref(), |root, notice| {
                         root.child(
@@ -8640,17 +8643,13 @@ impl Mobile {
         });
         if signature != self.sessions_signature {
             if let (Some(store), Some(scope)) = (self.store(), self.scope.clone()) {
-                let inputs = store
+                let mut inputs = store
                     .threads()
                     .iter()
                     .map(|thread| {
                         let origin = store.origin(&thread.id);
-                        let role = session_tree::classify_thread(thread, origin);
-                        let parent = session_tree::parent_lookup(
-                            &scope,
-                            origin,
-                            thread.parent_thread_id.as_deref(),
-                        );
+                        let (role, parent) =
+                            self.projects_ui.thread_lineage(&scope, thread, origin);
                         let waiting = store
                             .asks()
                             .iter()
@@ -8676,13 +8675,55 @@ impl Mobile {
                         }
                     })
                     .collect();
-                let (rows, counts) = session_tree::build_tree(
+                session_tree::attach_saved_ancestors(
+                    &mut inputs,
+                    self.projects_ui.history(),
+                    |candidate, view| {
+                        candidate == &scope
+                            && !store.archived_threads().contains(&view.id)
+                            && !self.catalog.archived_id(candidate, &view.id)
+                    },
+                    |scope, view| {
+                        if !view.capabilities.iter().any(|cap| cap == "open") {
+                            return None;
+                        }
+                        let thread = ox_desk_core::store::replica::row(view)?;
+                        if thread.id != view.id || thread.cwd != scope.project {
+                            return None;
+                        }
+                        let (role, origin) = session_tree::classify_session(view);
+                        Some(TreeInput {
+                            key: (scope.clone(), thread.id.clone()),
+                            title: thread.title().to_owned(),
+                            updated_at: view.updated_at,
+                            parent: session_tree::parent_lookup(
+                                scope,
+                                origin.as_ref(),
+                                session_tree::session_parent_id(view),
+                            ),
+                            item: thread,
+                            role,
+                            running: false,
+                            waiting: false,
+                            matched: false,
+                        })
+                    },
+                );
+                let (mut rows, counts) = session_tree::build_tree(
                     inputs,
                     catalog_rows::Sort::Recent,
                     false,
                     &self.sessions_fold,
                 );
-                let keys = rows.iter().map(|node| node.item.id.clone()).collect();
+                if let Some(first) = counts.first_unattached
+                    && !self.sessions_other_workers_open
+                {
+                    rows.truncate(first);
+                }
+                let mut keys: Vec<_> = rows.iter().map(|node| Some(node.item.id.clone())).collect();
+                if let Some(first) = counts.first_unattached {
+                    keys.insert(first, None);
+                }
                 self.sessions_rows = rows;
                 self.sessions_counts = counts;
                 self.sessions_list.replace(keys);
@@ -8705,7 +8746,38 @@ impl Mobile {
             let Some(store) = app.store() else {
                 return div().into_any_element();
             };
-            if let Some(node) = app.sessions_rows.get(index - 1) {
+            let mut row_index = index - 1;
+            if let Some(first) = app.sessions_counts.first_unattached {
+                if row_index == first {
+                    let action = if app.sessions_other_workers_open {
+                        "Hide"
+                    } else {
+                        "Show"
+                    };
+                    return button(
+                        "sessions-other-workers",
+                        format!(
+                            "{action} {}",
+                            session_tree::other_workers_label(
+                                app.sessions_counts.unattached,
+                                app.sessions_counts.unattached_waiting
+                            )
+                        ),
+                    )
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .w_full()
+                    .on_click(window.listener_for(&entity, |app, _, _, cx| {
+                        app.sessions_other_workers_open = !app.sessions_other_workers_open;
+                        app.sessions_signature = None;
+                        cx.notify();
+                    }))
+                    .into_any_element();
+                }
+                if row_index > first {
+                    row_index -= 1;
+                }
+            }
+            if let Some(node) = app.sessions_rows.get(row_index) {
                 #[cfg(all(target_os = "ios", target_abi = "sim"))]
                 scroll_test::record_row(index);
                 app.session_row(index, store, node, &entity, window, cx)
@@ -8897,6 +8969,18 @@ impl Mobile {
             .map(|scope| arcade::cartridge_for_route(&scope.route))
             .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
         let id = thread.id.clone();
+        let key = node.key.clone();
+        let open = move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            if app
+                .store()
+                .is_some_and(|store| store.catalog_row(&key.1).is_some())
+            {
+                app.open_thread(key.1.clone(), window, cx);
+            } else {
+                app.open_catalog_row(key.0.clone(), key.1.clone(), window, cx);
+            }
+        };
         let own_waiting = store
             .asks()
             .iter()
@@ -8991,15 +9075,11 @@ impl Mobile {
                                     .pr(px(12.))
                                     .py(px(8.))
                                     .active(move |style| style.bg(rgb(active_bg)))
-                                    .on_click(window.listener_for(
-                                        entity,
-                                        move |app, _, window, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            app.open_thread(id.clone(), window, cx)
-                                        },
-                                    ))
+                                    .on_click(
+                                        window.listener_for(entity, move |app, _, window, cx| {
+                                            open(app, window, cx)
+                                        }),
+                                    )
                                     .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
                                     .child(
                                         div()
@@ -9139,10 +9219,11 @@ impl Mobile {
                         .px(px(12.))
                         .py(px(10.))
                         .active(move |style| style.bg(rgb(active_bg)))
-                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.open_thread(id.clone(), window, cx)
-                        }))
+                        .on_click(
+                            window.listener_for(entity, move |app, _, window, cx| {
+                                open(app, window, cx)
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -10081,7 +10162,7 @@ impl Mobile {
             ));
         }
         if let Some(error) = &form.error {
-            view = view.child(arcade::error_banner(
+            view = view.child(arcade::error_banner_dismiss(
                 palette,
                 ("handoff-error", "Handoff error"),
                 error,
@@ -10090,6 +10171,14 @@ impl Mobile {
                     self.scope.as_ref().map(|scope| scope.project.clone()),
                 ),
                 !self.busy,
+                (
+                    "dismiss-handoff-error",
+                    Box::new(|app: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                        if let Some(form) = app.handoff.as_mut() {
+                            form.error = None;
+                        }
+                    }),
+                ),
                 cx,
             ));
         }
@@ -10891,20 +10980,20 @@ impl Mobile {
                     && store.profile().route == scope.route
             })
             .into_iter()
-            .flat_map(|((store, scope), parent)| {
+            .flat_map(move |((store, scope), parent)| {
                 store.threads().iter().filter(move |row| {
                     !row.id.is_empty()
                         && row.id != parent
                         && row.cwd == scope.project
                         && store.has_capability(&row.id, "open")
-                        && (store
-                            .origin(&row.id)
-                            .is_some_and(|origin| origin.is_local_worker_of(scope, parent))
-                            || (row.parent_thread_id.as_deref() == Some(parent)
-                                && store.origin(&row.id).is_none_or(|origin| {
-                                    origin.relation != ox_desk_core::origin::Relation::Handoff
-                                        && origin.handoff.is_none()
-                                })))
+                        && self
+                            .projects_ui
+                            .thread_lineage(scope, row, store.origin(&row.id))
+                            .1
+                            .is_some_and(|lookup| {
+                                lookup.id() == Some(parent)
+                                    && lookup.resolve(scope, [(scope, ())]).is_some()
+                            })
                 })
             })
     }
@@ -10918,7 +11007,7 @@ impl Mobile {
         let local_ids: std::collections::HashSet<&str> =
             self.local_workers().map(|row| row.id.as_str()).collect();
         self.catalog
-            .host_children_of(scope, owner)
+            .host_children_of(scope, owner, self.projects_ui.history())
             .into_iter()
             .filter(|child| !(child.scope == *scope && local_ids.contains(child.id.as_str())))
             .collect()
@@ -11268,26 +11357,36 @@ impl Mobile {
         let worker_count = self.worker_count();
         let current_row = owner.and_then(|id| store?.catalog_row(id));
         let current_origin = owner.and_then(|id| store?.origin(id));
-        let current_role = current_row.map_or(Role::Lead, |row| {
-            session_tree::classify_thread(row, current_origin)
-        });
-        let parent_dest = if current_role.is_subordinate() {
-            self.scope.as_ref().and_then(|scope| {
-                session_tree::parent_destination(
+        let (current_role, lookup) = self
+            .scope
+            .as_ref()
+            .zip(current_row)
+            .map_or((Role::Lead, None), |(scope, row)| {
+                self.projects_ui.thread_lineage(scope, row, current_origin)
+            });
+        let parent_dest = self
+            .scope
+            .as_ref()
+            .zip(lookup.as_ref())
+            .and_then(|(scope, lookup)| {
+                session_tree::parent_destination_for(
                     scope,
-                    current_origin,
-                    current_row.and_then(|row| row.parent_thread_id.as_deref()),
+                    lookup,
                     |pid| {
                         store
-                            .and_then(|s| s.threads().iter().find(|t| t.id == pid))
+                            .and_then(|s| s.catalog_row(pid))
                             .map(|t| t.title().to_owned())
                     },
-                    |sc, pid| self.catalog.title_for(sc, pid),
+                    |lookup, local_title| {
+                        self.catalog.resolve_parent(
+                            scope,
+                            lookup,
+                            local_title,
+                            self.projects_ui.history(),
+                        )
+                    },
                 )
-            })
-        } else {
-            None
-        };
+            });
         #[cfg(target_os = "android")]
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
         #[cfg(target_os = "android")]
@@ -11694,19 +11793,23 @@ impl Mobile {
                     .and_then(Store::notice)
                     .filter(|notice| Some(*notice) != transcript.and_then(Transcript::error)),
                 |view, notice| {
-                    view.child(arcade::banner(
-                        palette,
-                        Tone::Accent,
-                        "HOST NOTICE",
-                        notice.to_owned(),
-                        cx,
-                    ))
+                    view.child(
+                        arcade::banner(palette, Tone::Accent, "HOST NOTICE", notice.to_owned(), cx)
+                            .child(div().flex().items_center().pr(px(8.)).child(
+                                button("dismiss-host-notice", "Dismiss").ghost().on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.action(Action::DismissNotice, window, cx);
+                                    }),
+                                ),
+                            )),
+                    )
                 },
             )
             .when_some(
-                transcript.and_then(|transcript| transcript.error()),
-                |view, error| {
-                    view.child(arcade::error_banner(
+                owner.and_then(|id| Some((id.to_owned(), store?.transcript(id)?.error()?))),
+                |view, (id, error)| {
+                    view.child(arcade::error_banner_dismiss(
                         palette,
                         ("transcript-error", "Transcript error"),
                         error,
@@ -11715,6 +11818,16 @@ impl Mobile {
                             self.scope.as_ref().map(|scope| scope.project.clone()),
                         ),
                         !self.busy,
+                        (
+                            "dismiss-transcript-error",
+                            Box::new(
+                                move |app: &mut Self,
+                                      window: &mut Window,
+                                      cx: &mut Context<Self>| {
+                                    app.action(Action::DismissError(id.clone()), window, cx);
+                                },
+                            ),
+                        ),
                         cx,
                     ))
                 },

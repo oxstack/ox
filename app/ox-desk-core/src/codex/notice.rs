@@ -123,7 +123,9 @@ fn take<T: DeserializeOwned>(p: &mut Value, key: &str) -> io::Result<T> {
 impl Notification {
     pub(super) fn decode(method: Notice, mut p: Value) -> io::Result<Self> {
         Ok(match method {
-            Notice::ThreadStarted => Self::Started(take(&mut p, "thread")?),
+            Notice::ThreadStarted => Self::Started(Box::new(super::history::catalog_row(take(
+                &mut p, "thread",
+            )?)?)),
             Notice::ThreadClosed => Self::Closed(take(&mut p, "threadId")?),
             Notice::ThreadArchived => Self::Archived(take(&mut p, "threadId")?),
             Notice::ThreadName => Self::Renamed {

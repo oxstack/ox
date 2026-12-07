@@ -369,7 +369,7 @@ class Fixture:
 
     def thread_pos(self, index):
         """Locate the row after layout since search, selection and live activity can move it."""
-        ident = f"thread-{self.project}-false-desk-{index:04}"
+        ident = f"thread-{self.project}-Codex-false-desk-{index:04}"
         return self.wait_for(ident, lambda: self.control_pos(ident))
 
     def press(self, label):
@@ -774,7 +774,7 @@ def reuse(f):
     f.agent("codex")
     f.wait_for("the codex pane to be active again", lambda: f.stats()["pane"] == 0)
     base = len(f.events("spawn")) + len(f.events("helper"))
-    prefix = f"thread-{f.project}-false-"
+    prefix = f"thread-{f.project}-Codex-false-"
     for i in range(20):
         current = f.stats()["selected_thread"]
         def other_row():
@@ -888,7 +888,7 @@ def saved_layout(f):
     # Home keeps the shortcut in the active conversation's checkout.
     f.x("key", "ctrl+n")
     f.wait_for("a blank draft in the conversation's checkout", lambda: new_draft_in(other_project))
-    f.press(f"thread-{other_project}-false-{other_selected}")
+    f.press(f"thread-{other_project}-Codex-false-{other_selected}")
     f.wait_for("the other conversation", lambda: f.stats()["selected_thread"] == other_selected)
 
     hub = f.wait_for("the first project's Home row", lambda: f.control("Open project Layout project"))
@@ -1153,7 +1153,7 @@ def claude_gate(f):
         thread = "claude:api:" + ident
         # Sending moves the previous row into today's group. Resolve the intended
         # sidebar control at click time instead of clicking old screenshot coordinates.
-        row = f"thread-{f.project}-true-{thread}"
+        row = f"thread-{f.project}-Claude-true-{thread}"
         f.wait_for(f"Claude sidebar row {thread}", lambda: f.control(row))
         f.press(row)
         f.wait_for(f"Claude session {thread} to be selected", lambda: f.stats()["selected_thread"] == thread)

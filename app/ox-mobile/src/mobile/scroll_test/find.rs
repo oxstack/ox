@@ -1,7 +1,7 @@
 //! Simulator checks for the Model return route, transcript Find, and Project Hub.
-use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD, TOOL_TURNS};
+use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD};
 use crate::mobile::{Mobile, Screen, model_picker};
-use gpui::{Context, Div, ListOffset, Pixels, Point, Window, px};
+use gpui::{Context, Div, ListOffset, ListState, Pixels, Point, Window, px};
 use ox_desk_core::{
     host_protocol::{Cursor, Scope, Server, SessionView},
     links::LinkEvent,
@@ -9,6 +9,10 @@ use ox_desk_core::{
 };
 use serde_json::{Value, json};
 use std::cell::Cell;
+
+const PROJECT: &str = "scroll-project";
+const LEAD: &str = "release-lead";
+const GUARDIAN: &str = "review-thread";
 
 thread_local! {
     static MEASURE_ROW: Cell<Option<usize>> = const { Cell::new(None) };
@@ -146,15 +150,16 @@ impl Mobile {
 
     fn check_project_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scope = self.scope.clone().unwrap();
-        let project = "scroll-project";
+        self.directory.support.projects = true;
         self.client = None;
+        self.catalog.stop();
         self.directory.defined = Some(vec![
             serde_json::from_value(json!({
-                "id": project, "name": "Scroll fixture", "folders": [scope.project]
+                "id": PROJECT, "name": "Scroll fixture", "folders": [scope.project]
             }))
             .unwrap(),
         ]);
-        let history: Vec<_> = (0..SESSIONS)
+        let mut history: Vec<_> = (0..SESSIONS)
             .map(|index| {
                 (
                     scope.clone(),
@@ -170,25 +175,111 @@ impl Mobile {
                 )
             })
             .collect();
-        let lead = history[499].1.clone();
+        // The live Guardian has the current title. Its historical copy
+        // carries the raw Codex parent recorded by an older host.
+        history[SESSIONS - 2].1.id = LEAD.into();
+        let guardian = &mut history[SESSIONS - 1].1;
+        guardian.id = GUARDIAN.into();
+        guardian.title = "Earlier title".into();
+        guardian.detail = json!({"row": {"id": GUARDIAN, "parentThreadId": LEAD,
+            "threadSource": "guardian_review"}});
+        let mut live_guardian = guardian.clone();
+        live_guardian.title = "Guardian review".into();
+        live_guardian.detail = Value::Null;
         self.catalog.receive_fixture_event(
-            ox_desk_core::live_catalog::LiveCatalogEvent::Replace(scope.clone(), vec![lead]),
+            ox_desk_core::live_catalog::LiveCatalogEvent::Replace(
+                scope.clone(),
+                vec![history[499].1.clone(), live_guardian],
+            ),
             cx,
         );
         let list = self.projects_ui.scroll_fixture_history(history);
-        let project_rows = self.project_threads(&self.directory.defined.as_ref().unwrap()[0]);
-        let child = project_rows
-            .iter()
-            .find(|row| row.id == "history-500")
-            .unwrap();
-        assert!(!child.live);
-        assert_eq!(child.role, crate::session_tree::Role::Subagent);
-        assert_eq!(
-            child.parent_hint.as_deref(),
-            Some("Under Historical conversation 499")
-        );
+        self.navigate(Screen::Projects, window, cx);
+        self.after_list_frame(window, cx, move |app, window, cx| {
+            app.assert_guardian_collapsed();
+            let activity = app.projects_ui.fixture_activity();
+            let guardian = activity.iter().find(|row| row.id == GUARDIAN).unwrap();
+            assert!(guardian.live);
+            assert_eq!(guardian.role, crate::session_tree::Role::Subagent);
+            assert_eq!(guardian.title, "Guardian review");
+            assert_eq!(activity.iter().filter(|row| row.id == GUARDIAN).count(), 1);
+            let child = activity.iter().find(|row| row.id == "history-500").unwrap();
+            assert!(!child.live);
+            assert_eq!(child.role, crate::session_tree::Role::Subagent);
+            assert_eq!(
+                child.parent_hint.as_deref(),
+                Some("Under Historical conversation 499")
+            );
+
+            app.toggle_recent_branch((scope.clone(), LEAD.into()), false, cx);
+            app.after_list_frame(window, cx, move |app, window, cx| {
+                app.assert_guardian_expanded();
+                app.toggle_recent_branch((scope.clone(), LEAD.into()), true, cx);
+                app.check_guardian_search(scope, list, window, cx);
+            });
+        });
+    }
+
+    fn check_guardian_search(
+        &mut self,
+        scope: Scope,
+        list: ListState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog.fixture_search("Guardian review", window, cx);
+        self.after_list_frame(window, cx, move |app, window, cx| {
+            assert_eq!(
+                app.fixture_recent_rows(),
+                [(LEAD.into(), 0), (GUARDIAN.into(), 1)]
+            );
+            app.catalog.clear_search(window, cx);
+            cx.notify();
+            app.after_list_frame(window, cx, move |app, window, cx| {
+                app.assert_guardian_collapsed();
+                app.check_project_scroll(scope, list, window, cx);
+            });
+        });
+    }
+
+    fn assert_guardian_expanded(&self) {
+        let rows = self.fixture_recent_rows();
+        let lead = rows.iter().position(|(id, _)| id == LEAD).unwrap();
+        assert_eq!(rows[lead], (LEAD.into(), 0));
+        assert_eq!(rows[lead + 1], (GUARDIAN.into(), 1));
+        assert_eq!(rows.iter().filter(|(id, _)| id == GUARDIAN).count(), 1);
+    }
+
+    fn assert_guardian_collapsed(&self) {
+        let rows = self.fixture_recent_rows();
+        assert!(rows.iter().any(|(id, depth)| id == LEAD && *depth == 0));
+        assert!(!rows.iter().any(|(id, _)| id == GUARDIAN));
+    }
+
+    fn after_list_frame(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        check: impl FnOnce(&mut Mobile, &mut Window, &mut Context<Mobile>) + 'static,
+    ) {
+        let entity = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            entity
+                .upgrade()
+                .unwrap()
+                .update(cx, |app, cx| check(app, window, cx));
+        });
+    }
+
+    fn check_project_scroll(
+        &mut self,
+        scope: Scope,
+        list: ListState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         BUILT.with(|built| built.set(Some((0, 0))));
-        self.open_project_screen(project.into(), window, cx);
+        self.open_project_screen(PROJECT.into(), window, cx);
         let view = cx.weak_entity();
         window.on_next_frame(move |window, _| {
             window.on_next_frame(move |window, _| {
@@ -211,7 +302,15 @@ impl Mobile {
                     assert!(list.bounds_for_item(SESSIONS / 2).is_some());
                     eprintln!("OX Mobile Project Hub built {count} initial rows and {middle} midpoint rows for {SESSIONS} historical sessions");
                     view.upgrade().unwrap().update(cx, |app, cx| {
-                        app.check_hub_archive(scope, list, window, cx);
+                        app.assert_guardian_collapsed();
+                        app.toggle_recent_branch((scope.clone(), LEAD.into()), false, cx);
+                        app.toggle_recent_branch((scope.clone(), "history-499".into()), false, cx);
+                        app.after_list_frame(window, cx, move |app, window, cx| {
+                            app.assert_guardian_expanded();
+                            assert!(app.fixture_recent_rows().contains(&("history-500".into(), 1)));
+                            eprintln!("OX Mobile nested Guardian review under its lead on Home, in search and in Project Hub");
+                            app.check_hub_archive(scope, list, window, cx);
+                        });
                     });
                 });
             });

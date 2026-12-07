@@ -1205,11 +1205,17 @@ impl Render for Hosts {
             page = page.child(kit::small(p, "Contacting host…"));
         }
         if !self.notice.is_empty() {
-            page = page.child(kit::banner_tone(
+            page = page.child(kit::banner_tone_dismiss(
                 p,
                 "host-management-result",
+                "host-management-result-dismiss",
                 if self.failed { p.error } else { p.success },
                 self.notice.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.notice.clear();
+                    s.failed = false;
+                    cx.notify();
+                }),
             ));
         }
         if machines != 0 {

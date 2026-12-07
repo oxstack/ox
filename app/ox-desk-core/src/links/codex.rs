@@ -78,10 +78,13 @@ impl Link {
                     if output.read_until(b'\n', &mut bytes)? == 0 {
                         return Ok(());
                     }
-                    output_event(LinkEvent::Frame(Frame::decode(&bytes, |id| match id {
-                        RequestId::Number(n) => reading.lock().unwrap().remove(n),
-                        RequestId::Text(_) => None,
-                    })?));
+                    output_event(LinkEvent::Frame(Frame::decode_local(
+                        &bytes,
+                        |id| match id {
+                            RequestId::Number(n) => reading.lock().unwrap().remove(n),
+                            RequestId::Text(_) => None,
+                        },
+                    )?));
                 }
             })();
             let _ = read_close.send(

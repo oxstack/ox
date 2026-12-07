@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -214,10 +215,21 @@ def run(args):
             "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
             "OX_NO_BACKGROUND_UPDATE": "1",
         }
+        def save_host_errors():
+            state_dir = env.get("OX_HOST_STATE_DIR")
+            if state_dir:
+                errors = Path(state_dir) / "errors.log"
+                if errors.is_file():
+                    shutil.copy2(errors, artifacts / "host-errors.log")
+
+        stack.callback(save_host_errors)
         host_log = stack.enter_context((artifacts / "host.log").open("wb"))
         process = stack.enter_context(session_host(args.host.resolve(), root, env, host_log))
         state = Path(env["OX_HOST_STATE_DIR"])
-        wait(lambda: admin_socket(state).exists())
+        # Wait for the admin listener to answer before enabling iroh; bind()
+        # exposes the socket path before accept() runs.
+        wait(lambda: admin_socket(state).exists() and admin(state, {"type": "status"}, timeout=4),
+             seconds=20)
         origin, address = key_on(state)
         sockets = address.split("@", 1)[1].split(",")
         loopback = next((sock for sock in sockets if sock.startswith("127.0.0.1:")), None)

@@ -3,7 +3,9 @@
 pub(super) use ox_desk_core::host_protocol::{read_frame, write_frame};
 use ox_desk_core::{
     actions::Action,
-    host_protocol::{ApprovalRef, Client, ProcessView, Scope, ScopeState, Server, VERSION},
+    host_protocol::{
+        ApprovalRef, Client, ProcessView, Scope, ScopeState, Server, SessionView, VERSION,
+    },
     links::LinkEvent,
     store::{Route, Store, ThreadRow, replica},
 };
@@ -693,7 +695,37 @@ impl HostLink {
         .attach(scope, input, socket, receive)
     }
 }
-pub(crate) type CatalogResult = (Vec<(Scope, ThreadRow)>, Vec<String>);
+/// A historical session and the coordinates the host verified while reading it.
+pub(crate) struct DiscoveredSession {
+    pub scope: Scope,
+    pub row: ThreadRow,
+    pub origin: Option<Box<ox_desk_core::origin::Origin>>,
+    pub available: bool,
+}
+
+impl DiscoveredSession {
+    pub(crate) fn from_view(scope: &Scope, view: SessionView) -> Option<Self> {
+        let row = replica::row(&view)?;
+        let origin = view
+            .detail
+            .get("origin")
+            .and_then(|stamp| serde_json::from_value(stamp.clone()).ok());
+        Some(Self {
+            scope: scope.clone(),
+            row,
+            origin,
+            available: view.capabilities.iter().any(|cap| cap == "open"),
+        })
+    }
+}
+
+impl From<DiscoveredSession> for (Scope, ThreadRow) {
+    fn from(session: DiscoveredSession) -> Self {
+        (session.scope, session.row)
+    }
+}
+
+pub(crate) type CatalogResult<Row = DiscoveredSession> = (Vec<Row>, Vec<String>);
 impl HostLink {
     /// Re-read the target's checkouts and routes when choosing a shared project.
     pub(crate) fn check_project(
@@ -889,7 +921,10 @@ impl HostLink {
     pub(crate) fn discover(&self) -> io::Result<CatalogResult> {
         self.discover_rows(false)
     }
-    pub(crate) fn discover_rows(&self, available_only: bool) -> io::Result<CatalogResult> {
+    pub(crate) fn discover_rows<Row: From<DiscoveredSession>>(
+        &self,
+        available_only: bool,
+    ) -> io::Result<CatalogResult<Row>> {
         let (mut input, mut socket, _, _) = self.handshake()?;
         write_frame(
             &mut socket,
@@ -907,12 +942,10 @@ impl HostLink {
                     rows: page,
                 } if id == "catalog" => {
                     rows.extend(
-                        page.iter()
-                            .filter(|view| {
-                                !available_only || view.capabilities.iter().any(|c| c == "open")
-                            })
-                            .filter_map(replica::row)
-                            .map(|row| (scope.clone(), row)),
+                        page.into_iter()
+                            .filter_map(|view| DiscoveredSession::from_view(&scope, view))
+                            .filter(|session| !available_only || session.available)
+                            .map(Row::from),
                     );
                 }
                 Server::DiscoveredEnd { id, errors, .. } if id == "catalog" => {
