@@ -144,13 +144,16 @@ pub fn changes(path: &Path) -> Result<Changes, String> {
 /// `YYYY-MM-DD-<8 hex>`. Uncommitted changes in `project` are never copied.
 pub fn create(project: &Path, name: Option<&str>) -> Result<Created, String> {
     let repo = repo_root(project)?;
-    let base = run(&repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-        .map_err(|_| {
-            "This repository has no commits yet. Make one before starting a session in a new worktree."
-                .to_owned()
-        })?
-        .trim()
-        .to_owned();
+    let base = run(
+        &repo,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .map_err(|_| {
+        "This repository has no commits yet. Make one before starting a session in a new worktree."
+            .to_owned()
+    })?
+    .trim()
+    .to_owned();
     if base.is_empty() {
         return Err(
             "This repository has no commits yet. Make one before starting a session in a new worktree."
@@ -165,8 +168,7 @@ pub fn create(project: &Path, name: Option<&str>) -> Result<Created, String> {
     if root.parent() == Some(repo.as_path()) {
         exclude(&repo)?;
     }
-    fs::create_dir_all(&root)
-        .map_err(|e| format!("OX could not make {}: {e}", root.display()))?;
+    fs::create_dir_all(&root).map_err(|e| format!("OX could not make {}: {e}", root.display()))?;
     for attempt in 0..10 {
         let slug = if attempt == 0 {
             wanted.clone()
@@ -185,11 +187,7 @@ pub fn create(project: &Path, name: Option<&str>) -> Result<Created, String> {
             .output()
             .map_err(|e| format!("OX could not start git: {e}"))?;
         if output.status.success() {
-            return Ok(Created {
-                path,
-                branch,
-                base,
-            });
+            return Ok(Created { path, branch, base });
         }
         return Err(format!(
             "Git could not make the worktree: {}",
@@ -233,7 +231,11 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
             "{} has {} uncommitted or untracked {}; commit or remove them first, or remove it with --force.",
             canonical.display(),
             changes.dirty,
-            if changes.dirty == 1 { "entry" } else { "entries" }
+            if changes.dirty == 1 {
+                "entry"
+            } else {
+                "entries"
+            }
         ));
     }
     if !force && changes.ignored > 0 {
@@ -241,7 +243,11 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
             "{} holds {} ignored {} (build output, a local .env or a database) that Git would delete with it. Remove it with --force to discard them.",
             canonical.display(),
             changes.ignored,
-            if changes.ignored == 1 { "file" } else { "files" }
+            if changes.ignored == 1 {
+                "file"
+            } else {
+                "files"
+            }
         ));
     }
     let mut command = git(&repo);
@@ -273,8 +279,7 @@ fn exclude(repo: &Path) -> Result<(), String> {
         repo.join(common)
     };
     let info = common.join("info");
-    fs::create_dir_all(&info)
-        .map_err(|e| format!("OX could not make {}: {e}", info.display()))?;
+    fs::create_dir_all(&info).map_err(|e| format!("OX could not make {}: {e}", info.display()))?;
     let path = info.join("exclude");
     let existing = fs::read_to_string(&path).unwrap_or_default();
     if existing.lines().any(|line| line.trim() == EXCLUDE_RULE) {
@@ -440,10 +445,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
         fs::create_dir_all(&root).unwrap();
-        git(&root)
-            .args(["init", "-q", "."])
-            .status()
-            .unwrap();
+        git(&root).args(["init", "-q", "."]).status().unwrap();
         git(&root)
             .args([
                 "-c",
@@ -463,7 +465,12 @@ mod tests {
 
     fn git_ok(dir: &Path, args: &[&str]) -> String {
         let out = git(dir).args(args).output().unwrap();
-        assert!(out.status.success(), "{:?}: {}", args, first_line(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{:?}: {}",
+            args,
+            first_line(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     }
 
@@ -474,10 +481,7 @@ mod tests {
         assert_eq!(made.branch, "ox/fix-login");
         assert_eq!(made.path, repo.join(".worktrees/fix-login"));
         assert!(made.path.is_dir());
-        assert_eq!(
-            git_ok(&made.path, &["rev-parse", "HEAD"]).trim(),
-            made.base
-        );
+        assert_eq!(git_ok(&made.path, &["rev-parse", "HEAD"]).trim(), made.base);
         assert_eq!(
             git_ok(&made.path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
             "ox/fix-login"
@@ -501,7 +505,11 @@ mod tests {
         assert_eq!(slug.len(), 19, "{slug}");
         assert_eq!(slug.chars().filter(|c| *c == '-').count(), 3, "{slug}");
         assert!(
-            slug.split('-').last().unwrap().chars().all(|c| c.is_ascii_hexdigit()),
+            slug.rsplit('-')
+                .next()
+                .unwrap()
+                .chars()
+                .all(|c| c.is_ascii_hexdigit()),
             "{slug}"
         );
     }
@@ -604,7 +612,14 @@ mod tests {
         let path = repo.join("elsewhere");
         git_ok(
             &repo,
-            &["worktree", "add", "-q", "-b", "feature", path.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                path.to_str().unwrap(),
+            ],
         );
         let refused = remove(&repo, &path, false).unwrap_err();
         assert!(refused.contains("not created by OX"), "{refused}");
@@ -626,7 +641,10 @@ mod tests {
         create(&repo, Some("b")).unwrap();
         let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert_eq!(
-            exclude.lines().filter(|l| l.trim() == "/.worktrees/").count(),
+            exclude
+                .lines()
+                .filter(|l| l.trim() == "/.worktrees/")
+                .count(),
             1,
             "{exclude}"
         );
@@ -637,7 +655,10 @@ mod tests {
     fn a_detached_worktree_is_listed_without_a_branch() {
         let (_tmp, repo) = repo();
         let path = repo.join("detached");
-        git_ok(&repo, &["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+        git_ok(
+            &repo,
+            &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+        );
         let all = list(&repo).unwrap();
         let found = all.iter().find(|w| w.path == path).unwrap();
         assert_eq!(found.branch, None);

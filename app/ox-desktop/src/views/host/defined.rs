@@ -747,6 +747,7 @@ impl Host {
                 .map_or_else(|| "This computer".to_owned(), |h| h.name.clone()),
             routes: defined.routes.clone(),
             worker_rules: defined.worker_rules,
+            worktrees: defined.worktrees,
             others: defined.projects.clone(),
             revision: defined.revision,
         };

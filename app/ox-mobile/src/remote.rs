@@ -611,6 +611,100 @@ pub(crate) fn new_scratch(client: PairedClient) -> io::Result<PathBuf> {
     }
 }
 
+/// Ask the paired host for a Git worktree of `project`, started from its committed
+/// `HEAD`. The path it returns is an ordinary checkout for the next subscribe.
+pub(crate) fn new_worktree(client: PairedClient, project: PathBuf) -> io::Result<PathBuf> {
+    let mut link = Link::open(&client)?;
+    if !link.directory.support.worktrees {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This host cannot start a thread in a worktree. Update OX on the host, then try again.",
+        ));
+    }
+    let id = request_id("mobile-worktree")?;
+    write_frame(
+        &mut link.socket,
+        &Client::NewWorktree {
+            id: id.clone(),
+            project,
+            name: None,
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::Worktree { id: got, path, .. } if got == id => return Ok(path),
+            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every worktree of the repository `project` belongs to, and what each holds.
+pub(crate) fn worktrees(
+    client: PairedClient,
+    project: PathBuf,
+) -> io::Result<Vec<ox_desk_core::host_protocol::WorktreeInfo>> {
+    let mut link = Link::open(&client)?;
+    if !link.directory.support.worktrees {
+        return Ok(Vec::new());
+    }
+    let id = request_id("mobile-worktrees")?;
+    write_frame(
+        &mut link.socket,
+        &Client::Worktrees {
+            id: id.clone(),
+            project,
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::Worktrees { id: got, worktrees } if got == id => return Ok(worktrees),
+            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Remove one worktree, keeping its branch. `force` discards uncommitted and ignored
+/// files in it.
+pub(crate) fn remove_worktree(
+    client: PairedClient,
+    project: PathBuf,
+    path: PathBuf,
+    force: bool,
+) -> io::Result<()> {
+    let mut link = Link::open(&client)?;
+    if !link.directory.support.worktrees {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This host cannot remove worktrees. Update OX on the host, then try again.",
+        ));
+    }
+    let id = request_id("mobile-worktree-remove")?;
+    write_frame(
+        &mut link.socket,
+        &Client::RemoveWorktree {
+            id: id.clone(),
+            project,
+            path,
+            force,
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::WorktreeRemoved { id: got, .. } if got == id => return Ok(()),
+            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Read a bounded preview of a workspace file or directory from the paired host.
 pub(crate) fn read_workspace_file(
     client: PairedClient,

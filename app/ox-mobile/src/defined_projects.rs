@@ -9,7 +9,7 @@ use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
     host_protocol::{
         NEW_THREAD_ROUTE, PROJECT_WORKER_RULES, PROJECTS, PROJECTS_REPAIR, Project, ProjectEdit,
-        ProjectPlacement, ProjectResults, ProjectWorkers, SCRATCH, Scope,
+        ProjectPlacement, ProjectResults, ProjectWorkers, SCRATCH, Scope, WORKTREES,
     },
     modes::Level,
     projects,
@@ -78,6 +78,9 @@ pub(crate) struct Support {
     /// The host stores a default route for new threads. Without it Settings
     /// shows no default and New thread uses the last route, as before.
     pub new_thread_route: bool,
+    /// The host makes Git worktrees for sessions (`WORKTREES`) and stores where a
+    /// project's new sessions start.
+    pub worktrees: bool,
 }
 
 pub(crate) fn support(capabilities: &[String]) -> Support {
@@ -88,6 +91,7 @@ pub(crate) fn support(capabilities: &[String]) -> Support {
         scratch: has(SCRATCH),
         repair: has(PROJECTS) && has(PROJECTS_REPAIR),
         new_thread_route: has(PROJECTS) && has(NEW_THREAD_ROUTE),
+        worktrees: has(PROJECTS) && has(WORKTREES),
     }
 }
 
@@ -404,6 +408,22 @@ fn update(project: &str) -> ProjectEdit {
         repository: None,
         folders: None,
         workers: None,
+        new_session: None,
+    }
+}
+
+/// Where a project's new sessions start.
+pub(crate) fn set_new_session(
+    project: &str,
+    start: ox_desk_core::host_protocol::SessionStart,
+) -> ProjectEdit {
+    ProjectEdit::Update {
+        project: project.to_owned(),
+        name: None,
+        repository: None,
+        folders: None,
+        workers: None,
+        new_session: Some(start),
     }
 }
 
@@ -779,6 +799,7 @@ mod tests {
             folders: folders.iter().map(PathBuf::from).collect(),
             pinned_at: None,
             workers: None,
+            new_session: None,
             yolo_grant_folders: Vec::new(),
         }
     }

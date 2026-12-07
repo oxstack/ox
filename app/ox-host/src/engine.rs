@@ -1585,8 +1585,7 @@ impl Engine {
                                 None,
                                 Server::Error {
                                     id: Some(key),
-                                    message: "This project is not available on this host."
-                                        .into(),
+                                    message: "This project is not available on this host.".into(),
                                 },
                             )
                         } else {
@@ -1648,10 +1647,7 @@ impl Engine {
                             }
                         } else {
                             match crate::worktrees::list(&project) {
-                                Ok(worktrees) => Server::Worktrees {
-                                    id: key,
-                                    worktrees,
-                                },
+                                Ok(worktrees) => Server::Worktrees { id: key, worktrees },
                                 Err(message) => Server::Error {
                                     id: Some(key),
                                     message,
@@ -1700,16 +1696,15 @@ impl Engine {
                                 None,
                                 Server::Error {
                                     id: Some(key),
-                                    message: "This project is not available on this host."
-                                        .into(),
+                                    message: "This project is not available on this host.".into(),
                                 },
                             )
                         } else {
                             match crate::worktrees::remove(&project, &path, force) {
-                                Ok(()) => (Some(path.clone()), Server::WorktreeRemoved {
-                                    id: key,
-                                    path,
-                                }),
+                                Ok(()) => (
+                                    Some(path.clone()),
+                                    Server::WorktreeRemoved { id: key, path },
+                                ),
                                 Err(message) => (
                                     None,
                                     Server::Error {

@@ -11,7 +11,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{Root, input::InputState};
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
-    host_protocol::{Project, ProjectEdit, ProjectResults},
+    host_protocol::{Project, ProjectEdit, ProjectResults, SessionStart},
     modes::Level,
     store::Route,
 };
@@ -25,6 +25,8 @@ pub(crate) struct Target {
     pub routes: Vec<Route>,
     /// The host takes worker rules (`PROJECT_WORKER_RULES`).
     pub worker_rules: bool,
+    /// The host makes Git worktrees for sessions (`host_protocol::WORKTREES`).
+    pub worktrees: bool,
     /// Every project the host defines, to name a folder's current owner.
     pub others: Vec<Project>,
     /// The revision of the host's projects those come from.
@@ -83,6 +85,13 @@ struct Editor {
     name: Entity<InputState>,
     repository: Entity<InputState>,
     form: Form,
+    /// Where the project's new sessions start, as this window has it.
+    new_session: SessionStart,
+    /// The repository's worktrees, and what each holds.
+    worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
+    worktrees_error: Option<String>,
+    /// A worktree the person asked to remove that holds uncommitted or ignored files.
+    confirming: Option<PathBuf>,
     /// The rules as the editor opened them, to tell what this person changed.
     opened: Form,
     fields: Fields,
@@ -139,7 +148,7 @@ impl Editor {
             minutes: field(&form.default_max_minutes, "Not set", w, cx),
             per_parent: field(&form.max_per_parent, "Not set", w, cx),
         };
-        Self {
+        let mut editor = Self {
             title,
             name: field(
                 project.as_ref().map_or("", |p| p.name.as_str()),
@@ -156,6 +165,10 @@ impl Editor {
                 w,
                 cx,
             ),
+            new_session: project
+                .as_ref()
+                .and_then(|p| p.new_session)
+                .unwrap_or_default(),
             session: crate::defined::Session {
                 opened: project.clone(),
                 project,
@@ -169,8 +182,74 @@ impl Editor {
             fields,
             busy: false,
             error: None,
+            worktrees: Vec::new(),
+            worktrees_error: None,
+            confirming: None,
             saved,
+        };
+        editor.reload_worktrees(w, cx);
+        editor
+    }
+
+    /// The checkout whose repository holds this project's worktrees.
+    fn source(&self) -> Option<PathBuf> {
+        self.session.folders.first().cloned()
+    }
+
+    fn reload_worktrees(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.target.worktrees {
+            return;
         }
+        let Some(source) = self.source() else {
+            return;
+        };
+        let link = self.target.link.clone();
+        let task = cx.background_spawn(async move { link.worktrees(&source) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, _, cx| {
+                match result {
+                    Ok(worktrees) => {
+                        s.worktrees = worktrees;
+                        s.worktrees_error = None;
+                    }
+                    Err(e) => s.worktrees_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_worktree(
+        &mut self,
+        path: PathBuf,
+        force: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.source() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.confirming = None;
+        let link = self.target.link.clone();
+        let task = cx.background_spawn(async move { link.remove_worktree(&source, &path, force) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                s.busy = false;
+                if let Err(e) = result {
+                    s.worktrees_error = Some(e.to_string());
+                }
+                s.reload_worktrees(w, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The rules as the fields hold them now.
@@ -263,13 +342,14 @@ impl Editor {
                 } else {
                     None
                 };
-                match crate::defined::changes(
+                match crate::defined::changes_with_sessions(
                     opened,
                     current,
                     &name,
                     &repository,
                     self.session.folders.clone(),
                     workers,
+                    Some(self.new_session),
                 ) {
                     Ok(Some(edit)) => Ok(edit),
                     Ok(None) => {
@@ -556,6 +636,115 @@ impl Render for Editor {
             && let Some(repo) = &project.repository
         {
             panel = panel.child(small(p, format!("Repository · {repo}")));
+        }
+        if self.target.worktrees {
+            panel = panel
+                .child(crate::preferences::layout::section(p, "New sessions"))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(choice_button(
+                            p,
+                            "session-start-checkout",
+                            "Project checkout",
+                            self.new_session == SessionStart::Checkout,
+                            !self.busy,
+                            cx.listener(|s, _, _, cx| {
+                                s.new_session = SessionStart::Checkout;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(choice_button(
+                            p,
+                            "session-start-worktree",
+                            "New worktree",
+                            self.new_session == SessionStart::Worktree,
+                            !self.busy,
+                            cx.listener(|s, _, _, cx| {
+                                s.new_session = SessionStart::Worktree;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(small(
+                    p,
+                    "A worktree starts from HEAD on a branch ox/… under .worktrees/. Uncommitted changes are not copied into it.",
+                ));
+            let linked: Vec<_> = self.worktrees.iter().filter(|w| !w.main).cloned().collect();
+            if let Some(error) = &self.worktrees_error {
+                panel = panel.child(div().text_color(rgb(p.error)).child(error.clone()));
+            }
+            if !linked.is_empty() {
+                panel = panel.child(crate::preferences::layout::section(p, "Worktrees"));
+            }
+            for worktree in linked {
+                let name = worktree
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| worktree.path.display().to_string());
+                let branch = worktree.branch.clone().unwrap_or_else(|| "detached".into());
+                let state = match (worktree.dirty, worktree.ignored) {
+                    (0, 0) => "clean".to_owned(),
+                    (dirty, 0) => format!("{dirty} uncommitted"),
+                    (0, ignored) => format!("{ignored} ignored files"),
+                    (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
+                };
+                let clean = worktree.dirty == 0 && worktree.ignored == 0;
+                let confirming = self.confirming.as_deref() == Some(worktree.path.as_path());
+                let path = worktree.path.clone();
+                let for_remove = path.clone();
+                let for_force = path.clone();
+                let line = row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{name} · {branch} · {state}")),
+                    )
+                    .when(!confirming && !self.busy, |r| {
+                        r.child(button(
+                            p,
+                            SharedString::from(format!("worktree-remove-{name}")),
+                            "Remove",
+                            false,
+                            true,
+                            cx.listener(move |s, _, w, cx| {
+                                if clean {
+                                    s.remove_worktree(for_remove.clone(), false, w, cx);
+                                } else {
+                                    s.confirming = Some(for_remove.clone());
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .when(confirming, |r| {
+                        r.child(danger_button(
+                            p,
+                            SharedString::from(format!("worktree-force-{name}")),
+                            "Remove anyway",
+                            !self.busy,
+                            cx.listener(move |s, _, w, cx| {
+                                s.remove_worktree(for_force.clone(), true, w, cx);
+                            }),
+                        ))
+                        .child(button(
+                            p,
+                            SharedString::from(format!("worktree-keep-{name}")),
+                            "Keep",
+                            false,
+                            !self.busy,
+                            cx.listener(|s, _, _, cx| {
+                                s.confirming = None;
+                                cx.notify();
+                            }),
+                        ))
+                    });
+                panel = panel.child(line);
+            }
         }
         panel = panel.child(crate::preferences::layout::section(p, "Folders"));
         if self.session.folders.is_empty() {

@@ -25,7 +25,6 @@ mod help;
 mod host_lifetime;
 mod managed_install;
 mod memory_cli;
-mod worktree_cli;
 mod native;
 mod opencode;
 mod opencode_host_protocol;
@@ -48,6 +47,7 @@ mod worker_checkout;
 mod worker_cli;
 mod worker_placement;
 mod workers;
+mod worktree_cli;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;

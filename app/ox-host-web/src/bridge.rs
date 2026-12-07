@@ -408,9 +408,7 @@ impl Access {
                         .iter()
                         .any(|s| &s.project == project)
             }
-            Client::Worktrees { id, project }
-                if self.ready && !id.is_empty() && id.len() <= 96 =>
-            {
+            Client::Worktrees { id, project } if self.ready && !id.is_empty() && id.len() <= 96 => {
                 self.projects.contains(project)
                     || app
                         .discovered
@@ -421,11 +419,7 @@ impl Access {
             }
             Client::RemoveWorktree {
                 id, project, path, ..
-            } if self.ready
-                && !id.is_empty()
-                && id.len() <= 96
-                && !path.as_os_str().is_empty() =>
-            {
+            } if self.ready && !id.is_empty() && id.len() <= 96 && !path.as_os_str().is_empty() => {
                 self.projects.contains(project)
                     || app
                         .discovered

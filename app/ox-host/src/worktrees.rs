@@ -36,4 +36,3 @@ pub(crate) fn list(project: &Path) -> Result<Vec<WorktreeInfo>, String> {
 pub(crate) fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
     ox_worktree::remove(project, path, force)
 }
-

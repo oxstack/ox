@@ -17,7 +17,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, RelayError> {
 
 fn run_in(args: &[OsString], cwd: &Path) -> Result<u8, RelayError> {
     let (command, rest) = match args.first().and_then(|a| a.to_str()) {
-        None => ("list", &args[..]),
+        None => ("list", args),
         Some("-h" | "--help" | "help") => {
             usage();
             return Ok(0);
@@ -37,7 +37,10 @@ fn run_in(args: &[OsString], cwd: &Path) -> Result<u8, RelayError> {
     let mut force = false;
     let mut name: Option<String> = None;
     let mut path: Option<PathBuf> = None;
-    let mut args = rest.iter().map(|a| a.to_string_lossy().into_owned()).peekable();
+    let mut args = rest
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-C" => {
@@ -54,7 +57,9 @@ fn run_in(args: &[OsString], cwd: &Path) -> Result<u8, RelayError> {
             other if command == "new" && name.is_none() => name = Some(other.to_owned()),
             other if command == "rm" && path.is_none() => path = Some(PathBuf::from(other)),
             other => {
-                return Err(format!("Unexpected argument {other} for `ox worktree {command}`.").into());
+                return Err(
+                    format!("Unexpected argument {other} for `ox worktree {command}`.").into(),
+                );
             }
         }
     }
@@ -210,7 +215,11 @@ mod tests {
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn repo() -> (tempfile::TempDir, PathBuf) {
@@ -239,18 +248,10 @@ mod tests {
         let path = root.join(".worktrees/fix-login");
         assert!(path.is_dir());
         fs::write(path.join("notes.txt"), "x").unwrap();
-        let error = run_in(
-            &args(&["rm", path.to_str().unwrap()]),
-            &root,
-        )
-        .unwrap_err();
+        let error = run_in(&args(&["rm", path.to_str().unwrap()]), &root).unwrap_err();
         assert!(error.to_string().contains("uncommitted"));
         assert!(path.is_dir());
-        run_in(
-            &args(&["rm", path.to_str().unwrap(), "--force"]),
-            &root,
-        )
-        .unwrap();
+        run_in(&args(&["rm", path.to_str().unwrap(), "--force"]), &root).unwrap();
         assert!(!path.exists());
     }
 
