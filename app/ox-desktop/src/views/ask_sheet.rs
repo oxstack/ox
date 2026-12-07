@@ -353,10 +353,9 @@ impl Workbench {
                         }),
                     ));
                 }
-            } else if super::terminal_review::paired_approval_candidate(
-                store.profile().route.runtime,
-                command,
-            ) {
+            } else if ask.questions.is_empty()
+                && ox_host_web::terminal_command::approved_sudo(command).is_some()
+            {
                 let (thread, id, token) = (thread.clone(), id.clone(), token.to_owned());
                 footer = footer.child(button(
                     p,

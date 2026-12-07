@@ -1,8 +1,18 @@
 //! Identify a literal sudo invocation eligible for a reviewed terminal handoff.
 
+use ox_desk_core::asks::CommandApproval;
+use std::path::Path;
+
+/// Only use an execution directory from the runtime's approval. The path
+/// belongs to the execution host, so its existence is checked there.
+pub fn approved_sudo(approval: &CommandApproval) -> Option<(&Path, Vec<String>)> {
+    let cwd = approval.cwd.as_deref().filter(|cwd| cwd.is_absolute())?;
+    Some((cwd, reviewed_sudo(&approval.command)?))
+}
+
 /// A paired command handoff deliberately supports literal sudo invocations
 /// only. The execution host resolves and displays the executable before Run.
-pub fn reviewed_sudo(command: &str) -> Option<Vec<String>> {
+fn reviewed_sudo(command: &str) -> Option<Vec<String>> {
     let words = literal_words(command)?;
     let argv = match words.as_slice() {
         [shell, option, script]
@@ -79,7 +89,7 @@ fn literal_words(script: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::reviewed_sudo;
+    use super::{CommandApproval, approved_sudo, reviewed_sudo};
 
     #[test]
     fn accepts_literal_sudo_and_preserves_argument_boundaries() {
@@ -91,6 +101,22 @@ mod tests {
             reviewed_sudo(r#"sudo printf 'x; y'"#).unwrap(),
             ["sudo", "printf", "x; y"]
         );
+    }
+
+    #[test]
+    fn handoff_requires_an_absolute_execution_directory_from_the_approval() {
+        let mut approval = CommandApproval {
+            command: "sudo id".into(),
+            cwd: None,
+            decline: 0,
+        };
+        assert!(approved_sudo(&approval).is_none());
+        approval.cwd = Some("relative".into());
+        assert!(approved_sudo(&approval).is_none());
+        approval.cwd = Some("/host/project".into());
+        let (cwd, argv) = approved_sudo(&approval).unwrap();
+        assert_eq!(cwd, std::path::Path::new("/host/project"));
+        assert_eq!(argv, ["sudo", "id"]);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Bind a paired terminal preview to one live approval on its execution host.
 use super::{App, bridge};
-use crate::terminal_command::reviewed_sudo;
+use crate::terminal_command::approved_sudo;
 use ox_desk_core::{
     actions::Action,
     asks::CommandApproval,
     host_protocol::{Client, Scope, Server, VERSION},
-    runtime::{RequestId, Runtime},
+    runtime::RequestId,
 };
 use ox_pty::TerminalCommand;
 use serde::Deserialize;
@@ -87,8 +87,7 @@ impl Approval {
         ask: RequestId,
         token: String,
     ) -> io::Result<(Self, PathBuf, TerminalCommand)> {
-        if scope.route.runtime != Runtime::Codex
-            || !scope.project.is_absolute()
+        if !scope.project.is_absolute()
             || thread.is_empty()
             || thread.len() > 512
             || token.is_empty()
@@ -203,13 +202,8 @@ fn find_command<'a>(
 }
 
 fn executable(approval: &CommandApproval) -> io::Result<(PathBuf, TerminalCommand)> {
-    let argv = reviewed_sudo(&approval.command).ok_or_else(unavailable)?;
-    let cwd = approval
-        .cwd
-        .as_ref()
-        .filter(|path| path.is_absolute())
-        .ok_or_else(unavailable)?
-        .canonicalize()?;
+    let (cwd, argv) = approved_sudo(approval).ok_or_else(unavailable)?;
+    let cwd = cwd.canonicalize()?;
     if !cwd.is_dir() {
         return Err(unavailable());
     }

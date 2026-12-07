@@ -10,7 +10,7 @@ use gpui::*;
 use ox_desk_core::{
     host_protocol::{Scope, Server},
     links::LinkEvent,
-    runtime::{RequestId, Runtime},
+    runtime::RequestId,
     transcript::{Entry, ItemKey, item::Item},
 };
 use ox_host_web::terminal_protocol::OpenTerminal;
@@ -291,15 +291,6 @@ pub(super) struct InlineTerminal {
     expanded: bool,
 }
 
-pub(super) fn paired_approval_candidate(
-    runtime: Runtime,
-    command: &ox_desk_core::asks::CommandApproval,
-) -> bool {
-    runtime == Runtime::Codex
-        && command.cwd.as_ref().is_some_and(|cwd| cwd.is_absolute())
-        && ox_host_web::terminal_command::reviewed_sudo(&command.command).is_some()
-}
-
 pub(super) struct Pending {
     thread: String,
     receipt: String,
@@ -462,8 +453,9 @@ impl Workbench {
             && store.asks().iter().any(|ask| {
                 ask.id == id
                     && ask.thread.as_ref() == Some(&thread)
+                    && ask.questions.is_empty()
                     && ask.command.as_ref().is_some_and(|command| {
-                        paired_approval_candidate(store.profile().route.runtime, command)
+                        ox_host_web::terminal_command::approved_sudo(command).is_some()
                     })
             });
         if !valid {

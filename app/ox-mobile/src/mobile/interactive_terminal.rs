@@ -5,8 +5,8 @@ use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Styled as _, Window, div, px,
 };
-use ox_desk_core::{asks::Ask, host_protocol::Scope, runtime::Runtime};
-use ox_host_web::{terminal_command::reviewed_sudo, terminal_protocol::OpenTerminal};
+use ox_desk_core::{asks::Ask, host_protocol::Scope};
+use ox_host_web::{terminal_command::approved_sudo, terminal_protocol::OpenTerminal};
 
 pub(super) struct InlineTerminal {
     pairing: String,
@@ -31,17 +31,14 @@ impl Mobile {
     fn terminal_review_for(&self, ask: &Ask) -> Option<ReviewedAsk> {
         if self.screen != Screen::Conversation
             || self.inline_terminal_is_current()
-            || self.scope.as_ref()?.route.runtime != Runtime::Codex
             || self.owner()? != ask.thread.as_deref()?
             || !ask.questions.is_empty()
             || self.client.is_none()
         {
             return None;
         }
-        let command = ask.command.as_ref()?;
-        if !command.cwd.as_ref()?.is_absolute() || reviewed_sudo(&command.command).is_none() {
-            return None;
-        }
+        self.scope.as_ref()?;
+        approved_sudo(ask.command.as_ref()?)?;
         self.reviewed_ask(&ask.id)
     }
 
