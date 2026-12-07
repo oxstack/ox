@@ -179,11 +179,18 @@ fn checked_claude_command(home: &Path, sandbox: bool) -> Result<Command, RelayEr
         env.insert(name.into(), "".into());
     }
     let native_dir = crate::clients::claude_profiles(home)?.subscription;
-    env.insert(
-        "CLAUDE_CONFIG_DIR".into(),
-        serde_json::to_value(&native_dir)?,
-    );
-    command.env("CLAUDE_CONFIG_DIR", native_dir);
+    // Stock Claude distinguishes an unset config override from an explicit
+    // ~/.claude: the latter also relocates its account state (and credential
+    // namespace). Keep the default unset, just as the native login command does.
+    if crate::clients::claude_config_override().is_some() {
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            serde_json::to_value(&native_dir)?,
+        );
+        command.env("CLAUDE_CONFIG_DIR", native_dir);
+    } else {
+        command.env_remove("CLAUDE_CONFIG_DIR");
+    }
     let mut settings = serde_json::json!({"env":env,"apiKeyHelper":""});
     if sandbox {
         settings["sandbox"] = crate::clients::claude_sandbox_document()["sandbox"].clone();
