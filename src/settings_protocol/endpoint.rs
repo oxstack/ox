@@ -249,7 +249,7 @@ pub fn normalize_endpoint(raw: &str, current_wire: &str) -> Option<NormalizedEnd
             if normalized_path.is_empty() {
                 normalized_path = "/v1".to_owned();
             }
-            if !explicit_wire {
+            if !explicit_wire && !matches!(wire, "responses" | "chat_completions") {
                 wire = "responses";
             }
         } else if is_openrouter_host(&parsed.host) {
@@ -486,6 +486,14 @@ mod tests {
         assert_eq!(custom.base_url, "https://gateway.example/api");
         assert!(!custom.url_changed);
         assert!(!custom.wire_changed);
+
+        // An explicitly selected Chat Completions protocol on OpenAI's base URL is preserved.
+        let openai_chat =
+            normalize_endpoint("https://api.openai.com/v1", "chat_completions").unwrap();
+        assert_eq!(openai_chat.base_url, "https://api.openai.com/v1");
+        assert_eq!(openai_chat.wire_api, "chat_completions");
+        assert!(!openai_chat.url_changed);
+        assert!(!openai_chat.wire_changed);
     }
 
     #[test]

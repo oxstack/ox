@@ -484,10 +484,13 @@ pub(super) async fn probe_provider(
             .position(|vendor| vendor.key == id)
             .ok_or("Save this provider before testing.")?;
         let vendor = &config.vendors[index];
+        let expected_url = (!private(Key::BaseUrl, expected_base_url))
+            .then(|| reqwest::Url::parse(expected_base_url).ok())
+            .flatten();
         if looks_like_credential(&vendor.key)
             || private(Key::BaseUrl, vendor.base_url.as_str())
             || private(Key::ModelsUrl, vendor.models_url.as_str())
-            || vendor.base_url.as_str() != expected_base_url
+            || expected_url.as_ref() != Some(&vendor.base_url)
         {
             return Err("Provider settings changed. Reload before testing.".into());
         }
@@ -504,7 +507,9 @@ pub(super) async fn probe_provider(
 
     let client = upstream_client()?;
     let deadline = tokio::time::Instant::now() + crate::CATALOG_TIMEOUT;
-    let sanitize = |mut catalog: crate::catalog::ProviderModels, wire: crate::provider::Wire, openrouter: bool| {
+    let sanitize = |mut catalog: crate::catalog::ProviderModels,
+                    wire: crate::provider::Wire,
+                    openrouter: bool| {
         if openrouter {
             catalog.retain_wire(wire);
         }
@@ -580,7 +585,11 @@ pub(super) async fn probe_provider(
     Err(first_err.into())
 }
 
-fn candidate_vendor(template: &Vendor, base_url: reqwest::Url, wire: crate::provider::Wire) -> Option<Vendor> {
+fn candidate_vendor(
+    template: &Vendor,
+    base_url: reqwest::Url,
+    wire: crate::provider::Wire,
+) -> Option<Vendor> {
     if base_url.origin() != template.base_url.origin() {
         return None;
     }
@@ -616,8 +625,8 @@ fn same_origin_probe_candidates(vendor: &Vendor) -> Vec<Vendor> {
     use crate::settings_protocol::endpoint::{alibaba_chat_base_path, toggle_v1_url};
 
     let mut out = Vec::new();
-    let toggled = toggle_v1_url(vendor.base_url.as_str())
-        .and_then(|raw| reqwest::Url::parse(&raw).ok());
+    let toggled =
+        toggle_v1_url(vendor.base_url.as_str()).and_then(|raw| reqwest::Url::parse(&raw).ok());
 
     // 1. Same wire with toggled `/v1` (adds `/v1` when missing, or removes `/v1` when extra).
     if let Some(url) = &toggled

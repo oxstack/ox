@@ -1267,7 +1267,10 @@ fn custom_preset_enables_discovery_and_multi_endpoint_batch_saves_together() {
         .iter()
         .find(|entry| entry[0] == "Custom")
         .expect("Custom preset must exist");
-    assert_eq!(custom[1]["fields"]["discovery"], json!({"type": "bool", "value": true}));
+    assert_eq!(
+        custom[1]["fields"]["discovery"],
+        json!({"type": "bool", "value": true})
+    );
     assert_eq!(custom[1]["models"], json!([]));
 
     let edit = json!({
@@ -1361,11 +1364,13 @@ fn probe_provider_auto_detects_v1_and_protocol_on_same_origin() {
         })
     }
 
-    // 1. Missing `/v1`: saved without `/v1`, server only serves `/v1/models`.
+    // 1. Missing `/v1`: saved without trailing slash (`http://127.0.0.1:PORT`),
+    // server only serves `/v1/models`. Also verifies canonical URL matching when
+    // `expected_base_url` omits the root trailing slash.
     let f = Fixture::new();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
-    let root_url = format!("http://{addr}/");
+    let root_url = format!("http://{addr}");
     let v1_url = format!("http://{addr}/v1");
     fs::write(
         f.0.join("codeox.toml"),
@@ -1381,9 +1386,11 @@ fn probe_provider_auto_detects_v1_and_protocol_on_same_origin() {
             .contains("changed")
     );
     assert!(
-        f.request(json!({"action":"probe_provider","id":"demo","revision":rev,"expected_base_url":v1_url}))
-            .unwrap_err()
-            .contains("changed")
+        f.request(
+            json!({"action":"probe_provider","id":"demo","revision":rev,"expected_base_url":v1_url})
+        )
+        .unwrap_err()
+        .contains("changed")
     );
     let responder = serve_requests(listener, 2, |path, headers| {
         assert!(headers.contains(&"authorization: bearer fixture-key".into()));

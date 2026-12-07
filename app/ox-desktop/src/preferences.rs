@@ -772,7 +772,9 @@ impl Preferences {
             && let Some(registry) = self.registry.as_ref()
         {
             for provider in &registry.providers {
-                provider.normalize_endpoints(w, cx);
+                if provider.original.is_none() || provider.is_dirty(cx) {
+                    provider.normalize_endpoints(w, cx);
+                }
             }
         }
         let draft = (|| -> Result<Edit, String> {
@@ -1032,10 +1034,7 @@ impl Preferences {
                     row: model::RowEdit {
                         original: Some(id),
                         id: Some(
-                            self.registry
-                                .as_ref()
-                                .unwrap()
-                                .providers[i]
+                            self.registry.as_ref().unwrap().providers[i]
                                 .id
                                 .read(cx)
                                 .value()
@@ -1057,23 +1056,24 @@ impl Preferences {
         let Some(probe) = self.detected_endpoints.get(&id).cloned() else {
             return;
         };
-        let Some(index) = self
-            .registry
-            .as_ref()
-            .and_then(|r| r.providers.iter().position(|p| p.original.as_ref() == Some(&id)))
-        else {
+        let Some(index) = self.registry.as_ref().and_then(|r| {
+            r.providers
+                .iter()
+                .position(|p| p.original.as_ref() == Some(&id))
+        }) else {
             return;
         };
-        let uses_env = self.provider_uses_env_credential(&self.registry.as_ref().unwrap().providers[index], cx);
-        let url_changed = self
-            .registry
-            .as_ref()
-            .unwrap()
-            .providers[index]
+        let uses_env = self
+            .provider_uses_env_credential(&self.registry.as_ref().unwrap().providers[index], cx);
+        let url_changed = self.registry.as_ref().unwrap().providers[index]
             .fields
             .value(Key::BaseUrl, cx)
             != probe.base_url;
-        if let Some(provider) = self.registry.as_mut().and_then(|r| r.providers.get_mut(index)) {
+        if let Some(provider) = self
+            .registry
+            .as_mut()
+            .and_then(|r| r.providers.get_mut(index))
+        {
             provider
                 .fields
                 .set_value(Key::BaseUrl, &probe.base_url, w, cx);
@@ -1140,10 +1140,7 @@ impl Preferences {
                             expected_base_url: base_url,
                         }) {
                             Ok(result) => Ok(result),
-                            Err(err)
-                                if err.contains("Unsupported settings operation")
-                                    || err.contains("Invalid desktop settings request") =>
-                            {
+                            Err(err) if is_unsupported_probe_error(&err) => {
                                 // Fallback for older remote hosts that do not support probe_provider.
                                 fallback_test_provider(
                                     &link,
@@ -1407,12 +1404,7 @@ impl Preferences {
                 v.child(self.about.clone())
             })
     }
-    fn detected_endpoint_card(
-        &self,
-        id: &str,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    fn detected_endpoint_card(&self, id: &str, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let probe = self.detected_endpoints.get(id)?;
         let id = id.to_owned();
         let detail = format!(
@@ -1449,12 +1441,13 @@ impl Preferences {
             && let Some(provider) = registry.providers.get(i)
         {
             let provider_id = provider.original.clone();
-            let discovered_count = provider_id.as_deref().and_then(|id| {
-                match self.discovered_models.get(id) {
-                    Some(DiscoveredCatalog::Loaded { models, .. }) => Some(models.len()),
-                    _ => None,
-                }
-            });
+            let discovered_count =
+                provider_id
+                    .as_deref()
+                    .and_then(|id| match self.discovered_models.get(id) {
+                        Some(DiscoveredCatalog::Loaded { models, .. }) => Some(models.len()),
+                        _ => None,
+                    });
             let models_tab_title: SharedString = match discovered_count {
                 Some(n) => format!("Models ({n})").into(),
                 None if !provider.models.is_empty() => {
@@ -1686,18 +1679,18 @@ impl Preferences {
                             !saving,
                             cx.listener(move |s, _, w, cx| {
                                 if let Some(r) = s.registry.as_mut() {
-                                    let existing_ids: Vec<String> = r
-                                        .providers
-                                        .iter()
-                                        .flat_map(|prov| {
-                                            std::iter::once(
-                                                prov.id.read(cx).value().trim().to_owned(),
-                                            )
-                                            .chain(prov.companions.iter().map(|c| {
-                                                c.id.read(cx).value().trim().to_owned()
-                                            }))
-                                        })
-                                        .collect();
+                                    let existing_ids: Vec<String> =
+                                        r.providers
+                                            .iter()
+                                            .flat_map(|prov| {
+                                                std::iter::once(
+                                                    prov.id.read(cx).value().trim().to_owned(),
+                                                )
+                                                .chain(prov.companions.iter().map(|c| {
+                                                    c.id.read(cx).value().trim().to_owned()
+                                                }))
+                                            })
+                                            .collect();
                                     if let Some(prov) = r.providers.get_mut(i) {
                                         prov.normalize_endpoints(w, cx);
                                         prov.add_companion(wire, &existing_ids, w, cx);
@@ -1773,22 +1766,25 @@ impl Preferences {
                             .justify_between()
                             .gap_2()
                             .child(layout::heading(p, discovered_heading))
-                            .when(provider.original.is_some() && !dirty && has_credential, |row| {
-                                row.child(crate::kit::button(
-                                    p,
-                                    "refresh-provider-models",
-                                    if loading_catalog {
-                                        "Loading…"
-                                    } else {
-                                        "Refresh models"
-                                    },
-                                    false,
-                                    !loading_catalog && !saving,
-                                    cx.listener(move |s, _, _, cx| {
-                                        s.discover_provider_models(i, cx);
-                                    }),
-                                ))
-                            }),
+                            .when(
+                                provider.original.is_some() && !dirty && has_credential,
+                                |row| {
+                                    row.child(crate::kit::button(
+                                        p,
+                                        "refresh-provider-models",
+                                        if loading_catalog {
+                                            "Loading…"
+                                        } else {
+                                            "Refresh models"
+                                        },
+                                        false,
+                                        !loading_catalog && !saving,
+                                        cx.listener(move |s, _, _, cx| {
+                                            s.discover_provider_models(i, cx);
+                                        }),
+                                    ))
+                                },
+                            ),
                     );
 
                     if !discovery_on {
@@ -1883,17 +1879,15 @@ impl Preferences {
                                         },
                                     ));
                                     if models.len() > 8 {
-                                        available = available.child(
-                                            crate::kit::input(&self.model_filter).w_full(),
-                                        );
+                                        available = available
+                                            .child(crate::kit::input(&self.model_filter).w_full());
                                     }
                                     let filter = self.model_filter.read(cx).value().to_lowercase();
                                     let matching: Vec<(usize, &String)> = models
                                         .iter()
                                         .enumerate()
                                         .filter(|(_, m)| {
-                                            filter.is_empty()
-                                                || m.to_lowercase().contains(&filter)
+                                            filter.is_empty() || m.to_lowercase().contains(&filter)
                                         })
                                         .collect();
                                     let total = matching.len();
@@ -2104,7 +2098,10 @@ impl Preferences {
                         if provider.discovery_enabled(cx) {
                             Some("Auto-discover".to_owned())
                         } else if !provider.models.is_empty() {
-                            Some(format!("{} static", model_count_label(provider.models.len())))
+                            Some(format!(
+                                "{} static",
+                                model_count_label(provider.models.len())
+                            ))
                         } else {
                             None
                         }
@@ -2514,6 +2511,12 @@ impl Preferences {
         }
         view
     }
+}
+
+fn is_unsupported_probe_error(err: &str) -> bool {
+    err.contains("Unsupported settings operation")
+        || err.contains("Invalid desktop settings request")
+        || err.contains("The OX host did not accept this request")
 }
 
 fn fallback_test_provider(
@@ -3120,8 +3123,23 @@ mod tests {
         assert_eq!(super::provider_id_stem("alibaba"), "alibaba");
         assert_eq!(super::provider_id_stem("alibaba-messages"), "alibaba");
         assert_eq!(super::provider_id_stem("alibaba-chat"), "alibaba");
-        assert_eq!(super::provider_id_stem("openrouter-responses"), "openrouter");
+        assert_eq!(
+            super::provider_id_stem("openrouter-responses"),
+            "openrouter"
+        );
         assert_eq!(super::model_count_label(1), "1 model");
         assert_eq!(super::model_count_label(34), "34 models");
+        assert!(super::is_unsupported_probe_error(
+            "The OX host did not accept this request."
+        ));
+        assert!(super::is_unsupported_probe_error(
+            "Unsupported settings operation"
+        ));
+        assert!(super::is_unsupported_probe_error(
+            "Invalid desktop settings request."
+        ));
+        assert!(!super::is_unsupported_probe_error(
+            "upstream returned HTTP 404"
+        ));
     }
 }
