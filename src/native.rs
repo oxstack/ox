@@ -169,8 +169,8 @@ fn checked_claude_command(home: &Path, sandbox: bool) -> Result<Command, RelayEr
         env.insert(name.to_owned(), "".into());
     }
     let config = CodeoxConfig::path(home);
-    if config.try_exists()? {
-        for name in CodeoxConfig::load(&config)?.env_refs() {
+    if let Some(config) = CodeoxConfig::load_optional(&config)? {
+        for name in config.env_refs() {
             env.insert(name, "".into());
         }
     }
@@ -486,8 +486,8 @@ fn command(client: &str, home: &Path) -> Result<Command, RelayError> {
     let mut command = Command::new(client);
     crate::host_lifetime::strip_control_env(&mut command);
     let path = CodeoxConfig::path(home);
-    if path.try_exists()? {
-        for name in CodeoxConfig::load(&path)?.env_refs() {
+    if let Some(config) = CodeoxConfig::load_optional(&path)? {
+        for name in config.env_refs() {
             command.env_remove(name);
         }
     }

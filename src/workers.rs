@@ -70,10 +70,9 @@ impl Relay {
         home: &Path,
         client: ClientKind,
     ) -> Result<u8, RelayError> {
-        let tools = if self.app.is_none()
-            && !crate::host_lifetime::hosted()
-            && !CodeoxConfig::path(home).try_exists()?
-        {
+        let has_api =
+            self.app.is_some() || CodeoxConfig::registry_present(&CodeoxConfig::path(home))?;
+        let tools = if !has_api && !crate::host_lifetime::hosted() {
             Tools::standalone()
         } else {
             Tools::All
@@ -87,7 +86,7 @@ impl Relay {
             eprintln!("ox: OX Memory enabled.");
         } else if tools == Tools::Consultation {
             eprintln!("ox: OX Memory and Antigravity consultations enabled.");
-        } else if gateway.service.app.get().is_some() || CodeoxConfig::path(home).is_file() {
+        } else if has_api {
             eprintln!(
                 "ox: API workers enabled. Ask for the ox model list or name an API model to delegate to."
             );
@@ -645,8 +644,7 @@ impl Service {
     /// A subscription launch can use host-owned jobs and memory without an API registry.
     async fn configured_app(&self) -> Result<Option<&App>, String> {
         if !matches!(self.app.get(), Some(Ok(_)))
-            && !CodeoxConfig::path(&self.home)
-                .try_exists()
+            && !CodeoxConfig::registry_present(&CodeoxConfig::path(&self.home))
                 .map_err(|error| error.to_string())?
         {
             return Ok(None);

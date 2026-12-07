@@ -387,6 +387,18 @@ fn native_sign_in_and_launch_use_stock_clients() {
     }
     assert!(!capture.0.join("bundled-env").exists());
     assert!(!home.0.join("codeox.toml").exists());
+    // Configuring the session host still leaves both launchers on their saved subscriptions.
+    let host_settings = "[host]\nallow_outside_workspace_preview = true\n";
+    fs::write(home.0.join("codeox.toml"), host_settings).unwrap();
+    for client in ["codex", "claude"] {
+        let output = run(&[client], "Logged in using ChatGPT");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(read(&home.0.join("codeox.toml")), host_settings);
     let codex = run(&["codex", "--chatgpt"], "Logged in using ChatGPT");
     assert!(codex.status.success());
     assert!(!read(&capture.0.join("run-env")).contains("must-not-use-api-key"));
