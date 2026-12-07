@@ -19,6 +19,15 @@ decides.
   override with it. Example: a signed install refuses unsigned updates, and
   `OX_ALLOW_UNSIGNED=1` turns that off.
 
+## Supported harnesses
+
+Keep shared workflows as close as possible across Codex, Claude Code, OpenCode
+and Antigravity. Use each harness's supported interfaces and stay within its
+technical limits and terms of service. Never bypass a harness restriction to
+match another harness. Antigravity can impose stricter limits. When a difference
+is unavoidable, document which workflows are available in each harness and
+cover the supported paths with harness-specific tests.
+
 ## External tool versions
 
 - Use the executable already installed on the host when it supports the

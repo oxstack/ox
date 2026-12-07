@@ -290,7 +290,7 @@ impl Inventory {
             }
         }
     }
-    fn native_row(&self, scope: &Scope, id: &str) -> Option<&ThreadRow> {
+    pub(super) fn native_row(&self, scope: &Scope, id: &str) -> Option<&ThreadRow> {
         self.projects
             .get(scope)
             .and_then(|p| p.titles.get(id))
@@ -1108,6 +1108,20 @@ impl super::Workspace {
             .as_deref()
             .and_then(|id| entry.read(cx).native_row(&scope, id))
             .cloned();
+        self.open_resolved_result(id, scope, thread, row, w, cx);
+    }
+    pub(super) fn open_resolved_result(
+        &mut self,
+        id: Option<String>,
+        scope: Scope,
+        thread: Option<String>,
+        row: Option<ThreadRow>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inventory.get(&id) else {
+            return;
+        };
         if let Some(host) = entry.read(cx).link.remote().cloned()
             && !self.hosts.contains_key(&host.id)
         {

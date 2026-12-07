@@ -12,7 +12,10 @@ use ox_desk_core::{
     host_protocol::HostResources,
     routines::{RoutineRequest, RoutineResponse, RoutineRun, RoutineStatus},
 };
-use ox_host_web::client::{self, PairedClient};
+use ox_host_web::{
+    client::{self, PairedClient},
+    iroh_link::{self, Reach},
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -55,6 +58,8 @@ impl Fleet {
 #[derive(Default)]
 struct Reading {
     reachable: Option<bool>,
+    /// The path and round trip seen at the last successful poll.
+    reach: Option<Reach>,
     resources: Option<(Instant, HostResources)>,
     details: Details,
 }
@@ -271,6 +276,10 @@ impl Mobile {
                         let Ok(()) = view.update_in(cx, |app, _, cx| {
                             let reading = app.fleet.hosts.entry(pairing.clone()).or_default();
                             reading.reachable = Some(result.is_ok());
+                            reading.reach = result
+                                .as_ref()
+                                .ok()
+                                .and_then(|(client, _)| iroh_link::reach(client.origin()));
                             if let Ok((_, resources)) = &result {
                                 reading.resources = resources
                                     .clone()
@@ -410,11 +419,20 @@ impl Mobile {
         let palette = Palette::get(cx);
         let reading = self.fleet.hosts.get(pairing);
         let reachable = reading.and_then(|reading| reading.reachable);
+        // The path right now when this phone holds a connection, else the
+        // one the last poll saw.
+        let reach = self
+            .hosts
+            .iter()
+            .find(|host| host.pairing == pairing)
+            .and_then(|host| iroh_link::reach(&host.origin))
+            .or_else(|| reading.and_then(|reading| reading.reach.clone()));
         let mut rows = vec![note(
-            match reachable {
-                Some(true) => "Online",
-                Some(false) => "Unreachable",
-                None => "Checking connection…",
+            match (reachable, reach) {
+                (Some(true), Some(reach)) => format!("Online · {}", reach.short()),
+                (Some(true), None) => "Online".to_owned(),
+                (Some(false), _) => "Unreachable".to_owned(),
+                (None, _) => "Checking connection…".to_owned(),
             },
             palette,
         )];

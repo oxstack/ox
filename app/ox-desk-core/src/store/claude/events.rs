@@ -412,6 +412,31 @@ impl Store {
                     self.changed.mark(Changed::ASK);
                 }
             }
+            Event::BashApprovalDirectory {
+                request_id,
+                tool_use_id,
+                command,
+                cwd,
+            } => {
+                let key = self.claude_ask_id(owner, &request_id);
+                if let Some((stored_owner, ask)) = self.claude_mut().asks.get_mut(&key)
+                    && stored_owner == owner
+                    && ask.tool_use_id == tool_use_id
+                    && ask.tool == "Bash"
+                    && ask.agent_id.is_none()
+                    && ask.parent_tool_use_id.is_none()
+                    && ask.input["command"] == command
+                    && ask.cwd.is_none()
+                {
+                    ask.cwd = Some(cwd.clone());
+                    if let Some(approval) = self.asks.iter_mut().find(|ask| ask.id == key)
+                        && let Some(command) = &mut approval.command
+                    {
+                        command.cwd = Some(cwd);
+                        self.changed.mark(Changed::ASK);
+                    }
+                }
+            }
             Event::CancelAsk(id) => {
                 let key = self.claude_ask_id(owner, &id);
                 self.claude_mut().asks.remove(&key);
@@ -517,11 +542,7 @@ impl Store {
                 }
                 let interrupted = t.interrupted;
                 if r.is_error && !interrupted {
-                    t.error = Some(if r.errors.is_empty() {
-                        format!("Claude turn ended ({})", r.subtype)
-                    } else {
-                        r.errors.join("\n")
-                    });
+                    t.error = Some(r.error_message());
                 }
                 self.claude_status(
                     owner,
@@ -635,7 +656,13 @@ impl Store {
         }
         turn
     }
-    fn claude_status(&mut self, id: &str, kind: &str) {
+    pub(in crate::store) fn claude_row_failed(&self, id: &str) -> bool {
+        self.catalog
+            .get(id)
+            .and_then(|r| r.status.as_ref())
+            .is_some_and(|s| s.kind == "systemError")
+    }
+    pub(in crate::store) fn claude_status(&mut self, id: &str, kind: &str) {
         let Some(r) = self.catalog.get_mut(id) else {
             return;
         };
@@ -1126,6 +1153,90 @@ mod tests {
         assert_eq!(result.outcome, SessionOutcome::Completed);
     }
 
+    /// Claude Code reports a request that never reached the model (signed out, for
+    /// one) as a "success" result with `is_error`. The banner shows its reason, and the
+    /// user can dismiss it; the next failure shows again.
+    #[test]
+    fn a_failed_claude_turn_shows_its_reason_and_can_be_dismissed() {
+        let (mut s, a, _) = fixture();
+        let fail = || {
+            let user = decode(
+                json!({"type":"user","session_id":A,"uuid":"prompt","message":{"content":"hi"}}),
+            );
+            let result = decode(json!({"type":"result","subtype":"success","is_error":true,
+                "session_id":A,"result":"Not logged in · Please run /login"}));
+            (user, result)
+        };
+        let (user, result) = fail();
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(user))).unwrap();
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(result))).unwrap();
+        assert_eq!(
+            s.transcript(&a).unwrap().error(),
+            Some("Not logged in · Please run /login")
+        );
+        assert!(s.claude_row_failed(&a));
+        s.dismiss_error(&a);
+        assert_eq!(s.transcript(&a).unwrap().error(), None);
+        assert!(!s.claude_row_failed(&a));
+        assert_eq!(
+            s.catalog
+                .get(&a)
+                .and_then(|r| r.status.as_ref())
+                .map(|s| s.kind.as_str()),
+            Some("idle")
+        );
+        let (user, result) = fail();
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(user))).unwrap();
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(result))).unwrap();
+        assert!(s.transcript(&a).unwrap().error().is_some());
+        assert!(s.claude_row_failed(&a));
+    }
+
+    /// A client dismisses the banner at once and asks the host, which owns the error,
+    /// to clear it, so other clients and the sidebar follow.
+    #[test]
+    fn a_replica_dismissal_reaches_the_host() {
+        use crate::actions::Action;
+        use crate::host_protocol::{Cursor, Scope, Server};
+        use std::sync::{Arc, Mutex};
+        let (mut host, a, _) = fixture();
+        let scope = Scope {
+            project: host.profile.project.clone(),
+            route: host.profile.route.clone(),
+        };
+        let user = decode(
+            json!({"type":"user","session_id":A,"uuid":"prompt","message":{"content":"hi"}}),
+        );
+        update(&mut host, &a, 2, Data::Stock(pipe::Event::Frame(user))).unwrap();
+        let result = decode(json!({"type":"result","subtype":"success","is_error":true,
+            "session_id":A,"result":"Not logged in · Please run /login"}));
+        update(&mut host, &a, 2, Data::Stock(pipe::Event::Frame(result))).unwrap();
+        let state = host.host_snapshot(&scope);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let mut replica = Store::remote_client(host.profile.clone(), move |action, _| {
+            log.lock().unwrap().push(action);
+            Ok("receipt".into())
+        });
+        replica
+            .apply_host(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "error".into(),
+                    seq: 1,
+                },
+                scopes: vec![state],
+            })
+            .unwrap();
+        assert!(replica.transcript(&a).unwrap().error().is_some());
+        replica.dismiss_error(&a);
+        assert_eq!(replica.transcript(&a).unwrap().error(), None);
+        let sent = sent.lock().unwrap();
+        assert!(matches!(sent.as_slice(), [Action::DismissError(id)] if id == &a));
+        drop(sent);
+        host.dismiss_error(&a);
+        assert_eq!(host.transcript(&a).unwrap().error(), None);
+    }
+
     /// The replica clears its composer when the host acknowledges a resume send. When the
     /// native startup then fails, the host restores the text; that restore must reach
     /// the replica (by delta and by a later full snapshot) instead of leaving it empty.
@@ -1364,6 +1475,48 @@ mod tests {
         );
         assert!(update(&mut s, &b, 2, Data::Stock(pipe::Event::Frame(elsewhere))).is_err());
     }
+    #[test]
+    fn late_bash_approval_directory_updates_only_the_existing_request() {
+        let (mut s, owner, other) = fixture();
+        let ask = decode(
+            json!({"type":"control_request","request_id":"ask","request":{
+                "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_1",
+                "input":{"command":"sudo id"}
+            }}),
+        );
+        let cwd = std::path::PathBuf::from("/fixture/moved");
+        let directory = |command: &str| wire::Event::BashApprovalDirectory {
+            request_id: "ask".into(),
+            tool_use_id: "toolu_1".into(),
+            command: command.into(),
+            cwd: cwd.clone(),
+        };
+        let frame = |event| Data::Stock(pipe::Event::Frame(event));
+        update(&mut s, &owner, 2, frame(ask)).unwrap();
+        let original = s.asks()[0].id.clone();
+        update(&mut s, &other, 2, frame(directory("sudo id"))).unwrap();
+        update(&mut s, &owner, 2, frame(directory("sudo whoami"))).unwrap();
+        assert_eq!(s.asks()[0].command.as_ref().unwrap().cwd, None);
+
+        update(&mut s, &owner, 2, frame(directory("sudo id"))).unwrap();
+        assert_eq!(s.asks().len(), 1);
+        assert_eq!(s.asks()[0].id, original);
+        assert_eq!(
+            s.asks()[0].command.as_ref().unwrap().cwd.as_ref(),
+            Some(&cwd)
+        );
+
+        update(
+            &mut s,
+            &owner,
+            2,
+            frame(wire::Event::CancelAsk("ask".into())),
+        )
+        .unwrap();
+        update(&mut s, &owner, 2, frame(directory("sudo id"))).unwrap();
+        assert!(s.asks().is_empty());
+    }
+
     #[test]
     fn the_installed_stream_inventory_owns_claude_commands() {
         for name in ["goal", "effort", "mcp", "project:lint", "future-command"] {

@@ -27,6 +27,15 @@ pub enum Row {
     Message(ItemKey),
     Tools(VecDeque<ItemKey>),
 }
+impl Row {
+    fn turn(&self) -> Option<&str> {
+        match self {
+            Self::Message(key) => Some(&key.turn),
+            Self::Tools(keys) => keys.front().map(|key| key.turn.as_str()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Entry {
     pub item: Item,
@@ -159,6 +168,41 @@ impl Transcript {
     pub fn row(&self, ix: usize) -> Option<&Row> {
         self.order.get(ix)
     }
+    /// Anchor a finished turn's review to its final visible row, even if that
+    /// row is a tool group. No additional virtual list row is needed.
+    pub fn turn_change_summary(&self, row: usize) -> Option<(&str, review::ChangeSummary)> {
+        let turn = self.row(row)?.turn()?;
+        if self.active_turn() == Some(turn) || self.row(row + 1).and_then(Row::turn) == Some(turn) {
+            return None;
+        }
+        Some((turn, self.reviews.get(turn)?.change_summary()?))
+    }
+
+    pub(crate) fn remeasure_turn_end(&mut self, turn: &str) {
+        if let Some(index) = self.order.iter().rposition(|row| row.turn() == Some(turn)) {
+            self.remeasure.insert(self.front + index as i64);
+        }
+    }
+
+    pub(crate) fn set_active_turn(&mut self, turn: Option<String>) {
+        if self.active_turn != turn {
+            for affected in [self.active_turn.take(), turn.clone()]
+                .into_iter()
+                .flatten()
+            {
+                if self
+                    .reviews
+                    .get(&affected)
+                    .and_then(review::TurnReview::change_summary)
+                    .is_some()
+                {
+                    self.remeasure_turn_end(&affected);
+                }
+            }
+            self.active_turn = turn;
+        }
+    }
+
     pub fn row_index(&self, key: &ItemKey) -> Option<usize> {
         usize::try_from(self.entries.get(key)?.position - self.front).ok()
     }
@@ -462,12 +506,18 @@ impl Transcript {
     pub(crate) fn replace_reviews(&mut self, reviews: review::Reviews) {
         let changed = self.reviews.changed_file_turns(&reviews);
         if !changed.is_empty() {
-            self.remeasure
-                .extend(self.entries.iter().filter_map(|(key, entry)| {
-                    (changed.contains(key.turn.as_str())
-                        && matches!(entry.item, Item::FileChange { .. }))
-                    .then_some(entry.position)
-                }));
+            let mut ends = HashMap::<&str, i64>::new();
+            for (key, entry) in &self.entries {
+                if !changed.contains(key.turn.as_str()) {
+                    continue;
+                }
+                let end = ends.entry(&key.turn).or_insert(entry.position);
+                *end = (*end).max(entry.position);
+                if matches!(entry.item, Item::FileChange { .. }) {
+                    self.remeasure.insert(entry.position);
+                }
+            }
+            self.remeasure.extend(ends.into_values());
         }
         self.reviews = reviews;
     }
@@ -484,6 +534,17 @@ impl Transcript {
         self.item_log().touch(&key);
         let entry = self.entries.entry(key.clone()).or_insert_with(|| {
             let item = make();
+            if self.order.back().and_then(Row::turn) == Some(key.turn.as_str())
+                && self.active_turn.as_deref() != Some(key.turn.as_str())
+                && self
+                    .reviews
+                    .get(&key.turn)
+                    .and_then(review::TurnReview::change_summary)
+                    .is_some()
+            {
+                self.remeasure
+                    .insert(self.front + self.order.len() as i64 - 1);
+            }
             if is_tool(&item) {
                 if let Some(Row::Tools(group)) = self.order.back_mut()
                     && group.back().is_some_and(|k| k.turn == key.turn)
@@ -514,14 +575,14 @@ impl Transcript {
                 self.interrupted = false;
                 self.reviews.turn(&event.turn, false);
                 if self.last_finished.as_deref() != Some(event.turn.as_str()) {
-                    self.active_turn = Some(event.turn);
+                    self.set_active_turn(Some(event.turn));
                 }
             }
             Change::TurnCompleted { error, interrupted } => {
                 self.pending_summaries
                     .retain(|key, _| key.turn != event.turn);
                 if self.active_turn.as_ref() == Some(&event.turn) {
-                    self.active_turn = None;
+                    self.set_active_turn(None);
                 }
                 self.interrupted = interrupted || self.stop_requested.as_ref() == Some(&event.turn);
                 self.stop_requested = None;
@@ -580,6 +641,9 @@ impl Transcript {
         }
         if matches!(item, Item::Reasoning { .. }) {
             self.pending_summaries.remove(&key);
+        }
+        if matches!(item, Item::FileChange { .. }) && self.active_turn() != Some(&key.turn) {
+            self.remeasure_turn_end(&key.turn);
         }
         self.reviews
             .turn(&key.turn, false)
@@ -746,6 +810,58 @@ mod tests {
     use super::*;
     use crate::codex::{activity::Activity, names::Notice};
     use serde_json::json;
+
+    #[test]
+    fn turn_change_summary_occurs_only_at_the_finished_turn_end() {
+        let mut transcript = Transcript::default();
+        let mut put = |turn: &str, key: &str, item| {
+            transcript.observe_item(turn.into(), key.into(), item, true, None);
+        };
+        put(
+            "first",
+            "edit",
+            Item::FileChange {
+                changes: vec![item::FileChange {
+                    path: "a.rs".into(),
+                    diff: "+text\n".into(),
+                }],
+                status: "completed".into(),
+            },
+        );
+        put(
+            "first",
+            "reply",
+            Item::AgentMessage {
+                text: "Done".into(),
+                is_update: false,
+            },
+        );
+        put(
+            "second",
+            "edit",
+            Item::FileChange {
+                changes: vec![item::FileChange {
+                    path: "b.rs".into(),
+                    diff: "".into(),
+                }],
+                status: "completed".into(),
+            },
+        );
+        transcript.set_active_turn(Some("second".into()));
+        assert!(transcript.turn_change_summary(0).is_none());
+        assert_eq!(
+            transcript.turn_change_summary(1).map(|(id, _)| id),
+            Some("first")
+        );
+        assert!(transcript.turn_change_summary(2).is_none());
+        let _ = transcript.take_remeasure();
+
+        transcript.set_active_turn(None);
+        assert_eq!(transcript.take_remeasure(), vec![2]);
+        let (id, summary) = transcript.turn_change_summary(2).unwrap();
+        assert_eq!(id, "second");
+        assert!(summary.partial);
+    }
 
     #[test]
     fn summaries_only_take_up_space_when_text_arrives() {

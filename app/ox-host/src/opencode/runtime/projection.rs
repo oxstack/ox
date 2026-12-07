@@ -250,8 +250,9 @@ pub(super) fn asks(
                                 .as_str()
                                 .map(|command| CommandApproval {
                                     command: command.into(),
-                                    cwd: ask.metadata["workdir"].as_str().map(Into::into),
+                                    cwd: ask.reviewed_workdir,
                                     decline: 1,
+                                    codex_execution: None,
                                 });
                     }
                     view.title = format!("Allow {}?", ask.permission);

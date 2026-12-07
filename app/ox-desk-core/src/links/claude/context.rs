@@ -26,6 +26,8 @@ use std::collections::VecDeque;
 
 /// The callback ID OX registers for its `UserPromptSubmit` hook.
 pub const CALLBACK_ID: &str = "ox_submit_context";
+/// The callback ID OX registers to observe a Bash approval's execution directory.
+pub(super) const BASH_APPROVAL_CALLBACK_ID: &str = "ox_bash_approval_cwd";
 /// Seconds Claude waits for the answer. The reader answers on receipt, so this
 /// only bounds a stalled host; stock Claude drops the prompt when it elapses.
 const TIMEOUT_SECONDS: u64 = 30;
@@ -59,11 +61,19 @@ pub fn stable_facts(billing: &Billing, worker: bool) -> String {
 pub fn initialize_fields(billing: &Billing, worker: bool) -> Value {
     json!({
         "appendSystemPrompt": stable_facts(billing, worker),
-        "hooks": {"UserPromptSubmit": [{
-            "hookCallbackIds": [CALLBACK_ID],
-            "onFailure": "continue",
-            "timeout": TIMEOUT_SECONDS,
-        }]},
+        "hooks": {
+            "UserPromptSubmit": [{
+                "hookCallbackIds": [CALLBACK_ID],
+                "onFailure": "continue",
+                "timeout": TIMEOUT_SECONDS,
+            }],
+            "PermissionRequest": [{
+                "matcher": "Bash",
+                "hookCallbackIds": [BASH_APPROVAL_CALLBACK_ID],
+                "onFailure": "continue",
+                "timeout": TIMEOUT_SECONDS,
+            }],
+        },
     })
 }
 

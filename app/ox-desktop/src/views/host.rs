@@ -1029,12 +1029,22 @@ impl Host {
             routes,
             current_route,
         };
+        let catalog = target.clone();
         self.message = super::routines::open(
             target_host,
             move |scope, thread, cx| {
+                let (row, _) = catalog.upgrade()?.read(cx).find_row(
+                    &scope.project,
+                    thread,
+                    Some(&scope.route),
+                    cx,
+                )?;
+                Some(row)
+            },
+            move |scope, row, cx| {
                 let _ = handle.update(cx, |_, window, cx| {
                     let _ = target.update(cx, |s, cx| {
-                        s.show_thread(scope, Some(thread), None, window, cx)
+                        s.show_thread(scope, Some(row.id.clone()), Some(row), window, cx)
                     });
                     window.activate_window();
                 });
@@ -4626,28 +4636,21 @@ impl Host {
                     self.panes[self.active].read(cx).visible_error() != Some(m.as_str())
                 }),
                 |d, m| {
-                    d.child(
-                        div().px(gutter).pb(px(SPACE_S)).child(
-                            crate::kit::error_banner(
-                                p,
-                                ("host-error", "Copy"),
-                                &m,
-                                ("Desktop → Host sidebar", None),
-                                Self::send_error_report,
-                                cx,
-                            )
-                            .child(crate::kit::toolbar_button(
-                                p,
-                                "host-error-dismiss",
-                                "Dismiss",
-                                true,
-                                cx.listener(|s, _, _, cx| {
-                                    s.message = None;
-                                    cx.notify();
-                                }),
-                            )),
+                    d.child(div().px(gutter).pb(px(SPACE_S)).child(
+                        crate::kit::error_banner_dismiss(
+                            p,
+                            ("host-error", "Copy"),
+                            &m,
+                            ("Desktop → Host sidebar", None),
+                            Self::send_error_report,
+                            "host-error-dismiss",
+                            cx.listener(|s, _, _, cx| {
+                                s.message = None;
+                                cx.notify();
+                            }),
+                            cx,
                         ),
-                    )
+                    ))
                 },
             );
         let (side, drawer) = if inline {

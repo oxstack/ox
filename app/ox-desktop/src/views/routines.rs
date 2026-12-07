@@ -14,7 +14,7 @@ use ox_desk_core::{
         RoutineDefinition, RoutineRequest, RoutineResponse, RoutineRoute, RoutineRun,
         RoutineSchedule, RoutineStatus, RoutineTime,
     },
-    store::Route,
+    store::{Route, ThreadRow},
 };
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
@@ -27,11 +27,13 @@ pub(crate) struct Target {
     pub current_route: Route,
 }
 
-type OpenThread = Rc<dyn Fn(Scope, String, &mut App)>;
+type CachedThread = Box<dyn Fn(&Scope, &str, &App) -> Option<ThreadRow>>;
+type OpenThread = Rc<dyn Fn(Scope, ThreadRow, &mut App)>;
 
 pub(crate) fn open(
     target: Target,
-    open_thread: impl Fn(Scope, String, &mut App) + 'static,
+    cached_thread: impl Fn(&Scope, &str, &App) -> Option<ThreadRow> + 'static,
+    open_thread: impl Fn(Scope, ThreadRow, &mut App) + 'static,
     cx: &mut App,
 ) -> Result<(), String> {
     let title = target.project.as_ref().map_or_else(
@@ -52,6 +54,7 @@ pub(crate) fn open(
             let view = cx.new(|cx| {
                 let mut view = Library {
                     target,
+                    cached_thread: Box::new(cached_thread),
                     open_thread: Rc::new(open_thread),
                     definitions: Vec::new(),
                     runs: Vec::new(),
@@ -89,6 +92,7 @@ enum ResultKind {
 
 struct Library {
     target: Target,
+    cached_thread: CachedThread,
     open_thread: OpenThread,
     definitions: Vec<RoutineDefinition>,
     runs: Vec<RoutineRun>,
@@ -828,6 +832,47 @@ impl Library {
         pane.child(detail.child(history))
     }
 
+    fn open_run_thread(
+        &mut self,
+        scope: Scope,
+        thread: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        if let Some(row) = (self.cached_thread)(&scope, &thread, cx) {
+            (self.open_thread)(scope, row, cx);
+            return;
+        }
+        let link = self.target.link.clone();
+        let lookup = cx.background_spawn(async move {
+            let (rows, errors) = link.discover_rows(true)?;
+            let row = rows
+                .into_iter()
+                .find(|(origin, row)| origin == &scope && row.id == thread)
+                .map(|(_, row)| row)
+                .ok_or_else(|| {
+                    std::io::Error::other(errors.into_iter().next().unwrap_or_else(|| {
+                        "The run thread is unavailable on this host in its saved project and route."
+                            .into()
+                    }))
+                })?;
+            Ok::<_, std::io::Error>((scope, row))
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update_in(cx, |s, _, cx| match result {
+                Ok((scope, row)) => (s.open_thread)(scope, row, cx),
+                Err(error) => {
+                    s.error = Some(error.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn run(
         &self,
         p: Palette,
@@ -879,21 +924,20 @@ impl Library {
                 if let Some(thread) = &attempt.thread
                     && run.thread.as_ref() != Some(thread)
                 {
-                    let (open, scope, thread) = (
-                        self.open_thread.clone(),
-                        Scope {
-                            project: folder.clone(),
-                            route,
-                        },
-                        thread.clone(),
-                    );
+                    let scope = Scope {
+                        project: folder.clone(),
+                        route,
+                    };
+                    let thread = thread.clone();
                     attempt_row = attempt_row.child(button(
                         p,
                         SharedString::from(format!("routine-attempt-thread-{}", attempt.dispatch)),
                         "Open attempt thread",
                         false,
                         true,
-                        move |_, _, cx| open(scope.clone(), thread.clone(), cx),
+                        cx.listener(move |s, _, w, cx| {
+                            s.open_run_thread(scope.clone(), thread.clone(), w, cx);
+                        }),
                     ));
                 }
                 card = card.child(attempt_row);
@@ -915,15 +959,17 @@ impl Library {
                 ),
             ] {
                 if let Some(thread) = thread {
-                    let (open, scope, thread) =
-                        (self.open_thread.clone(), scope.clone(), thread.clone());
+                    let scope = scope.clone();
+                    let thread = thread.clone();
                     actions = actions.child(button(
                         p,
                         SharedString::from(format!("{id_prefix}-{}", run.id)),
                         label,
                         false,
                         true,
-                        move |_, _, cx| open(scope.clone(), thread.clone(), cx),
+                        cx.listener(move |s, _, w, cx| {
+                            s.open_run_thread(scope.clone(), thread.clone(), w, cx);
+                        }),
                     ));
                 }
             }
@@ -1065,19 +1111,29 @@ impl Render for Library {
                 cx,
             ));
         if let Some(error) = &self.error {
-            screen = screen.child(crate::kit::banner_tone(
+            screen = screen.child(crate::kit::banner_tone_dismiss(
                 p,
                 "routine-error",
+                "routine-error-dismiss",
                 p.error,
                 error.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.error = None;
+                    cx.notify();
+                }),
             ));
         }
         if let Some(notice) = &self.notice {
-            screen = screen.child(crate::kit::banner_tone(
+            screen = screen.child(crate::kit::banner_tone_dismiss(
                 p,
                 "routine-notice",
+                "routine-notice-dismiss",
                 p.success,
                 notice.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.notice = None;
+                    cx.notify();
+                }),
             ));
         }
         if let Some(draft) = &self.draft {

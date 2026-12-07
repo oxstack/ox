@@ -408,10 +408,34 @@ impl Render for WorkerLinks {
                 .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
             )
             .when_some(self.error, |view, error| {
-                view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
+                view.child(
+                    arcade::banner(palette, Tone::Error, "ERROR", error, cx).child(
+                        div().flex().items_center().pr(px(8.)).child(
+                            button("dismiss-worker-links-error", "Dismiss")
+                                .ghost()
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    view.error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+                )
             })
             .when_some(self.notice, |view, notice| {
-                view.child(arcade::banner(palette, Tone::Success, "SAVED", notice, cx))
+                view.child(
+                    arcade::banner(palette, Tone::Success, "SAVED", notice, cx).child(
+                        div().flex().items_center().pr(px(8.)).child(
+                            button("dismiss-worker-links-notice", "Dismiss")
+                                .ghost()
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    view.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+                )
             })
             .when_some(self.inventory.as_ref(), |view, inventory| {
                 view.child(arcade::section_rule(palette, "OUTGOING LINKS", cx))

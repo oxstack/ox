@@ -4,13 +4,12 @@
 //! so it is set on the host with `ox host relay set` and only shown here.
 use crate::{
     arcade::{self, Palette, Tone},
-    mobile::{Mobile, button, column},
+    mobile::{Mobile, column},
 };
 use gpui::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _, rgb,
+    AppContext as _, Context, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, div, prelude::FluentBuilder as _, rgb,
 };
-use gpui_component::{Disableable as _, Selectable as _};
 use ox_host_web::{
     client::{self, PairedClient},
     relay::{Choice, Status},
@@ -31,10 +30,6 @@ impl State {
             generation: self.generation.wrapping_add(1),
             ..Self::default()
         };
-    }
-
-    pub(super) fn needs_initial_read(&self) -> bool {
-        self.current.is_none() && self.error.is_none() && self.request.is_none()
     }
 }
 
@@ -57,7 +52,7 @@ pub(super) fn read(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobil
 }
 
 fn send(app: &mut Mobile, choice: Option<Choice>, window: &mut Window, cx: &mut Context<Mobile>) {
-    let state = &mut app.details.relay;
+    let state = &mut app.host_connection.relay;
     let Some(client) = app.client.clone().filter(|_| state.request.is_none()) else {
         return;
     };
@@ -69,7 +64,7 @@ fn send(app: &mut Mobile, choice: Option<Choice>, window: &mut Window, cx: &mut 
     state.request = Some(cx.spawn_in(window, async move |view, cx| {
         let result = task.await;
         let _ = view.update_in(cx, |app, _, cx| {
-            let state = &mut app.details.relay;
+            let state = &mut app.host_connection.relay;
             if state.generation != generation
                 || app
                     .client
@@ -95,74 +90,84 @@ fn send(app: &mut Mobile, choice: Option<Choice>, window: &mut Window, cx: &mut 
     cx.notify();
 }
 
+/// What each choice means, under its name.
+fn description(choice: Choice) -> &'static str {
+    match choice {
+        Choice::Ox => "Run by OX in Finland. A phone running OX admits the host.",
+        Choice::Public => "Run by the iroh project and open to everyone.",
+        Choice::Own => "Set on the host with ox host relay set URL and its operator token.",
+    }
+}
+
 pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
     let palette = Palette::get(cx);
-    let state = &app.details.relay;
+    let state = &app.host_connection.relay;
     let busy = state.request.is_some();
     let generation = state.generation;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let mut card = arcade::card(palette).child(
-        div()
-            .text_sm()
-            .text_color(rgb(palette.muted))
-            .child("Devices reach this host through a relay when they cannot connect directly. The relay cannot read the traffic."),
-    );
-    if let Some(reach) = app
-        .client
-        .as_ref()
-        .and_then(|client| ox_host_web::iroh_link::reach(client.origin()))
-    {
-        card = card.child(
+    let mut section = column()
+        .child(arcade::section_rule(palette, "HOST RELAY", cx))
+        .child(
             div()
                 .text_sm()
                 .text_color(rgb(palette.muted))
-                .child(format!(
-                    "This phone\u{2019}s connection now: {}.",
-                    reach.label()
-                )),
+                .child("Used only when a device cannot reach this host directly. The relay forwards encrypted traffic it cannot read."),
         );
-    }
     if let Some(current) = &state.current {
         let chosen = current.chosen();
-        card = card
-            .child(
-                div().flex().flex_wrap().gap_2().children(
-                    Choice::ALL.into_iter().enumerate().map(|(index, choice)| {
-                        button(("host-relay", index), choice.label())
-                            .selected(chosen == choice)
-                            .disabled(
-                                busy || chosen == choice
-                                    || (choice == Choice::Own && chosen != Choice::Own),
+        section = section
+            .children(Choice::ALL.into_iter().enumerate().map(|(index, choice)| {
+                let selected = chosen == choice;
+                // An own relay needs its operator token, so it is chosen on the host.
+                let available = selected || choice != Choice::Own;
+                arcade::tappable_card(("host-relay", index), palette, selected)
+                    .when(!available, |card| card.opacity(0.55))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(choice.label()),
                             )
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if app.details.relay.generation == generation
-                                    && app.details.relay.request.is_none()
-                                {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    send(app, Some(choice), window, cx);
-                                }
-                            }))
-                    }),
-                ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .child(current.summary(now)),
-            )
-            .when(chosen != Choice::Own, |card| {
-                card.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette.muted))
-                        .child("An own relay is set on the host with ox host relay set URL, which asks for its operator token."),
-                )
-            });
+                            .when(selected, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    Tone::Accent,
+                                    "SELECTED",
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(description(choice)),
+                    )
+                    .when(available && !selected, |card| {
+                        card.on_click(cx.listener(move |app, _, window, cx| {
+                            if app.host_connection.relay.generation == generation
+                                && app.host_connection.relay.request.is_none()
+                            {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                send(app, Some(choice), window, cx);
+                            }
+                        }))
+                    })
+            }))
+            .child(div().text_sm().child(current.summary(now)));
     }
-    column().child(super::section("Relay", cx)).child(
-        card.when(busy, |view| {
+    section
+        .when(busy, |view| {
             view.child(arcade::banner(
                 palette,
                 Tone::Accent,
@@ -180,14 +185,4 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                 cx,
             ))
         })
-        .child(
-            button("refresh-host-relay", "Refresh relay")
-                .w_full()
-                .disabled(busy)
-                .on_click(cx.listener(|app, _, window, cx| {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    read(app, window, cx);
-                })),
-        ),
-    )
 }

@@ -1374,7 +1374,15 @@ where
                             }
                             Control::Error { error } => Event::Error { error },
                             _ if !selected => break,
-                            Control::Review { review, cwd } => Event::Review { review, cwd },
+                            Control::Review {
+                                review,
+                                cwd,
+                                cancels_turn,
+                            } => Event::Review {
+                                review,
+                                cwd,
+                                cancels_turn,
+                            },
                             Control::Running { running } => Event::Running { running },
                             Control::Exit { exit } => Event::Exit { exit },
                             Control::Session { session } => Event::Session { session },

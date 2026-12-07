@@ -839,12 +839,14 @@ impl Workbench {
                 LaunchKind::Handoff => "Desktop → Continue in → Start",
                 _ => "Desktop → Worker launch → Start",
             };
-            crate::kit::error_banner(
+            crate::kit::error_banner_dismiss(
                 p,
                 ("launch-error", "Copy"),
                 error,
                 (location, Some(self.project.clone())),
                 |_, report, _, cx| cx.emit(report),
+                "launch-error-dismiss",
+                cx.listener(|s, _, _, cx| s.set_launch_choice(|_| {}, cx)),
                 cx,
             )
         });

@@ -446,8 +446,8 @@ impl Access {
                     | Action::EndSession(_)
                     | Action::ForceEndSession(_)
                     | Action::SendText(..) => approval.is_none(),
+                    Action::DismissNotice => approval.is_none(),
                     Action::NewDraft
-                    | Action::DismissNotice
                     | Action::PaletteMore
                     | Action::OpenCatalogRow(_)
                     | Action::ConfirmAliasAndResume(_)
@@ -472,6 +472,9 @@ impl Access {
                     }
                     Action::CancelMove(id) | Action::CheckMove(id) | Action::RetryMove(id) => {
                         approval.is_none() && crate::paired_hosts::valid_id(id)
+                    }
+                    Action::DismissError(id) => {
+                        approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
                     Action::YoloGrant(id, _) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512

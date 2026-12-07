@@ -160,6 +160,9 @@ echo 'OX Mobile reached pairing, checked Keychain, laid out the native editor, o
 
 # These checks also support ordinary local app builds without the CI feature.
 if [[ -n "${3:-}" ]]; then
+  # Stop the previous launch-check app (`stack-stress`) before starting the
+  # disposable host so it does not compete for CPU/I/O during host startup.
+  "${simctl[@]}" terminate "$device" "$bundle" >/dev/null 2>&1 || true
   if ! python3 "$(dirname "$0")/tests/fixtures/paired_terminal.py" "$3" "$artifacts/paired-terminal" \
     --device "$device" --device-set "$device_set" --bundle "$bundle"; then
     collect_crash_reports paired-terminal

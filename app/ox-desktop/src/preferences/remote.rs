@@ -352,16 +352,24 @@ impl Remote {
         let mut choices = div().flex().flex_wrap().gap_2();
         for (index, choice) in RelayChoice::ALL.into_iter().enumerate() {
             let selected = choice == chosen;
-            let enabled = !self.busy
-                && !selected
-                && (choice != RelayChoice::Own || status.chosen() == RelayChoice::Own);
-            choices = choices.child(button(
+            // The chosen one stays fully drawn: a dimmed choice reads as
+            // unavailable, not as the one in effect.
+            let enabled = !self.busy && (choice != RelayChoice::Own || selected);
+            choices = choices.child(crate::kit::choice_button(
                 p,
                 ("remote-relay", index),
-                format!("{} {}", if selected { "◉" } else { "○" }, choice.label()),
-                false,
+                choice.label(),
+                selected,
                 enabled,
-                cx.listener(move |s, _, _, cx| s.submit(Operation::Relay(choice), cx)),
+                cx.listener(move |s, _, _, cx| {
+                    if s.report
+                        .as_ref()
+                        .and_then(|report| report.access.host.relay.as_ref())
+                        .is_some_and(|status| status.chosen() != choice)
+                    {
+                        s.submit(Operation::Relay(choice), cx)
+                    }
+                }),
             ));
         }
         let now = SystemTime::now()
@@ -372,6 +380,10 @@ impl Remote {
             .flex_col()
             .gap_2()
             .child(Self::section(p, "Relay"))
+            .child(Self::note(
+                p,
+                "Used only when a device cannot reach this computer directly.",
+            ))
             .child(choices)
             .child(Self::note(p, status.summary(now)));
         if chosen != RelayChoice::Own {
@@ -586,12 +598,17 @@ impl Render for Remote {
             .child(div().text_size(p.text(Step::Title)).child("Remote access"))
             .child(Self::note(p, TRANSPORT));
         if let Some(msg) = self.message.as_ref() {
-            view = view.child(crate::kit::error_banner(
+            view = view.child(crate::kit::error_banner_dismiss(
                 p,
                 ("remote-access-error", "Copy error"),
                 msg,
                 ("Desktop → Settings → Remote access", None),
                 |_, report, _, cx| cx.emit(report),
+                "remote-access-error-dismiss",
+                cx.listener(|s, _, _, cx| {
+                    s.message = None;
+                    cx.notify();
+                }),
                 cx,
             ));
         }

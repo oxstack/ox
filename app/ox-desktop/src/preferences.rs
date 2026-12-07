@@ -1825,12 +1825,19 @@ impl Preferences {
                         || format!("Desktop → Settings → {}", rail::page_title(self.page)),
                         |(_, location)| (*location).to_owned(),
                     );
-                    crate::kit::error_banner(
+                    crate::kit::error_banner_dismiss(
                         p,
                         ("settings-error", "Copy"),
                         &self.message,
                         (&location, None),
                         move |_, report, _, cx| cx.emit(SendSettingsError { report, local }),
+                        "settings-error-dismiss",
+                        cx.listener(|s, _, _, cx| {
+                            s.message.clear();
+                            s.error = false;
+                            s.local_error = None;
+                            cx.notify();
+                        }),
                         cx,
                     )
                     .into_any_element()

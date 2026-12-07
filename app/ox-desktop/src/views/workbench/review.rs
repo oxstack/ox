@@ -188,6 +188,33 @@ impl Workbench {
             cx.notify();
         }
     }
+    pub(in crate::views) fn open_turn_review(
+        &mut self,
+        owner: &str,
+        turn: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        if store.selected() != Some(owner)
+            || store
+                .transcript(owner)
+                .and_then(|t| t.reviews.get(turn))
+                .is_none()
+        {
+            return;
+        }
+        self.review.pinned.insert(owner.into(), turn.into());
+        self.review.selection = None;
+        if !self.review.open {
+            self.toggle_review(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(super) fn review_toggle(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let store = self.store.as_ref()?;
         let owner = store.selected()?;
