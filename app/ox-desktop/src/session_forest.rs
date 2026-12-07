@@ -108,6 +108,23 @@ pub(crate) fn project<K: Eq + Hash>(rows: &[(K, Option<K>, bool, bool)]) -> Vec<
 }
 
 #[cfg(test)]
+pub(crate) fn worker_stamp(
+    parent: ox_desk_core::runtime::Runtime,
+    child: ox_desk_core::runtime::Runtime,
+) -> ox_desk_core::origin::Origin {
+    serde_json::from_value(serde_json::json!({
+        "parent": {
+            "runtime": parent, "session": "lead", "project": "/repo",
+            "scope": {"project": "/repo", "route": parent.route(None)}
+        },
+        "relation": "worker", "launch": "harness-matrix", "by_operator": false,
+        "runtime": child, "route": child.route(None), "mode": "session",
+        "job_id": 1, "requested": "read", "ceiling": "read", "source": null
+    }))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

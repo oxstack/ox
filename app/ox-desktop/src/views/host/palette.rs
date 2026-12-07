@@ -1071,7 +1071,7 @@ impl Host {
                     let title = meta
                         .and_then(|m| m.custom_title.clone())
                         .unwrap_or_else(|| r.title().to_owned());
-                    let identity = (p.project.clone(), r.id.clone());
+                    let identity = (p.project.clone(), scope, r.id.clone());
                     let workers = self.workers.read(cx);
                     let origin = store
                         .origin(&r.id)
@@ -1082,7 +1082,7 @@ impl Host {
                     for runtime in [Some(scope.runtime), None] {
                         crate::session_forest::record_candidate(
                             &mut by_project,
-                            (identity.0.clone(), identity.1.clone(), runtime),
+                            (identity.0.clone(), identity.2.clone(), runtime),
                             target.clone(),
                         );
                     }
@@ -1150,7 +1150,7 @@ impl Host {
             let title = meta
                 .and_then(|m| m.custom_title.clone())
                 .unwrap_or_else(|| r.title().to_owned());
-            let identity = (r.cwd.clone(), r.id.clone());
+            let identity = (r.cwd.clone(), saved.scope, r.id.clone());
             let workers = self.workers.read(cx);
             let origin = workers.origins.get(&identity);
             let parent = palette_parent(r, origin, workers.parents.get(&identity));
@@ -1159,7 +1159,7 @@ impl Host {
             for runtime in [Some(saved.scope.runtime), None] {
                 crate::session_forest::record_candidate(
                     &mut by_project,
-                    (identity.0.clone(), identity.1.clone(), runtime),
+                    (identity.0.clone(), identity.2.clone(), runtime),
                     target.clone(),
                 );
             }

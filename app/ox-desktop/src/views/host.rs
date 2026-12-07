@@ -1751,7 +1751,14 @@ impl Host {
     ) {
         if self.sidebar.toggle_pin(key, row, api, now) {
             let index = self.workers.read(cx);
-            let identity = (key.project.clone(), key.id.clone());
+            let identity = (
+                key.project.clone(),
+                Scope {
+                    runtime: key.runtime,
+                    api,
+                },
+                key.id.clone(),
+            );
             let meta = self.sidebar.thread_mut(key);
             if let Some(origin) = index.origins.get(&identity) {
                 meta.cached_worker |= origin.relation != ox_desk_core::origin::Relation::Handoff
@@ -3509,14 +3516,14 @@ impl Host {
                 .workers
                 .read(cx)
                 .trees
-                .get(&(project.to_path_buf(), t.id.clone()))
+                .get(&(project.to_path_buf(), scope, t.id.clone()))
                 .cloned();
             // A worker shown on its own keeps a readable parent reference.
             let parent_hint = self
                 .workers
                 .read(cx)
                 .parents
-                .get(&(project.to_path_buf(), t.id.clone()))
+                .get(&(project.to_path_buf(), scope, t.id.clone()))
                 .map(|link| {
                     link.title.as_ref().map_or_else(
                         || {
@@ -3632,7 +3639,7 @@ impl Host {
                 .workers
                 .read(cx)
                 .origins
-                .get(&(project.clone(), t.id.clone()));
+                .get(&(project.clone(), scope, t.id.clone()));
             let is_handoff = origin.is_some_and(|o| {
                 o.relation == ox_desk_core::origin::Relation::Handoff || o.handoff.is_some()
             });

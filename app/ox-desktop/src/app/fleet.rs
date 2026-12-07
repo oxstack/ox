@@ -580,6 +580,63 @@ pub(crate) struct PaletteRow {
     pub depth: usize,
     detached: bool,
 }
+/// Resolve the full unfiltered inventory before Fleet and quick-open project their matches.
+fn resolve_palette_parents(
+    rows: &mut [PaletteRow],
+    pending_parents: Vec<(usize, Parent)>,
+    aliases: &HashMap<String, EntityId>,
+) {
+    let mut exact = HashMap::new();
+    let mut by_project = HashMap::new();
+    let mut by_runtime = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let (Some(scope), Some(id)) = (&row.target.scope, &row.target.thread) {
+            let reg = row.target.registration;
+            exact.insert((reg, scope.clone(), id.clone()), index);
+            crate::session_forest::record_candidate(
+                &mut by_runtime,
+                (reg, scope.route.runtime, id.clone()),
+                index,
+            );
+            for runtime in [Some(scope.route.runtime), None] {
+                crate::session_forest::record_candidate(
+                    &mut by_project,
+                    (reg, scope.project.clone(), id.clone(), runtime),
+                    index,
+                );
+            }
+        }
+    }
+    for (index, parent) in pending_parents {
+        let reg = if let Some(host) = parent.host {
+            let Some(&reg) = aliases.get(&host) else {
+                continue;
+            };
+            reg
+        } else {
+            rows[index].target.registration
+        };
+        let resolved = parent
+            .scope
+            .as_ref()
+            .and_then(|scope| exact.get(&(reg, scope.clone(), parent.id.clone())))
+            .or_else(|| {
+                if parent.native_fallback {
+                    by_runtime.get(&(reg, parent.runtime?, parent.id))?.as_ref()
+                } else if parent.scope.is_none() {
+                    by_project
+                        .get(&(reg, parent.project, parent.id, parent.runtime))?
+                        .as_ref()
+                } else {
+                    None
+                }
+            });
+        rows[index].parent = resolved
+            .filter(|&&parent| parent != index)
+            .map(|&parent| rows[parent].target.clone());
+    }
+}
+
 /// A slash command carries its own arguments, including worker and handoff destinations.
 pub(crate) struct Query<'a> {
     hosts: Vec<&'a str>,
@@ -842,55 +899,7 @@ impl super::Workspace {
                 });
             }
         }
-        let mut exact = HashMap::new();
-        let mut by_project = HashMap::new();
-        let mut by_runtime = HashMap::new();
-        for (index, row) in rows.iter().enumerate() {
-            if let (Some(scope), Some(id)) = (&row.target.scope, &row.target.thread) {
-                let reg = row.target.registration;
-                exact.insert((reg, scope.clone(), id.clone()), index);
-                crate::session_forest::record_candidate(
-                    &mut by_runtime,
-                    (reg, scope.route.runtime, id.clone()),
-                    index,
-                );
-                for runtime in [Some(scope.route.runtime), None] {
-                    crate::session_forest::record_candidate(
-                        &mut by_project,
-                        (reg, scope.project.clone(), id.clone(), runtime),
-                        index,
-                    );
-                }
-            }
-        }
-        for (index, parent) in pending_parents {
-            let reg = if let Some(host) = parent.host {
-                let Some(&reg) = aliases.get(&host) else {
-                    continue;
-                };
-                reg
-            } else {
-                rows[index].target.registration
-            };
-            let resolved = parent
-                .scope
-                .as_ref()
-                .and_then(|scope| exact.get(&(reg, scope.clone(), parent.id.clone())))
-                .or_else(|| {
-                    if parent.native_fallback {
-                        by_runtime.get(&(reg, parent.runtime?, parent.id))?.as_ref()
-                    } else if parent.scope.is_none() {
-                        by_project
-                            .get(&(reg, parent.project, parent.id, parent.runtime))?
-                            .as_ref()
-                    } else {
-                        None
-                    }
-                });
-            rows[index].parent = resolved
-                .filter(|&&parent| parent != index)
-                .map(|&parent| rows[parent].target.clone());
-        }
+        resolve_palette_parents(&mut rows, pending_parents, &aliases);
         rows.sort_by(|a, b| {
             a.target
                 .scope
@@ -1255,6 +1264,89 @@ impl super::Workspace {
 mod tests {
     use super::*;
     use ox_desk_core::store::Route;
+    #[::core::prelude::v1::test]
+    fn fleet_and_quick_open_resolve_all_worker_harness_pairs_with_colliding_lead_ids() {
+        use ox_desk_core::runtime::Runtime;
+
+        let row = |scope: Scope, id: &str| PaletteRow {
+            title: id.into(),
+            context: String::new(),
+            online: true,
+            needs_you: false,
+            eligible: true,
+            parent: None,
+            role: None,
+            depth: 0,
+            detached: false,
+            target: Destination {
+                host: None,
+                registration: 1_u64.into(),
+                scope: Some(scope),
+                thread: Some(id.into()),
+            },
+        };
+        for parent in Runtime::ACCOUNT_BACKED {
+            for child in Runtime::ACCOUNT_BACKED {
+                let stamp = crate::session_forest::worker_stamp(parent, child);
+                let scope = stamp.parent.scope.clone().unwrap();
+                let other = if parent == Runtime::Codex {
+                    Runtime::Claude
+                } else {
+                    Runtime::Codex
+                };
+                let wrong = Scope {
+                    project: scope.project.clone(),
+                    route: other.route(None),
+                };
+                let worker = Scope {
+                    project: "/review".into(),
+                    route: child.route(None),
+                };
+                for (has_scope, parent_runtime, include_right, expected) in [
+                    (true, Some(parent), true, Some(1)),
+                    (true, Some(parent), false, None),
+                    (false, Some(parent), true, Some(1)),
+                    (false, Some(parent), false, None),
+                    (false, None, true, None),
+                    (false, None, false, Some(0)),
+                ] {
+                    let mut origin = stamp.clone();
+                    origin.parent.scope = has_scope.then(|| scope.clone());
+                    origin.parent.runtime = parent_runtime;
+                    let mut inv = Inventory::default();
+                    let view = SessionView {
+                        id: "worker".into(),
+                        title: "Review".into(),
+                        parent: None,
+                        status: "running".into(),
+                        updated_at: 1,
+                        capabilities: vec![],
+                        detail: serde_json::json!({"origin":origin}),
+                    };
+                    inv.receive(CatalogEvent::Update(worker.clone(), view));
+                    let lineage = inv.lineage(&worker, "worker");
+                    assert_eq!(lineage.role(), Some("Worker"));
+                    let mut rows = vec![row(wrong.clone(), "lead")];
+                    if include_right {
+                        rows.push(row(scope.clone(), "lead"));
+                    }
+                    let index = rows.len();
+                    rows.push(row(worker.clone(), "worker"));
+                    resolve_palette_parents(
+                        &mut rows,
+                        vec![(index, lineage.parent.unwrap())],
+                        &HashMap::new(),
+                    );
+                    assert_eq!(
+                        rows[index].parent.as_ref(),
+                        expected.map(|i| &rows[i].target),
+                        "{parent:?} → {child:?}: scoped={has_scope}, runtime={parent_runtime:?}, included={include_right}"
+                    );
+                }
+            }
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn short_reconnect_keeps_last_known_metadata_without_admitting_cached_sessions() {
         use ox_desk_core::host_protocol::{ProjectCheckout, ProjectDirectory};

@@ -18,31 +18,10 @@ impl Workbench {
     fn parent_link(&self, id: &str, cx: &App) -> Option<ParentLink> {
         let store = self.store.as_ref()?;
         let index = self.workers.read(cx);
-        let identity = (self.project.clone(), id.to_owned());
+        let identity = (self.project.clone(), (&self.route).into(), id.to_owned());
         let origin = store.origin(id).or_else(|| index.origins.get(&identity));
         if let Some(origin) = origin {
-            if origin.relation == ox_desk_core::origin::Relation::Handoff
-                || origin.handoff.is_some()
-                || origin.linked.is_some()
-            {
-                return None;
-            }
-            if let Some(link) = index.parents.get(&identity) {
-                return Some(link.clone());
-            }
-            return Some(ParentLink {
-                project: origin.parent.scope.as_ref().map_or_else(
-                    || origin.parent.project.clone(),
-                    |scope| scope.project.clone(),
-                ),
-                route: origin
-                    .parent
-                    .scope
-                    .as_ref()
-                    .map(|scope| scope.route.clone()),
-                id: origin.parent.session.clone()?,
-                title: None,
-            });
+            return ParentLink::navigable(origin, index.parents.get(&identity));
         }
         if let Some(link) = index.parents.get(&identity) {
             return link.title.is_some().then(|| link.clone());
@@ -65,7 +44,7 @@ impl Workbench {
         let store = self.store.as_ref()?;
         let id = store.selected()?;
         let index = self.workers.read(cx);
-        let identity = (self.project.clone(), id.to_owned());
+        let identity = (self.project.clone(), (&self.route).into(), id.to_owned());
         let recorded = store.origin(id).or_else(|| index.origins.get(&identity));
         if recorded.is_some_and(|origin| {
             origin.relation == ox_desk_core::origin::Relation::Handoff || origin.handoff.is_some()
@@ -189,30 +168,14 @@ impl Workbench {
                     parent.zip(parent_label).zip(parent_path),
                     |line, ((parent, label), path)| {
                         line.child(
-                            div()
-                                .id("worker-parent")
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(crate::kit::CONTROL_RADIUS))
-                                .bg(rgb(crate::appearance::mix(p.panel, p.accent, 16)))
-                                .border_1()
-                                .border_color(rgb(p.accent))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.accent))
-                                .hover(move |d| {
-                                    d.bg(rgb(crate::appearance::mix(p.panel, p.accent, 28)))
-                                })
-                                .child(label)
-                                .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(format!(
-                                        "Return to lead in {path}"
-                                    ))
-                                    .build(window, cx)
-                                })
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(OpenThread(parent.clone()))
-                                })),
+                            crate::kit::toolbar_button(
+                                p,
+                                "worker-parent",
+                                label,
+                                true,
+                                cx.listener(move |_, _, _, cx| cx.emit(OpenThread(parent.clone()))),
+                            )
+                            .tooltip(format!("Return to lead in {path}")),
                         )
                     },
                 )
@@ -236,7 +199,7 @@ impl Workbench {
         self.workers
             .read(cx)
             .trees
-            .get(&(self.project.clone(), id.to_owned()))
+            .get(&(self.project.clone(), (&self.route).into(), id.to_owned()))
             .map_or(0, |tree| tree.running)
     }
     /// Open the Workers panel of `id`, the thread being selected.
@@ -269,9 +232,11 @@ impl Workbench {
             .iter()
             .filter(|row| {
                 row.parent_thread_id.as_deref() == Some(id)
-                    && !index
-                        .origins
-                        .contains_key(&(self.project.clone(), row.id.clone()))
+                    && !index.origins.contains_key(&(
+                        self.project.clone(),
+                        (&self.route).into(),
+                        row.id.clone(),
+                    ))
                     && !workers
                         .iter()
                         .any(|w| w.target.project == self.project && w.target.id == row.id)
@@ -307,9 +272,10 @@ impl Workbench {
                 }
             })
             .collect();
-        if let Some(native) = index
-            .native_results
-            .get(&(self.project.clone(), owner.clone()))
+        if let Some(native) =
+            index
+                .native_results
+                .get(&(self.project.clone(), (&self.route).into(), owner.clone()))
         {
             // The host index also sees native children that run in another checkout.
             subagents.extend(native.iter().cloned());
@@ -378,11 +344,11 @@ impl Workbench {
                 }),
             )).into_any_element());
         }
-        let tree = self
-            .workers
-            .read(cx)
-            .trees
-            .get(&(self.project.clone(), id.to_owned()))?;
+        let tree = self.workers.read(cx).trees.get(&(
+            self.project.clone(),
+            (&self.route).into(),
+            id.to_owned(),
+        ))?;
         if tree.running == 0 {
             return None;
         }

@@ -14,9 +14,17 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct Scope {
+pub(crate) struct Scope {
     pub runtime: Runtime,
     pub api: bool,
+}
+impl From<&Route> for Scope {
+    fn from(route: &Route) -> Self {
+        Self {
+            runtime: route.runtime,
+            api: route.is_api(),
+        }
+    }
 }
 impl Scope {
     pub(super) fn saved_route(
@@ -198,14 +206,17 @@ pub(crate) struct Tree {
     pub first_running: Option<String>,
 }
 
-/// Tree counts for every parent in the navigation index, keyed by project and thread id.
+/// Mirror the catalog's runtime and billing identity when reading worker metadata.
+type WorkerKey = (PathBuf, Scope, String);
+
+/// Tree counts for every parent in the navigation index.
 /// Set by `index_catalog`; read by the workbench activity line and the sidebar rows.
 #[derive(Default)]
 pub(crate) struct WorkerIndex {
-    pub trees: HashMap<(PathBuf, String), Tree>,
-    pub parents: HashMap<(PathBuf, String), ParentLink>,
-    pub origins: HashMap<(PathBuf, String), Origin>,
-    pub native_results: HashMap<(PathBuf, String), Vec<WorkerRow>>,
+    pub trees: HashMap<WorkerKey, Tree>,
+    pub parents: HashMap<WorkerKey, ParentLink>,
+    pub origins: HashMap<WorkerKey, Origin>,
+    pub native_results: HashMap<WorkerKey, Vec<WorkerRow>>,
     pub results: HashMap<(HostScope, String), Vec<WorkerRow>>,
 }
 
@@ -270,6 +281,29 @@ impl ParentLink {
             id,
             title: None,
         })
+    }
+
+    /// A hosted lead can be opened from its stamp even before its row arrives.
+    /// A terminal lead needs the index to resolve one concrete, matching route.
+    pub(crate) fn navigable(origin: &Origin, indexed: Option<&Self>) -> Option<Self> {
+        let recorded = Self::from_origin(origin)?;
+        let indexed = indexed.filter(|link| {
+            link.project == recorded.project
+                && link.id == recorded.id
+                && link
+                    .route
+                    .as_ref()
+                    .is_some_and(|route| match &recorded.route {
+                        Some(exact) => route == exact,
+                        None => origin
+                            .parent
+                            .runtime
+                            .is_none_or(|runtime| runtime == route.runtime),
+                    })
+        });
+        indexed
+            .cloned()
+            .or_else(|| recorded.route.is_some().then_some(recorded))
     }
 }
 /// A hosted launch stamp names an exact route. A terminal stamp names its checkout.
@@ -743,7 +777,10 @@ impl Discovery {
         Some((h.route.clone(), status))
     }
 
-    fn worker_results(&self) -> HashMap<(HostScope, String), Vec<WorkerRow>> {
+    fn worker_results(
+        &self,
+        resolve_terminal: impl Fn(&Origin) -> Option<HostScope>,
+    ) -> HashMap<(HostScope, String), Vec<WorkerRow>> {
         let mut workers = HashMap::<_, Vec<_>>::new();
         let mut ordered: Vec<_> = self.hosted.iter().collect();
         ordered.sort_by(|a, b| {
@@ -761,13 +798,20 @@ impl Discovery {
             else {
                 continue;
             };
-            let (Some(parent), Some(session)) = (&origin.parent.scope, &origin.parent.session)
+            let Some(session) = &origin.parent.session else {
+                continue;
+            };
+            let Some(parent) = origin
+                .parent
+                .scope
+                .clone()
+                .or_else(|| resolve_terminal(origin))
             else {
                 continue;
             };
             let row = &worker.saved.row;
             workers
-                .entry((parent.clone(), session.clone()))
+                .entry((parent, session.clone()))
                 .or_default()
                 .push(WorkerRow {
                     target: ParentLink {
@@ -1148,7 +1192,7 @@ impl Host {
         children: &HashMap<&Key, Vec<(&Key, i64, Location)>>,
         linked: &HashMap<&Key, Vec<&LinkedWorkerSummary>>,
         cx: &App,
-        out: &mut HashMap<(PathBuf, String), Tree>,
+        out: &mut HashMap<WorkerKey, Tree>,
     ) -> Tree {
         let mut total = Tree::default();
         for (child, ts, loc) in children.get(key).into_iter().flatten() {
@@ -1172,7 +1216,7 @@ impl Host {
             linked.get(key).map(Vec::as_slice).unwrap_or_default(),
         );
         if total.children > 0 {
-            out.insert((key.0.clone(), key.2.clone()), total.clone());
+            out.insert((key.0.clone(), key.1, key.2.clone()), total.clone());
         }
         total
     }
@@ -1218,9 +1262,17 @@ impl Host {
             self.index_catalog(cx);
             found = self.find_row(&project, &id, link.route.as_ref(), cx);
         }
-        if let Some((row, scope)) = found {
-            self.activate_row(project, scope, row, window, cx);
-        } else if let Some(route) = link.route {
+        if let Some(route) = link.route {
+            if let Some((row, _)) = found {
+                self.show_thread(
+                    HostScope { project, route },
+                    Some(id),
+                    Some(row),
+                    window,
+                    cx,
+                );
+                return;
+            }
             // Discovery has not listed the parent yet. Its recorded scope is
             // enough to open the right workbench and select the session there.
             let row = ThreadRow {
@@ -1240,6 +1292,8 @@ impl Host {
                 activity_order: 0,
             };
             self.open_catalog(project, row, route, window, cx);
+        } else if let Some((row, scope)) = found {
+            self.activate_row(project, scope, row, window, cx);
         }
     }
 
@@ -1499,7 +1553,7 @@ impl Host {
             }
         }
         let mut resolved_parents: HashMap<&Key, &Key> = HashMap::new();
-        let mut links: HashMap<(PathBuf, String), ParentLink> = HashMap::new();
+        let mut links: HashMap<WorkerKey, ParentLink> = HashMap::new();
         let mut native_results: HashMap<_, Vec<_>> = HashMap::new();
         for &key in &all_ordered {
             let entry = &entries[key];
@@ -1539,7 +1593,7 @@ impl Host {
                 {
                     let status = self.status_at(entry.loc, cx);
                     native_results
-                        .entry((parent_key.0.clone(), parent_key.2.clone()))
+                        .entry((parent_key.0.clone(), parent_key.1, parent_key.2.clone()))
                         .or_default()
                         .push(WorkerRow {
                             target: ParentLink {
@@ -1573,7 +1627,7 @@ impl Host {
                         link.route = self.project_row_state(project, row, scope, cx).0;
                     }
                 }
-                links.insert((key.0.clone(), key.2.clone()), link);
+                links.insert((key.0.clone(), key.1, key.2.clone()), link);
             } else if entry.origin.is_none()
                 && let Some(parent_id) = &entry.parent
             {
@@ -1590,7 +1644,7 @@ impl Host {
                         },
                     );
                 links.insert(
-                    (key.0.clone(), key.2.clone()),
+                    (key.0.clone(), key.1, key.2.clone()),
                     ParentLink {
                         project,
                         route,
@@ -1810,13 +1864,20 @@ impl Host {
         for (key, _, _) in roots.iter().chain(&detached) {
             self.walk_tree(key, &children, &linked, cx, &mut tree);
         }
-        let worker_results = self.discovery.worker_results();
+        let worker_results = self.discovery.worker_results(|origin| {
+            let parent = ParentLink::from_origin(origin)?;
+            let key = resolve_parent_key(&parent, origin.parent.runtime, &by_route, &by_project)?;
+            Some(HostScope {
+                project: key.0.clone(),
+                route: entries[key].route.clone()?,
+            })
+        });
         let origins = all_ordered
             .iter()
             .rev()
             .filter_map(|key| {
                 Some((
-                    (key.0.clone(), key.2.clone()),
+                    (key.0.clone(), key.1, key.2.clone()),
                     entries[*key].origin.clone()?,
                 ))
             })
@@ -1844,7 +1905,7 @@ impl Host {
         // Roll newest descendant activity onto each root so a lead whose workers are
         // actively working stays near the top of its folder even when folded.
         for (key, timestamp, _) in &mut roots {
-            if let Some(sub) = tree_snapshot.get(&(key.0.clone(), key.2.clone())) {
+            if let Some(sub) = tree_snapshot.get(&(key.0.clone(), key.1, key.2.clone())) {
                 *timestamp = (*timestamp).max(sub.latest_activity);
             }
         }
@@ -1926,7 +1987,7 @@ impl Host {
             };
             let fold_key = (key.0.clone(), key.2.clone());
             tree_snapshot
-                .get(&fold_key)
+                .get(&(key.0.clone(), key.1, key.2.clone()))
                 .is_some_and(|sub| self.discovery.is_branch_expanded(&fold_key, sub, filtering))
         };
         let push_tree = |catalog: &mut Vec<CatalogEntry>,
@@ -1954,8 +2015,7 @@ impl Host {
                 },
             );
         };
-        let node_rollup = |nodes: &[(&Key, i64, Location)],
-                           tree: &HashMap<(PathBuf, String), Tree>| {
+        let node_rollup = |nodes: &[(&Key, i64, Location)], tree: &HashMap<WorkerKey, Tree>| {
             let mut running = 0;
             let mut waiting = 0;
             for (key, _, loc) in nodes {
@@ -1965,7 +2025,7 @@ impl Host {
                 } else if own == Some("Needs you") {
                     waiting += 1;
                 }
-                if let Some(sub) = tree.get(&(key.0.clone(), key.2.clone())) {
+                if let Some(sub) = tree.get(&(key.0.clone(), key.1, key.2.clone())) {
                     running += sub.running;
                     waiting += sub.waiting;
                 }
@@ -3152,7 +3212,7 @@ mod parent_link_tests {
         let mut discovery = super::Discovery::default();
         let key = (parent, "p".to_owned());
         assert!(discovery.live_event(CatalogEvent::Update(worker.clone(), view.clone())));
-        let results = discovery.worker_results();
+        let results = discovery.worker_results(|_| None);
         let result = &results[&key][0];
         assert_eq!(result.target.project, worker.project);
         assert_eq!(result.target.route.as_ref(), Some(&worker.route));
@@ -3162,7 +3222,7 @@ mod parent_link_tests {
 
         view.status = "failed".into();
         assert!(discovery.live_event(CatalogEvent::Update(worker, view)));
-        let results = discovery.worker_results();
+        let results = discovery.worker_results(|_| None);
         assert_eq!(results[&key][0].status, "Failed");
         assert!(!results[&key][0].active);
     }
@@ -3179,6 +3239,117 @@ mod parent_link_tests {
         assert_eq!(link.project, PathBuf::from("/work/parent"));
         assert_eq!(link.route, Some(Route::CODEX_SUBSCRIPTION));
         assert_eq!(link.id, "p");
+    }
+
+    #[test]
+    fn sidebar_and_back_to_lead_follow_all_worker_harness_pairs_across_checkouts() {
+        use crate::session_forest::record_candidate;
+        for parent in Runtime::ACCOUNT_BACKED {
+            for child in Runtime::ACCOUNT_BACKED {
+                let mut stamp = crate::session_forest::worker_stamp(parent, child);
+                let scope = stamp.parent.scope.clone().unwrap();
+                let other = if parent == Runtime::Codex {
+                    Runtime::Claude
+                } else {
+                    Runtime::Codex
+                };
+                let mut right = ParentLink::from_origin(&stamp).unwrap();
+                right.title = Some("Correct lead".into());
+                let wrong = ParentLink {
+                    route: Some(other.route(None)),
+                    ..right.clone()
+                };
+                let worker = ox_desk_core::host_protocol::Scope {
+                    project: "/review".into(),
+                    route: stamp.route.clone(),
+                };
+                let mut directory = super::Discovery::default();
+                let update = |stamp: &Origin| {
+                    crate::platform::CatalogEvent::Update(
+                        worker.clone(),
+                        ox_desk_core::host_protocol::SessionView {
+                            id: "worker".into(),
+                            title: "Review".into(),
+                            parent: None,
+                            status: "running".into(),
+                            updated_at: 1,
+                            capabilities: vec![],
+                            detail: serde_json::json!({"owned":true,"origin":stamp,
+                            "row":{"id":"worker","cwd":worker.project,"modelProvider":"fixture"}}),
+                        },
+                    )
+                };
+                directory.live_event(update(&stamp));
+                let results = directory.worker_results(|_| panic!("exact scope is authoritative"));
+                let target = &results[&(scope.clone(), "lead".into())][0].target;
+                assert_eq!(
+                    (&target.project, target.route.as_ref()),
+                    (&worker.project, Some(&worker.route))
+                );
+
+                let mut projects = HashMap::new();
+                for lead in [&wrong, &right] {
+                    for runtime in [lead.route.as_ref().map(|r| r.runtime), None] {
+                        record_candidate(
+                            &mut projects,
+                            (lead.project.clone(), lead.id.clone(), runtime),
+                            lead,
+                        );
+                    }
+                }
+                let routes = HashMap::from([(
+                    (scope.project.clone(), scope.route.clone(), "lead".into()),
+                    &right,
+                )]);
+                assert_eq!(
+                    resolve_parent_key(&right, Some(parent), &routes, &projects),
+                    Some(&right)
+                );
+                assert_eq!(
+                    resolve_parent_key(&right, Some(parent), &HashMap::new(), &projects),
+                    None
+                );
+                assert_eq!(
+                    ParentLink::navigable(&stamp, Some(&wrong)).unwrap().route,
+                    Some(scope.route.clone())
+                );
+                stamp.parent.scope = None;
+                let unscoped = ParentLink::from_origin(&stamp).unwrap();
+                assert_eq!(
+                    resolve_parent_key(&unscoped, Some(parent), &routes, &projects),
+                    Some(&right)
+                );
+                assert_eq!(
+                    ParentLink::navigable(&stamp, Some(&right)),
+                    Some(right.clone())
+                );
+                assert_eq!(ParentLink::navigable(&stamp, Some(&wrong)), None);
+                let terminal_scope = |stamp: &Origin| {
+                    let parent = ParentLink::from_origin(stamp)?;
+                    let resolved =
+                        resolve_parent_key(&parent, stamp.parent.runtime, &routes, &projects)?;
+                    Some(ox_desk_core::host_protocol::Scope {
+                        project: resolved.project.clone(),
+                        route: resolved.route.clone()?,
+                    })
+                };
+                directory.live_event(update(&stamp));
+                let panel = directory.worker_results(terminal_scope);
+                assert_eq!(
+                    panel[&(scope.clone(), "lead".into())][0].target,
+                    target.clone()
+                );
+                assert_eq!(panel.len(), 1);
+                stamp.parent.runtime = None;
+                directory.live_event(update(&stamp));
+                assert!(directory.worker_results(terminal_scope).is_empty());
+                assert_eq!(
+                    resolve_parent_key(&unscoped, None, &routes, &projects),
+                    None
+                );
+                assert_eq!(ParentLink::navigable(&stamp, Some(&unscoped)), None);
+            }
+        }
     }
 
     #[test]
