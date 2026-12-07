@@ -237,6 +237,7 @@ impl Access {
             project,
             path,
             literal_path,
+            ..
         } = req
             && self.ready
             && !id.is_empty()
@@ -395,6 +396,7 @@ impl Access {
                 project,
                 path,
                 literal_path,
+                ..
             } if self.ready
                 && !id.is_empty()
                 && id.len() <= 96
@@ -1367,6 +1369,7 @@ mod tests {
             project: "/approved".into(),
             path: "/approved/docs/routines.md".into(),
             literal_path: Some("/approved/docs/routines.md:42".into()),
+            include_png: false,
         };
         assert!(a.invalid(&app, &ok).is_none());
         assert!(a.permit(&app, &ok));
@@ -1376,6 +1379,7 @@ mod tests {
             project: "/approved".into(),
             path: "/approved/docs/routines.md".into(),
             literal_path: Some("".into()),
+            include_png: false,
         };
         assert!(a.invalid(&app, &bad_literal).is_some());
         assert!(!a.permit(&app, &bad_literal));
@@ -1385,6 +1389,7 @@ mod tests {
             project: "/elsewhere".into(),
             path: "/elsewhere/secret.txt".into(),
             literal_path: None,
+            include_png: false,
         };
         assert!(a.invalid(&app, &unknown_project).is_some());
         assert!(!a.permit(&app, &unknown_project));
@@ -1394,6 +1399,7 @@ mod tests {
             project: "/approved".into(),
             path: "".into(),
             literal_path: None,
+            include_png: false,
         };
         assert!(a.invalid(&app, &empty_path).is_some());
         assert!(!a.permit(&app, &empty_path));

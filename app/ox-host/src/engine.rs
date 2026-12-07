@@ -1532,6 +1532,7 @@ impl Engine {
                 project,
                 path,
                 literal_path,
+                include_png,
             } => {
                 if key.is_empty() || key.len() > 256 {
                     return Err(io::Error::other("Invalid workspace file request ID"));
@@ -1568,7 +1569,10 @@ impl Engine {
                                 &state_dir,
                                 codex_home.as_deref(),
                                 home.as_deref(),
-                                allow_outside,
+                                crate::workspace_files::PreviewOptions {
+                                    allow_outside,
+                                    include_png,
+                                },
                             ) {
                                 Ok(file) => Server::WorkspaceFile { id: key, file },
                                 Err(message) => Server::Error {
@@ -13068,6 +13072,7 @@ mod tests {
             project: project.clone(),
             path: plan.clone(),
             literal_path: None,
+            include_png: false,
         });
         match reply {
             Server::WorkspaceFile { id, file } => {
@@ -13084,6 +13089,7 @@ mod tests {
             project: project.clone(),
             path: outside,
             literal_path: None,
+            include_png: false,
         });
         assert!(
             matches!(&refused_outside, Server::Error { id: Some(id), .. } if id == "r2"),
@@ -13095,6 +13101,7 @@ mod tests {
             project: root.clone(),
             path: plan.clone(),
             literal_path: None,
+            include_png: false,
         });
         assert!(
             matches!(&refused_project, Server::Error { id: Some(id), .. } if id == "r3"),
@@ -13110,6 +13117,7 @@ mod tests {
                     project: project.clone(),
                     path: plan.parent().unwrap().to_path_buf(),
                     literal_path: None,
+                    include_png: false,
                 }),
             ))
             .unwrap();

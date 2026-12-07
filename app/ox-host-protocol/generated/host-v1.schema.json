@@ -1750,6 +1750,10 @@
             "id": {
               "type": "string"
             },
+            "include_png": {
+              "description": "Include bounded image bytes when this client can display them.",
+              "type": "boolean"
+            },
             "literal_path": {
               "description": "Literal path before stripping a `:line` suffix, when a suffix was stripped.\nHosts check this path first before falling back to `path`.",
               "type": [
@@ -5324,6 +5328,13 @@
         "path": {
           "description": "Canonical path on the owning host.",
           "type": "string"
+        },
+        "png": {
+          "description": "A complete, bounded still PNG. Older hosts return only binary metadata.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "total_bytes": {
           "default": 0,
