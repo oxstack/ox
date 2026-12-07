@@ -5,8 +5,8 @@ pub(crate) mod hosts;
 #[cfg(test)]
 pub(crate) use host_client::open_store;
 pub(crate) use host_client::{
-    CatalogEvent, CatalogWatch, HOST_NOT_RUNNING, HostLink, IdleReservation, ProcessMonitor,
-    clean_handoff_pairings, reserve_idle_update,
+    CatalogEvent, CatalogWatch, DiscoveredSession, HOST_NOT_RUNNING, HostLink, IdleReservation,
+    ProcessMonitor, clean_handoff_pairings, reserve_idle_update,
 };
 pub(crate) use host_client::{MoveDestination, MovePhase, MoveStatus};
 pub mod onboarding;

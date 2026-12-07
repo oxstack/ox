@@ -2143,9 +2143,11 @@ impl Host {
             }
         }
         (
-            owner.or_else(|| {
-                scope.saved_route(t, self.models.read(cx), self.api_provider.as_deref())
-            }),
+            owner
+                .or_else(|| self.discovery.historical_route(project, scope, t).cloned())
+                .or_else(|| {
+                    scope.saved_route(t, self.models.read(cx), self.api_provider.as_deref())
+                }),
             status,
         )
     }

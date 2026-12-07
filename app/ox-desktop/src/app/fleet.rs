@@ -1,7 +1,7 @@
 //! Live navigation metadata for a single host, including unopened sessions.
 mod cache;
 pub(crate) mod tree;
-use crate::platform::{CatalogEvent, CatalogWatch, HostLink};
+use crate::platform::{CatalogEvent, CatalogWatch, DiscoveredSession, HostLink};
 use gpui::*;
 use ox_desk_core::{
     host_protocol::{Scope, SessionView},
@@ -27,7 +27,7 @@ struct CatalogRow {
     native: Option<ThreadRow>,
     /// The host reported an active turn (`SessionView::status == "running"`).
     running: bool,
-    origin: Option<ox_desk_core::origin::Origin>,
+    origin: Option<Box<ox_desk_core::origin::Origin>>,
 }
 impl CatalogRow {
     fn live(view: SessionView) -> (String, Self) {
@@ -252,18 +252,7 @@ impl Inventory {
                 s.scanning = false;
                 match result {
                     Ok((rows, errors)) => {
-                        let mut saved = Library::new();
-                        for (scope, row) in rows {
-                            saved.entry(scope).or_default().insert(
-                                row.id.clone(),
-                                CatalogRow {
-                                    title: row.title().to_owned(),
-                                    native: Some(row),
-                                    ..CatalogRow::default()
-                                },
-                            );
-                        }
-                        s.apply_saved(saved, errors.is_empty());
+                        s.apply_discovered(rows, errors.is_empty());
                         s.scan_error = errors.first().cloned();
                         s.schedule_cache(cx);
                     }
@@ -275,6 +264,22 @@ impl Inventory {
         .detach();
         cx.notify();
     }
+    fn apply_discovered(&mut self, rows: Vec<DiscoveredSession>, complete: bool) {
+        let mut saved = Library::new();
+        for session in rows {
+            saved.entry(session.scope).or_default().insert(
+                session.row.id.clone(),
+                CatalogRow {
+                    title: session.row.title().to_owned(),
+                    native: Some(session.row),
+                    origin: session.origin,
+                    running: false,
+                },
+            );
+        }
+        self.apply_saved(saved, complete);
+    }
+
     fn apply_saved(&mut self, rows: Library, complete: bool) {
         if complete {
             self.complete_library = true;
@@ -297,7 +302,8 @@ impl Inventory {
             .projects
             .get(scope)
             .and_then(|p| p.titles.get(id))
-            .and_then(|row| row.origin.as_ref());
+            .and_then(|row| row.origin.as_ref())
+            .or_else(|| self.saved.get(scope)?.get(id)?.origin.as_ref());
         if let Some(origin) = origin {
             use ox_desk_core::origin::Relation;
             if origin.relation == Relation::Handoff || origin.handoff.is_some() {
@@ -322,6 +328,17 @@ impl Inventory {
                 }),
             };
         }
+        // An older host can omit launch details on a native history row. Its bare parent
+        // id must not replace a previously verified worker's checkout and route.
+        let cached = self.previous_lineage.get(&(scope.clone(), id.to_owned()));
+        if let Some(stamped) = cached.filter(|lineage| {
+            lineage
+                .parent
+                .as_ref()
+                .is_some_and(|parent| !parent.native_fallback)
+        }) {
+            return stamped.clone();
+        }
         if let Some(row) = self.native_row(scope, id) {
             return Lineage {
                 worker: row.worker,
@@ -336,10 +353,7 @@ impl Inventory {
                 }),
             };
         }
-        self.previous_lineage
-            .get(&(scope.clone(), id.to_owned()))
-            .cloned()
-            .unwrap_or_default()
+        cached.cloned().unwrap_or_default()
     }
 
     pub fn display_name(&self) -> &str {
@@ -1264,11 +1278,8 @@ impl super::Workspace {
 mod tests {
     use super::*;
     use ox_desk_core::store::Route;
-    #[::core::prelude::v1::test]
-    fn fleet_and_quick_open_resolve_all_worker_harness_pairs_with_colliding_lead_ids() {
-        use ox_desk_core::runtime::Runtime;
-
-        let row = |scope: Scope, id: &str| PaletteRow {
+    fn palette_row(scope: Scope, id: &str) -> PaletteRow {
+        PaletteRow {
             title: id.into(),
             context: String::new(),
             online: true,
@@ -1284,7 +1295,13 @@ mod tests {
                 scope: Some(scope),
                 thread: Some(id.into()),
             },
-        };
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn fleet_and_quick_open_resolve_all_worker_harness_pairs_with_colliding_lead_ids() {
+        use ox_desk_core::runtime::Runtime;
+
         for parent in crate::session_forest::worker_runtimes() {
             for child in crate::session_forest::worker_runtimes() {
                 let stamp = crate::session_forest::worker_stamp(parent, child);
@@ -1313,38 +1330,130 @@ mod tests {
                     let mut origin = stamp.clone();
                     origin.parent.scope = has_scope.then(|| scope.clone());
                     origin.parent.runtime = parent_runtime;
-                    let mut inv = Inventory::default();
                     let view = SessionView {
                         id: "worker".into(),
                         title: "Review".into(),
-                        parent: None,
-                        status: "running".into(),
+                        parent: Some("lead".into()),
+                        status: "saved".into(),
                         updated_at: 1,
-                        capabilities: vec![],
-                        detail: serde_json::json!({"origin":origin}),
+                        capabilities: vec!["open".into()],
+                        detail: serde_json::json!({"origin":origin, "worker":true,
+                            "row":{"id":"worker","cwd":worker.project,"modelProvider":"fixture"}}),
                     };
-                    inv.receive(CatalogEvent::Update(worker.clone(), view));
-                    let lineage = inv.lineage(&worker, "worker");
-                    assert_eq!(lineage.role(), Some("Worker"));
-                    let mut rows = vec![row(wrong.clone(), "lead")];
-                    if include_right {
-                        rows.push(row(scope.clone(), "lead"));
+                    let mut published = Inventory::default();
+                    published.receive(CatalogEvent::Update(worker.clone(), view.clone()));
+                    let mut historical = Inventory::default();
+                    historical.apply_discovered(
+                        vec![DiscoveredSession::from_view(&worker, view).unwrap()],
+                        true,
+                    );
+                    for inv in [&published, &historical] {
+                        let lineage = inv.lineage(&worker, "worker");
+                        assert_eq!(lineage.role(), Some("Worker"));
+                        let mut rows = vec![palette_row(wrong.clone(), "lead")];
+                        if include_right {
+                            rows.push(palette_row(scope.clone(), "lead"));
+                        }
+                        let index = rows.len();
+                        rows.push(palette_row(worker.clone(), "worker"));
+                        resolve_palette_parents(
+                            &mut rows,
+                            vec![(index, lineage.parent.unwrap())],
+                            &HashMap::new(),
+                        );
+                        assert_eq!(
+                            rows[index].parent.as_ref(),
+                            expected.map(|i| &rows[i].target),
+                            "{parent:?} → {child:?}: scoped={has_scope}, runtime={parent_runtime:?}, included={include_right}"
+                        );
                     }
-                    let index = rows.len();
-                    rows.push(row(worker.clone(), "worker"));
-                    resolve_palette_parents(
-                        &mut rows,
-                        vec![(index, lineage.parent.unwrap())],
-                        &HashMap::new(),
-                    );
-                    assert_eq!(
-                        rows[index].parent.as_ref(),
-                        expected.map(|i| &rows[i].target),
-                        "{parent:?} → {child:?}: scoped={has_scope}, runtime={parent_runtime:?}, included={include_right}"
-                    );
                 }
             }
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn cold_codex_worker_uses_its_recorded_claude_alias_before_native_history() {
+        use ox_desk_core::runtime::Runtime;
+        let mut stamp = crate::session_forest::worker_stamp(Runtime::Claude, Runtime::Codex);
+        let lead = stamp.parent.scope.as_mut().unwrap();
+        lead.route = Runtime::Claude.route(Some("vendor/review".into()));
+        let lead = lead.clone();
+        let worker = Scope {
+            project: "/review".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let collision = Scope {
+            route: Runtime::Claude.route(Some("vendor/other".into())),
+            ..lead.clone()
+        };
+        let view = |scope: &Scope, id: &str| SessionView {
+            id: id.into(),
+            title: id.into(),
+            parent: None,
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({"row":{"id":id,"cwd":scope.project,"modelProvider":"fixture"}}),
+        };
+        let mut worker_view = view(&worker, "w");
+        worker_view.parent = Some("lead".into());
+        worker_view.detail["origin"] = serde_json::json!(stamp);
+        let mut inv = Inventory::default();
+        let rows = [
+            (&worker, worker_view.clone()),
+            (&collision, view(&collision, "lead")),
+            (&lead, view(&lead, "lead")),
+        ];
+        inv.apply_discovered(
+            rows.into_iter()
+                .map(|(s, v)| DiscoveredSession::from_view(s, v).unwrap())
+                .collect(),
+            true,
+        );
+        assert!(inv.projects.is_empty());
+        assert_eq!(inv.rows(false).len(), 3);
+        let verify = |inv: &Inventory| {
+            let lineage = inv.lineage(&worker, "w");
+            assert_eq!(lineage.role(), Some("Worker"));
+            let parent = lineage.parent.as_ref().unwrap();
+            assert_eq!(parent.scope.as_ref(), Some(&lead));
+            assert!(!parent.native_fallback);
+            lineage
+        };
+        let cached = verify(&inv);
+        let mut palette: Vec<_> = inv
+            .rows(false)
+            .into_iter()
+            .map(|(scope, id, _)| palette_row(scope, &id.unwrap()))
+            .collect();
+        let at = palette
+            .iter()
+            .position(|r| r.target.scope.as_ref() == Some(&worker))
+            .unwrap();
+        resolve_palette_parents(
+            &mut palette,
+            vec![(at, cached.parent.clone().unwrap())],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            palette[at].parent.as_ref().and_then(|p| p.scope.as_ref()),
+            Some(&lead)
+        );
+        // An unstamped live snapshot must not hide the saved origin.
+        worker_view.detail.as_object_mut().unwrap().remove("origin");
+        inv.receive(CatalogEvent::Update(worker.clone(), worker_view.clone()));
+        verify(&inv);
+        // After a restart, an older host may return only the child's native parent id.
+        let mut older = Inventory::default();
+        older
+            .previous_lineage
+            .insert((worker.clone(), "w".into()), cached);
+        older.apply_discovered(
+            vec![DiscoveredSession::from_view(&worker, worker_view).unwrap()],
+            true,
+        );
+        verify(&older);
     }
 
     #[::core::prelude::v1::test]

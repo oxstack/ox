@@ -64,10 +64,23 @@ pub(super) enum Location {
     PinnedCache(usize),
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Saved {
     pub row: ThreadRow,
     pub scope: Scope,
+    origin: Option<Box<Origin>>,
+    /// The exact route when the host marked this history row openable.
+    available_route: Option<Route>,
+}
+impl From<platform::DiscoveredSession> for Saved {
+    fn from(session: platform::DiscoveredSession) -> Self {
+        Self {
+            row: session.row,
+            scope: (&session.scope.route).into(),
+            origin: session.origin,
+            available_route: session.available.then_some(session.scope.route),
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -75,9 +88,6 @@ struct Hosted {
     saved: Saved,
     route: Route,
     status: String,
-    /// The immutable launch stamp. Its parent reference is the authority for
-    /// nesting, even when the parent runs in another checkout or billing route.
-    origin: Option<Origin>,
     /// The model the runtime confirmed, once it has answered.
     actual_model: Option<String>,
     result: Option<SessionResult>,
@@ -100,14 +110,12 @@ impl Hosted {
         Some(Self {
             saved: Saved {
                 row,
-                scope: Scope {
-                    runtime: scope.route.runtime,
-                    api: scope.route.is_api(),
-                },
+                scope: (&scope.route).into(),
+                origin: serde_json::from_value(view.detail["origin"].clone()).ok(),
+                available_route: None,
             },
             route: scope.route.clone(),
             status: view.status.clone(),
-            origin: serde_json::from_value(view.detail["origin"].clone()).ok(),
             actual_model: view.detail["worker_model"]["actual_model"]
                 .as_str()
                 .or_else(|| view.detail["worker_marks"]["actual_model"].as_str())
@@ -145,6 +153,8 @@ pub(super) struct IndexState {
 #[derive(Default)]
 pub(super) struct Discovery {
     pub rows: Vec<Saved>,
+    /// Locate historical routes without scanning the full catalog for each sidebar row.
+    historical_by_id: Vec<usize>,
     hosted: Vec<Hosted>,
     pub pinned_cache: Vec<Saved>,
     // Cold host rows carry worker updates even before native discovery supplies their titles.
@@ -743,6 +753,38 @@ impl Discovery {
             }
         }
     }
+    fn index_history(&mut self) {
+        self.historical_by_id.clear();
+        self.historical_by_id
+            .extend((0..self.rows.len()).filter(|&i| self.rows[i].available_route.is_some()));
+        self.historical_by_id
+            .sort_unstable_by(|&a, &b| self.rows[a].row.id.cmp(&self.rows[b].row.id));
+    }
+
+    pub(super) fn historical_route(
+        &self,
+        project: &Path,
+        scope: Scope,
+        row: &ThreadRow,
+    ) -> Option<&Route> {
+        let first = self
+            .historical_by_id
+            .partition_point(|&i| self.rows[i].row.id < row.id);
+        let mut candidates = self.historical_by_id[first..]
+            .iter()
+            .map(|&i| &self.rows[i])
+            .take_while(|saved| saved.row.id == row.id)
+            .filter(|saved| {
+                saved.scope == scope
+                    && saved.row.cwd == project
+                    && saved.row.model_provider == row.model_provider
+                    && saved.row.model == row.model
+            })
+            .filter_map(|saved| saved.available_route.as_ref());
+        let route = candidates.next()?;
+        candidates.all(|other| other == route).then_some(route)
+    }
+
     pub(super) fn route_status(
         &self,
         project: &Path,
@@ -776,22 +818,40 @@ impl Discovery {
         resolve_terminal: impl Fn(&Origin) -> Option<HostScope>,
     ) -> HashMap<(HostScope, String), Vec<WorkerRow>> {
         let mut workers = HashMap::<_, Vec<_>>::new();
-        let mut ordered: Vec<_> = self.hosted.iter().collect();
+        // A live entry supplies current status. Cold entries carry the same immutable
+        // origin and should remain in their lead's Workers panel after a host restart.
+        let mut present = HashSet::new();
+        let mut ordered = Vec::new();
+        for hosted in &self.hosted {
+            if let Some(origin) = hosted.saved.origin.as_deref() {
+                present.insert((&hosted.saved.row.cwd, &hosted.route, &hosted.saved.row.id));
+                ordered.push((
+                    &hosted.saved.row,
+                    &hosted.route,
+                    origin,
+                    hosted.status.as_str(),
+                    hosted.result.as_ref(),
+                    hosted.actual_model.as_ref(),
+                ));
+            }
+        }
+        for saved in &self.rows {
+            if let (Some(origin), Some(route)) =
+                (saved.origin.as_deref(), saved.available_route.as_ref())
+                && !present.contains(&(&saved.row.cwd, route, &saved.row.id))
+            {
+                ordered.push((&saved.row, route, origin, "saved", None, None));
+            }
+        }
         ordered.sort_by(|a, b| {
-            b.saved
-                .row
-                .updated_at
-                .cmp(&a.saved.row.updated_at)
-                .then_with(|| a.saved.row.id.cmp(&b.saved.row.id))
+            b.0.updated_at
+                .cmp(&a.0.updated_at)
+                .then_with(|| a.0.id.cmp(&b.0.id))
         });
-        for worker in ordered {
-            let Some(origin) = worker
-                .origin
-                .as_ref()
-                .filter(|origin| origin.relation == Relation::Worker && origin.linked.is_none())
-            else {
+        for (row, route, origin, status, result, model) in ordered {
+            if origin.relation != Relation::Worker || origin.linked.is_some() {
                 continue;
-            };
+            }
             let Some(session) = &origin.parent.session else {
                 continue;
             };
@@ -803,28 +863,27 @@ impl Discovery {
             else {
                 continue;
             };
-            let row = &worker.saved.row;
             workers
                 .entry((parent, session.clone()))
                 .or_default()
                 .push(WorkerRow {
                     target: ParentLink {
                         project: row.cwd.clone(),
-                        route: Some(worker.route.clone()),
+                        route: Some(route.clone()),
                         title: Some(row.title().to_owned()),
                         id: row.id.clone(),
                     },
-                    status: worker_status(&worker.status, worker.result.as_ref()),
-                    active: matches!(worker.status.as_str(), "queued" | "running" | "needs_input"),
-                    billing: worker.route.label(),
+                    status: worker_status(status, result),
+                    active: matches!(status, "queued" | "running" | "needs_input"),
+                    billing: route.label(),
                     access: origin.ceiling.label(origin.runtime).to_owned(),
-                    model: worker.actual_model.clone(),
+                    model: model.cloned(),
                 });
         }
         workers
     }
 
-    fn replace(&mut self, runtime: Runtime, api: Option<bool>, rows: Vec<ThreadRow>) {
+    fn replace(&mut self, runtime: Runtime, api: Option<bool>, rows: Vec<Saved>) {
         self.rows.retain(|saved| {
             let belongs =
                 saved.scope.runtime == runtime && api.is_none_or(|api| saved.scope.api == api);
@@ -838,19 +897,15 @@ impl Discovery {
             }
             !belongs
         });
-        for row in rows.into_iter().filter(|r| r.cwd.is_absolute()) {
-            let scope = Scope {
-                runtime,
-                api: api.unwrap_or_else(|| row.saved_claude_api().unwrap_or(false)),
-            };
+        for saved in rows.into_iter().filter(|s| s.row.cwd.is_absolute()) {
             if let Some(ids) = self
                 .removed
-                .get_mut(&scope)
-                .and_then(|m| m.get_mut(&row.cwd))
+                .get_mut(&saved.scope)
+                .and_then(|m| m.get_mut(&saved.row.cwd))
             {
-                ids.remove(&row.id);
+                ids.remove(&saved.row.id);
             }
-            self.rows.push(Saved { row, scope });
+            self.rows.push(saved);
         }
         self.removed.retain(|_, projects| {
             projects.retain(|_, ids| !ids.is_empty());
@@ -931,17 +986,22 @@ impl Host {
                         {
                             s.message = None;
                         }
-                        let mut groups = HashMap::<(Runtime, Option<bool>), Vec<ThreadRow>>::new();
-                        for (scope, row) in rows {
-                            let runtime = scope.route.runtime;
-                            let api = (runtime != Runtime::Claude).then_some(scope.route.is_api());
-                            groups.entry((runtime, api)).or_default().push(row);
+                        let mut groups = HashMap::<(Runtime, Option<bool>), Vec<Saved>>::new();
+                        for session in rows {
+                            let runtime = session.scope.route.runtime;
+                            let api = (runtime != Runtime::Claude)
+                                .then_some(session.scope.route.is_api());
+                            groups
+                                .entry((runtime, api))
+                                .or_default()
+                                .push(session.into());
                         }
                         let sources = [
                             (Runtime::Claude, None),
                             (Runtime::Codex, Some(false)),
                             (Runtime::Codex, Some(true)),
                             (Runtime::Antigravity, Some(false)),
+                            (Runtime::OpenCode, Some(true)),
                         ];
                         for (runtime, api) in sources {
                             let mut page = groups.remove(&(runtime, api)).unwrap_or_default();
@@ -951,16 +1011,20 @@ impl Host {
                                     let belongs = saved.scope.runtime == runtime
                                         && api.is_none_or(|api| saved.scope.api == api);
                                     if belongs
-                                        && !page
-                                            .iter()
-                                            .any(|r| r.cwd == saved.row.cwd && r.id == saved.row.id)
+                                        && !page.iter().any(|r| {
+                                            r.row.cwd == saved.row.cwd
+                                                && r.scope == saved.scope
+                                                && r.row.id == saved.row.id
+                                                && r.available_route == saved.available_route
+                                        })
                                     {
-                                        page.push(saved.row.clone());
+                                        page.push(saved.clone());
                                     }
                                 }
                             }
                             s.discovery.replace(runtime, api, page);
                         }
+                        s.discovery.index_history();
                         for message in errors {
                             eprintln!("Could not discover saved sessions: {message}");
                         }
@@ -1044,8 +1108,15 @@ impl Host {
                 let row = store.threads().get(index)?;
                 store.origin(&row.id).cloned()
             }
-            Location::Hosted(index) => self.discovery.hosted.get(index)?.origin.clone(),
-            Location::Saved(_) => None,
+            Location::Hosted(index) => self
+                .discovery
+                .hosted
+                .get(index)?
+                .saved
+                .origin
+                .as_deref()
+                .cloned(),
+            Location::Saved(index) => self.discovery.rows.get(index)?.origin.as_deref().cloned(),
             Location::PinnedCache(index) => {
                 let saved = self.discovery.pinned_cache.get(index)?;
                 let key = ThreadMetaKey::new(
@@ -1145,7 +1216,12 @@ impl Host {
         for saved in &self.discovery.rows {
             if saved.row.cwd == project
                 && saved.row.id == id
-                && route.is_none_or(|route| saved.scope.matches(route))
+                && route.is_none_or(|route| {
+                    saved
+                        .available_route
+                        .as_ref()
+                        .map_or_else(|| saved.scope.matches(route), |verified| route == verified)
+                })
             {
                 return Some((saved.row.clone(), saved.scope));
             }
@@ -1363,6 +1439,8 @@ impl Host {
             {
                 pinned_cache.push(Saved {
                     row: meta.cached_row(&key),
+                    origin: None,
+                    available_route: None,
                     scope: Scope {
                         runtime: key.runtime,
                         api: meta.cached_api.unwrap_or(false),
@@ -1414,7 +1492,12 @@ impl Host {
             }
             let custom_title = meta.and_then(|m| m.custom_title.as_deref());
             let project_path = project.to_string_lossy();
-            let (owner_route, state) = self.project_row_state(project, r, scope, cx);
+            let (mut owner_route, state) = self.project_row_state(project, r, scope, cx);
+            if let Location::Saved(index) = loc
+                && let Some(verified) = &self.discovery.rows[index].available_route
+            {
+                owner_route = Some(verified.clone());
+            }
             let route = owner_route.as_ref().map(Route::label).unwrap_or_default();
             let project_name = self
                 .defined_owner(project)
@@ -1620,12 +1703,10 @@ impl Host {
                 }
             }
             if let Some(mut link) = recorded {
-                if let Some((row, project, scope)) =
-                    resolved.and_then(|k| self.located(entries[k].loc, cx))
-                {
+                if let Some((row, _, _)) = resolved.and_then(|k| self.located(entries[k].loc, cx)) {
                     link.title = Some(row.title().to_owned());
                     if link.route.is_none() {
-                        link.route = self.project_row_state(project, row, scope, cx).0;
+                        link.route = resolved.and_then(|k| entries[k].route.clone());
                     }
                 }
                 links.insert((key.0.clone(), key.1, key.2.clone()), link);
@@ -2935,19 +3016,22 @@ mod tests {
             runtime: Runtime::Codex,
             api: true,
         };
-        let row = || {
-            serde_json::from_value::<ThreadRow>(
+        let row = |scope| super::Saved {
+            row: serde_json::from_value::<ThreadRow>(
                 serde_json::json!({"id":"duplicate","cwd":project,"modelProvider":"openai"}),
             )
-            .unwrap()
+            .unwrap(),
+            scope,
+            origin: None,
+            available_route: None,
         };
-        library.replace(Runtime::Codex, Some(false), vec![row()]);
-        library.replace(Runtime::Codex, Some(true), vec![row()]);
+        library.replace(Runtime::Codex, Some(false), vec![row(native)]);
+        library.replace(Runtime::Codex, Some(true), vec![row(relay)]);
         library.replace(Runtime::Codex, Some(false), vec![]);
         assert_eq!(library.rows.len(), 1);
         assert!(library.removed(project, native, "duplicate"));
         assert!(!library.removed(project, relay, "duplicate"));
-        library.replace(Runtime::Codex, Some(false), vec![row()]);
+        library.replace(Runtime::Codex, Some(false), vec![row(native)]);
         assert!(!library.removed(project, native, "duplicate"));
         assert_eq!(library.rows.len(), 2);
     }
@@ -3262,6 +3346,59 @@ mod parent_link_tests {
         assert_eq!(link.project, PathBuf::from("/work/parent"));
         assert_eq!(link.route, Some(Route::CODEX_SUBSCRIPTION));
         assert_eq!(link.id, "p");
+    }
+
+    #[test]
+    fn cold_workers_panel_uses_the_recorded_route_and_live_status_replaces_history() {
+        use crate::platform::{CatalogEvent, DiscoveredSession};
+        use ox_desk_core::host_protocol::{Scope as HostScope, SessionView};
+        let stamp = crate::session_forest::worker_stamp(Runtime::Claude, Runtime::Codex);
+        let parent = stamp.parent.scope.clone().unwrap();
+        let worker = HostScope {
+            project: "/review".into(),
+            route: Route::codex_api("vendor/review".into()),
+        };
+        let mut stamp = stamp;
+        stamp.route = worker.route.clone();
+        let mut view = SessionView {
+            id: "worker".into(),
+            title: "Review".into(),
+            parent: Some("lead".into()),
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({"origin":stamp, "worker":true,
+                "row":{"id":"worker", "cwd":worker.project, "modelProvider":"codeox", "model":"vendor/review"}}),
+        };
+        let mut discovery = super::Discovery::default();
+        discovery.replace(
+            Runtime::Codex,
+            Some(true),
+            vec![
+                DiscoveredSession::from_view(&worker, view.clone())
+                    .unwrap()
+                    .into(),
+            ],
+        );
+        discovery.index_history();
+        let saved = &discovery.rows[0];
+        assert_eq!(
+            discovery.historical_route(&worker.project, saved.scope, &saved.row),
+            Some(&worker.route)
+        );
+        assert_eq!(saved.origin.as_deref(), Some(&stamp));
+        let key = (parent, "lead".to_owned());
+        let results = discovery.worker_results(|_| None);
+        assert_eq!(results[&key].len(), 1);
+        assert_eq!(results[&key][0].target.route.as_ref(), Some(&worker.route));
+        assert_eq!(results[&key][0].status, "Open");
+        // A live update for the same session provides status and keeps one row in the panel.
+        view.detail["owned"] = true.into();
+        view.status = "running".into();
+        discovery.live_event(CatalogEvent::Update(worker, view));
+        let results = discovery.worker_results(|_| None);
+        assert_eq!(results[&key].len(), 1);
+        assert_eq!(results[&key][0].status, "Running");
     }
 
     #[test]
