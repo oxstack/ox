@@ -55,6 +55,8 @@ mod iroh_serve;
 mod key_transfer;
 #[path = "operator.rs"]
 pub(crate) mod operator;
+#[path = "operator_approval.rs"]
+mod operator_approval;
 #[path = "operator_handoff.rs"]
 mod operator_handoff;
 #[path = "remote_settings.rs"]

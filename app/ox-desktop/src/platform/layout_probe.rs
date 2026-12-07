@@ -75,6 +75,19 @@ pub fn begin_frame<S: Serialize>(window: &Window, title: &'static str, state: im
     }
 }
 
+/// Attach test state to an embedded view without replacing the window frame.
+pub fn embedded_state<S: Serialize>(window: &Window, key: &'static str, state: impl FnOnce() -> S) {
+    if !active() {
+        return;
+    }
+    let id = window.window_handle().window_id();
+    let value = serde_json::to_value(state()).unwrap_or(Value::Null);
+    let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(frame) = windows.iter_mut().find(|frame| frame.window == id) {
+        frame.state[key] = value;
+    }
+}
+
 pub fn forget(window: WindowId) {
     if active() {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());

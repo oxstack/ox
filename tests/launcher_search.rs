@@ -733,6 +733,84 @@ fn streamed_claude_subscription_checks_stock_and_owns_routing_settings() {
     assert!(!env.contains("unrelated-key") && !env.contains("another-profile"));
 }
 
+#[test]
+fn claude_subscription_preserves_default_and_custom_account_profiles() {
+    let home = TempDir::new("claude-native-profile");
+    let custom = TempDir::new("claude-custom-profile");
+    let capture = TempDir::new("claude-profile-capture");
+    let bin = TempDir::new("claude-profile-bin");
+    // Model stock Claude's distinction between the default account marker in
+    // HOME and the marker inside an explicitly selected config directory.
+    fs::write(home.0.join(".claude.json"), "default-account").unwrap();
+    fs::write(custom.0.join(".claude.json"), "custom-account").unwrap();
+    executable::write(
+        &bin.0.join("claude"),
+        r#"#!/bin/sh
+profile=${CLAUDE_CONFIG_DIR:-$HOME}
+if [ ! -f "$profile/.claude.json" ]; then
+  printf '%s\n' '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}'
+  exit 1
+fi
+if [ "$3" = auth ] && [ "$4" = status ]; then
+  printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+  exit 0
+fi
+env > "$CAPTURE/run-env"
+printf '%s\n' "$@" > "$CAPTURE/run-args"
+"#,
+    );
+    for config_dir in [None, Some(""), custom.0.to_str()] {
+        for args in [
+            vec!["login", "claude", "status"],
+            vec!["claude", "--subscription", "-p", "profile test"],
+        ] {
+            let mut command = Command::new(binary());
+            base_env(&mut command, &home.0);
+            command
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.0.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("CAPTURE", &capture.0)
+                .env_remove("CLAUDE_CONFIG_DIR");
+            if let Some(value) = config_dir {
+                command.env("CLAUDE_CONFIG_DIR", value);
+            }
+            let output = command.args(&args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {:?}", output);
+            if args[0] == "login" {
+                continue;
+            }
+            let argv = read(&capture.0.join("run-args"));
+            let overlay: serde_json::Value =
+                serde_json::from_str(argv.lines().nth(1).unwrap()).unwrap();
+            let child_env = read(&capture.0.join("run-env"));
+            if config_dir.is_some_and(|value| !value.is_empty()) {
+                assert_eq!(
+                    overlay["env"]["CLAUDE_CONFIG_DIR"],
+                    custom.0.to_str().unwrap()
+                );
+                assert!(
+                    child_env.lines().any(|line| {
+                        line == format!("CLAUDE_CONFIG_DIR={}", custom.0.display())
+                    })
+                );
+            } else {
+                assert!(overlay["env"].get("CLAUDE_CONFIG_DIR").is_none());
+                assert!(
+                    !child_env
+                        .lines()
+                        .any(|line| line.starts_with("CLAUDE_CONFIG_DIR="))
+                );
+            }
+        }
+    }
+}
+
 fn assert_claude_memory_server(arg: &str) {
     let config: serde_json::Value =
         serde_json::from_str(arg.strip_prefix("--mcp-config=").unwrap()).unwrap();

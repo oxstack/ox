@@ -459,6 +459,7 @@ impl Store {
             Notification::Diff { thread, turn, diff } => {
                 if let Some(t) = self.transcripts.get_mut(&thread) {
                     t.reviews.turn(&turn, false).diff(diff);
+                    t.remeasure_turn_end(&turn);
                     self.changed.transcript(&thread);
                 }
             }
@@ -470,6 +471,7 @@ impl Store {
             } => {
                 if let Some(t) = self.transcripts.get_mut(&thread) {
                     t.reviews.turn(&turn, false).files(&item, &changes, false);
+                    t.remeasure_turn_end(&turn);
                     self.changed.transcript(&thread);
                 }
             }

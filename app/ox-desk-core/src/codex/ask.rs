@@ -129,12 +129,30 @@ impl Ask {
             lock_screen.and_then(|pair| pair.validate(decisions.len(), questions.len()));
         let command = (method == ServerMethod::Command)
             .then(|| {
+                let offered = p["availableDecisions"].as_array()?;
+                let at = |choice| {
+                    offered
+                        .iter()
+                        .position(|value| value.as_str() == Some(choice))
+                };
+                let (decline, cancels_turn) = match at("decline") {
+                    Some(index) => (index, false),
+                    None => (at("cancel")?, true),
+                };
+                let action = match p["commandActions"].as_array().map(Vec::as_slice) {
+                    Some([action]) if action["type"] == "unknown" => {
+                        action["command"].as_str().map(str::to_owned)
+                    }
+                    _ => None,
+                };
                 Some(CommandApproval {
                     command: string("command")?,
                     cwd: string("cwd").map(Into::into),
-                    decline: decisions
-                        .iter()
-                        .position(|d| d.answer.0 == json!({"decision":"decline"}))?,
+                    decline,
+                    codex_execution: Some(CodexApprovalExecution {
+                        action,
+                        cancels_turn,
+                    }),
                 })
             })
             .flatten();
@@ -182,29 +200,90 @@ fn stock_pair(offered: &[Value]) -> Option<LockScreenDecisions> {
 mod decision_tests {
     use super::*;
     #[test]
-    fn only_stock_command_requests_with_an_explicit_decline_can_be_handed_off() {
-        let mut params = json!({"command":"sudo -u nobody id","cwd":"/project/sub","availableDecisions":["cancel","accept","decline"]});
+    fn codex_command_metadata_retains_native_action_and_prefers_decline() {
+        let params = json!({
+            "kind": "command", "environmentId": "local",
+            "command": "/usr/bin/bash -lc 'sudo -- true'", "cwd": "/project/sub",
+            "commandActions": [{"type": "unknown", "command": "sudo -- true"}],
+            "availableDecisions": ["cancel", "accept", "decline"]
+        });
         let id = RequestId::Number(42);
-        let command = Ask::decode(id.clone(), ServerMethod::Command, params.clone())
-            .command
-            .unwrap();
-        assert_eq!(command.command, "sudo -u nobody id");
+        let ask = Ask::decode(id.clone(), ServerMethod::Command, params.clone());
+        let command = ask.command.unwrap();
+        assert_eq!(command.command, "/usr/bin/bash -lc 'sudo -- true'");
         assert_eq!(
             command.cwd.as_deref(),
             Some(std::path::Path::new("/project/sub"))
         );
         assert_eq!(command.decline, 2);
+        assert_eq!(
+            ask.decisions[command.decline].answer.0,
+            json!({"decision": "decline"})
+        );
+        assert_eq!(
+            command.codex_execution,
+            Some(CodexApprovalExecution {
+                action: Some("sudo -- true".into()),
+                cancels_turn: false
+            })
+        );
         assert!(
-            Ask::decode(id.clone(), ServerMethod::Files, params.clone())
+            Ask::decode(id, ServerMethod::Files, params)
                 .command
                 .is_none()
         );
-        params["availableDecisions"] = json!(["accept", "cancel"]);
-        assert!(
-            Ask::decode(id, ServerMethod::Command, params)
-                .command
-                .is_none()
+    }
+
+    #[test]
+    fn stock_codex_approval_without_decline_uses_the_exact_offered_cancel() {
+        let params = json!({
+            "kind": "command", "environmentId": "local",
+            "command": "/usr/bin/bash -lc 'sudo -- true'", "cwd": "/project/sub",
+            "commandActions": [{"type": "unknown", "command": "sudo -- true"}],
+            "availableDecisions": [
+                "accept",
+                {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["sudo", "--", "true"]}},
+                "cancel"
+            ]
+        });
+        let ask = Ask::decode(RequestId::Number(42), ServerMethod::Command, params);
+        let command = ask.command.as_ref().unwrap();
+        assert_eq!(command.decline, 2);
+        assert_eq!(
+            ask.decisions[command.decline].answer.0,
+            json!({"decision": "cancel"})
         );
+        assert_eq!(ask.decisions.len(), 3);
+        assert!(command.codex_execution.as_ref().unwrap().cancels_turn);
+        assert!(ask.lock_screen().is_none());
+    }
+
+    #[test]
+    fn codex_metadata_requires_an_offered_rejection_and_only_uses_a_sole_unknown_action() {
+        let decode = |choices: Value, actions: Value| {
+            Ask::decode(
+                RequestId::Number(42),
+                ServerMethod::Command,
+                json!({
+                    "command": "sudo -- true", "cwd": "/project",
+                    "availableDecisions": choices, "commandActions": actions
+                }),
+            )
+        };
+        assert!(decode(json!(["accept"]), Value::Null).command.is_none());
+        let legacy = decode(Value::Null, Value::Null);
+        assert!(legacy.command.is_none());
+        assert_eq!(legacy.decisions[1].answer.0, json!({"decision": "decline"}));
+        for actions in [
+            Value::Null,
+            json!([{"type": "read", "command": "sudo -- true"}]),
+            json!([{"type": "unknown", "command": "sudo -- true"}, {"type": "unknown", "command": "true"}]),
+        ] {
+            let ask = decode(json!(["cancel", "accept"]), actions);
+            let command = ask.command.unwrap();
+            assert_eq!(command.decline, 0);
+            assert_eq!(command.codex_execution.unwrap().action, None);
+        }
     }
     #[test]
     fn persistent_rules_display_the_scope_and_return_the_offered_decision() {

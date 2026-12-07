@@ -1029,12 +1029,22 @@ impl Host {
             routes,
             current_route,
         };
+        let catalog = target.clone();
         self.message = super::routines::open(
             target_host,
             move |scope, thread, cx| {
+                let (row, _) = catalog.upgrade()?.read(cx).find_row(
+                    &scope.project,
+                    thread,
+                    Some(&scope.route),
+                    cx,
+                )?;
+                Some(row)
+            },
+            move |scope, row, cx| {
                 let _ = handle.update(cx, |_, window, cx| {
                     let _ = target.update(cx, |s, cx| {
-                        s.show_thread(scope, Some(thread), None, window, cx)
+                        s.show_thread(scope, Some(row.id.clone()), Some(row), window, cx)
                     });
                     window.activate_window();
                 });

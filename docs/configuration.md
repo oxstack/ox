@@ -715,6 +715,12 @@ state and logs in that profile by default. Project and managed settings still ap
 Signing in or changing preferences after choosing a **subscription** in ox uses
 the same profile as the plain command.
 
+Claude subscription launches preserve an unset `CLAUDE_CONFIG_DIR`, so stock
+Claude uses its default account and credential store on macOS and Linux. If you
+explicitly set `CLAUDE_CONFIG_DIR`, OX uses that custom profile for both sign-in
+and subscription sessions. Setting it to `~/.claude` is not equivalent to leaving
+it unset: stock Claude can select different account state and credentials.
+
 If an older ox launch left its alias selected as the native default, open plain
 `codex` or `claude`, use `/model` to choose a model from that client's subscription,
 and start a new session.

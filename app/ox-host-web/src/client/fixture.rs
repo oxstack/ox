@@ -1472,7 +1472,7 @@ fn native_continuity_terminal() {
             thread: thread.clone(),
         }))
         .unwrap();
-    let Some(Event::Review { review, cwd }) = rt.block_on(operator.next()) else {
+    let Some(Event::Review { review, cwd, .. }) = rt.block_on(operator.next()) else {
         panic!("expected the native session's exact command review");
     };
     assert_eq!(cwd, project, "the terminal runs in the scope's project");

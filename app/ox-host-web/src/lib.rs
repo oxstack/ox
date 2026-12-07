@@ -75,3 +75,6 @@ mod fixture {
 
 #[cfg(any(feature = "client", feature = "server"))]
 pub mod terminal_protocol;
+
+#[cfg(feature = "client")]
+pub mod terminal_command;

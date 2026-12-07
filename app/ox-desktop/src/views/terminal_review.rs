@@ -1,14 +1,21 @@
-//! A reviewed tool command runs in a local terminal only after the user chooses Run.
-//! The host can confirm a denial, but cannot supply an executable or terminal input.
+//! A reviewed tool command runs in an inline terminal only after the user chooses Run.
+//! A paired approval is reviewed and claimed by the host that owns it.
 use super::workbench::Workbench;
-use crate::terminal::{self, TerminalCommand};
-use gpui::*;
+use crate::{
+    appearance::Palette,
+    kit::{button, col, danger_button, row, small},
+    terminal::{self, TerminalCommand},
+};
+use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::{
-    host_protocol::Server,
+    actions::Action,
+    host_protocol::{Scope, Server},
     links::LinkEvent,
     runtime::RequestId,
+    store::Store,
     transcript::{Entry, ItemKey, item::Item},
 };
+use ox_host_web::terminal_protocol::OpenTerminal;
 use std::path::{Path, PathBuf};
 
 /// Accept one literal argv invocation. Leave shell expansions, pipelines and multi-step
@@ -152,6 +159,7 @@ pub(super) struct Review {
     argv: Vec<String>,
     directory: PathBuf,
     from_tool: bool,
+    cancels_turn: bool,
 }
 
 impl Review {
@@ -161,15 +169,17 @@ impl Review {
             argv,
             directory: cwd.unwrap_or(project).to_owned(),
             from_tool: cwd.is_some(),
+            cancels_turn: false,
         }
     }
-    pub(super) fn approval(
-        command: &ox_desk_core::asks::CommandApproval,
-        project: &Path,
-    ) -> Option<Self> {
-        let argv = invocation(&command.command)?;
-        interactive_sudo(&argv)
-            .then(|| Self::new(&command.command, argv, command.cwd.as_deref(), project))
+    pub(super) fn approval(command: &ox_desk_core::asks::CommandApproval) -> Option<Self> {
+        let (cwd, argv) = ox_host_web::terminal_command::approved_sudo(command)?;
+        let mut review = Self::new(&command.command, argv, Some(cwd), cwd);
+        review.cancels_turn = command
+            .codex_execution
+            .as_ref()
+            .is_some_and(|execution| execution.cancels_turn);
+        Some(review)
     }
     pub(super) fn failed(entry: &Entry, project: &Path) -> Option<Self> {
         Self::failed_item(&entry.item, &entry.output, project)
@@ -217,10 +227,27 @@ impl Review {
             ))
         }
     }
-    fn run(&self, cx: &mut App) -> Result<(), String> {
+    pub(super) fn local_available(&self) -> bool {
+        !self.uses_sudo() || system_sudo(&self.argv[0], &self.directory).is_some()
+    }
+
+    fn uses_sudo(&self) -> bool {
+        Path::new(&self.argv[0])
+            .file_name()
+            .is_some_and(|name| name == "sudo")
+    }
+
+    fn panel(
+        &self,
+        request_approval: Option<terminal::RequestApproval>,
+        cx: &mut App,
+    ) -> Result<Entity<terminal::Panel>, String> {
         self.valid_directory()?;
         let name = &self.argv[0];
-        let program = if name.contains('/') {
+        let program = if self.uses_sudo() {
+            system_sudo(name, &self.directory)
+                .ok_or("The command does not resolve to the system sudo executable.")?
+        } else if name.contains('/') {
             self.directory.join(name)
         } else {
             crate::platform::find(name, &crate::platform::child_path())
@@ -230,19 +257,53 @@ impl Review {
             program,
             args: self.argv[1..].iter().map(Into::into).collect(),
         };
-        terminal::open(self.directory.clone(), Some(command), |_, _| {}, cx)
+        terminal::inline(
+            self.directory.clone(),
+            command,
+            request_approval,
+            self.cancels_turn,
+            cx,
+        )
     }
+}
+
+fn system_sudo(name: &str, directory: &Path) -> Option<PathBuf> {
+    let program = if name.contains('/') {
+        directory.join(name)
+    } else {
+        crate::platform::find(name, &crate::platform::child_path())?
+    };
+    ox_host_web::terminal_command::system_sudo_path(&program)
 }
 
 #[derive(Clone)]
 pub(super) enum Source {
-    Failed { thread: String, item: ItemKey },
-    Approval { id: RequestId, token: String },
+    Failed {
+        thread: String,
+        item: ItemKey,
+    },
+    Approval {
+        id: RequestId,
+        token: String,
+        thread: String,
+    },
+}
+
+enum InlinePanel {
+    Local(Entity<terminal::Panel>),
+    Paired(Entity<terminal::PairedPanel>),
+}
+
+pub(super) struct InlineTerminal {
+    panel: InlinePanel,
+    host: String,
+    expanded: bool,
+    show_composer: bool,
 }
 
 pub(super) struct Pending {
+    thread: String,
     receipt: String,
-    review: Review,
 }
 impl Pending {
     fn outcome(&self, batch: &[LinkEvent]) -> Option<bool> {
@@ -264,55 +325,377 @@ impl Workbench {
         review: Review,
         cx: &mut Context<Self>,
     ) {
-        let Some(store) = self.store.as_ref() else {
+        let (Some(store), None) = (self.store.as_ref(), self.link.remote()) else {
             return;
         };
-        if self.link.remote().is_some() {
+        let owner = match &source {
+            Source::Failed { thread, .. } | Source::Approval { thread, .. } => thread,
+        };
+        if self.inline_terminals.contains_key(owner)
+            || self
+                .pending_local_command
+                .as_ref()
+                .is_some_and(|pending| pending.thread == *owner)
+        {
             return;
         }
-        let result = review.valid_directory().and_then(|()| match source {
-            Source::Failed { thread, item } => {
-                let valid = store
-                    .transcript(&thread)
-                    .filter(|t| t.active_turn().is_none())
-                    .and_then(|t| t.entry(&item))
-                    .and_then(|e| Review::failed(e, &store.profile().project))
-                    .is_some_and(|current| {
-                        current.command == review.command && current.directory == review.directory
-                    });
-                if valid {
-                    review.run(cx)
-                } else {
-                    Err("This tool changed or the agent is still running.".into())
+        let result = if let Err(error) = review.valid_directory() {
+            Err(error)
+        } else {
+            match source {
+                Source::Failed { thread, item } => {
+                    let valid = store
+                        .transcript(&thread)
+                        .filter(|t| t.active_turn().is_none())
+                        .and_then(|t| t.entry(&item))
+                        .and_then(|e| Review::failed(e, &store.profile().project))
+                        .is_some_and(|current| {
+                            current.command == review.command
+                                && current.directory == review.directory
+                        });
+                    if valid {
+                        self.stage_inline_terminal(thread, &review, None, cx)
+                    } else {
+                        Err("This tool changed or the agent is still running.".into())
+                    }
                 }
+                Source::Approval { id, token, thread } => self
+                    .check_local_approval(&thread, &id, &token)
+                    .and_then(|()| self.select_approval_owner(&thread, cx))
+                    .and_then(|()| {
+                        let owner = thread.clone();
+                        let workbench = cx.weak_entity();
+                        let request = Box::new(move |cx: &mut App| {
+                            workbench
+                                .update(cx, |view, _| {
+                                    view.decline_local_approval(&owner, &id, &token)
+                                })
+                                .map_err(|error| error.to_string())?
+                        });
+                        self.stage_inline_terminal(thread, &review, Some(request), cx)
+                    }),
             }
-            Source::Approval { id, token } => {
-                if self.pending_local_command.is_some() {
-                    return Err("Another terminal handoff is pending.".into());
-                }
-                store
-                    .decline_reviewed_command(&id, &token)
-                    .map(|receipt| {
-                        self.pending_local_command = Some(Pending { receipt, review });
-                    })
-                    .map_err(|e| e.to_string())
-            }
-        });
+        };
         if let Err(e) = result {
             self.launch_error = Some(e);
         }
         cx.notify();
     }
-    pub(super) fn finish_local_command(&mut self, outcome: Option<bool>, cx: &mut Context<Self>) {
+
+    fn select_approval_owner(
+        &mut self,
+        thread: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let is_selected = |store: &Store| store.selected() == Some(thread);
+        if !self.store.as_ref().is_some_and(is_selected) {
+            self.action(cx, Action::SelectThread(thread.to_owned()));
+        }
+        if self.store.as_ref().is_some_and(is_selected) {
+            Ok(())
+        } else {
+            Err(self
+                .launch_error
+                .clone()
+                .unwrap_or_else(|| "Could not open the approval's conversation.".into()))
+        }
+    }
+
+    fn check_local_approval(
+        &self,
+        thread: &str,
+        id: &RequestId,
+        token: &str,
+    ) -> Result<(), String> {
+        if self.link.remote().is_some()
+            || !self.store.as_ref().is_some_and(|store| {
+                store.command_review_token(id) == Some(token)
+                    && store
+                        .asks()
+                        .iter()
+                        .any(|ask| &ask.id == id && ask.thread.as_deref() == Some(thread))
+            })
+        {
+            return Err("This command approval has changed.".into());
+        }
+        Ok(())
+    }
+
+    fn decline_local_approval(
+        &mut self,
+        thread: &str,
+        id: &RequestId,
+        token: &str,
+    ) -> Result<(), String> {
+        if self.pending_local_command.is_some() {
+            return Err("Another terminal handoff is pending.".into());
+        }
+        self.check_local_approval(thread, id, token)?;
+        let receipt = self
+            .store
+            .as_ref()
+            .expect("checked local approval")
+            .decline_reviewed_command(id, token)
+            .map_err(|error| error.to_string())?;
+        self.pending_local_command = Some(Pending {
+            thread: thread.to_owned(),
+            receipt,
+        });
+        Ok(())
+    }
+
+    fn stage_inline_terminal(
+        &mut self,
+        thread: String,
+        review: &Review,
+        request_approval: Option<terminal::RequestApproval>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let panel = review.panel(request_approval, cx)?;
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        self.inline_terminals.insert(
+            thread,
+            InlineTerminal {
+                panel: InlinePanel::Local(panel),
+                host: "This computer".into(),
+                expanded: false,
+                show_composer: false,
+            },
+        );
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn review_paired_approval(
+        &mut self,
+        thread: String,
+        id: RequestId,
+        token: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(store), Some(host)) = (self.store.as_ref(), self.link.remote().cloned()) else {
+            return;
+        };
+        if !self.inline_terminal_available(&thread) {
+            return;
+        }
+        let valid = store.command_review_token(&id) == Some(token.as_str())
+            && store.asks().iter().any(|ask| {
+                ask.id == id
+                    && ask.thread.as_ref() == Some(&thread)
+                    && ask.questions.is_empty()
+                    && ask.command.as_ref().is_some_and(|command| {
+                        ox_host_web::terminal_command::approved_sudo(command).is_some()
+                    })
+            });
+        if !valid {
+            self.launch_error = Some("This command approval has changed.".into());
+            cx.notify();
+            return;
+        }
+        let request = OpenTerminal::ReviewedApproval {
+            scope: Scope {
+                project: store.profile().project.clone(),
+                route: store.profile().route.clone(),
+            },
+            thread: thread.clone(),
+            ask: id,
+            token,
+        };
+        if let Err(error) = self.select_approval_owner(&thread, cx) {
+            self.launch_error = Some(error);
+            cx.notify();
+            return;
+        }
+        let name = host.name.clone();
+        let panel = terminal::inline_paired(host, request, window, cx);
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        self.inline_terminals.insert(
+            thread,
+            InlineTerminal {
+                panel: InlinePanel::Paired(panel),
+                host: name,
+                expanded: false,
+                show_composer: false,
+            },
+        );
+        cx.notify();
+    }
+
+    pub(super) fn finish_local_command(
+        &mut self,
+        outcome: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(accepted) = outcome
             && let Some(pending) = self.pending_local_command.take()
-            && accepted
-            && let Err(e) = pending.review.run(cx)
+            && let Some(InlineTerminal {
+                panel: InlinePanel::Local(panel),
+                ..
+            }) = self.inline_terminals.get(&pending.thread)
         {
-            self.launch_error = Some(e);
+            let focus = self.front
+                && self.store.as_ref().and_then(|store| store.selected()) == Some(&pending.thread);
+            panel.update(cx, |panel, cx| {
+                panel.finish_approval(accepted, focus, window, cx)
+            });
             cx.notify();
         }
     }
+
+    pub(super) fn inline_terminal_available(&self, thread: &str) -> bool {
+        !self.inline_terminals.contains_key(thread)
+            && self
+                .pending_local_command
+                .as_ref()
+                .is_none_or(|pending| pending.thread != thread)
+    }
+
+    fn current_inline_terminal(&self) -> Option<&InlineTerminal> {
+        self.inline_terminals.get(self.store.as_ref()?.selected()?)
+    }
+
+    pub(super) fn focus_inline_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(terminal) = self.current_inline_terminal() else {
+            return false;
+        };
+        let focus = match &terminal.panel {
+            InlinePanel::Local(view) => view.read(cx).inline_focus(),
+            InlinePanel::Paired(view) => view.read(cx).inline_focus(),
+        };
+        if terminal.show_composer && !focus.as_ref().is_some_and(|focus| focus.is_focused(window)) {
+            return false;
+        }
+        if let Some(focus) = focus {
+            focus.focus(window, cx);
+        } else {
+            window.blur(cx);
+        }
+        true
+    }
+
+    pub(super) fn sync_inline_terminal_focus(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let panel = self
+            .current_inline_terminal()
+            .filter(|terminal| !terminal.show_composer)
+            .map(|terminal| match &terminal.panel {
+                InlinePanel::Local(view) => view.entity_id(),
+                InlinePanel::Paired(view) => view.entity_id(),
+            });
+        if panel.is_some() {
+            self.focus_editor_for = None;
+            if panel != self.visible_inline_terminal {
+                self.focus_inline_terminal(window, cx);
+            }
+        }
+        self.visible_inline_terminal = panel;
+        panel.is_some()
+    }
+
+    pub(super) fn inline_terminal_panel(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let thread = self.store.as_ref()?.selected()?.to_owned();
+        let panel = self.inline_terminals.get(&thread)?;
+        let p = Palette::get(cx);
+        let (running, element) = match &panel.panel {
+            InlinePanel::Local(view) => {
+                (view.read(cx).is_running(), view.clone().into_any_element())
+            }
+            InlinePanel::Paired(view) => {
+                (view.read(cx).is_running(), view.clone().into_any_element())
+            }
+        };
+        let expanded = panel.expanded;
+        let show_composer = panel.show_composer;
+        let compose_thread = thread.clone();
+        let expand_thread = thread.clone();
+        let close = cx.listener(move |view, _, _, cx| {
+            view.inline_terminals.remove(&thread);
+            view.focus_editor_for = Some(Some(thread.clone()));
+            cx.notify();
+        });
+        let close = if running {
+            danger_button(p, "inline-terminal-close", "Stop and close", true, close)
+        } else {
+            button(
+                p,
+                "inline-terminal-close",
+                "Close terminal",
+                false,
+                true,
+                close,
+            )
+        };
+        let height = if expanded { px(440.) } else { px(255.) }
+            .min(window.viewport_size().height * if expanded { 0.63 } else { 0.43 });
+        Some(
+            col()
+                .id("inline-command-terminal")
+                .mx_3()
+                .mb_2()
+                .flex_shrink_0()
+                .border_1()
+                .border_color(rgb(p.line))
+                .overflow_hidden()
+                .child(
+                    row()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .child(
+                            small(p, format!("Terminal · {}", panel.host))
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .when(running || show_composer, |header| {
+                            header.child(button(
+                                p,
+                                "inline-terminal-composer",
+                                if show_composer {
+                                    "Focus terminal"
+                                } else {
+                                    "Show composer"
+                                },
+                                false,
+                                true,
+                                cx.listener(move |view, _, _, cx| {
+                                    if let Some(panel) =
+                                        view.inline_terminals.get_mut(&compose_thread)
+                                    {
+                                        panel.show_composer = !panel.show_composer;
+                                        if panel.show_composer {
+                                            view.focus_editor_for =
+                                                Some(Some(compose_thread.clone()));
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        })
+                        .child(button(
+                            p,
+                            "inline-terminal-expand",
+                            if expanded { "Restore size" } else { "Expand" },
+                            false,
+                            true,
+                            cx.listener(move |view, _, _, cx| {
+                                if let Some(panel) = view.inline_terminals.get_mut(&expand_thread) {
+                                    panel.expanded = !panel.expanded;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(close),
+                )
+                .child(div().h(height).overflow_hidden().child(element)),
+        )
+    }
+
     pub(super) fn local_command_outcome(&self, batch: &[LinkEvent]) -> Option<bool> {
         self.pending_local_command.as_ref()?.outcome(batch)
     }
@@ -320,18 +703,16 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, LinkEvent, Path, Pending, Review, Server};
+    use super::{Item, LinkEvent, Path, Pending, Review, Server, system_sudo};
     use ox_desk_core::asks::CommandApproval;
     const NEED_TTY: &str = "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper";
     fn candidate(text: &str) -> Option<Review> {
-        Review::approval(
-            &CommandApproval {
-                command: text.to_owned(),
-                cwd: None,
-                decline: 1,
-            },
-            Path::new("/demo"),
-        )
+        Review::approval(&CommandApproval {
+            command: text.to_owned(),
+            cwd: Some("/demo".into()),
+            decline: 1,
+            codex_execution: None,
+        })
     }
     fn failed(command: &str, status: &str, code: Option<i32>, output: &str) -> Option<Review> {
         Review::failed_item(
@@ -352,10 +733,6 @@ mod tests {
             "sudo id",
             "/usr/bin/sudo -u root -- id -n",
             "sudo -k echo -S",
-            "sudo -ufoo -v",
-            "sudo --preserve-env=LANG --user root echo --askpass",
-            "/bin/bash -lc 'sudo id'",
-            "sudo -p 'Password for %u: ' -v",
         ] {
             assert!(candidate(text).is_some(), "{text}");
         }
@@ -374,6 +751,7 @@ mod tests {
             "echo \"sudo id\"",
             "rustc --help",
             "sudo-wrapper sudo id",
+            "/bin/bash -lc 'sudo id'",
             "/bin/sh -c 'echo sudo id'",
             "true && sudo id",
             "echo pw | sudo -S cat",
@@ -384,7 +762,7 @@ mod tests {
             assert!(candidate(text).is_none(), "{text}");
         }
         assert_eq!(
-            candidate(r#"/bin/bash -lc "sudo -u root printf '%s' 'two words' ';echo other' ''""#)
+            candidate("sudo -u root printf '%s' 'two words' ';echo other' ''")
                 .unwrap()
                 .argv,
             [
@@ -449,7 +827,7 @@ mod tests {
         }
     }
     #[test]
-    fn keeps_native_cwd_or_labels_the_session_project_and_refuses_stale_paths() {
+    fn requires_native_cwd_for_an_approval_and_refuses_stale_paths() {
         let root = tempfile::tempdir().unwrap();
         let explicit = root.path().join("native tool directory");
         std::fs::create_dir(&explicit).unwrap();
@@ -457,29 +835,32 @@ mod tests {
             command: "sudo id".into(),
             cwd: Some(explicit.clone()),
             decline: 1,
+            codex_execution: None,
         };
-        let review = Review::approval(&command, root.path()).unwrap();
+        let review = Review::approval(&command).unwrap();
         assert_eq!(review.directory, explicit);
         assert!(review.from_tool && review.valid_directory().is_ok());
         std::fs::remove_dir(&explicit).unwrap();
         assert!(review.valid_directory().is_err());
         command.cwd = None;
-        let review = Review::approval(&command, root.path()).unwrap();
-        assert_eq!(review.directory, root.path());
-        assert!(!review.from_tool && review.valid_directory().is_ok());
+        assert!(Review::approval(&command).is_none());
         command.cwd = Some("relative".into());
-        assert!(
-            Review::approval(&command, root.path())
-                .unwrap()
-                .valid_directory()
-                .is_err()
-        );
+        assert!(Review::approval(&command).is_none());
     }
+    #[test]
+    fn a_sudo_lookalike_in_a_project_never_handles_a_local_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let fake = directory.path().join("sudo");
+        std::fs::write(&fake, b"#!/bin/sh\n").unwrap();
+        assert!(system_sudo("./sudo", directory.path()).is_none());
+        assert!(system_sudo(fake.to_str().unwrap(), directory.path()).is_none());
+    }
+
     #[test]
     fn only_the_local_refusal_receipt_unlocks_the_terminal_review() {
         let pending = Pending {
+            thread: "fixture-thread".into(),
             receipt: "local-decline".into(),
-            review: candidate("sudo id").unwrap(),
         };
         let response = |s| LinkEvent::Host(Box::new(s));
         assert_eq!(
