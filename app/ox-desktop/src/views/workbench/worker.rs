@@ -366,14 +366,9 @@ impl Workbench {
                 .child(activity::Scene::Worker.sprite(p, 0))
                 .child(crate::small(p, label))
                 .when_some(first, |line, first| {
-                    line.on_click(cx.listener(move |s, _, _, cx| {
-                        cx.emit(OpenThread(ParentLink {
-                            project: s.project.clone(),
-                            route: None,
-                            id: first.clone(),
-                            title: None,
-                        }))
-                    }))
+                    line.on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(OpenThread(first.clone()))),
+                    )
                 })
                 .into_any_element(),
         )

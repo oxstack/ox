@@ -137,7 +137,7 @@ pub(super) struct IndexState {
     revision: usize,
     query: String,
     host: String,
-    selected: Option<(PathBuf, String)>,
+    selected: Option<WorkerKey>,
     project: Option<crate::defined::Group>,
     fleet: bool,
 }
@@ -158,14 +158,14 @@ pub(super) struct Discovery {
     /// The last discovery failure, so a later success can clear the banner it raised.
     pub error: Option<String>,
     removed: HashMap<Scope, HashMap<PathBuf, HashSet<String>>>,
-    /// Explicit fold choices for parent rows, by project and thread id (`true` = expanded, `false` = collapsed).
-    pub fold_overrides: HashMap<(PathBuf, String), bool>,
+    /// Explicit fold choices for parent rows, by project, runtime, billing and thread id (`true` = expanded, `false` = collapsed).
+    pub fold_overrides: HashMap<WorkerKey, bool>,
     /// Day groups the user folded in the sidebar.
     pub folded_days: HashSet<Option<chrono::NaiveDate>>,
-    /// Each indexed child's parent, by project and thread id, from the last index.
-    pub parents: HashMap<(PathBuf, String), (PathBuf, String)>,
+    /// Each indexed child's parent, by its catalog identity, from the last index.
+    pub parents: HashMap<WorkerKey, WorkerKey>,
     /// Ancestors of the currently selected thread from the last index, used to auto-expand its branch.
-    pub selected_ancestors: HashSet<(PathBuf, String)>,
+    pub selected_ancestors: HashSet<WorkerKey>,
     /// The projects this host defines; None for a host without them, which keeps one
     /// header per folder.
     pub defined: Option<crate::defined::Defined>,
@@ -203,7 +203,7 @@ pub(crate) struct Tree {
     /// Newest activity timestamp among descendants.
     pub latest_activity: i64,
     /// The first running descendant, in catalog order.
-    pub first_running: Option<String>,
+    pub first_running: Option<ParentLink>,
 }
 
 /// Mirror the catalog's runtime and billing identity when reading worker metadata.
@@ -347,9 +347,9 @@ fn resolve_native_parent<'a, K>(
 
 /// Collects every ancestor of `start`, bounded by `parents.len()` so a malformed cycle terminates.
 pub(super) fn ancestor_chain(
-    parents: &HashMap<(PathBuf, String), (PathBuf, String)>,
-    start: (PathBuf, String),
-) -> HashSet<(PathBuf, String)> {
+    parents: &HashMap<WorkerKey, WorkerKey>,
+    start: WorkerKey,
+) -> HashSet<WorkerKey> {
     let mut ancestors = HashSet::new();
     let mut at = start;
     for _ in 0..parents.len() {
@@ -519,10 +519,10 @@ pub(super) fn timeline_rows<K: Copy + Eq + Hash, N: Copy, D: Copy + PartialEq>(
 /// the currently selected session sits inside the branch — unless the user
 /// explicitly toggled that parent.
 pub(super) fn branch_expanded(
-    overrides: &HashMap<(PathBuf, String), bool>,
-    key: &(PathBuf, String),
+    overrides: &HashMap<WorkerKey, bool>,
+    key: &WorkerKey,
     tree: &Tree,
-    selected_ancestors: &HashSet<(PathBuf, String)>,
+    selected_ancestors: &HashSet<WorkerKey>,
     filtering: bool,
 ) -> bool {
     if filtering {
@@ -537,9 +537,9 @@ pub(super) fn branch_expanded(
 /// Explicitly unfolds every ancestor of `start`. Returns whether any override changed.
 /// Bounded by the parent map's size, so a malformed parent cycle cannot spin.
 fn unfold_ancestors(
-    parents: &HashMap<(PathBuf, String), (PathBuf, String)>,
-    overrides: &mut HashMap<(PathBuf, String), bool>,
-    start: (PathBuf, String),
+    parents: &HashMap<WorkerKey, WorkerKey>,
+    overrides: &mut HashMap<WorkerKey, bool>,
+    start: WorkerKey,
 ) -> bool {
     let mut unfolded = false;
     for parent in ancestor_chain(parents, start) {
@@ -625,17 +625,11 @@ impl Discovery {
         self.revision += 1;
     }
     /// Fold or unfold a parent's children in the sidebar, flipping its current effective state.
-    pub(super) fn toggle(&mut self, project: PathBuf, id: String, currently_expanded: bool) {
-        self.fold_overrides
-            .insert((project, id), !currently_expanded);
+    pub(super) fn toggle(&mut self, key: WorkerKey, currently_expanded: bool) {
+        self.fold_overrides.insert(key, !currently_expanded);
         self.revision += 1;
     }
-    pub(super) fn is_branch_expanded(
-        &self,
-        key: &(PathBuf, String),
-        tree: &Tree,
-        filtering: bool,
-    ) -> bool {
+    pub(super) fn is_branch_expanded(&self, key: &WorkerKey, tree: &Tree, filtering: bool) -> bool {
         branch_expanded(
             &self.fold_overrides,
             key,
@@ -1204,8 +1198,16 @@ impl Host {
             total.running += below.running + usize::from(running);
             total.waiting += below.waiting + usize::from(own == Some("Needs you"));
             total.latest_activity = total.latest_activity.max(*ts).max(below.latest_activity);
-            if running {
-                total.first_running.get_or_insert_with(|| child.2.clone());
+            if running
+                && total.first_running.is_none()
+                && let Some((row, project, scope)) = self.located(*loc, cx)
+            {
+                total.first_running = Some(ParentLink {
+                    project: project.to_path_buf(),
+                    route: self.project_row_state(project, row, scope, cx).0,
+                    id: row.id.clone(),
+                    title: Some(row.title().to_owned()),
+                });
             }
             if let Some(first) = below.first_running {
                 total.first_running.get_or_insert(first);
@@ -1231,25 +1233,24 @@ impl Host {
     ) {
         let project = link.project.clone();
         let id = link.id.clone();
-        let selected = owner
-            .read(cx)
+        let pane = owner.read(cx);
+        let selected = pane
             .store
             .as_ref()
             .and_then(|s| s.selected())
-            .map(str::to_owned);
+            .map(|id| (pane.project.clone(), (&pane.route).into(), id.to_owned()));
         // The target may be a worker folded under the session being viewed, or under
         // any other folded ancestor. Unfold the whole chain so its row shows.
         let mut unfolded = selected.is_some_and(|selected| {
-            self.discovery
-                .fold_overrides
-                .insert((project.clone(), selected), true)
-                != Some(true)
+            self.discovery.fold_overrides.insert(selected, true) != Some(true)
         });
-        unfolded |= unfold_ancestors(
-            &self.discovery.parents,
-            &mut self.discovery.fold_overrides,
-            (project.clone(), id.clone()),
-        );
+        if let Some(route) = &link.route {
+            unfolded |= unfold_ancestors(
+                &self.discovery.parents,
+                &mut self.discovery.fold_overrides,
+                (project.clone(), route.into(), id.clone()),
+            );
+        }
         if unfolded {
             self.discovery.revision += 1;
             self.index_catalog(cx);
@@ -1310,7 +1311,7 @@ impl Host {
             pane.store
                 .as_ref()
                 .and_then(|s| s.selected())
-                .map(|id| (pane.project.clone(), id.to_owned()))
+                .map(|id| (pane.project.clone(), (&pane.route).into(), id.to_owned()))
         };
         let host = self
             .workspace
@@ -1808,7 +1809,7 @@ impl Host {
         let mut children = HashMap::new();
         let mut branch_pins: HashMap<&Key, (i64, i64)> = HashMap::new();
         let mut branch_sections: HashMap<&Key, String> = HashMap::new();
-        let mut parents: HashMap<(PathBuf, String), (PathBuf, String)> = HashMap::new();
+        let mut parents: HashMap<WorkerKey, WorkerKey> = HashMap::new();
         let mut open_for_context = HashSet::new();
         for row in projected {
             let key = all_ordered[row.index];
@@ -1841,7 +1842,7 @@ impl Host {
             }
             if let Some(parent) = row.parent {
                 let parent = all_ordered[parent];
-                let parent_identity = (parent.0.clone(), parent.2.clone());
+                let parent_identity = (parent.0.clone(), parent.1, parent.2.clone());
                 if !matched_main.contains(parent)
                     || self
                         .sidebar
@@ -1850,7 +1851,7 @@ impl Host {
                 {
                     open_for_context.insert(parent_identity.clone());
                 }
-                parents.insert((key.0.clone(), key.2.clone()), parent_identity);
+                parents.insert((key.0.clone(), key.1, key.2.clone()), parent_identity);
                 children.entry(parent).or_insert_with(Vec::new).push(node);
             } else if row.detached {
                 detached.push(node);
@@ -1985,9 +1986,9 @@ impl Host {
             let Branch::Thread(key) = node else {
                 return false;
             };
-            let fold_key = (key.0.clone(), key.2.clone());
+            let fold_key = (key.0.clone(), key.1, key.2.clone());
             tree_snapshot
-                .get(&(key.0.clone(), key.1, key.2.clone()))
+                .get(&fold_key)
                 .is_some_and(|sub| self.discovery.is_branch_expanded(&fold_key, sub, filtering))
         };
         let push_tree = |catalog: &mut Vec<CatalogEntry>,
@@ -2640,8 +2641,12 @@ mod unfold_tests {
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
-    fn key(id: &str) -> (PathBuf, String) {
-        (PathBuf::from("/work/app"), id.to_owned())
+    fn key(id: &str) -> super::WorkerKey {
+        (
+            PathBuf::from("/work/app"),
+            (&super::Route::CODEX_SUBSCRIPTION).into(),
+            id.to_owned(),
+        )
     }
 
     #[test]
@@ -2701,6 +2706,19 @@ mod unfold_tests {
     }
 
     #[test]
+    fn opening_a_worker_preserves_the_fold_of_a_namesake_lead_in_another_runtime() {
+        let lead = key("lead");
+        let mut namesake = lead.clone();
+        namesake.1.runtime = super::Runtime::Claude;
+        let worker = key("worker");
+        let parents = HashMap::from([(worker.clone(), lead.clone())]);
+        let mut overrides = HashMap::from([(lead.clone(), false), (namesake.clone(), false)]);
+        assert!(unfold_ancestors(&parents, &mut overrides, worker));
+        assert_eq!(overrides.get(&lead), Some(&true));
+        assert_eq!(overrides.get(&namesake), Some(&false));
+    }
+
+    #[test]
     fn reports_nothing_to_do_when_ancestors_are_already_expanded() {
         let parents = HashMap::from([(key("G"), key("C"))]);
         let mut overrides = HashMap::from([(key("C"), true), (key("X"), false)]);
@@ -2727,7 +2745,12 @@ mod unfold_tests {
             running: 1,
             waiting: 0,
             latest_activity: 100,
-            first_running: Some("w1".into()),
+            first_running: Some(super::ParentLink {
+                project: "/work/app".into(),
+                route: Some(super::Route::CODEX_SUBSCRIPTION),
+                id: "w1".into(),
+                title: None,
+            }),
         };
         // Quietly running or idle workers fold cleanly under the lead by default.
         assert!(!branch_expanded(

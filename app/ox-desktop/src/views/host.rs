@@ -3615,7 +3615,7 @@ impl Host {
             } else {
                 status
             };
-            let fold_key = (project.clone(), t.id.clone());
+            let fold_key = (project.clone(), scope, t.id.clone());
             let folders = self.navigator.project.is_none()
                 && self.sidebar.grouping == GroupingMode::Folders
                 && !in_finished_shelf;
@@ -3682,11 +3682,7 @@ impl Host {
                         waiting: tree.waiting,
                         expanded,
                         toggle: std::rc::Rc::new(cx.listener(move |s, _, _, cx| {
-                            s.discovery.toggle(
-                                toggle_key.0.clone(),
-                                toggle_key.1.clone(),
-                                expanded,
-                            );
+                            s.discovery.toggle(toggle_key.clone(), expanded);
                             cx.notify();
                         })),
                     }
@@ -3792,10 +3788,11 @@ impl Host {
                     );
                     gpui::div()
                         .id(SharedString::from(format!(
-                            "fold-{}-{}-{}",
+                            "fold-{}-{:?}-{}-{}",
                             fold_key.0.display(),
+                            scope.runtime,
                             scope.api,
-                            fold_key.1
+                            fold_key.2
                         )))
                         .absolute()
                         .left_0()
@@ -3814,8 +3811,7 @@ impl Host {
                             gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.discovery
-                                .toggle(fold_key.0.clone(), fold_key.1.clone(), expanded);
+                            s.discovery.toggle(fold_key.clone(), expanded);
                             cx.notify();
                         }))
                 });
@@ -3872,8 +3868,9 @@ impl Host {
                     .child(model.render_with_menu(
                         p,
                         SharedString::from(format!(
-                            "thread-{}-{}-{}",
+                            "thread-{}-{:?}-{}-{}",
                             project.display(),
+                            scope.runtime,
                             scope.api,
                             t.id
                         )),
