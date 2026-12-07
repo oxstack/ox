@@ -324,6 +324,7 @@ impl Workspace {
                 size: None,
                 pending_paste: None,
                 clipboard_request: None,
+                clipboard_expiry: None,
                 allow_clipboard_reads: false,
                 theme: None,
                 focused: None,

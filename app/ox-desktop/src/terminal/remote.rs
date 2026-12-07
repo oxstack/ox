@@ -68,6 +68,9 @@ struct Panel {
     size: Option<(u16, u16)>,
     pending_paste: Option<String>,
     clipboard_request: Option<u64>,
+    /// Clears `clipboard_request` when the host stops accepting its answer.
+    /// Replacing it cancels the timer of an earlier request or connection.
+    clipboard_expiry: Option<Task<()>>,
     allow_clipboard_reads: bool,
     theme: Option<ClientTheme>,
     focused: Option<bool>,
@@ -244,7 +247,7 @@ impl Panel {
     /// Drops the consent prompt once the host no longer accepts its answer.
     fn expire_clipboard_request(&mut self, id: u64, cx: &mut Context<Self>) {
         let timer = cx.background_executor().timer(CLIPBOARD_ANSWER_TIME);
-        cx.spawn(async move |this, cx| {
+        self.clipboard_expiry = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |terminal, cx| {
                 if terminal.clipboard_request == Some(id) {
@@ -252,8 +255,7 @@ impl Panel {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn clipboard_reply(&mut self, allow: bool, cx: &mut Context<Self>) {

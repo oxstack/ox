@@ -114,6 +114,9 @@ pub(crate) struct Terminal {
     sticky_alt: bool,
     pending_paste: Option<(String, bool)>,
     clipboard_request: Option<u64>,
+    /// Clears `clipboard_request` when the host stops accepting its answer.
+    /// Replacing it cancels the timer of an earlier request or connection.
+    clipboard_expiry: Option<Task<()>>,
     allow_clipboard_reads: bool,
     theme: Option<ClientTheme>,
     focused: bool,
@@ -223,6 +226,7 @@ impl Terminal {
             sticky_alt: false,
             pending_paste: None,
             clipboard_request: None,
+            clipboard_expiry: None,
             allow_clipboard_reads: false,
             theme: None,
             focused: false,
@@ -324,6 +328,7 @@ impl Terminal {
         self.sticky_alt = false;
         self.pending_paste = None;
         self.clipboard_request = None;
+        self.clipboard_expiry = None;
         self.allow_clipboard_reads = false;
         self.program_title = None;
         self.notice = None;
@@ -518,7 +523,7 @@ impl Terminal {
     /// Drops the consent prompt once the host no longer accepts its answer.
     fn expire_clipboard_request(&mut self, id: u64, cx: &mut Context<Self>) {
         let timer = cx.background_executor().timer(CLIPBOARD_ANSWER_TIME);
-        cx.spawn(async move |this, cx| {
+        self.clipboard_expiry = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |terminal, cx| {
                 if terminal.clipboard_request == Some(id) {
@@ -526,8 +531,7 @@ impl Terminal {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn clipboard_reply(&mut self, allow: bool, cx: &mut Context<Self>) {
@@ -547,6 +551,7 @@ impl Terminal {
         self.operator = None;
         self.pending_paste = None;
         self.clipboard_request = None;
+        self.clipboard_expiry = None;
         window.blur(cx);
         if !matches!(self.phase, Phase::Exited(_) | Phase::Failed) {
             self.phase = Phase::Closed;
