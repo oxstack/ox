@@ -265,36 +265,69 @@ impl Inventory {
         })
     }
 
-    pub(crate) fn placement_routes(&self, rule: &str) -> Vec<Route> {
-        let Some(selector) = self.named_placements.get(rule) else {
-            return Vec::new();
-        };
-        let matches_os = |os: Option<&str>| {
-            self.placement_os
-                .as_ref()
-                .is_none_or(|required| os.is_some_and(|os| os.eq_ignore_ascii_case(required)))
-        };
-        let matches = |parent: bool, id: Option<Uuid>, names: &[&str], labels: &[String]| {
-            if let Some(label) = selector.strip_prefix("label:") {
-                return labels.iter().any(|item| item.eq_ignore_ascii_case(label));
-            }
-            if let Ok(selected) = Uuid::parse_str(selector) {
-                return id == Some(selected);
-            }
-            match selector.as_str() {
-                "auto" => true,
-                "parent" => parent,
-                _ => names.iter().any(|name| name.eq_ignore_ascii_case(selector)),
-            }
-        };
-        let mut routes = Vec::new();
-        if matches(
+    fn placement_matches_os(&self, os: Option<&str>) -> bool {
+        self.placement_os
+            .as_ref()
+            .is_none_or(|required| os.is_some_and(|os| os.eq_ignore_ascii_case(required)))
+    }
+
+    fn placement_selector_matches(
+        selector: &str,
+        parent: bool,
+        id: Option<Uuid>,
+        names: &[&str],
+        labels: &[String],
+    ) -> bool {
+        if let Some(label) = selector.strip_prefix("label:") {
+            return labels.iter().any(|item| item.eq_ignore_ascii_case(label));
+        }
+        if let Ok(selected) = Uuid::parse_str(selector) {
+            return id == Some(selected);
+        }
+        match selector {
+            "auto" => true,
+            "parent" => parent,
+            _ => names.iter().any(|name| name.eq_ignore_ascii_case(selector)),
+        }
+    }
+
+    fn placement_matches_parent(&self, selector: &str) -> bool {
+        Self::placement_selector_matches(
+            selector,
             true,
             self.parent_id,
             &[self.parent_name.as_deref().unwrap_or_default()],
             &self.parent_labels,
-        ) && matches_os(self.parent_os.as_deref())
-        {
+        ) && self.placement_matches_os(self.parent_os.as_deref())
+    }
+
+    fn placement_destinations<'a>(
+        &'a self,
+        selector: &'a str,
+    ) -> impl Iterator<Item = &'a Destination> {
+        self.destinations.iter().filter(move |row| {
+            row.unavailable.is_none()
+                && Self::placement_selector_matches(
+                    selector,
+                    false,
+                    Some(row.id),
+                    &[&row.name, &row.live_name],
+                    &row.labels,
+                )
+                && self.placement_matches_os(
+                    row.resources
+                        .as_ref()
+                        .map(|resources| resources.os.as_str()),
+                )
+        })
+    }
+
+    pub(crate) fn placement_routes(&self, rule: &str) -> Vec<Route> {
+        let Some(selector) = self.named_placements.get(rule) else {
+            return Vec::new();
+        };
+        let mut routes = Vec::new();
+        if self.placement_matches_parent(selector) {
             routes.extend(
                 self.parent_routes
                     .iter()
@@ -302,20 +335,7 @@ impl Inventory {
                     .cloned(),
             );
         }
-        for row in self.destinations.iter().filter(|row| {
-            row.unavailable.is_none()
-                && matches(
-                    false,
-                    Some(row.id),
-                    &[&row.name, &row.live_name],
-                    &row.labels,
-                )
-                && matches_os(
-                    row.resources
-                        .as_ref()
-                        .map(|resources| resources.os.as_str()),
-                )
-        }) {
+        for row in self.placement_destinations(selector) {
             for route in &row.routes {
                 if !routes.contains(route) {
                     routes.push(route.clone());
@@ -335,63 +355,35 @@ impl Inventory {
         }
     }
 
-    pub(crate) fn ceiling(&self, target: &Target, needs: Option<&WorkerNeeds>) -> Level {
+    pub(crate) fn ceiling(
+        &self,
+        target: &Target,
+        route: Option<&Route>,
+        needs: Option<&WorkerNeeds>,
+    ) -> Level {
         match target {
             Target::Host(id) => self
                 .matching_destination(*id, needs)
+                .filter(|host| route.is_none_or(|route| host.routes.contains(route)))
                 .map_or(Level::Read, |host| host.ceiling),
             Target::Placement(rule) if needs.is_none() => {
                 let Some(selector) = self.named_placements.get(rule) else {
                     return Level::Read;
                 };
-                let matches_os = |os: Option<&str>| {
-                    self.placement_os.as_ref().is_none_or(|required| {
-                        os.is_some_and(|os| os.eq_ignore_ascii_case(required))
-                    })
-                };
-                let matches =
-                    |parent: bool, id: Option<Uuid>, names: &[&str], labels: &[String]| {
-                        if let Some(label) = selector.strip_prefix("label:") {
-                            return labels.iter().any(|item| item.eq_ignore_ascii_case(label));
-                        }
-                        if let Ok(selected) = Uuid::parse_str(selector) {
-                            return id == Some(selected);
-                        }
-                        match selector.as_str() {
-                            "auto" => true,
-                            "parent" => parent,
-                            _ => names.iter().any(|name| name.eq_ignore_ascii_case(selector)),
-                        }
-                    };
-                if matches(
-                    true,
-                    self.parent_id,
-                    &[self.parent_name.as_deref().unwrap_or_default()],
-                    &self.parent_labels,
-                ) && matches_os(self.parent_os.as_deref())
-                    && self
+                let parent_offers = match route {
+                    Some(route) => {
+                        route.runtime.supports_workers() && self.parent_routes.contains(route)
+                    }
+                    None => self
                         .parent_routes
                         .iter()
-                        .any(|route| route.runtime.supports_workers())
-                {
+                        .any(|route| route.runtime.supports_workers()),
+                };
+                if self.placement_matches_parent(selector) && parent_offers {
                     return Level::Yolo;
                 }
-                self.destinations
-                    .iter()
-                    .filter(|row| {
-                        row.unavailable.is_none()
-                            && matches(
-                                false,
-                                Some(row.id),
-                                &[&row.name, &row.live_name],
-                                &row.labels,
-                            )
-                            && matches_os(
-                                row.resources
-                                    .as_ref()
-                                    .map(|resources| resources.os.as_str()),
-                            )
-                    })
+                self.placement_destinations(selector)
+                    .filter(|row| route.is_none_or(|route| row.routes.contains(route)))
                     .map(|row| row.ceiling)
                     .max()
                     .unwrap_or(Level::Read)
@@ -513,7 +505,7 @@ impl Review {
         {
             return Err("Check the linked host and choose an available model route.".into());
         }
-        let ceiling = inventory.ceiling(&choice.target, self.needs());
+        let ceiling = inventory.ceiling(&choice.target, Some(&choice.route), self.needs());
         if choice.permission > ceiling {
             return Err(format!(
                 "This link allows up to {} access for workers.",
@@ -1169,6 +1161,154 @@ mod tests {
         assert_eq!(
             reply("request", Some(&choice.target), &prepared),
             Some(Reply::PreparingLinked)
+        );
+    }
+
+    #[test]
+    fn placement_ceiling_only_counts_destinations_offering_the_selected_route() {
+        let codex = Route::CODEX_SUBSCRIPTION;
+        let claude = Runtime::Claude.route(None);
+        let third = "2d6a1a4e-0a40-415e-b5a0-91463a5f51e4";
+
+        // Auto placement: Codex-only parent + Claude-only linked host capped at Read.
+        let mut claude_host = destination();
+        claude_host["grant"]["ceiling"] = "read".into();
+        claude_host["runtimes"] = json!(["claude"]);
+        claude_host["routes"] = json!([claude]);
+
+        let list = Inventory::read(json!({
+            "hosts": [
+                {
+                    "parent_host": true,
+                    "host": {"id": OTHER, "name": "Parent"},
+                    "routes": [codex],
+                },
+                claude_host,
+            ],
+            "named_placements": {"auto": "auto"},
+        }))
+        .unwrap();
+
+        let target = Target::Placement("auto".into());
+        assert_eq!(list.ceiling(&target, Some(&claude), None), Level::Read);
+        assert_eq!(list.ceiling(&target, Some(&codex), None), Level::Yolo);
+
+        let offered_claude: Vec<Level> = Level::ALL
+            .into_iter()
+            .filter(|&level| {
+                level == level.for_runtime(claude.runtime)
+                    && level <= list.ceiling(&target, Some(&claude), None)
+            })
+            .collect();
+        assert_eq!(offered_claude, vec![Level::Read]);
+
+        let mut review = Review::default();
+        let snapshot = review.begin();
+        assert!(review.finish(snapshot, Ok(list)));
+
+        let claude_yolo = Choice {
+            snapshot,
+            target: target.clone(),
+            route: claude.clone(),
+            permission: Level::Yolo,
+            mode: WorkerMode::Session,
+            needs: None,
+        };
+        assert!(
+            review
+                .start(&claude_yolo, "parent", "Inspect", false)
+                .is_err()
+        );
+
+        let claude_read = Choice {
+            permission: Level::Read,
+            ..claude_yolo
+        };
+        let started_claude = review
+            .start(&claude_read, "parent", "Inspect", false)
+            .unwrap();
+        assert_eq!(started_claude.placement.as_deref(), Some("auto"));
+        assert_eq!(
+            started_claude.permission,
+            Some(ModeRequest::Level(Level::Read))
+        );
+
+        let codex_yolo = Choice {
+            snapshot,
+            target,
+            route: codex.clone(),
+            permission: Level::Yolo,
+            mode: WorkerMode::Session,
+            needs: None,
+        };
+        let started_codex = review.start(&codex_yolo, "parent", "Ship", false).unwrap();
+        assert_eq!(started_codex.placement.as_deref(), Some("auto"));
+        assert!(started_codex.yolo_confirmed);
+        assert_eq!(
+            started_codex.permission,
+            Some(ModeRequest::Level(Level::Yolo))
+        );
+
+        // Label placement across linked hosts only: Codex host allows YOLO, Claude host caps at Write.
+        let mut codex_linked = destination();
+        codex_linked["host"]["id"] = third.into();
+        codex_linked["host"]["labels"] = json!(["fleet"]);
+        codex_linked["grant"]["ceiling"] = "yolo".into();
+        codex_linked["codex_subscription_workers"] = true.into();
+        codex_linked["runtimes"] = json!(["codex"]);
+        codex_linked["routes"] = json!([codex]);
+
+        let mut claude_linked = destination();
+        claude_linked["host"]["labels"] = json!(["fleet"]);
+        claude_linked["grant"]["ceiling"] = "write".into();
+        claude_linked["runtimes"] = json!(["claude"]);
+        claude_linked["routes"] = json!([claude]);
+
+        let fleet = Inventory::read(json!({
+            "hosts": [
+                {"parent_host": true, "host": {"id": OTHER, "name": "Parent"}, "routes": [codex, claude]},
+                codex_linked,
+                claude_linked,
+            ],
+            "named_placements": {"fleet": "label:fleet"},
+        }))
+        .unwrap();
+
+        let fleet_target = Target::Placement("fleet".into());
+        assert_eq!(
+            fleet.ceiling(&fleet_target, Some(&claude), None),
+            Level::Write
+        );
+        assert_eq!(
+            fleet.ceiling(&fleet_target, Some(&codex), None),
+            Level::Yolo
+        );
+
+        let mut fleet_review = Review::default();
+        let fleet_snap = fleet_review.begin();
+        assert!(fleet_review.finish(fleet_snap, Ok(fleet)));
+
+        let fleet_claude_yolo = Choice {
+            snapshot: fleet_snap,
+            target: fleet_target.clone(),
+            route: claude.clone(),
+            permission: Level::Yolo,
+            mode: WorkerMode::Session,
+            needs: None,
+        };
+        assert!(
+            fleet_review
+                .start(&fleet_claude_yolo, "parent", "Edit", false)
+                .is_err()
+        );
+        let fleet_claude_write = Choice {
+            permission: Level::Write,
+            ..fleet_claude_yolo
+        };
+        assert!(
+            fleet_review
+                .start(&fleet_claude_write, "parent", "Edit", false)
+                .is_ok()
         );
     }
 

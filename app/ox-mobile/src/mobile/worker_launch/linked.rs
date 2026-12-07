@@ -78,13 +78,16 @@ impl LinkedForm {
         inventory
             .choices(target, self.review.needs())
             .contains(route)
-            .then(|| worker_launch::Choice {
-                snapshot,
-                target: target.clone(),
-                route: route.clone(),
-                permission: self.permission,
-                mode: self.mode,
-                needs: self.review.needs().cloned(),
+            .then(|| {
+                let ceiling = inventory.ceiling(target, Some(route), self.review.needs());
+                worker_launch::Choice {
+                    snapshot,
+                    target: target.clone(),
+                    route: route.clone(),
+                    permission: self.permission.min(ceiling).for_runtime(route.runtime),
+                    mode: self.mode,
+                    needs: self.review.needs().cloned(),
+                }
             })
     }
 }
@@ -231,7 +234,7 @@ impl Mobile {
             let ceiling = linked
                 .review
                 .snapshot()
-                .map(|(_, inventory)| inventory.ceiling(&target, linked.review.needs()))
+                .map(|(_, inventory)| inventory.ceiling(&target, None, linked.review.needs()))
                 .unwrap_or(Level::Read);
             linked.target = Some(target);
             linked.route = None;
@@ -439,17 +442,20 @@ impl Mobile {
                 .editable_worker_form()
                 .and_then(|form| form.linked.as_mut())
                 && linked.target.as_ref() == Some(&target)
-                && linked
+                && let Some(ceiling) = linked
                     .review
                     .snapshot()
-                    .is_some_and(|(current, inventory)| {
-                        current == snapshot
+                    .filter(|(current, inventory)| {
+                        *current == snapshot
                             && inventory
                                 .choices(&target, linked.review.needs())
                                 .contains(&route)
                     })
+                    .map(|(_, inventory)| {
+                        inventory.ceiling(&target, Some(&route), linked.review.needs())
+                    })
             {
-                let supported = linked.permission.for_runtime(route.runtime);
+                let supported = linked.permission.min(ceiling).for_runtime(route.runtime);
                 linked.permission = supported;
                 linked.route = Some(route);
                 linked.mode = WorkerMode::Session;
@@ -470,7 +476,7 @@ impl Mobile {
         let Some(choice) = linked.choice() else {
             return view;
         };
-        let ceiling = inventory.ceiling(&choice.target, needs);
+        let ceiling = inventory.ceiling(&choice.target, Some(&choice.route), needs);
         let levels: Vec<Level> = Level::ALL
             .into_iter()
             .filter(|&level| level == level.for_runtime(choice.route.runtime) && level <= ceiling)
