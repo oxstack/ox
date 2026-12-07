@@ -3267,8 +3267,8 @@ mod parent_link_tests {
     #[test]
     fn sidebar_and_back_to_lead_follow_all_worker_harness_pairs_across_checkouts() {
         use crate::session_forest::record_candidate;
-        for parent in Runtime::ACCOUNT_BACKED {
-            for child in Runtime::ACCOUNT_BACKED {
+        for parent in crate::session_forest::worker_runtimes() {
+            for child in crate::session_forest::worker_runtimes() {
                 let mut stamp = crate::session_forest::worker_stamp(parent, child);
                 let scope = stamp.parent.scope.clone().unwrap();
                 let other = if parent == Runtime::Codex {

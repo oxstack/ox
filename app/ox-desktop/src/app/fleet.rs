@@ -1285,8 +1285,8 @@ mod tests {
                 thread: Some(id.into()),
             },
         };
-        for parent in Runtime::ACCOUNT_BACKED {
-            for child in Runtime::ACCOUNT_BACKED {
+        for parent in crate::session_forest::worker_runtimes() {
+            for child in crate::session_forest::worker_runtimes() {
                 let stamp = crate::session_forest::worker_stamp(parent, child);
                 let scope = stamp.parent.scope.clone().unwrap();
                 let other = if parent == Runtime::Codex {
@@ -1300,7 +1300,7 @@ mod tests {
                 };
                 let worker = Scope {
                     project: "/review".into(),
-                    route: child.route(None),
+                    route: stamp.route.clone(),
                 };
                 for (has_scope, parent_runtime, include_right, expected) in [
                     (true, Some(parent), true, Some(1)),

@@ -108,17 +108,29 @@ pub(crate) fn project<K: Eq + Hash>(rows: &[(K, Option<K>, bool, bool)]) -> Vec<
 }
 
 #[cfg(test)]
+pub(crate) fn worker_runtimes() -> impl Iterator<Item = ox_desk_core::runtime::Runtime> {
+    ox_desk_core::runtime::Runtime::ALL
+        .into_iter()
+        .filter(|runtime| runtime.supports_workers())
+}
+
+#[cfg(test)]
 pub(crate) fn worker_stamp(
     parent: ox_desk_core::runtime::Runtime,
     child: ox_desk_core::runtime::Runtime,
 ) -> ox_desk_core::origin::Origin {
+    use ox_desk_core::runtime::Runtime;
+    // The host advertises OpenCode only with an enrolled OX API model.
+    let route = |runtime: Runtime| {
+        runtime.route((runtime == Runtime::OpenCode).then(|| "fixture/local".into()))
+    };
     serde_json::from_value(serde_json::json!({
         "parent": {
             "runtime": parent, "session": "lead", "project": "/repo",
-            "scope": {"project": "/repo", "route": parent.route(None)}
+            "scope": {"project": "/repo", "route": route(parent)}
         },
         "relation": "worker", "launch": "harness-matrix", "by_operator": false,
-        "runtime": child, "route": child.route(None), "mode": "session",
+        "runtime": child, "route": route(child), "mode": "session",
         "job_id": 1, "requested": "read", "ceiling": "read", "source": null
     }))
     .unwrap()
