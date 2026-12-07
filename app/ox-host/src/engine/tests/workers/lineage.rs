@@ -7,28 +7,34 @@ const STALE_PARENT: &str = "stale-provider-parent";
 
 #[test]
 fn hosted_worker_lineage_survives_every_runtime_pair_across_checkouts() {
-    let runtimes = [Runtime::Codex, Runtime::Claude, Runtime::Antigravity];
-    for parent_runtime in runtimes {
-        for worker_runtime in runtimes {
+    let runtimes = || {
+        Runtime::ALL
+            .into_iter()
+            .filter(|runtime| runtime.supports_workers())
+    };
+    let model =
+        |runtime| (!Runtime::ACCOUNT_BACKED.contains(&runtime)).then(|| "fixture/local".to_owned());
+    for parent_runtime in runtimes() {
+        for worker_runtime in runtimes() {
             let root = tempfile::tempdir().unwrap();
             let parent = Scope {
                 project: root.path().canonicalize().unwrap(),
-                route: parent_runtime.route(None),
+                route: parent_runtime.route(model(parent_runtime)),
             };
             let child = Scope {
                 project: parent.project.join("checkout"),
-                route: worker_runtime.route(None),
+                route: worker_runtime.route(model(worker_runtime)),
             };
             std::fs::create_dir(&child.project).unwrap();
             let (tx, _rx) = std::sync::mpsc::sync_channel(64);
             let mut host = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
             let access = |runtime| match runtime {
-                Runtime::Codex => "read_only",
+                Runtime::Codex | Runtime::OpenCode => "read_only",
                 _ => "plan",
             };
             let lead = view(&parent, LEAD, "running", access(parent_runtime));
             host.running
-                .insert(parent.clone(), live(&parent, vec![lead], &[LEAD], vec![]).0);
+                .insert(parent.clone(), matrix_store(&parent, vec![lead]));
             // The already-open lead has previously published its first catalog row.
             host.ledger
                 .update(SavedScope::from_state(&host.running[&parent].state))
@@ -37,14 +43,12 @@ fn hosted_worker_lineage_survives_every_runtime_pair_across_checkouts() {
             record_stale_parent(&mut worker);
             let history = worker.clone();
             let decoy = view(&child, LEAD, "running", access(worker_runtime));
-            host.running.insert(
-                child.clone(),
-                live(&child, vec![decoy, worker], &[LEAD, WORKER], vec![]).0,
-            );
+            host.running
+                .insert(child.clone(), matrix_store(&child, vec![decoy, worker]));
 
             let request = WorkerStart {
                 runtime: worker_runtime,
-                model: None,
+                model: model(worker_runtime),
                 checkout: Some("checkout".into()),
                 ..start(false)
             };
@@ -71,6 +75,38 @@ fn hosted_worker_lineage_survives_every_runtime_pair_across_checkouts() {
             assert_discovered(&mut recovered, &parent, &child, history);
         }
     }
+}
+
+fn matrix_store(scope: &Scope, rows: Vec<wire::SessionView>) -> Live {
+    if scope.route.runtime != Runtime::OpenCode {
+        let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+        let active: Vec<_> = ids.iter().map(String::as_str).collect();
+        return live(scope, rows, &active, vec![]).0;
+    }
+
+    // OpenCode projects the host's native session snapshots directly.
+    use ox_desk_core::store::opencode::Event;
+    let mut store = Store::open_opencode(
+        Profile {
+            project: scope.project.clone(),
+            route: scope.route.clone(),
+            provider: "opencode".into(),
+        },
+        std::sync::mpsc::sync_channel(1).0,
+    );
+    store.apply(LinkEvent::OpenCode(Event::Ready(vec![])));
+    for session in rows {
+        store.apply(LinkEvent::OpenCode(Event::Snapshot {
+            session: Box::new(session),
+            transcript: Timeline {
+                detail: json!({"active":"turn", "ready":true}),
+                ..Default::default()
+            },
+            asks: vec![],
+            sequence: None,
+        }));
+    }
+    live_store(scope, store)
 }
 
 fn record_stale_parent(row: &mut wire::SessionView) {

@@ -6153,26 +6153,27 @@ mod tests {
                 }],
             })));
             let _ = store.drain(vec![], Instant::now());
-            (
-                Live {
-                    state: store.host_snapshot(scope),
-                    store,
-                    launching: None,
-                    fork_origin: None,
-                    confirming: None,
-                    opening: None,
-                    awaiting_input: Default::default(),
-                    terminal: None,
-                    schema_started: true,
-                    recovered: vec![],
-                    inbox: Inbox::new(|| {}),
-                    generation: 1,
-                    tokens: HashMap::new(),
-                    tracker: Tracker::new(),
-                    held_handoff: None,
-                },
-                log,
-            )
+            (live_store(scope, store), log)
+        }
+
+        fn live_store(scope: &Scope, store: Store) -> Live {
+            Live {
+                state: store.host_snapshot(scope),
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            }
         }
         fn origin(parent: ParentRef, ceiling: Ceiling) -> Origin {
             Origin {
