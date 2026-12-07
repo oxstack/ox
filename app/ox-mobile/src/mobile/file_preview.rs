@@ -14,7 +14,7 @@ use crate::{
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, FontWeight, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px, relative, rgb,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
@@ -177,7 +177,7 @@ impl Mobile {
             arcade::card(p)
                 .id("file-preview-sheet")
                 .border_color(rgb(p.line_strong))
-                .max_h(relative(0.82))
+                .max_h_full()
                 .overflow_y_scroll()
                 .child(
                     div()

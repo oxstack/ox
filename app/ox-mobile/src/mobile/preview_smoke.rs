@@ -140,6 +140,7 @@ impl Mobile {
                 executor.timer(Duration::from_millis(100)).await;
                 let image = app.update_in(cx, |app, _, cx| match app.file_preview.current().map(|file| &file.state) {
                     Some(LoadState::Image(image)) => {
+                        assert!(app.cabinet.is_none(), "preview tap opened the arcade");
                         assert_eq!(image.dimensions, (120,80));
                         Some((image.image.downgrade(), std::sync::Arc::downgrade(image.image.read(cx))))
                     }

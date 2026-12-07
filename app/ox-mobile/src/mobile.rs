@@ -11233,6 +11233,11 @@ impl Mobile {
     }
 
     fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(sheet) = self.file_preview_sheet(cx) {
+            // On small screens the centered empty-chat sprite can extend past
+            // its flex row. Give the open sheet its own visible touch surface.
+            return column().flex_1().min_h_0().child(sheet);
+        }
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
@@ -11660,7 +11665,6 @@ impl Mobile {
             .when_some(self.access_picker_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
-            .when_some(self.file_preview_sheet(cx), |view, sheet| view.child(sheet))
             .when_some(
                 store
                     .and_then(Store::notice)
