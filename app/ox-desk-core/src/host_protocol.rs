@@ -541,6 +541,10 @@ pub struct WorktreeInfo {
     pub dirty: usize,
     /// Ignored entries, such as build output or a local `.env`.
     pub ignored: usize,
+    /// Entries Git status does not check (`assume-unchanged`, `skip-worktree`),
+    /// whose edits a removal would discard silently.
+    #[serde(default)]
+    pub unverified: usize,
 }
 
 /// Hosts that apply `ProjectWorkers` rules to the OX workers a project's sessions start.

@@ -5624,6 +5624,13 @@
         },
         "path": {
           "type": "string"
+        },
+        "unverified": {
+          "default": 0,
+          "description": "Entries Git status does not check (`assume-unchanged`, `skip-worktree`),\nwhose edits a removal would discard silently.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [

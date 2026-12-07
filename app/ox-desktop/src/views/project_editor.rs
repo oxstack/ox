@@ -696,11 +696,15 @@ impl Render for Editor {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| worktree.path.display().to_string());
                 let branch = worktree.branch.clone().unwrap_or_else(|| "detached".into());
-                let state = match (worktree.dirty, worktree.ignored) {
-                    (0, 0) => "clean".to_owned(),
-                    (dirty, 0) => format!("{dirty} uncommitted"),
-                    (0, ignored) => format!("{ignored} ignored files"),
-                    (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
+                let state = if worktree.unverified > 0 {
+                    format!("{} hidden by Git", worktree.unverified)
+                } else {
+                    match (worktree.dirty, worktree.ignored) {
+                        (0, 0) => "clean".to_owned(),
+                        (dirty, 0) => format!("{dirty} uncommitted"),
+                        (0, ignored) => format!("{ignored} ignored files"),
+                        (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
+                    }
                 };
                 // A worktree OX did not make needs force, and so does one holding
                 // files Git status reports or ignores.

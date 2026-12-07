@@ -681,13 +681,20 @@ impl Mobile {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| worktree.path.display().to_string());
             let branch = worktree.branch.clone().unwrap_or_else(|| "detached".into());
-            let state = match (worktree.dirty, worktree.ignored) {
-                (0, 0) => "clean".to_owned(),
-                (dirty, 0) => format!("{dirty} uncommitted"),
-                (0, ignored) => format!("{ignored} ignored files"),
-                (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
+            let state = if worktree.unverified > 0 {
+                format!("{} hidden by Git", worktree.unverified)
+            } else {
+                match (worktree.dirty, worktree.ignored) {
+                    (0, 0) => "clean".to_owned(),
+                    (dirty, 0) => format!("{dirty} uncommitted"),
+                    (0, ignored) => format!("{ignored} ignored files"),
+                    (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
+                }
             };
-            let needs_confirmation = worktree.dirty > 0 || worktree.ignored > 0 || !worktree.ox;
+            let needs_confirmation = worktree.dirty > 0
+                || worktree.ignored > 0
+                || worktree.unverified > 0
+                || !worktree.ox;
             let confirming =
                 self.projects_ui.confirming_worktree.as_deref() == Some(worktree.path.as_path());
             let confirm_setting = crate::preferences::load_confirm_worktree_removal().confirms();

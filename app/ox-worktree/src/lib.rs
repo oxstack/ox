@@ -363,7 +363,7 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
 
 /// Entries whose content Git status does not check (`assume-unchanged` and
 /// `skip-worktree`). A clean status cannot vouch for an edit to one of them.
-fn unverified(path: &Path) -> Result<Option<usize>, String> {
+pub fn unverified(path: &Path) -> Result<Option<usize>, String> {
     let raw = run_bytes(path, &["ls-files", "-v", "-z"])?;
     let count = raw
         .split(|b| *b == 0)

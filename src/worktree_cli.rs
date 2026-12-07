@@ -87,13 +87,14 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
         .iter()
         .map(|w| {
             let changes = ox_worktree::changes(&w.path).unwrap_or_default();
-            (w, changes)
+            let unverified = ox_worktree::unverified(&w.path).ok().flatten().unwrap_or(0);
+            (w, changes, unverified)
         })
         .collect();
     if json {
         let entries: Vec<_> = rows
             .iter()
-            .map(|(w, c)| {
+            .map(|(w, c, u)| {
                 serde_json::json!({
                     "path": w.path,
                     "branch": w.branch,
@@ -102,6 +103,7 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
                     "ox": w.ox,
                     "dirty": c.dirty,
                     "ignored": c.ignored,
+                    "unverified": u,
                 })
             })
             .collect();
@@ -110,13 +112,13 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
     }
     let branch_width = rows
         .iter()
-        .map(|(w, _)| w.branch.as_deref().unwrap_or("detached").len())
+        .map(|(w, _, _)| w.branch.as_deref().unwrap_or("detached").len())
         .max()
         .unwrap_or(6)
         .max(6);
     let state_width = rows
         .iter()
-        .map(|(_, c)| state(*c).len())
+        .map(|(_, c, u)| row_state(*c, *u).len())
         .max()
         .unwrap_or(5)
         .max(5);
@@ -124,21 +126,24 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
         "{:<branch_width$}  {:<state_width$}  PATH",
         "BRANCH", "STATE"
     );
-    for (worktree, changes) in rows.iter().filter(|(w, _)| w.path.is_dir()) {
+    for (worktree, changes, unverified) in rows.iter().filter(|(w, _, _)| w.path.is_dir()) {
         println!(
             "{:<branch_width$}  {:<state_width$}  {}",
             worktree.branch.as_deref().unwrap_or("detached"),
-            state(*changes),
+            row_state(*changes, *unverified),
             worktree.path.display()
         );
     }
-    let linked: Vec<_> = rows.iter().filter(|(w, _)| !w.main).collect();
+    let linked: Vec<_> = rows.iter().filter(|(w, _, _)| !w.main).collect();
     if !linked.is_empty() {
-        let clean = linked.iter().filter(|(_, c)| c.clean()).count();
-        let dirty = linked.iter().filter(|(_, c)| c.dirty > 0).count();
+        let clean = linked
+            .iter()
+            .filter(|(_, c, u)| c.clean() && *u == 0)
+            .count();
+        let dirty = linked.iter().filter(|(_, c, _)| c.dirty > 0).count();
         let ignored = linked
             .iter()
-            .filter(|(_, c)| c.dirty == 0 && c.ignored > 0)
+            .filter(|(_, c, u)| c.dirty == 0 && c.ignored > 0 && *u == 0)
             .count();
         println!(
             "\n{} {}: {} clean, {} with uncommitted work, {} with ignored files only",
@@ -165,6 +170,14 @@ fn state(changes: Changes) -> String {
         (dirty, 0) => format!("{dirty} uncommitted"),
         (0, ignored) => format!("{ignored} ignored"),
         (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
+    }
+}
+
+/// The same, plus entries Git status does not check.
+fn row_state(changes: Changes, unverified: usize) -> String {
+    match unverified {
+        0 => state(changes),
+        n => format!("{} hidden by Git", n),
     }
 }
 

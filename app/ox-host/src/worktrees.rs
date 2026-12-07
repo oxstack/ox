@@ -32,6 +32,7 @@ pub(crate) fn list(project: &Path) -> Result<Vec<WorktreeInfo>, String> {
             continue;
         }
         let changes = ox_worktree::changes(&worktree.path)?;
+        let unverified = ox_worktree::unverified(&worktree.path)?.unwrap_or(0);
         rows.push(WorktreeInfo {
             path: worktree.path,
             branch: worktree.branch,
@@ -40,6 +41,7 @@ pub(crate) fn list(project: &Path) -> Result<Vec<WorktreeInfo>, String> {
             ox: worktree.ox,
             dirty: changes.dirty,
             ignored: changes.ignored,
+            unverified,
         });
     }
     Ok(rows)
