@@ -2336,7 +2336,6 @@ mod tests {
             result: Ok(Reply::Threads(crate::codex::history::ThreadPage {
                 data: vec![],
                 next_cursor: None,
-                unlinked_subagents: vec![],
             })),
         }));
         assert!(store.catalog.get("fresh").is_some(), "the listing keeps it");

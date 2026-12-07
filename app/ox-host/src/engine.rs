@@ -2636,10 +2636,6 @@ impl Engine {
             }
         }
         live.tracker.sync(&processes);
-        // Older host ledgers may have saved a native subagent as a lead.
-        // Once Codex identifies it, keep the restore overlay from reviving it.
-        live.recovered
-            .retain(|row| !live.store.is_unlinked_subagent(&row.id));
         let mut changes = live
             .store
             .host_project_rows(&dirty, &mut live.state, |row| {
@@ -4921,8 +4917,12 @@ fn restore_row(row: &mut wire::SessionView, saved: &wire::SessionView) {
     }
     row.detail["owned"] = true.into();
     row.detail["recovered"] = true.into();
+    if row.parent.is_none() {
+        row.parent.clone_from(&saved.parent);
+    }
     for key in [
         "resume_access",
+        "worker",
         "worker_marks",
         "origin",
         "worker_notice",
@@ -4934,6 +4934,9 @@ fn restore_row(row: &mut wire::SessionView, saved: &wire::SessionView) {
         if row.detail[key].is_null() && !saved.detail[key].is_null() {
             row.detail[key] = saved.detail[key].clone();
         }
+    }
+    if row.detail["origin"].is_null() && saved.detail["worker"] == true {
+        row.detail["worker"] = true.into();
     }
 }
 

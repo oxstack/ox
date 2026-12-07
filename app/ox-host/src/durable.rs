@@ -144,6 +144,8 @@ pub(crate) struct SavedSession {
     parent: Option<String>,
     updated_at: i64,
     active: bool,
+    #[serde(default)]
+    worker: bool,
     /// The immutable worker stamp. No task, prompt or result is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<ox_desk_core::origin::Origin>,
@@ -187,6 +189,7 @@ impl SavedScope {
                         r.status.as_str(),
                         "running" | "needs_input" | "interrupted" | "Last seen running"
                     ),
+                    worker: r.detail["worker"] == true,
                     origin: serde_json::from_value(r.detail["origin"].clone()).ok(),
                     marks: serde_json::from_value(r.detail["worker_marks"].clone()).ok(),
                     access: access("access").or_else(|| access("resume_access")),
@@ -233,10 +236,14 @@ impl SavedScope {
                 .sessions
                 .iter()
                 .map(|s| {
+                    let worker = s.origin.as_ref().map_or(s.worker, |origin| {
+                        origin.relation != ox_desk_core::origin::Relation::Handoff
+                            && origin.handoff.is_none()
+                    });
                     let mut detail = serde_json::json!({
                         "owned": true,
                         "recovered": true,
-                        "worker": s.origin.is_some(),
+                        "worker": worker,
                         "origin": s.origin,
                         "worker_marks": s.marks,
                         "resume_access": s.requested_resume_access.or(s.access),
@@ -724,6 +731,7 @@ mod tests {
             parent: None,
             updated_at: 42,
             active: false,
+            worker: false,
             origin,
             marks: None,
             access: None,
@@ -741,17 +749,22 @@ mod tests {
             sessions,
             pending: vec![],
         };
-        let codex_row = session("existing-codex", None);
+        let mut codex_row = session("existing-codex", None);
+        codex_row.worker = true;
+        let mut continued = session("continued", Some(origin.clone()));
+        // Older ledgers considered all stamped sessions workers, including handoffs.
+        continued.worker = true;
+        let recovered = saved(&codex, vec![continued.clone(), codex_row.clone()]).recover();
+        assert_eq!(recovered.sessions[0].detail["worker"], false);
+        assert_eq!(
+            recovered.sessions[0].detail["origin"]["relation"],
+            "handoff"
+        );
+        assert_eq!(recovered.sessions[1].detail["worker"], true);
         let claude_row = session("existing-claude", None);
         for state in [
             saved(&agy, vec![session("antigravity:native", None)]),
-            saved(
-                &codex,
-                vec![
-                    session("continued", Some(origin.clone())),
-                    codex_row.clone(),
-                ],
-            ),
+            saved(&codex, vec![continued, codex_row.clone()]),
             saved(&claude, vec![claude_row.clone()]),
         ] {
             db.update(state).unwrap();

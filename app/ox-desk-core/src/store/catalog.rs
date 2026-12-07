@@ -164,6 +164,13 @@ impl super::Store {
             row.model = Some(model.clone());
             self.title_changed();
         }
+        if source.worker
+            && let Some(row) = self.catalog.get_mut(&source.id)
+            && !row.worker
+        {
+            row.worker = true;
+            self.title_changed();
+        }
         if self.catalog.merge_title(source) {
             self.title_changed();
         }
@@ -194,24 +201,8 @@ impl super::Store {
         self.catalog.get(id)
     }
 
-    pub(super) fn suppress_unlinked_subagent(&mut self, id: String) {
-        if self.child_threads.contains_key(&id) {
-            return;
-        }
-        self.catalog.remove(&id);
-        self.created_while_listing.remove(&id);
-        if self.unlinked_subagents.insert(id) {
-            self.title_changed();
-        }
-    }
-
-    pub fn is_unlinked_subagent(&self, id: &str) -> bool {
-        self.unlinked_subagents.contains(id)
-    }
-
     pub(super) fn record_lineage(&mut self, row: &ThreadRow) {
         if let Some(parent) = &row.parent_thread_id {
-            self.unlinked_subagents.remove(&row.id);
             // A shared list contains children from other launch profiles as well.
             if row.model_provider == self.profile.provider
                 && let Some(parent_alias) = self.authorized_models.get(parent)
@@ -254,9 +245,6 @@ impl super::Store {
     }
 
     pub(super) fn record_row(&mut self, mut row: ThreadRow) {
-        if row.parent_thread_id.is_none() && self.is_unlinked_subagent(&row.id) {
-            return;
-        }
         if self.listing {
             self.created_while_listing.insert(row.id.clone());
         }
@@ -264,6 +252,7 @@ impl super::Store {
             if row.parent_thread_id.is_none() {
                 row.parent_thread_id.clone_from(&previous.parent_thread_id);
             }
+            row.worker |= previous.worker;
             row.unread = previous.unread;
             row.activity_order = previous.activity_order;
             row.updated_at = previous.updated_at.max(row.updated_at);
@@ -425,7 +414,6 @@ mod keep_tests {
                 result: Ok(Reply::Threads(ThreadPage {
                     data: vec![row(id, project.clone(), None)],
                     next_cursor: next_cursor.map(str::to_owned),
-                    unlinked_subagents: vec![],
                 })),
             }));
         };
@@ -476,7 +464,6 @@ mod keep_tests {
             result: Ok(Reply::Threads(ThreadPage {
                 data: vec![row("parent", project, None)],
                 next_cursor: None,
-                unlinked_subagents: vec![],
             })),
         }));
 
@@ -486,49 +473,45 @@ mod keep_tests {
     }
 
     #[test]
-    fn a_new_catalog_page_corrects_existing_subagent_rows() {
+    fn a_catalog_refresh_preserves_worker_identity_and_a_learned_parent() {
         let mut s = store();
         let project = s.profile.project.clone();
-        for id in ["guardian", "orphan"] {
-            s.record_row(row(id, project.clone(), None));
-        }
+        s.record_row(row("guardian", project.clone(), None));
+        s.record_row(row("orphan", project.clone(), None));
+        let mut orphan = row("orphan", project.clone(), None);
+        orphan.worker = true;
         s.connected().unwrap();
         s.apply(LinkEvent::Frame(Frame::Reply {
             id: RequestId::Number(s.seq),
             result: Ok(Reply::Threads(ThreadPage {
-                data: vec![row("guardian", project.clone(), Some("lead"))],
+                data: vec![row("guardian", project.clone(), Some("lead")), orphan],
                 next_cursor: None,
-                unlinked_subagents: vec!["orphan".into()],
             })),
         }));
-        assert_eq!(
-            s.catalog_row("guardian")
-                .unwrap()
-                .parent_thread_id
-                .as_deref(),
-            Some("lead")
-        );
-        assert!(s.catalog_row("orphan").is_none());
-        assert!(s.is_unlinked_subagent("orphan"));
+        for id in ["guardian", "orphan"] {
+            s.record_row(row(id, project.clone(), None));
+        }
         let state = s.host_snapshot(&crate::host_protocol::Scope {
-            project: project.clone(),
+            project,
             route: Route::CODEX_SUBSCRIPTION,
         });
-        assert_eq!(state.sessions.len(), 1);
-        assert_eq!(state.sessions[0].parent.as_deref(), Some("lead"));
-
-        s.record_row(row("guardian", project.clone(), None));
-        s.record_row(row("orphan", project.clone(), None));
-        assert_eq!(
-            s.catalog_row("guardian")
-                .unwrap()
-                .parent_thread_id
-                .as_deref(),
-            Some("lead")
-        );
-        assert!(s.catalog_row("orphan").is_none());
-        s.record_row(row("orphan", project, Some("lead")));
-        assert!(!s.is_unlinked_subagent("orphan"));
-        assert!(s.catalog_row("orphan").is_some());
+        let guardian = state
+            .sessions
+            .iter()
+            .find(|row| row.id == "guardian")
+            .unwrap();
+        let orphan = state
+            .sessions
+            .iter()
+            .find(|row| row.id == "orphan")
+            .unwrap();
+        assert_eq!(guardian.parent.as_deref(), Some("lead"));
+        assert_eq!(orphan.detail["worker"], true);
+        assert!(orphan.parent.is_none());
+        assert!(orphan.capabilities.iter().any(|cap| cap == "open"));
+        let mut cold = store();
+        cold.select_from_catalog(s.catalog_row("orphan").unwrap().clone())
+            .unwrap();
+        assert_eq!(cold.selected(), Some("orphan"));
     }
 }

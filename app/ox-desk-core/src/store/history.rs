@@ -69,6 +69,12 @@ impl Store {
         Ok(())
     }
 
+    fn is_external_worker(&self, row: &ThreadRow) -> bool {
+        // Codex uses this catalog bit for native subagents with no parent yet.
+        // Their identity is still verified by the same local server as any saved Codex thread.
+        row.worker && self.profile.route.runtime != crate::runtime::Runtime::Codex
+    }
+
     /// Open metadata from another connection to the same project. Read and resume
     /// still verify the identity and applied route with the owning server.
     pub fn select_from_catalog(&mut self, row: ThreadRow) -> io::Result<()> {
@@ -77,7 +83,10 @@ impl Store {
     /// Add a catalog row without opening the thread, so a send can resume a thread the
     /// freshly reopened route has not listed yet.
     pub fn adopt_catalog_row(&mut self, row: ThreadRow) -> io::Result<()> {
-        if self.remote().is_some() || row.worker || self.catalog.get(&row.id).is_some() {
+        if self.remote().is_some()
+            || self.is_external_worker(&row)
+            || self.catalog.get(&row.id).is_some()
+        {
             return Ok(());
         }
         self.check_route(&row)?;
@@ -107,7 +116,7 @@ impl Store {
                 "The saved billing origin changed; select this session again",
             ));
         }
-        if row.worker {
+        if self.is_external_worker(&row) {
             if self.is_session_scoped()
                 && self
                     .child_threads
@@ -216,12 +225,18 @@ impl Store {
         let profile = &self.profile;
         let directory_ok = match (&identity.parent_thread_id, self.child_threads.get(id)) {
             (None, None) => identity.cwd == profile.project,
+            (None, Some((_, cwd))) => {
+                identity.cwd == *cwd && identity.cwd.starts_with(&profile.project)
+            }
             (Some(parent), Some((expected, cwd))) => {
                 parent == expected
                     && cwd == &identity.cwd
                     && identity.cwd.starts_with(&profile.project)
             }
-            _ => false,
+            (Some(_), None) => {
+                identity.cwd == profile.project
+                    && self.catalog.get(id).is_some_and(|row| row.worker)
+            }
         };
         if identity.id != id
             || !directory_ok

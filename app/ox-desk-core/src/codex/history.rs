@@ -10,7 +10,7 @@ use std::{
 
 #[derive(Debug, Deserialize)]
 pub struct ReadThread {
-    #[serde(deserialize_with = "linked_thread")]
+    #[serde(deserialize_with = "native_thread")]
     pub thread: Box<ThreadRow>,
 }
 
@@ -22,7 +22,7 @@ pub struct ResumedThread {
         deserialize_with = "super::access::Permissions::from_settings"
     )]
     pub permissions: super::access::Permissions,
-    #[serde(deserialize_with = "linked_thread")]
+    #[serde(deserialize_with = "native_thread")]
     pub thread: ThreadRow,
     pub model_provider: String,
     pub model: String,
@@ -105,53 +105,56 @@ impl ThreadRow {
 
 pub(crate) use crate::transcript::item::{first_line, nonblank};
 
-fn linked_thread<'de, D: Deserializer<'de>, T: From<ThreadRow>>(de: D) -> Result<T, D::Error> {
+fn native_thread<'de, D: Deserializer<'de>, T: From<ThreadRow>>(de: D) -> Result<T, D::Error> {
     catalog_row(Value::deserialize(de)?)
-        .map_err(serde::de::Error::custom)?
         .map(T::from)
-        .ok_or_else(|| serde::de::Error::custom("Codex subagent has no recorded parent"))
+        .map_err(serde::de::Error::custom)
 }
 
-pub(super) fn catalog_row(value: Value) -> serde_json::Result<Option<ThreadRow>> {
-    let source = &value["source"];
-    let mut subagent = subagent_source(source).is_some()
-        || guardian_source(field(&value, "threadSource", "thread_source").as_str());
-    let mut parent = field(&value, "parentThreadId", "parent_thread_id")
+pub(super) fn catalog_row(value: Value) -> serde_json::Result<ThreadRow> {
+    let parent = parent_thread(&value).map(str::to_owned);
+    let worker = parent.is_none() && is_subagent(&value);
+    let mut row: ThreadRow = serde_json::from_value(value)?;
+    row.parent_thread_id = parent;
+    row.worker = worker;
+    Ok(row)
+}
+
+fn parent_thread(value: &Value) -> Option<&str> {
+    field(value, "parentThreadId", "parent_thread_id")
         .as_str()
         .and_then(nonblank)
-        .or_else(|| spawn_parent(source))
-        .map(str::to_owned);
+        .or_else(|| spawn_parent(&value["source"]))
+        .filter(|parent| Some(*parent) != value["id"].as_str())
+}
 
-    // Some Codex versions index spawn edges but omit Guardian lineage from thread/list
-    // and thread/read. The first journal record has the original session metadata.
-    if parent.is_none()
-        && (subagent || source.is_null() || source.as_str() == Some("unknown"))
-        && let Some(path) = value["path"].as_str().map(Path::new)
-        && let Some(meta) = rollout_meta(path)
-        && Some(meta.id.as_str()) == value["id"].as_str()
-    {
-        subagent |= subagent_source(&meta.source).is_some()
-            || guardian_source(meta.thread_source.as_deref());
-        parent = meta
+fn is_subagent(value: &Value) -> bool {
+    subagent_source(&value["source"]).is_some()
+        || guardian_source(field(value, "threadSource", "thread_source").as_str())
+}
+
+/// The local app-server's reader thread supplies this fallback before decoding.
+/// Only structurally recognized subagents missing a wire parent need disk I/O.
+pub(super) fn enrich_local_thread(value: &mut Value) {
+    if !is_subagent(value) || parent_thread(value).is_some() {
+        return;
+    }
+    let Some(path) = value["path"].as_str().map(Path::new) else {
+        return;
+    };
+    let Some(meta) = rollout_meta(path) else {
+        return;
+    };
+    if Some(meta.id.as_str()) == value["id"].as_str()
+        && let Some(parent) = meta
             .parent_thread_id
             .as_deref()
             .and_then(nonblank)
             .or_else(|| spawn_parent(&meta.source))
-            .map(str::to_owned);
-    }
-
-    if parent
-        .as_deref()
-        .is_some_and(|p| Some(p) == value["id"].as_str())
+        && parent != meta.id
     {
-        parent = None;
+        value["parentThreadId"] = Value::String(parent.to_owned());
     }
-    if subagent && parent.is_none() {
-        return Ok(None);
-    }
-    let mut row: ThreadRow = serde_json::from_value(value)?;
-    row.parent_thread_id = parent;
-    Ok(Some(row))
 }
 
 fn field<'a>(value: &'a Value, camel: &str, snake: &str) -> &'a Value {
@@ -188,7 +191,6 @@ struct RolloutMeta {
     id: String,
     #[serde(default)]
     source: Value,
-    thread_source: Option<String>,
     parent_thread_id: Option<String>,
 }
 
@@ -206,38 +208,21 @@ fn rollout_meta(path: &Path) -> Option<RolloutMeta> {
     Some(meta)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadPage {
+    #[serde(deserialize_with = "thread_rows")]
     pub data: Vec<ThreadRow>,
     pub next_cursor: Option<String>,
-    pub(crate) unlinked_subagents: Vec<String>,
 }
 
-impl<'de> Deserialize<'de> for ThreadPage {
-    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct WirePage {
-            data: Vec<Value>,
-            next_cursor: Option<String>,
-        }
-        let wire = WirePage::deserialize(de)?;
-        let mut page = Self {
-            data: Vec::with_capacity(wire.data.len()),
-            next_cursor: wire.next_cursor,
-            unlinked_subagents: vec![],
-        };
-        for row in wire.data {
-            let id = row["id"].as_str().map(str::to_owned);
-            match catalog_row(row) {
-                Ok(Some(row)) => page.data.push(row),
-                Ok(None) => page.unlinked_subagents.extend(id),
-                // A stale or partially migrated row must not discard the page.
-                Err(_) => (),
-            }
-        }
-        Ok(page)
-    }
+// A stale or partially migrated row must not discard the other sessions on this page.
+fn thread_rows<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<ThreadRow>, D::Error> {
+    let rows = Vec::<serde_json::Value>::deserialize(de)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| catalog_row(r).ok())
+        .collect())
 }
 
 #[cfg(test)]
@@ -268,43 +253,59 @@ mod tests {
         let mut guardian = row("guardian", json!({"subAgent":{"other":"guardian"}}));
         guardian["path"] = json!(rollout.path());
         guardian["parentThreadId"] = Value::Null;
-        let page: ThreadPage = serde_json::from_value(json!({
-            "data":[guardian, row("orphan", json!({"subAgent":"review"})),
-                row("human", json!("cli"))], "nextCursor":"next"
-        }))
-        .unwrap();
+        let orphan = row("orphan", json!({"subagent":{"other":"guardian"}}));
+        let encoded = |value| serde_json::to_vec(&value).unwrap();
+        let list = encoded(json!({"id":1,"result":{
+            "data":[guardian, orphan, row("human", json!("cli"))], "nextCursor":"next"
+        }}));
+        let Frame::Reply {
+            result: Ok(Reply::Threads(page)),
+            ..
+        } = Frame::decode_local(&list, |_| Some(Method::List)).unwrap()
+        else {
+            panic!("expected catalog page")
+        };
         assert_eq!(page.next_cursor.as_deref(), Some("next"));
-        assert_eq!(page.unlinked_subagents, ["orphan"]);
-        assert_eq!(page.data.len(), 2);
+        assert_eq!(page.data.len(), 3);
         assert_eq!(page.data[0].parent_thread_id.as_deref(), Some("lead"));
-        assert_eq!(page.data[1].id, "human");
-        assert_eq!(page.data[1].title(), "Guardian review");
-        assert_eq!(page.data[1].parent_thread_id, None);
+        assert!(!page.data[0].worker);
+        assert!(page.data[1].worker);
+        assert_eq!(page.data[2].title(), "Guardian review");
+        assert!(!page.data[2].worker);
 
-        let mut older = guardian.clone();
-        older["source"] = json!("unknown");
-        assert_eq!(
-            catalog_row(older)
-                .unwrap()
-                .unwrap()
-                .parent_thread_id
-                .as_deref(),
-            Some("lead")
+        // Pure protocol decoding never opens the supplied path.
+        let Frame::Reply {
+            result: Ok(Reply::Threads(page)),
+            ..
+        } = Frame::decode(&list, |_| Some(Method::List)).unwrap()
+        else {
+            panic!("expected catalog page")
+        };
+        assert_eq!(page.data[0].parent_thread_id, None);
+        assert!(page.data[0].worker);
+
+        let read = encoded(json!({"id":2,"result":{"thread":orphan}}));
+        assert!(
+            matches!(Frame::decode_local(&read, |_| Some(Method::Read)).unwrap(),
+            Frame::Reply { result: Ok(Reply::Read(read, _)), .. } if read.thread.worker)
+        );
+        let open = encoded(json!({"id":3,"result":{
+            "thread":orphan,"model":"gpt-5","modelProvider":"openai"
+        }}));
+        assert!(
+            matches!(Frame::decode_local(&open, |_| Some(Method::Resume)).unwrap(),
+            Frame::Reply { result: Ok(Reply::Resume(resume, _)), .. } if resume.thread.worker)
+        );
+        assert!(
+            matches!(Frame::decode_local(&open, |_| Some(Method::ThreadStart)).unwrap(),
+            Frame::Reply { result: Ok(Reply::Opened(opened)), .. } if opened.thread.worker)
         );
 
-        let Reply::Read(read, _) =
-            Reply::decode(Some(Method::Read), json!({"thread":guardian})).unwrap()
-        else {
-            panic!("expected thread/read reply")
-        };
-        assert_eq!(read.thread.parent_thread_id.as_deref(), Some("lead"));
-
         let notice = |thread| {
-            Frame::decode(
-                &serde_json::to_vec(&json!({
+            Frame::decode_local(
+                &encoded(json!({
                     "method":"thread/started","params":{"thread":thread}
-                }))
-                .unwrap(),
+                })),
                 |_| None,
             )
             .unwrap()
@@ -313,10 +314,10 @@ mod tests {
             matches!(notice(guardian), Frame::Notice(Notification::Started(row))
             if row.parent_thread_id.as_deref() == Some("lead"))
         );
-        assert!(matches!(
-            notice(row("orphan", json!({"subagent":{"other":"guardian"}}))),
-            Frame::Notice(Notification::UnlinkedSubagent(id)) if id == "orphan"
-        ));
+        assert!(
+            matches!(notice(orphan), Frame::Notice(Notification::Started(row))
+            if row.worker && row.parent_thread_id.is_none())
+        );
     }
 
     #[test]
@@ -327,7 +328,7 @@ mod tests {
                 "parent_thread_id":"spawn-parent"
             }}}),
         );
-        let parent = |value| catalog_row(value).unwrap().unwrap().parent_thread_id;
+        let parent = |value| catalog_row(value).unwrap().parent_thread_id;
         assert_eq!(parent(spawned.clone()).as_deref(), Some("spawn-parent"));
         spawned["parentThreadId"] = json!("explicit");
         assert_eq!(parent(spawned).as_deref(), Some("explicit"));
@@ -354,6 +355,9 @@ mod tests {
         .unwrap();
         let mut guardian = row("guardian", json!({"subagent":{"other":"guardian"}}));
         guardian["path"] = json!(rollout.path());
-        assert!(catalog_row(guardian).unwrap().is_none());
+        enrich_local_thread(&mut guardian);
+        let guardian = catalog_row(guardian).unwrap();
+        assert!(guardian.worker);
+        assert!(guardian.parent_thread_id.is_none());
     }
 }

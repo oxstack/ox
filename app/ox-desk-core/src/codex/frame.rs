@@ -47,6 +47,21 @@ impl Frame {
         line: &[u8],
         lookup: impl FnOnce(&RequestId) -> Option<Method>,
     ) -> io::Result<Self> {
+        Self::decode_inner(line, lookup, false)
+    }
+
+    pub(crate) fn decode_local(
+        line: &[u8],
+        lookup: impl FnOnce(&RequestId) -> Option<Method>,
+    ) -> io::Result<Self> {
+        Self::decode_inner(line, lookup, true)
+    }
+
+    fn decode_inner(
+        line: &[u8],
+        lookup: impl FnOnce(&RequestId) -> Option<Method>,
+        local: bool,
+    ) -> io::Result<Self> {
         let mut object: serde_json::Map<String, Value> = serde_json::from_slice(line)?;
         let id = object
             .remove("id")
@@ -54,7 +69,14 @@ impl Frame {
             .transpose()?;
         if let Some(method) = object.remove("method") {
             let method: String = from_value(method)?;
-            let params = object.remove("params").unwrap_or(Value::Null);
+            let mut params = object.remove("params").unwrap_or(Value::Null);
+            if local
+                && id.is_none()
+                && Notice::parse(&method) == Some(Notice::ThreadStarted)
+                && let Some(row) = params.get_mut("thread")
+            {
+                super::history::enrich_local_thread(row);
+            }
             return match id {
                 Some(id) => Ok(match ServerMethod::parse(&method) {
                     Some(method) => Self::Ask(super::ask::Ask::decode(id, method, params)),
@@ -93,15 +115,37 @@ impl Frame {
         let id = id.ok_or_else(invalid)?;
         let method = lookup(&id);
         let result = match (object.remove("result"), object.remove("error")) {
-            (Some(value), None) => Reply::decode(method, value).map_err(|err| RpcError {
-                invalid_reply: true,
-                code: -32603,
-                message: format!(
-                    "Invalid response for {}: {err}",
-                    method.map_or("unknown request", Method::as_str)
-                ),
-                data: None,
-            }),
+            (Some(mut value), None) => {
+                if local {
+                    match method {
+                        Some(Method::List) => {
+                            if let Some(rows) = value.get_mut("data").and_then(Value::as_array_mut)
+                            {
+                                for row in rows {
+                                    super::history::enrich_local_thread(row);
+                                }
+                            }
+                        }
+                        Some(
+                            Method::Read | Method::Resume | Method::ThreadStart | Method::Fork,
+                        ) => {
+                            if let Some(row) = value.get_mut("thread") {
+                                super::history::enrich_local_thread(row);
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                Reply::decode(method, value).map_err(|err| RpcError {
+                    invalid_reply: true,
+                    code: -32603,
+                    message: format!(
+                        "Invalid response for {}: {err}",
+                        method.map_or("unknown request", Method::as_str)
+                    ),
+                    data: None,
+                })
+            }
             (None, Some(error)) => Err(from_value(error)?),
             _ => return Err(invalid()),
         };
