@@ -833,19 +833,9 @@ impl Engine {
                         )?;
                     }
                 }
-                Some(Message::Discovered(id, frame)) => {
-                    if let Server::Discovered { scope, rows, .. } = frame.as_ref() {
-                        for entry in rows {
-                            if let Ok(mut row) =
-                                serde_json::from_value::<ox_desk_core::store::ThreadRow>(
-                                    entry.detail["row"].clone(),
-                                )
-                            {
-                                row.worker = entry.detail["worker"].as_bool().unwrap_or(false);
-                                self.discovered
-                                    .insert((scope.clone(), entry.id.clone()), row);
-                            }
-                        }
+                Some(Message::Discovered(id, mut frame)) => {
+                    if let Server::Discovered { scope, rows, .. } = frame.as_mut() {
+                        self.index_discovered(scope, rows);
                     }
                     self.reply(id, *frame)?;
                 }
@@ -854,6 +844,22 @@ impl Engine {
         self.running.clear();
         Ok(())
     }
+    /// The runtime's native record reopens the session. Paired catalog clients
+    /// also need the immutable OX launch origin, even when its scope is cold.
+    fn index_discovered(&mut self, scope: &Scope, rows: &mut [wire::SessionView]) {
+        for entry in rows {
+            if let Some(row) = ox_desk_core::store::replica::row(entry) {
+                self.discovered
+                    .insert((scope.clone(), entry.id.clone()), row);
+            }
+            if let Some(worker) = self.workers.get(scope, &entry.id) {
+                entry.parent = worker.origin.local_catalog_parent().map(str::to_owned);
+                entry.detail["worker"] = worker.origin.is_worker().into();
+                entry.detail["origin"] = json!(worker.origin);
+            }
+        }
+    }
+
     /// The stamp for a person's send on connection `id`: its declared surface, or an
     /// unknown OX client when it declared none.
     fn sender(&self, id: u64) -> Sender {

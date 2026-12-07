@@ -1125,6 +1125,7 @@ impl Store {
 
     fn apply_session(&mut self, s: SessionView) {
         let result = s.last_result();
+        let projected = row(&s);
         let id = s.id;
         let data = &s.detail;
         if self.profile.route.runtime == crate::runtime::Runtime::Antigravity {
@@ -1140,14 +1141,8 @@ impl Store {
                 }
             }
         }
-        if let Some(mut row) = bits::<ThreadRow>(&data["row"]) {
-            row.worker = data["worker"] == true;
-            row.unread = data["unread"] == true;
-            row.activity_order = data["order"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let generated = bits(&data["generated"]);
+        if let Some(mut row) = projected {
+            let generated = row.generated_title.take();
             self.record_lineage(&row);
             self.catalog.insert(row);
             if let Some(r) = self.catalog.get_mut(&id) {
