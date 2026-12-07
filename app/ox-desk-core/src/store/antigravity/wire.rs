@@ -738,14 +738,28 @@ pub(super) fn permission(mut params: Value) -> Option<Permission> {
         .iter()
         .enumerate()
         .filter(|(_, option)| option.reject_once);
+    let known_options = options.iter().all(|option| {
+        matches!(
+            option["kind"].as_str(),
+            Some("allow_once" | "allow_always" | "reject_once" | "reject_always")
+        )
+    });
+    let one_allow_once = options
+        .iter()
+        .filter(|option| option["kind"] == "allow_once")
+        .count()
+        == 1;
     let command = match (rejects.next(), rejects.next()) {
-        (Some((decline, _)), None) if choices.len() == options.len() => tool
-            .reviewed_command()
-            .map(|(command, cwd)| crate::asks::CommandApproval {
-                command,
-                cwd: Some(cwd),
-                decline,
-            }),
+        (Some((decline, _)), None)
+            if choices.len() == options.len() && known_options && one_allow_once =>
+        {
+            tool.reviewed_command()
+                .map(|(command, cwd)| crate::asks::CommandApproval {
+                    command,
+                    cwd: Some(cwd),
+                    decline,
+                })
+        }
         _ => None,
     };
     Some(Permission {
@@ -984,6 +998,9 @@ mod tests {
                 "/toolCall/rawInput",
                 json!({"CommandLine": "sudo id", "command": "sudo whoami", "Cwd": "/work/project"}),
             ),
+            ("/options/1/kind", json!("allow_always")),
+            ("/options/0/kind", json!("unknown")),
+            ("/options/0/kind", json!("allow_once")),
             ("/options/2/kind", json!("reject_always")),
             ("/options/0/kind", json!("reject_once")),
             ("/options/0/optionId", json!("deny")),
