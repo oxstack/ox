@@ -94,27 +94,42 @@ async fn host_output(
     }
     line(reader, buf).await.map(HostOutput::Line)
 }
-// Attach only bytes supplied by this device. Local paths refer to files on the host.
-fn valid_upload(image: &ox_desk_core::mentions::ImageInput) -> bool {
+/// The largest message a client may send. One attachment batch is base64, which
+/// grows the decoded upload limit by a third, and the envelope around it is small.
+pub(crate) const MAX_CLIENT_MESSAGE_BYTES: usize =
+    ox_desk_core::mentions::MAX_UPLOAD_BYTES.div_ceil(3) * 4 + 1024 * 1024;
+
+/// Bytes an attachment from this device decodes to, when it may be sent at all.
+fn upload_size(image: &ox_desk_core::mentions::ImageInput) -> Option<usize> {
     use ox_desk_core::mentions::{ImageInput, upload_bytes, valid_upload_name};
-    if let ImageInput::Document { name, data } = image {
-        return valid_upload_name(name) && upload_bytes(data).is_some();
+    match image {
+        ImageInput::Document { name, data } if valid_upload_name(name) => upload_bytes(data),
+        ImageInput::Clipboard(mime, data) => {
+            if !matches!(
+                mime.as_str(),
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            ) {
+                return None;
+            }
+            upload_bytes(data.strip_prefix(&format!("data:{mime};base64,"))?)
+        }
+        // Local paths refer to files on the host, so only the host may name them.
+        ImageInput::File(_) | ImageInput::Document { .. } => None,
     }
-    let ImageInput::Clipboard(mime, data) = image else {
-        return false;
-    };
-    matches!(
-        mime.as_str(),
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-    ) && data
-        .strip_prefix(&format!("data:{mime};base64,"))
-        .is_some_and(|b64| {
-            !b64.is_empty()
-                && b64.len() <= 8 * 1024 * 1024
-                && b64
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-        })
+}
+
+// Attach only bytes supplied by this device, within the composer's own limits,
+// so a client never selects more than the transport and the host both accept.
+fn valid_uploads(images: &[ox_desk_core::mentions::ImageInput]) -> bool {
+    use ox_desk_core::mentions::{MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES};
+    !images.is_empty()
+        && images.len() <= MAX_UPLOAD_FILES
+        && images
+            .iter()
+            .try_fold(0usize, |total, image| {
+                total.checked_add(upload_size(image)?)
+            })
+            .is_some_and(|total| total <= MAX_UPLOAD_BYTES)
 }
 /// Why the bridge does not forward a project edit, for the client that sent one.
 pub(crate) const EDIT_PROJECT_SIGNED: &str = "Project edits change host settings, so they need a signed settings request. Update this app, then try again.";
@@ -308,9 +323,11 @@ impl Access {
                 if text.len() > 128 * 1024 {
                     "This message is too long to send with attachments. Shorten it and try again."
                         .into()
-                } else if images.is_empty() || images.len() > 4 || !images.iter().all(valid_upload)
-                {
-                    "Choose up to four files or images from this device, then send again.".into()
+                } else if !valid_uploads(images) {
+                    format!(
+                        "Choose up to {} files or images from this device, then send again.",
+                        ox_desk_core::mentions::MAX_UPLOAD_FILES
+                    )
                 } else {
                     return None;
                 }
@@ -485,11 +502,7 @@ impl Access {
                         approval.is_none() && query.as_ref().is_none_or(|q| q.len() <= 512)
                     }
                     Action::SendImages(_, text, images) => {
-                        approval.is_none()
-                            && text.len() <= 128 * 1024
-                            && !images.is_empty()
-                            && images.len() <= 4
-                            && images.iter().all(valid_upload)
+                        approval.is_none() && text.len() <= 128 * 1024 && valid_uploads(images)
                     }
                     Action::SetNextAccess(mode) | Action::SetAccess(_, mode) => {
                         approval.is_none()
@@ -1038,6 +1051,43 @@ mod tests {
         );
         assert!(!a.permit(&app, &approved));
         assert!(a.invalid(&app, &approved).is_none());
+    }
+
+    #[test]
+    fn remote_attachments_follow_the_composer_limits() {
+        use ox_desk_core::mentions::{ImageInput, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES};
+        let document = |name: &str, data: String| ImageInput::Document {
+            name: name.into(),
+            data: data.into(),
+        };
+        let small = |count: usize| {
+            (0..count)
+                .map(|i| document(&format!("{i}.pdf"), "YQ==".into()))
+                .collect::<Vec<_>>()
+        };
+        assert!(valid_uploads(&small(MAX_UPLOAD_FILES)));
+        assert!(!valid_uploads(&small(MAX_UPLOAD_FILES + 1)));
+        assert!(!valid_uploads(&[]));
+
+        // A batch at the decoded cap is one message the bridge can carry, and one
+        // byte more is refused here instead of being cut off by the frame limit.
+        let base64 = |decoded: usize| "A".repeat(decoded.div_ceil(3) * 4);
+        let half = MAX_UPLOAD_BYTES / 2;
+        let at_cap = vec![
+            document("a.pdf", base64(half)),
+            document("b.pdf", base64(half)),
+        ];
+        assert!(valid_uploads(&at_cap));
+        let frame = serde_json::to_vec(&Action::SendImages(None, "hi".into(), at_cap.clone()))
+            .expect("a full batch serializes");
+        assert!(
+            frame.len() <= MAX_CLIENT_MESSAGE_BYTES,
+            "a batch at the cap is {} bytes, over the {MAX_CLIENT_MESSAGE_BYTES} byte message limit",
+            frame.len()
+        );
+        let mut over = at_cap;
+        over.push(document("c.pdf", base64(1)));
+        assert!(!valid_uploads(&over));
     }
 
     #[test]

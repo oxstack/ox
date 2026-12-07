@@ -835,7 +835,7 @@ async fn run_claude(
         pin_claude_model(&mut input, &mut lines, requested, state, home).await?;
     }
     let user_message = |text: &str| json!({"type":"user","message":{"role":"user","content":text},"parent_tool_use_id":null,"session_id":""});
-    let task = clean(request.task.trim(), secrets);
+    let task = task_text(request.task.trim(), secrets);
     let task = if request.mode == Mode::Workflow {
         format!(
             "Run this task as a Claude Code workflow using your Workflow tool. If the tool is unavailable, explain that and stop. Objective:\n{task}"
@@ -985,7 +985,7 @@ async fn run_codex(
             .models
             .answered(&clean(model, secrets));
     }
-    let task = clean(request.task.trim(), secrets);
+    let task = task_text(request.task.trim(), secrets);
     let (method, params) = if request.mode == Mode::Goal {
         (
             "thread/goal/set",
@@ -1584,6 +1584,12 @@ fn clean(text: &str, secrets: &[String]) -> String {
     text[..text.floor_char_boundary(MAX_TEXT)].to_owned()
 }
 
+/// The task a runtime receives. Validation already bounds it, and only redaction
+/// belongs here: the retained-text cut is for history, not for the work itself.
+fn task_text(text: &str, secrets: &[String]) -> String {
+    crate::upstream::redact(text, secrets).into_owned()
+}
+
 #[cfg(test)]
 mod turn_error_tests {
     use super::*;
@@ -2159,5 +2165,16 @@ for line in sys.stdin:
         };
         state.record("assistant", &"b".repeat(16 * 1024 + 500));
         assert_eq!(state.messages[0]["text"].as_str().unwrap().len(), 16 * 1024);
+    }
+
+    #[test]
+    fn a_task_accepted_at_the_raised_limit_reaches_the_runtime_whole() {
+        let task = format!("{}END OF TASK", "a".repeat(100 * 1024));
+        let delivered = task_text(&task, &[]);
+        assert_eq!(delivered.len(), task.len());
+        assert!(delivered.ends_with("END OF TASK"));
+        let secrets = ["sk-test-123".to_owned()];
+        let redacted = task_text("use sk-test-123 then finish", &secrets);
+        assert_eq!(redacted, "use [redacted] then finish");
     }
 }
