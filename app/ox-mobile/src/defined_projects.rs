@@ -412,7 +412,9 @@ fn update(project: &str) -> ProjectEdit {
     }
 }
 
-/// Where a project's new sessions start.
+/// Where a project's new sessions start. The project screens that call this are
+/// compiled only for the phone targets, so Linux test builds see it as unused.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 pub(crate) fn set_new_session(
     project: &str,
     start: ox_desk_core::host_protocol::SessionStart,
