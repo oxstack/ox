@@ -34,26 +34,25 @@ pub(super) struct Viewer {
     /// a failure), so the next tick reads from the start.
     follower: Option<Box<history::Follower>>,
     /// Lazily opened children waiting to attach to `follower` once its background tick returns.
-    pending_children: Vec<(
-        wire::catalog::WatchedChild,
-        String,
-        String,
-        HashMap<String, String>,
-    )>,
+    pending_children: Vec<history::AttachedChild>,
+    /// Pending `Agent`/`Task` tools waiting for `.meta.json` sidecar discovery.
+    pending_tools: Vec<(String, Option<String>)>,
 }
 
 impl Viewer {
-    pub(super) fn watch_child(
-        &mut self,
-        watched: wire::catalog::WatchedChild,
-        id: String,
-        turn: String,
-        pending: HashMap<String, String>,
-    ) {
+    pub(super) fn watch_child(&mut self, child: history::AttachedChild) {
         if let Some(follower) = self.follower.as_mut() {
-            follower.attach_child(watched, id, turn, pending);
+            follower.attach_child(child);
         } else {
-            self.pending_children.push((watched, id, turn, pending));
+            self.pending_children.push(child);
+        }
+    }
+
+    pub(super) fn watch_pending(&mut self, tool: String, parent_tool: Option<String>) {
+        if let Some(follower) = self.follower.as_mut() {
+            follower.watch_pending(tool, parent_tool);
+        } else {
+            self.pending_tools.push((tool, parent_tool));
         }
     }
 }
@@ -336,6 +335,7 @@ impl Store {
         viewer.checked_after_exit = !p.native.live.contains(id);
         let mut follower = viewer.follower.take();
         let confirm_alias = viewer.confirm_alias;
+        let watch_active = !viewer.snapshot_only;
         viewer.loading = true;
         viewer.loaded = launcher
             .profiles
@@ -365,6 +365,7 @@ impl Store {
                             &key,
                             saved,
                             follower.as_deref(),
+                            watch_active,
                             &alive,
                             |batch| emit(Data::History(batch)),
                         )
@@ -411,8 +412,11 @@ impl Store {
             v.loading = false;
             let mut follower = follower;
             if let Some(f) = follower.as_mut() {
-                for (watched, id, turn, pending) in std::mem::take(&mut v.pending_children) {
-                    f.attach_child(watched, id, turn, pending);
+                for child in std::mem::take(&mut v.pending_children) {
+                    f.attach_child(child);
+                }
+                for (tool, parent_tool) in std::mem::take(&mut v.pending_tools) {
+                    f.watch_pending(tool, parent_tool);
                 }
             }
             v.last_child_write = follower.as_ref().and_then(|f| f.last_child_write());
@@ -523,7 +527,6 @@ mod tests {
             failed_before_send: Default::default(),
             children: Default::default(),
             history_loads: Default::default(),
-            history_sources: Default::default(),
             resume_efforts: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
@@ -654,7 +657,6 @@ mod tests {
             failed_before_send: Default::default(),
             children: Default::default(),
             history_loads: Default::default(),
-            history_sources: Default::default(),
             resume_efforts: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
@@ -1295,7 +1297,6 @@ mod tests {
             failed_before_send: Default::default(),
             children: Default::default(),
             history_loads: Default::default(),
-            history_sources: Default::default(),
             resume_efforts: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
@@ -1755,5 +1756,372 @@ mod tests {
             .unwrap();
         assert_eq!(poll_view(&mut r), (false, true));
         assert_eq!(child_messages(&r), ["initial child", "appended live"]);
+    }
+
+    #[test]
+    fn fork_close_reopen_load_older_uses_the_forks_own_journal() {
+        const FORK_ID: &str = "bbbbbbbb-2222-4222-8222-222222222222";
+        let mut r = cold_rig("");
+        let dir = r.journal.parent().unwrap().to_path_buf();
+        let old = SystemTime::now() - Duration::from_secs(600);
+        let pad = "source-padding-".repeat(160);
+        let mut source_body = String::new();
+        for i in 0..260 {
+            let u = format!("00000000-0000-4000-8000-{:012}", i * 2);
+            let a = format!("00000000-0000-4000-8000-{:012}", i * 2 + 1);
+            source_body.push_str(&format!(
+                "{}\n{}\n",
+                json!({"type":"user","uuid":u,"cwd":r.project,"sessionId":ID,"entrypoint":"sdk-cli",
+                    "message":{"role":"user","content":format!("source-turn-{i}: {pad}")}}),
+                json!({"type":"assistant","uuid":a,"cwd":r.project,"sessionId":ID,"entrypoint":"sdk-cli",
+                    "message":{"id":format!("sm_{i}"),"role":"assistant","content":[{"type":"text","text":format!("source-reply-{i}")}]}})
+            ));
+        }
+        assert!(source_body.len() > 600 * 1024);
+        std::fs::write(&r.journal, &source_body).unwrap();
+        std::fs::File::options()
+            .append(true)
+            .open(&r.journal)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        // 1) Simulate initial fork load of `FORK_ID` from source `ID`: cursor encodes `ID:<offset>`.
+        let fork_key = session_key(&r.store.profile.route.billing, FORK_ID);
+        r.store
+            .remember_claude(row(&r.store.profile, fork_key.clone(), "Fork".into(), 2));
+        r.store.claude_list();
+        let saved_source = r
+            .store
+            .claude()
+            .launcher
+            .profiles
+            .session(&r.project, ID, Origin::Subscription)
+            .unwrap();
+        r.store.claude_mut().sessions.insert(
+            fork_key.clone(),
+            Process {
+                generation: 1,
+                initialized: true,
+                ..Default::default()
+            },
+        );
+        let (btx, brx) = mpsc::channel();
+        let alive = r.store.claude().sessions[&fork_key].events.lifetime();
+        let profile = r.store.profile.clone();
+        let fk = fork_key.clone();
+        let handle = std::thread::spawn(move || {
+            history::load(&profile, &fk, &saved_source, &alive, |batch| {
+                btx.send(batch).unwrap();
+            })
+            .unwrap();
+        });
+        while let Ok(batch) = brx.recv() {
+            batch.apply(&mut r.store, &fork_key);
+        }
+        handle.join().unwrap();
+        let t = r.store.transcripts.get_mut(&fork_key).unwrap();
+        t.loading = false;
+        t.ready = true;
+        t.verified = true;
+        assert!(t.has_older());
+        assert!(
+            t.older_cursor()
+                .is_some_and(|c| c.starts_with(&format!("{ID}:"))),
+            "fork initial cursor must reference source journal"
+        );
+
+        // Load one older page right after fork: must read from source `ID`.
+        let before_source_page = r.store.transcript(&fork_key).unwrap().len();
+        r.store.load_older(&fork_key).unwrap();
+        pump_history(&mut r.store, &r.rx);
+        assert!(r.store.transcript(&fork_key).unwrap().len() > before_source_page);
+
+        // 2) Close the fork and write its own larger journal `FORK_ID.jsonl` (> source len).
+        r.store.claude_end(&fork_key).unwrap();
+        let mut fork_body = String::new();
+        for i in 0..380 {
+            let u = format!("11111111-0000-4000-8000-{:012}", i * 2);
+            let a = format!("11111111-0000-4000-8000-{:012}", i * 2 + 1);
+            fork_body.push_str(&format!(
+                "{}\n{}\n",
+                json!({"type":"user","uuid":u,"cwd":r.project,"sessionId":FORK_ID,"entrypoint":"sdk-cli",
+                    "message":{"role":"user","content":format!("fork-turn-{i}: {pad}")}}),
+                json!({"type":"assistant","uuid":a,"cwd":r.project,"sessionId":FORK_ID,"entrypoint":"sdk-cli",
+                    "message":{"id":format!("fm_{i}"),"role":"assistant","content":[{"type":"text","text":format!("fork-reply-{i}")}]}})
+            ));
+        }
+        assert!(fork_body.len() > source_body.len() + 200 * 1024);
+        let fork_journal = dir.join(format!("{FORK_ID}.jsonl"));
+        std::fs::write(&fork_journal, &fork_body).unwrap();
+        std::fs::File::options()
+            .append(true)
+            .open(&fork_journal)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        // 3) Reopen the fork and page all the way back to byte 0 of `FORK_ID.jsonl`.
+        r.store.select(&fork_key).unwrap();
+        pump(&mut r.store, &r.rx);
+        let reopened = r.store.transcript(&fork_key).unwrap();
+        assert!(reopened.is_ready() && reopened.has_older());
+        assert!(
+            reopened
+                .older_cursor()
+                .is_some_and(|c| c.starts_with(&format!("{FORK_ID}:"))),
+            "reopened fork cursor must reference the fork's own journal"
+        );
+        while r.store.transcript(&fork_key).unwrap().has_older() {
+            r.store.load_older(&fork_key).unwrap();
+            pump_history(&mut r.store, &r.rx);
+        }
+        let final_t = r.store.transcript(&fork_key).unwrap();
+        assert!(final_t.error().is_none(), "{:?}", final_t.error());
+        assert_eq!(final_t.len(), 760);
+        assert_eq!(
+            final_t.user_messages(&format!("fork-turn-0: {pad}"), &[]),
+            1
+        );
+    }
+
+    #[test]
+    fn attached_child_preserves_decoder_state_for_inflight_tools_and_multiblock_messages() {
+        use std::io::Write;
+        let mut r = cold_rig("");
+        std::fs::write(
+            &r.journal,
+            row_json("user", &r.project, "hello") + &row_json("assistant", &r.project, "hi"),
+        )
+        .unwrap();
+        let dir = r.journal.with_extension("").join("subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_path = dir.join("agent-a0.jsonl");
+        let child_line =
+            |kind: &str, uuid: &str, msg_id: &str, content: Value, extra: Option<(&str, Value)>| {
+                let mut v = json!({
+                    "type": kind,
+                    "uuid": uuid,
+                    "agentId": "a0",
+                    "isSidechain": true,
+                    "cwd": r.project,
+                    "sessionId": ID,
+                    "message": {"role": kind, "id": msg_id, "content": content}
+                });
+                if let Some((k, val)) = extra {
+                    v[k] = val;
+                }
+                format!("{v}\n")
+            };
+
+        // Tail before attach has an in-flight Bash tool_use AND block 0 (thinking) of
+        // `msg_split` right at the attach boundary (so block 1 of `msg_split` arrives after).
+        let initial = child_line(
+            "assistant",
+            "c-tool",
+            "msg_tool",
+            json!([{"type":"tool_use","id":"toolu_bash_1","name":"Bash","input":{"command":"npm test"}}]),
+            None,
+        ) + &child_line(
+            "assistant",
+            "c-think",
+            "msg_split",
+            json!([{"type":"thinking","thinking":"working out the plan"}]),
+            None,
+        );
+        std::fs::write(&child_path, initial).unwrap();
+        append_child_link(&r);
+
+        r.store.select(&r.key).unwrap();
+        pump(&mut r.store, &r.rx);
+        let child = child_key(&r.key, "call-child");
+        r.store.select(&child).unwrap();
+        pump_history(&mut r.store, &r.rx);
+        assert!(r.store.transcript(&child).unwrap().is_ready());
+
+        // Append block 1 (text) of the SAME `msg_split` AND the `tool_result` for `toolu_bash_1`.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&child_path)
+            .unwrap();
+        f.write_all(
+            (child_line(
+                "assistant",
+                "c-text",
+                "msg_split",
+                json!([{"type":"text","text":"after thinking"}]),
+                None,
+            ) + &child_line(
+                "user",
+                "c-res",
+                "u-res",
+                json!([{"type":"tool_result","tool_use_id":"toolu_bash_1","content":"all green"}]),
+                Some(("toolUseResult", json!({"stdout":"all green","exitCode":0}))),
+            ))
+                .as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(poll_view(&mut r), (false, true));
+        let t = r.store.transcript(&child).unwrap();
+        let items = snapshot_items(t);
+        assert!(
+            items.iter().any(|(_, id, desc)| id == "msg_split:0"
+                && desc.contains("Reasoning")
+                && desc.contains("working out the plan")),
+            "thinking block must not be overwritten: {items:?}"
+        );
+        assert!(
+            items.iter().any(|(_, id, desc)| id == "msg_split:1"
+                && desc.contains("AgentMessage")
+                && desc.contains("after thinking")),
+            "second block must get next_index 1: {items:?}"
+        );
+        assert!(
+            items.iter().any(|(_, id, desc)| id == "toolu_bash_1"
+                && desc.contains("CommandExecution")
+                && desc.contains("npm test")
+                && desc.contains("completed")
+                && desc.contains("all green")),
+            "in-flight tool must complete with original command and input: {items:?}"
+        );
+    }
+
+    #[test]
+    fn live_viewer_keeps_running_and_pending_subagents_alive_and_discovers_late_sidecars() {
+        let mut r = cold_rig("");
+        let mut parent = row_json("user", &r.project, "start");
+        let mut call: Value =
+            serde_json::from_str(&row_json("assistant", &r.project, "launch")).unwrap();
+        call["message"]["content"] = json!([
+            {"type":"tool_use","name":"Agent","id":"call-bg","input":{"description":"Bg","run_in_background":true}},
+            {"type":"tool_use","name":"Agent","id":"call-fg","input":{"description":"Fg","run_in_background":false}}
+        ]);
+        let mut bg_res: Value = serde_json::from_str(&row_json("user", &r.project, "res")).unwrap();
+        bg_res["message"]["content"] =
+            json!([{"type":"tool_result","tool_use_id":"call-bg","content":"launched"}]);
+        bg_res["toolUseResult"] =
+            json!({"agentId":"bg0","description":"Bg","status":"async_launched"});
+        parent.push_str(&format!("{call}\n{bg_res}\n"));
+        std::fs::write(&r.journal, parent).unwrap();
+
+        // Background child file exists and is fresh; foreground sidecar does NOT exist yet.
+        let dir = r.journal.with_extension("").join("subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bg_path = dir.join("agent-bg0.jsonl");
+        let mut bg_row: Value = serde_json::from_str(&child_row(&r, "bg working")).unwrap();
+        bg_row["agentId"] = "bg0".into();
+        std::fs::write(&bg_path, format!("{bg_row}\n")).unwrap();
+
+        r.store.select(&r.key).unwrap();
+        pump(&mut r.store, &r.rx);
+        assert!(r.store.is_viewer(&r.key));
+
+        let bg = child_key(&r.key, "call-bg");
+        let fg = child_key(&r.key, "call-fg");
+        // Neither child was eagerly parsed on parent open.
+        assert!(!r.store.transcript(&bg).unwrap().is_ready());
+        assert!(!r.store.transcript(&fg).unwrap().is_ready());
+
+        // Aging the parent while `agent-bg0.jsonl` is still fresh keeps the legacy viewer alive
+        // via stat-only mtime monitoring without ever parsing `agent-bg0.jsonl`.
+        let old = SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::open(&r.journal)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        poll_view(&mut r);
+        poll_view(&mut r);
+        assert!(r.store.is_native_live(&r.key));
+        assert!(r.store.is_viewer(&r.key));
+        assert!(!r.store.transcript(&bg).unwrap().is_ready());
+
+        // Opening the foreground child BEFORE its `.meta.json` exists must NOT freeze it empty.
+        r.store.select(&fg).unwrap();
+        pump_history(&mut r.store, &r.rx);
+        assert!(!r.store.transcript(&fg).unwrap().is_ready());
+
+        // Once `.meta.json` + `.jsonl` appear, the next live tick discovers and populates it.
+        let mut fg_row: Value =
+            serde_json::from_str(&child_row(&r, "arrived via late sidecar")).unwrap();
+        fg_row["agentId"] = "fg0".into();
+        std::fs::write(dir.join("agent-fg0.jsonl"), format!("{fg_row}\n")).unwrap();
+        std::fs::write(
+            dir.join("agent-fg0.meta.json"),
+            r#"{"toolUseId":"call-fg"}"#,
+        )
+        .unwrap();
+        assert_eq!(poll_view(&mut r), (false, true));
+        let fg_t = r.store.transcript(&fg).unwrap();
+        assert!(fg_t.is_ready() && fg_t.len() == 1);
+    }
+
+    #[test]
+    fn follower_reload_on_large_journal_does_not_retire_out_of_window_children() {
+        let mut r = cold_rig("");
+        let mut body = String::new();
+        // Put `call-old` near byte 0 (well outside the 512 KiB tail window).
+        let mut call: Value =
+            serde_json::from_str(&row_json("assistant", &r.project, "old-launch")).unwrap();
+        call["message"]["content"] = json!([
+            {"type":"tool_use","name":"Agent","id":"call-old","input":{"description":"Old child"}}
+        ]);
+        let mut res: Value =
+            serde_json::from_str(&row_json("user", &r.project, "old-res")).unwrap();
+        res["message"]["content"] =
+            json!([{"type":"tool_result","tool_use_id":"call-old","content":"done"}]);
+        res["toolUseResult"] =
+            json!({"agentId":"old0","description":"Old child","status":"completed"});
+        body.push_str(&row_json("user", &r.project, "start"));
+        body.push_str(&format!("{call}\n{res}\n"));
+
+        let pad = "filler-message-".repeat(180);
+        for i in 0..260 {
+            let u = format!("22222222-0000-4000-8000-{:012}", i * 2);
+            let a = format!("22222222-0000-4000-8000-{:012}", i * 2 + 1);
+            body.push_str(&format!(
+                "{}\n{}\n",
+                json!({"type":"user","uuid":u,"cwd":r.project,"sessionId":ID,"entrypoint":"cli",
+                    "message":{"role":"user","content":format!("turn-{i}: {pad}")}}),
+                json!({"type":"assistant","uuid":a,"cwd":r.project,"sessionId":ID,"entrypoint":"cli",
+                    "message":{"id":format!("m_{i}"),"role":"assistant","content":[{"type":"text","text":format!("reply-{i}")}]}})
+            ));
+        }
+        assert!(body.len() > 700 * 1024);
+        std::fs::write(&r.journal, &body).unwrap();
+
+        let dir = r.journal.with_extension("").join("subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut old_child: Value = serde_json::from_str(&child_row(&r, "old child msg")).unwrap();
+        old_child["agentId"] = "old0".into();
+        std::fs::write(dir.join("agent-old0.jsonl"), format!("{old_child}\n")).unwrap();
+
+        // Open live viewer (tail-only), page back to discover `call-old`, and lazily open it.
+        r.store.select(&r.key).unwrap();
+        pump(&mut r.store, &r.rx);
+        assert!(r.store.is_viewer(&r.key));
+        while r.store.transcript(&r.key).unwrap().has_older() {
+            r.store.load_older(&r.key).unwrap();
+            pump_history(&mut r.store, &r.rx);
+        }
+        let old_key = child_key(&r.key, "call-old");
+        r.store.select(&old_key).unwrap();
+        pump_history(&mut r.store, &r.rx);
+        assert!(r.store.transcript(&old_key).unwrap().is_ready());
+
+        // Touch the parent's mtime without growing it so `advance` returns `Ok(false)` and
+        // `Follower::load` reloads only the 512 KiB tail window (`chunk.start > 0`).
+        std::fs::File::options()
+            .append(true)
+            .open(&r.journal)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(poll_view(&mut r).0, "expected tail reload");
+
+        // `call-old` is still on disk before `chunk.start` and must NOT be retired.
+        assert!(r.store.catalog_row(&old_key).is_some());
+        assert!(r.store.claude().children.contains_key(&old_key));
+        assert!(r.store.transcript(&old_key).unwrap().is_ready());
     }
 }

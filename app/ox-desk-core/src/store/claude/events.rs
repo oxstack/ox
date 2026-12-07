@@ -1091,7 +1091,6 @@ mod tests {
             failed_before_send: Default::default(),
             children: Default::default(),
             history_loads: Default::default(),
-            history_sources: Default::default(),
             resume_efforts: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project)));

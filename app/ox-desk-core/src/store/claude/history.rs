@@ -9,23 +9,51 @@ use std::{
 };
 const THREADS_PER_BATCH: usize = 8;
 
+/// Encode the journal's stock session ID alongside a non-zero byte offset so `load_older`
+/// always reads the exact journal that produced the cursor (even across fork -> reopen).
+fn encode_cursor(source_id: &str, offset: u64) -> Option<String> {
+    (offset > 0).then(|| format!("{source_id}:{offset}"))
+}
+
+/// Parse a Claude history cursor into `(optional_source_stock_id, byte_offset)`.
+pub(super) fn parse_cursor(cursor: &str) -> io::Result<(Option<&str>, u64)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid Claude history cursor");
+    if let Some((source, offset)) = cursor.split_once(':') {
+        if !wire::catalog::valid_session_id(source) {
+            return Err(invalid());
+        }
+        let offset = offset.parse::<u64>().map_err(|_| invalid())?;
+        Ok((Some(source), offset))
+    } else {
+        let offset = cursor.parse::<u64>().map_err(|_| invalid())?;
+        Ok((None, offset))
+    }
+}
+
 /// Lightweight metadata needed to lazily open and page a subagent `.jsonl` on demand.
 #[derive(Clone, Debug)]
 pub(super) struct ChildSource {
     pub(super) owner: String,
+    /// Stock session ID whose `subagents/` directory holds this child's journal.
+    pub(super) source_id: String,
     pub(super) tool: String,
     pub(super) parent_tool: Option<String>,
     pub(super) agent: Option<String>,
     pub(super) description: Value,
 }
 
-fn child_sources(owner: &str, chunk: &wire::catalog::Chunk) -> Vec<(String, ChildSource)> {
+fn child_sources(
+    owner: &str,
+    source_id: &str,
+    chunk: &wire::catalog::Chunk,
+) -> Vec<(String, ChildSource)> {
     let mut out = Vec::with_capacity(chunk.children.len() + chunk.pending.len());
     for c in &chunk.children {
         out.push((
             child_key(owner, &c.tool),
             ChildSource {
                 owner: owner.to_owned(),
+                source_id: source_id.to_owned(),
                 tool: c.tool.clone(),
                 parent_tool: c.parent_tool.clone(),
                 agent: Some(c.agent.clone()),
@@ -38,6 +66,7 @@ fn child_sources(owner: &str, chunk: &wire::catalog::Chunk) -> Vec<(String, Chil
             child_key(owner, tool),
             ChildSource {
                 owner: owner.to_owned(),
+                source_id: source_id.to_owned(),
                 tool: tool.clone(),
                 parent_tool: parent_tool.clone(),
                 agent: None,
@@ -53,6 +82,7 @@ fn register_children(store: &mut Store, children: Vec<(String, ChildSource)>) {
     for (key, source) in children {
         match map.entry(key) {
             Entry::Occupied(mut e) => {
+                e.get_mut().source_id = source.source_id;
                 if e.get().agent.is_none() && source.agent.is_some() {
                     e.get_mut().agent = source.agent;
                 }
@@ -133,6 +163,9 @@ struct Projection {
     updated: i64,
     lazy_children: bool,
     threads: HashMap<String, Snapshot>,
+    /// Parent thread ID for every child discovered in this projection, so tail-only
+    /// reloads retire only nested children of a reloaded child (not out-of-window siblings).
+    parents: HashMap<String, String>,
     /// Children first seen while following: their rows go to the UI with the next tail.
     born: Vec<ThreadRow>,
 }
@@ -146,6 +179,7 @@ impl Projection {
             updated,
             lazy_children,
             threads: HashMap::from([(owner.into(), root)]),
+            parents: HashMap::new(),
             born: Vec::new(),
         }
     }
@@ -174,6 +208,7 @@ impl Projection {
         }
     }
     fn child(&mut self, id: &str, parent: &str, label: &str) {
+        self.parents.insert(id.into(), parent.into());
         let recording = self.threads.values().any(|s| s.log.is_some());
         let lazy_default = self.lazy_children && !recording;
         let snapshot = self.threads.entry(id.into()).or_insert_with(|| {
@@ -347,7 +382,7 @@ pub(super) fn load(
     let mut decoder = wire::Decoder::default();
     let mut cursor = wire::catalog::HistoryCursor::default();
     let eager = HashSet::new();
-    let chunk = saved.history_tail_from(&mut cursor, &eager, |record| {
+    let chunk = saved.history_tail_from(&mut cursor, &eager, false, |record| {
         if alive.strong_count() == 0 {
             return Err(io::Error::other("Claude history was closed"));
         }
@@ -357,9 +392,9 @@ pub(super) fn load(
         Ok(())
     })?;
     if let Some(root) = projection.threads.get_mut(owner) {
-        root.transcript.cursor = (chunk.start > 0).then(|| chunk.start.to_string());
+        root.transcript.cursor = encode_cursor(&saved.id, chunk.start);
     }
-    let children = child_sources(owner, &chunk);
+    let children = child_sources(owner, &saved.id, &chunk);
     publish(
         projection.threads.into_values(),
         std::iter::empty(),
@@ -452,24 +487,41 @@ pub(super) fn load_older(
         .filter(|(id, _)| id != owner && id != &target_id)
         .filter_map(|(_, s)| s.row)
         .collect();
-    let children = child_sources(owner, &chunk);
+    let children = child_sources(owner, &saved.id, &chunk);
     Ok(OlderPage {
         id: target_id,
         items,
-        cursor: (chunk.start > 0).then(|| chunk.start.to_string()),
+        cursor: encode_cursor(&saved.id, chunk.start),
         child_rows,
         children,
     })
+}
+
+/// Complete state needed to attach a lazily opened subagent to an active live viewer
+/// without losing in-flight `tool_use` or multi-block `message.id` decoder state.
+pub(super) struct AttachedChild {
+    watched: wire::catalog::WatchedChild,
+    id: String,
+    parent: String,
+    turn: String,
+    pending: HashMap<String, String>,
+    scope: wire::Scope,
+    decoder: wire::Decoder,
 }
 
 /// Result of lazily opening one subagent `.jsonl` (tail-first).
 pub(super) struct ChildLoaded {
     owner: String,
     id: String,
+    tool: String,
+    parent_tool: Option<String>,
+    found: bool,
     agent: Option<String>,
     transcript: Transcript,
     turn: String,
     pending: HashMap<String, String>,
+    scope: wire::Scope,
+    decoder: wire::Decoder,
     watched: Option<wire::catalog::WatchedChild>,
     child_rows: Vec<ThreadRow>,
     children: Vec<(String, ChildSource)>,
@@ -491,6 +543,25 @@ impl ChildLoaded {
             store.transcripts.entry(child_id).or_default();
         }
         register_children(store, self.children);
+        let live_viewer = store.is_viewer(&self.owner);
+        if !self.found && live_viewer {
+            // The subagent has not written its sidecar yet while the parent is live: keep
+            // it watchable so `Follower::advance` discovers it as soon as `.meta.json` lands,
+            // and do not freeze an empty transcript as `ready`.
+            if let Some(viewer) = store
+                .claude_mut()
+                .sessions
+                .get_mut(&self.owner)
+                .and_then(|s| s.viewer.as_mut())
+            {
+                viewer.watch_pending(self.tool, self.parent_tool);
+            }
+            let t = store.transcripts.entry(self.id.clone()).or_default();
+            t.loading = false;
+            t.error = None;
+            store.changed.transcript(&self.id);
+            return;
+        }
         if let Some(session) = store.claude_mut().sessions.get_mut(&self.owner) {
             session
                 .events
@@ -499,7 +570,20 @@ impl ChildLoaded {
             if let Some(viewer) = session.viewer.as_mut()
                 && let Some(watched) = self.watched
             {
-                viewer.watch_child(watched, self.id.clone(), self.turn, self.pending);
+                let parent = self
+                    .parent_tool
+                    .as_deref()
+                    .map(|p| child_key(&self.owner, p))
+                    .unwrap_or_else(|| self.owner.clone());
+                viewer.watch_child(AttachedChild {
+                    watched,
+                    id: self.id.clone(),
+                    parent,
+                    turn: self.turn,
+                    pending: self.pending,
+                    scope: self.scope,
+                    decoder: self.decoder,
+                });
             }
         }
         let mut transcript = self.transcript;
@@ -536,12 +620,13 @@ pub(super) fn load_child(
             Ok(())
         },
     )?;
+    let found = tail.is_some();
     let (agent, watched, cursor, children) = match tail {
         Some(tail) => (
             Some(tail.agent),
             Some(tail.watched),
-            (tail.chunk.start > 0).then(|| tail.chunk.start.to_string()),
-            child_sources(owner, &tail.chunk),
+            encode_cursor(&saved.id, tail.chunk.start),
+            child_sources(owner, &saved.id, &tail.chunk),
         ),
         None => (None, None, None, Vec::new()),
     };
@@ -559,10 +644,18 @@ pub(super) fn load_child(
     Ok(ChildLoaded {
         owner: owner.to_owned(),
         id: target_id,
+        tool: source.tool.clone(),
+        parent_tool: source.parent_tool.clone(),
+        found,
         agent,
         transcript: snapshot.transcript,
         turn: snapshot.turn,
         pending: snapshot.pending,
+        scope: wire::Scope {
+            session_id: saved.id.clone(),
+            parent_tool_use_id: Some(source.tool.clone()),
+        },
+        decoder,
         watched,
         child_rows,
         children,
@@ -594,6 +687,9 @@ impl Tail {
         }
         for (key, ops) in self.ops {
             let t = store.transcripts.entry(key.clone()).or_default();
+            t.loading = false;
+            t.ready = true;
+            t.verified = true;
             for op in ops {
                 t.observe_item(op.turn, op.id, op.item, op.completed, op.output);
             }
@@ -608,26 +704,27 @@ impl Follower {
     pub(super) fn watches_children(&self) -> bool {
         self.cursor.watches_children()
     }
-    pub(super) fn attach_child(
-        &mut self,
-        watched: wire::catalog::WatchedChild,
-        id: String,
-        turn: String,
-        pending: HashMap<String, String>,
-    ) {
-        self.cursor.attach_child(watched);
+    pub(super) fn attach_child(&mut self, child: AttachedChild) {
+        self.decoder.adopt_scope(child.decoder, &child.scope);
+        self.cursor.attach_child(child.watched);
+        self.projection
+            .parents
+            .insert(child.id.clone(), child.parent);
         self.projection.threads.insert(
-            id.clone(),
+            child.id.clone(),
             Snapshot {
-                id,
+                id: child.id,
                 row: None,
                 transcript: Default::default(),
-                turn,
-                pending,
+                turn: child.turn,
+                pending: child.pending,
                 lazy: false,
                 log: Some(Vec::new()),
             },
         );
+    }
+    pub(super) fn watch_pending(&mut self, tool: String, parent_tool: Option<String>) {
+        self.cursor.watch_pending(tool, parent_tool);
     }
 
     /// Read the journal tail window, publish it, and keep what following needs.
@@ -636,6 +733,7 @@ impl Follower {
         owner: &str,
         saved: wire::catalog::Session,
         previous: Option<&Follower>,
+        watch_active: bool,
         alive: &Weak<()>,
         emit: impl FnMut(Batch),
     ) -> io::Result<Self> {
@@ -645,7 +743,7 @@ impl Follower {
         let mut projection = Projection::new(owner, profile, saved.updated_at, true);
         let mut decoder = wire::Decoder::default();
         let mut cursor = wire::catalog::HistoryCursor::default();
-        let chunk = saved.history_tail_from(&mut cursor, &eager, |record| {
+        let chunk = saved.history_tail_from(&mut cursor, &eager, watch_active, |record| {
             if alive.strong_count() == 0 {
                 return Err(io::Error::other("Claude history was closed"));
             }
@@ -655,23 +753,50 @@ impl Follower {
             Ok(())
         })?;
         if let Some(root) = projection.threads.get_mut(owner) {
-            root.transcript.cursor = (chunk.start > 0).then(|| chunk.start.to_string());
+            root.transcript.cursor = encode_cursor(&saved.id, chunk.start);
         }
-        let children = child_sources(owner, &chunk);
+        let children = child_sources(owner, &saved.id, &chunk);
         // The snapshots are consumed by the UI; a follower keeps copies of their state.
         let kept: Vec<(String, String, HashMap<String, String>)> = projection
             .threads
             .values()
             .map(|s| (s.id.clone(), s.turn.clone(), s.pending.clone()))
             .collect();
-        // A replacement can drop an entire nested tool call. Retire just the child
-        // threads that vanished from this viewer, including their remote projections.
-        let removed: Vec<_> = previous
-            .into_iter()
-            .flat_map(|f| f.projection.threads.keys())
-            .filter(|id| !projection.threads.contains_key(*id))
-            .cloned()
+        let mut parents = std::mem::take(&mut projection.parents);
+        // A replacement can drop an entire nested tool call. When the full parent was
+        // re-read (`chunk.start == 0`), retire any child that vanished. When only the tail
+        // window was re-read (`chunk.start > 0`), retire only nested children whose
+        // enclosing child was eagerly reloaded (never top-level children whose Agent call
+        // simply fell before the new tail window).
+        let reloaded_children: HashSet<String> = eager
+            .iter()
+            .map(|tool| child_key(owner, tool))
+            .filter(|id| projection.threads.contains_key(id))
             .collect();
+        let mut removed = Vec::new();
+        if let Some(prev) = previous {
+            for id in prev.projection.threads.keys() {
+                if projection.threads.contains_key(id) {
+                    continue;
+                }
+                if chunk.start == 0
+                    || prev
+                        .projection
+                        .parents
+                        .get(id)
+                        .is_some_and(|parent| reloaded_children.contains(parent))
+                {
+                    removed.push(id.clone());
+                }
+            }
+            if chunk.start > 0 {
+                for (id, parent) in &prev.projection.parents {
+                    if !removed.contains(id) {
+                        parents.entry(id.clone()).or_insert_with(|| parent.clone());
+                    }
+                }
+            }
+        }
         publish(
             projection.threads.into_values(),
             removed.into_iter(),
@@ -680,6 +805,7 @@ impl Follower {
             emit,
         )?;
         let mut follow = Projection::new(owner, profile, saved.updated_at, false);
+        follow.parents = parents;
         follow.threads = kept
             .into_iter()
             .map(|(id, turn, pending)| {

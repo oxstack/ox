@@ -39,6 +39,25 @@ pub struct Decoder {
     tools: HashMap<(Scope, String), Tool>,
 }
 impl Decoder {
+    /// Merge decoder state for one subagent `scope` from a lazy tail read into a live
+    /// follower's decoder so in-flight tool calls and multi-block messages stay continuous.
+    pub(crate) fn adopt_scope(&mut self, mut other: Self, scope: &Scope) {
+        if let Some(msg) = other.messages.remove(scope) {
+            self.messages.insert(scope.clone(), msg);
+        }
+        self.tools.retain(|(s, _), _| s != scope);
+        for ((s, id), tool) in other.tools {
+            if &s == scope {
+                self.tools.insert((s, id), tool);
+            }
+        }
+        self.agents.retain(|_, agent| &agent.scope != scope);
+        for (key, agent) in other.agents {
+            if &agent.scope == scope {
+                self.agents.insert(key, agent);
+            }
+        }
+    }
     pub fn decode(&mut self, line: &[u8]) -> io::Result<Vec<Event>> {
         self.decode_value(
             serde_json::from_slice(line).map_err(|_| invalid("Invalid Claude stream JSON"))?,

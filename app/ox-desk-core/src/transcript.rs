@@ -828,24 +828,89 @@ impl Transcript {
     }
     /// Prepend an earlier chronological (oldest-first) page of items in front of
     /// what this transcript already holds, updating turn reviews and viewport
-    /// prepended count.
+    /// prepended count. When a backscan cap split a `tool_use` from its later
+    /// `tool_result` across pages, reconcile the existing entry instead of leaving
+    /// a duplicate `inProgress` row.
     pub(crate) fn prepend_history_page(&mut self, items: Vec<(ItemKey, Item, Option<String>)>) {
         if items.is_empty() {
             return;
         }
+        let mut to_prepend = Vec::with_capacity(items.len());
+        for (key, item, output) in items {
+            if is_in_progress_tool(&item) && self.reconcile_split_tool(&key.item, &item) {
+                continue;
+            }
+            to_prepend.push((key, item, output));
+        }
+        if to_prepend.is_empty() {
+            return;
+        }
         // Reviews keep turns newest-first; register older turns newest-first so they
         // append behind already-loaded turns.
-        for (key, _, _) in items.iter().rev() {
+        for (key, _, _) in to_prepend.iter().rev() {
             self.reviews.turn(&key.turn, true);
         }
-        for (key, item, _) in &items {
+        for (key, item, _) in &to_prepend {
             self.reviews
                 .turn(&key.turn, true)
                 .observe_item(&key.item, item, true);
         }
-        for (key, item, output) in items.into_iter().rev() {
+        for (key, item, output) in to_prepend.into_iter().rev() {
             self.prepend_host_item(key, item, output, 0);
         }
+    }
+
+    /// If `item_id` is already present in a newer page (e.g. a fallback `"Tool result"`
+    /// whose `tool_use` fell across the backscan cap), upgrade that entry with the
+    /// tool's real name/command while preserving its completed status and output.
+    fn reconcile_split_tool(&mut self, item_id: &str, incoming: &Item) -> bool {
+        let Some(existing_key) = self.entries.keys().find(|k| k.item == item_id).cloned() else {
+            return false;
+        };
+        let Some(entry) = self.entries.get_mut(&existing_key) else {
+            return false;
+        };
+        if let Item::ToolCall { tool, status } = &entry.item
+            && tool == "Tool result"
+        {
+            let status = status.clone();
+            let output = (!entry.output.is_empty()).then(|| entry.output.clone());
+            let mut upgraded = incoming.clone();
+            match &mut upgraded {
+                Item::CommandExecution {
+                    status: s,
+                    aggregated_output,
+                    ..
+                } => {
+                    *s = status;
+                    if aggregated_output.is_none() {
+                        *aggregated_output = output;
+                    }
+                }
+                Item::FileChange { status: s, .. }
+                | Item::AgentOperation { status: s, .. }
+                | Item::McpToolCall { status: s, .. }
+                | Item::ToolCall { status: s, .. } => *s = status,
+                _ => {}
+            }
+            entry.item = upgraded;
+            entry.revision += 1;
+            entry.printing_since = entry.revision;
+            self.remeasure.insert(entry.position);
+            self.item_log().reshape();
+        }
+        true
+    }
+}
+
+fn is_in_progress_tool(item: &Item) -> bool {
+    match item {
+        Item::CommandExecution { status, .. }
+        | Item::FileChange { status, .. }
+        | Item::AgentOperation { status, .. }
+        | Item::McpToolCall { status, .. }
+        | Item::ToolCall { status, .. } => status == "inProgress",
+        _ => false,
     }
 }
 
@@ -1067,5 +1132,53 @@ mod tests {
         ])))
         .unwrap();
         assert_eq!(t.active_turn(), Some("live"));
+    }
+
+    #[test]
+    fn prepend_history_page_reconciles_split_inprogress_tool_with_fallback_result() {
+        let mut t = Transcript::default();
+        // Newer page had a tool_result whose tool_use fell across the backscan cap.
+        t.observe_item(
+            "t-new".into(),
+            "toolu_1".into(),
+            Item::ToolCall {
+                tool: "Tool result".into(),
+                status: "completed".into(),
+            },
+            true,
+            Some("ok\n".into()),
+        );
+        t.prepend_history_page(vec![(
+            ItemKey {
+                turn: "t-old".into(),
+                item: "toolu_1".into(),
+            },
+            Item::CommandExecution {
+                cwd: None,
+                command: "cargo test".into(),
+                status: "inProgress".into(),
+                aggregated_output: None,
+                exit_code: None,
+            },
+            None,
+        )]);
+        assert_eq!(t.len(), 1, "must not leave a duplicate inProgress row");
+        let existing = t
+            .entry(&ItemKey {
+                turn: "t-new".into(),
+                item: "toolu_1".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            &existing.item,
+            Item::CommandExecution {
+                command,
+                status,
+                aggregated_output,
+                ..
+            } if command == "cargo test"
+                && status == "completed"
+                && aggregated_output.as_deref() == Some("ok\n")
+        ));
     }
 }

@@ -411,7 +411,7 @@ fn tail_and_older_pages_reproduce_full_history_with_utf8_and_huge_lines() {
     let mut pages = Vec::new();
     let mut tail = Vec::new();
     let chunk = session
-        .history_tail_from(&mut cursor, &HashSet::new(), |v| {
+        .history_tail_from(&mut cursor, &HashSet::new(), false, |v| {
             tail.push(v);
             Ok(())
         })
@@ -478,7 +478,7 @@ fn metadata_only_tail_steps_backward_to_visible_rows_and_tracks_eof() {
     let mut cursor = HistoryCursor::default();
     let mut initial = Vec::new();
     let chunk = session
-        .history_tail_from(&mut cursor, &HashSet::new(), |v| {
+        .history_tail_from(&mut cursor, &HashSet::new(), false, |v| {
             initial.push(v);
             Ok(())
         })
@@ -546,7 +546,12 @@ fn tail_read_rejects_a_large_journal_whose_head_project_changed() {
     fs::write(&journal, &body).unwrap();
 
     let err = session
-        .history_tail_from(&mut HistoryCursor::default(), &HashSet::new(), |_| Ok(()))
+        .history_tail_from(
+            &mut HistoryCursor::default(),
+            &HashSet::new(),
+            false,
+            |_| Ok(()),
+        )
         .err()
         .expect("head project mismatch must be rejected on tail read");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);

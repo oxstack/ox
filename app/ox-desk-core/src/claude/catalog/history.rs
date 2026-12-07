@@ -5,6 +5,9 @@ use std::{collections::HashSet, os::unix::fs::MetadataExt, time::SystemTime};
 
 pub(crate) const TAIL_BYTES: u64 = 512 * 1024;
 const SCAN_BUF: usize = 8 * 1024;
+/// Upper bound on how far a single tail or older page steps backward to align on a
+/// user turn boundary or close an unmatched `tool_result`. Beyond this cap the page
+/// stops and `Transcript::prepend_history_page` reconciles any split tool pair.
 const MAX_TOOL_PAIR_BACKSCAN: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,6 +51,8 @@ pub(crate) struct ChildRef {
     pub(crate) tool: String,
     pub(crate) parent_tool: Option<String>,
     pub(crate) description: Value,
+    /// True when the observed `toolUseResult` reported `status == "async_launched"`.
+    pub(crate) active: bool,
 }
 
 /// Metadata returned from reading one tail or older byte-range chunk.
@@ -111,6 +116,10 @@ impl Links {
 pub(crate) struct HistoryCursor {
     root: Option<Position>,
     links: Links,
+    /// Running (`async_launched`) subagents seen in a live viewer's tail whose mtime is
+    /// checked via `stat` for liveness without eagerly reading their `.jsonl`.
+    monitored_agents: HashSet<String>,
+    monitored_write: Option<SystemTime>,
 }
 
 impl HistoryCursor {
@@ -119,11 +128,14 @@ impl HistoryCursor {
             .children
             .iter()
             .filter_map(|c| c.position?.stamp.modified)
+            .chain(self.monitored_write)
             .max()
     }
 
     pub(crate) fn watches_children(&self) -> bool {
-        !self.links.children.is_empty() || !self.links.pending.is_empty()
+        !self.links.children.is_empty()
+            || !self.links.pending.is_empty()
+            || !self.monitored_agents.is_empty()
     }
 
     /// Tool use IDs currently followed by this cursor, preserved across reloads when a
@@ -140,6 +152,7 @@ impl HistoryCursor {
     /// Start following a lazily opened subagent from the tail EOF position it already read.
     pub(crate) fn attach_child(&mut self, child: WatchedChild) {
         self.links.pending.remove(&child.tool);
+        self.monitored_agents.remove(&child.agent);
         if self.links.agents.insert(child.agent.clone()) {
             self.links.children.push(Child {
                 agent: child.agent,
@@ -148,6 +161,14 @@ impl HistoryCursor {
                 description: child.description,
                 position: Some(child.position),
             });
+        }
+    }
+
+    /// Register a pending `Agent`/`Task` tool call (no `.meta.json` sidecar on disk yet)
+    /// so subsequent live-viewer ticks discover and stream it once its sidecar appears.
+    pub(crate) fn watch_pending(&mut self, tool: String, parent_tool: Option<String>) {
+        if !self.links.children.iter().any(|c| c.tool == tool) {
+            self.links.pending.entry(tool).or_insert(parent_tool);
         }
     }
 }
@@ -174,18 +195,51 @@ impl Session {
         if !replay.read(&self.path, None, &mut cursor.root)? {
             return Ok(false);
         }
-        replay.read_children()
+        if !replay.read_children()? {
+            return Ok(false);
+        }
+        self.refresh_monitored_writes(cursor)?;
+        Ok(true)
+    }
+
+    /// Stat-only liveness check for active background subagents in a live viewer that
+    /// have not been opened yet (zero file opens, zero JSON parsing).
+    fn refresh_monitored_writes(&self, cursor: &mut HistoryCursor) -> io::Result<()> {
+        if cursor.monitored_agents.is_empty() {
+            cursor.monitored_write = None;
+            return Ok(());
+        }
+        let session_dir = self.path.with_extension("");
+        let directory = session_dir.join("subagents");
+        if !directory_is_plain(&session_dir)? || !directory_is_plain(&directory)? {
+            cursor.monitored_write = None;
+            return Ok(());
+        }
+        cursor.monitored_write = cursor
+            .monitored_agents
+            .iter()
+            .filter(|agent| sidecars::valid_agent_id(agent))
+            .filter_map(|agent| {
+                let meta =
+                    fs::symlink_metadata(directory.join(format!("agent-{agent}.jsonl"))).ok()?;
+                meta.is_file().then(|| meta.modified().ok()).flatten()
+            })
+            .max();
+        Ok(())
     }
 
     /// Read the tail window (at least `TAIL_BYTES`, stepping backward if needed for visible
     /// items or complete tool pairs) of the parent journal, positioning `cursor` at the
     /// tail EOF for live following. Subagents are NOT eagerly read unless their tool ID
     /// appears in `eager_children` (used when reloading a live viewer that was already
-    /// watching those children).
+    /// watching those children). When `watch_active` is true (live viewer), still-pending
+    /// and `async_launched` subagents are registered for stat-only sidecar/mtime checks
+    /// without eagerly reading their journals.
     pub(crate) fn history_tail_from(
         &self,
         cursor: &mut HistoryCursor,
         eager_children: &HashSet<String>,
+        watch_active: bool,
         mut consume: impl FnMut(Value) -> io::Result<()>,
     ) -> io::Result<Chunk> {
         self.check_origin()?;
@@ -230,6 +284,18 @@ impl Session {
                 consume: &mut consume,
             };
             let _ = replay.read_children()?;
+        }
+
+        if watch_active {
+            for (tool, parent_tool) in &chunk.pending {
+                cursor.watch_pending(tool.clone(), parent_tool.clone());
+            }
+            for child in &chunk.children {
+                if child.active && !cursor.links.agents.contains(&child.agent) {
+                    cursor.monitored_agents.insert(child.agent.clone());
+                }
+            }
+            self.refresh_monitored_writes(cursor)?;
         }
 
         Ok(chunk)
@@ -794,12 +860,16 @@ fn read_backward_chunk(
             .rev()
             .flatten()
             .any(|(_, r)| row_has_visible_content(r));
-        let starts_on_turn = chunks
-            .last()
-            .and_then(|c| c.first())
-            .is_some_and(|(_, r)| is_turn_start(r));
+        // Root journals align to a UserMessage turn boundary when within the backscan
+        // cap. Subagent journals typically have no user prompts after byte 0, so they
+        // stop as soon as visible items have no unmatched leading tool_result.
+        let aligned = child.is_some()
+            || chunks
+                .last()
+                .and_then(|c| c.first())
+                .is_some_and(|(_, r)| is_turn_start(r));
         let unmatched = unmatched_tool_results(chunks.iter().rev().flatten().map(|(_, r)| r));
-        if has_visible && ((starts_on_turn && !unmatched) || scanned >= MAX_TOOL_PAIR_BACKSCAN) {
+        if has_visible && ((aligned && !unmatched) || scanned >= MAX_TOOL_PAIR_BACKSCAN) {
             break;
         }
         // Step back from `actual_start` (not `raw_start`) so any dropped prefix stays in
@@ -815,7 +885,7 @@ fn read_backward_chunk(
     Ok((actual_start, tail_eof.unwrap_or(actual_start), combined))
 }
 
-fn spawned_child(row: &Value) -> Option<(String, String, Value)> {
+fn spawned_child(row: &Value) -> Option<(String, String, Value, bool)> {
     row["tool_use_result"]["agentId"]
         .as_str()
         .filter(|id| sidecars::valid_agent_id(id))
@@ -829,6 +899,7 @@ fn spawned_child(row: &Value) -> Option<(String, String, Value)> {
                 agent.to_owned(),
                 tool.to_owned(),
                 row["tool_use_result"]["description"].clone(),
+                row["tool_use_result"]["status"] == "async_launched",
             )
         })
 }
@@ -849,7 +920,7 @@ fn collect_and_emit(
             }
         }
         consume(row)?;
-        if let Some((agent, tool, description)) = spawned {
+        if let Some((agent, tool, description, active)) = spawned {
             pending.remove(&tool);
             if seen_tools.insert(tool.clone()) {
                 children.push(ChildRef {
@@ -857,6 +928,7 @@ fn collect_and_emit(
                     tool,
                     parent_tool: enclosing_tool.map(str::to_owned),
                     description,
+                    active,
                 });
             }
         }
@@ -999,7 +1071,7 @@ impl Replay<'_> {
                     .insert(tool.to_owned(), child.map(|c| c.tool.clone()));
             }
             (self.consume)(row)?;
-            if let Some((agent, tool, description)) = spawned {
+            if let Some((agent, tool, description, _active)) = spawned {
                 self.links
                     .child(agent, tool, child.map(|c| c.tool.clone()), description);
             }

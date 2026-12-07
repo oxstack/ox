@@ -62,8 +62,6 @@ pub struct Project {
     children: HashMap<String, history::ChildSource>,
     /// Active background `load_older` or lazy child loads, keyed by thread ID -> serial.
     history_loads: HashMap<String, u64>,
-    /// Source stock session ID when a forked session's history lives in its parent's `.jsonl`.
-    history_sources: HashMap<String, String>,
     resume_efforts: HashMap<String, String>,
 }
 #[derive(Default)]
@@ -692,7 +690,6 @@ impl Store {
             failed_before_send: Default::default(),
             children: Default::default(),
             history_loads: Default::default(),
-            history_sources: Default::default(),
             resume_efforts: Default::default(),
         };
         let mut store = Self::with_link(profile, links::Link::Claude(Box::new(project)));
@@ -976,9 +973,6 @@ impl Store {
             .as_ref()
             .and_then(|(uuid, _)| Some((uuid.clone(), self.worker_notice_id()?)));
         let p = self.claude_mut();
-        if let Session::Fork { source, .. } = &session {
-            p.history_sources.insert(owner.clone(), source.clone());
-        }
         p.history_loads.remove(&owner);
         p.serial += 1;
         let generation = p.serial;
@@ -1078,13 +1072,6 @@ impl Store {
         self.view_native(id)
     }
 
-    fn claude_history_source<'a>(&'a self, owner: &'a str) -> io::Result<&'a str> {
-        if let Some(source) = self.claude().history_sources.get(owner) {
-            return Ok(source.as_str());
-        }
-        stock_id(owner)
-    }
-
     fn claude_open_child(&mut self, id: &str) -> io::Result<()> {
         let Some(source) = self.claude().children.get(id).cloned() else {
             let t = self.transcripts.entry(id.into()).or_default();
@@ -1094,7 +1081,7 @@ impl Store {
             self.changed.transcript(id);
             return Ok(());
         };
-        let source_raw = self.claude_history_source(&source.owner)?.to_owned();
+        let source_raw = source.source_id.clone();
         let profile = self.profile.clone();
         let p = self.claude_mut();
         p.serial += 1;
@@ -1123,9 +1110,7 @@ impl Store {
     }
 
     pub(super) fn claude_load_older(&mut self, id: &str, cursor: &str) -> io::Result<()> {
-        let older_offset = cursor.parse::<u64>().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "Invalid Claude history cursor")
-        })?;
+        let (cursor_source, older_offset) = history::parse_cursor(cursor)?;
         if older_offset == 0 {
             if let Some(t) = self.transcripts.get_mut(id) {
                 t.cursor = None;
@@ -1133,7 +1118,7 @@ impl Store {
             }
             return Ok(());
         }
-        let (owner, child) = if id.contains('/') {
+        let (owner, child, source_raw) = if id.contains('/') {
             let Some(source) = self.claude().children.get(id).cloned() else {
                 if let Some(t) = self.transcripts.get_mut(id) {
                     t.cursor = None;
@@ -1141,11 +1126,17 @@ impl Store {
                 }
                 return Ok(());
             };
-            (source.owner.clone(), Some(source))
+            let source_raw = cursor_source
+                .map(str::to_owned)
+                .unwrap_or_else(|| source.source_id.clone());
+            (source.owner.clone(), Some(source), source_raw)
         } else {
-            (id.to_owned(), None)
+            let source_raw = match cursor_source {
+                Some(s) => s.to_owned(),
+                None => stock_id(id)?.to_owned(),
+            };
+            (id.to_owned(), None, source_raw)
         };
-        let source_raw = self.claude_history_source(&owner)?.to_owned();
         let profile = self.profile.clone();
         let p = self.claude_mut();
         p.serial += 1;
