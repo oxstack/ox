@@ -476,6 +476,42 @@ impl Store {
         }
     }
 
+    /// The alert for the turn `t` just finished, unless it is a child's failure.
+    fn finish_note(&self, id: &str, t: &Transcript) -> Option<Change> {
+        // The turn's own recorded result decides the alert. `error` is a
+        // sticky banner that an unrelated request or an earlier turn can
+        // still hold when this turn completed or was stopped.
+        let failed = t
+            .last_result
+            .as_ref()
+            .filter(|result| Some(result.turn.as_str()) == t.last_finished())
+            .is_some_and(|result| result.outcome == SessionOutcome::Failed);
+        // A child thread's failure is delivered to the parent agent as a
+        // tool result; the parent's own turn is what the operator hears
+        // about, so the child raises no failure alert of its own.
+        let reports_to_parent = self
+            .catalog_row(id)
+            .is_some_and(|row| row.parent_thread_id.is_some());
+        if failed && reports_to_parent {
+            return None;
+        }
+        let (event, text) = if failed {
+            (
+                NotificationKind::Failed,
+                t.error().map(detail_line).unwrap_or_default(),
+            )
+        } else {
+            (NotificationKind::Finished, finished_excerpt(t))
+        };
+        Some(self.note(
+            id,
+            event,
+            event == NotificationKind::Finished && t.finished_goal(),
+            text,
+            None,
+        ))
+    }
+
     pub fn host_snapshot(&self, scope: &Scope) -> ScopeState {
         ScopeState {
             scope: scope.clone(),
@@ -618,6 +654,16 @@ impl Store {
             }
             let Some(previous) = state.transcripts.get_mut(id) else {
                 let timeline = timeline(t, prior);
+                // A turn on a thread this scope has not projected yet can finish before the
+                // first projection sees its transcript, so no later change
+                // would ever carry its alert. Only a completion this host
+                // watched live counts; a history read never sets one.
+                if t.last_result
+                    .as_ref()
+                    .is_some_and(|r| Some(r.turn.as_str()) == t.last_finished())
+                {
+                    out.extend(self.finish_note(id, t));
+                }
                 state.transcripts.insert(id.clone(), timeline.clone());
                 out.push(Change::Transcript {
                     thread: id.clone(),
@@ -644,37 +690,7 @@ impl Store {
             if previous.detail["last_finished"] != detail["last_finished"]
                 && !detail["last_finished"].is_null()
             {
-                // The turn's own recorded result decides the alert. `error` is a
-                // sticky banner that an unrelated request or an earlier turn can
-                // still hold when this turn completed or was stopped.
-                let failed = t
-                    .last_result
-                    .as_ref()
-                    .filter(|result| Some(result.turn.as_str()) == t.last_finished())
-                    .is_some_and(|result| result.outcome == SessionOutcome::Failed);
-                // A child thread's failure is delivered to the parent agent as a
-                // tool result; the parent's own turn is what the operator hears
-                // about, so the child raises no failure alert of its own.
-                let reports_to_parent = self
-                    .catalog_row(id)
-                    .is_some_and(|row| row.parent_thread_id.is_some());
-                if !(failed && reports_to_parent) {
-                    let (event, text) = if failed {
-                        (
-                            NotificationKind::Failed,
-                            t.error().map(detail_line).unwrap_or_default(),
-                        )
-                    } else {
-                        (NotificationKind::Finished, finished_excerpt(t))
-                    };
-                    out.push(self.note(
-                        id,
-                        event,
-                        event == NotificationKind::Finished && t.finished_goal(),
-                        text,
-                        None,
-                    ));
-                }
+                out.extend(self.finish_note(id, t));
             }
             previous.detail = detail;
             if detail_changed {
@@ -1576,6 +1592,55 @@ mod session_change_tests {
             })
             .collect();
         assert_eq!(notified, [("parent", NotificationKind::Failed)]);
+    }
+
+    #[test]
+    fn a_turn_that_finishes_before_its_thread_is_first_projected_still_alerts() {
+        use crate::{links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let mut state = store.host_snapshot(&scope);
+        for id in ["live", "history"] {
+            store.catalog.insert(
+                serde_json::from_value(json!({
+                    "id":id,"cwd":scope.project,"modelProvider":"openai","name":id,
+                }))
+                .unwrap(),
+            );
+            let t = store.transcripts.entry(id.into()).or_default();
+            t.last_finished = Some("turn".into());
+        }
+        // Only the thread whose completion this host watched alerts.
+        store
+            .transcripts
+            .get_mut("live")
+            .unwrap()
+            .record_result("turn", false, false);
+        let mut changed = Changed::default();
+        changed.transcript("live");
+        changed.transcript("history");
+        let notified: Vec<_> = store
+            .host_project(&scope, &changed, &mut state)
+            .iter()
+            .filter_map(|change| match change {
+                Change::Notification { thread, event, .. } => Some((thread.clone(), *event)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notified, [("live".to_owned(), NotificationKind::Finished)]);
     }
 
     #[test]
