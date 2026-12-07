@@ -545,6 +545,9 @@ pub struct WorktreeInfo {
     /// whose edits a removal would discard silently.
     #[serde(default)]
     pub unverified: usize,
+    /// The checkout has submodules, which Git refuses to remove without force.
+    #[serde(default)]
+    pub submodules: bool,
 }
 
 /// Hosts that apply `ProjectWorkers` rules to the OX workers a project's sessions start.

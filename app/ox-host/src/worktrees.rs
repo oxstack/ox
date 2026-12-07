@@ -33,6 +33,7 @@ pub(crate) fn list(project: &Path) -> Result<Vec<WorktreeInfo>, String> {
         }
         let changes = ox_worktree::changes(&worktree.path)?;
         let unverified = ox_worktree::unverified(&worktree.path)?.unwrap_or(0);
+        let submodules = ox_worktree::has_submodules(&worktree.path);
         rows.push(WorktreeInfo {
             path: worktree.path,
             branch: worktree.branch,
@@ -42,6 +43,7 @@ pub(crate) fn list(project: &Path) -> Result<Vec<WorktreeInfo>, String> {
             dirty: changes.dirty,
             ignored: changes.ignored,
             unverified,
+            submodules,
         });
     }
     Ok(rows)

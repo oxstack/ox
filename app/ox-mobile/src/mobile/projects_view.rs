@@ -690,7 +690,9 @@ impl Mobile {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| worktree.path.display().to_string());
             let branch = worktree.branch.clone().unwrap_or_else(|| "detached".into());
-            let state = if worktree.unverified > 0 {
+            let state = if worktree.submodules {
+                "submodules".to_owned()
+            } else if worktree.unverified > 0 {
                 format!("{} hidden by Git", worktree.unverified)
             } else {
                 match (worktree.dirty, worktree.ignored) {
@@ -703,6 +705,7 @@ impl Mobile {
             let needs_confirmation = worktree.dirty > 0
                 || worktree.ignored > 0
                 || worktree.unverified > 0
+                || worktree.submodules
                 || !worktree.ox;
             let confirming =
                 self.projects_ui.confirming_worktree.as_deref() == Some(worktree.path.as_path());

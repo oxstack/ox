@@ -5625,6 +5625,11 @@
         "path": {
           "type": "string"
         },
+        "submodules": {
+          "default": false,
+          "description": "The checkout has submodules, which Git refuses to remove without force.",
+          "type": "boolean"
+        },
         "unverified": {
           "default": 0,
           "description": "Entries Git status does not check (`assume-unchanged`, `skip-worktree`),\nwhose edits a removal would discard silently.",

@@ -361,6 +361,14 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
     }
 }
 
+/// Whether the checkout has submodules. Git refuses to remove a working tree that
+/// contains one without `--force`, whatever its status says.
+pub fn has_submodules(path: &Path) -> bool {
+    run(path, &["submodule", "status"])
+        .map(|listed| !listed.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// Entries whose content Git status does not check (`assume-unchanged` and
 /// `skip-worktree`). A clean status cannot vouch for an edit to one of them.
 pub fn unverified(path: &Path) -> Result<Option<usize>, String> {

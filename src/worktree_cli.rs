@@ -88,13 +88,13 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
         .map(|w| {
             let changes = ox_worktree::changes(&w.path).unwrap_or_default();
             let unverified = ox_worktree::unverified(&w.path).ok().flatten().unwrap_or(0);
-            (w, changes, unverified)
+            (w, changes, unverified, ox_worktree::has_submodules(&w.path))
         })
         .collect();
     if json {
         let entries: Vec<_> = rows
             .iter()
-            .map(|(w, c, u)| {
+            .map(|(w, c, u, subs)| {
                 serde_json::json!({
                     "path": w.path,
                     "branch": w.branch,
@@ -104,6 +104,7 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
                     "dirty": c.dirty,
                     "ignored": c.ignored,
                     "unverified": u,
+                    "submodules": subs,
                 })
             })
             .collect();
@@ -112,13 +113,13 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
     }
     let branch_width = rows
         .iter()
-        .map(|(w, _, _)| w.branch.as_deref().unwrap_or("detached").len())
+        .map(|(w, _, _, _)| w.branch.as_deref().unwrap_or("detached").len())
         .max()
         .unwrap_or(6)
         .max(6);
     let state_width = rows
         .iter()
-        .map(|(_, c, u)| row_state(*c, *u).len())
+        .map(|(_, c, u, subs)| row_state(*c, *u, *subs).len())
         .max()
         .unwrap_or(5)
         .max(5);
@@ -126,24 +127,26 @@ fn list(project: &Path, json: bool) -> Result<u8, RelayError> {
         "{:<branch_width$}  {:<state_width$}  PATH",
         "BRANCH", "STATE"
     );
-    for (worktree, changes, unverified) in rows.iter().filter(|(w, _, _)| w.path.is_dir()) {
+    for (worktree, changes, unverified, submodules) in
+        rows.iter().filter(|(w, _, _, _)| w.path.is_dir())
+    {
         println!(
             "{:<branch_width$}  {:<state_width$}  {}",
             worktree.branch.as_deref().unwrap_or("detached"),
-            row_state(*changes, *unverified),
+            row_state(*changes, *unverified, *submodules),
             worktree.path.display()
         );
     }
-    let linked: Vec<_> = rows.iter().filter(|(w, _, _)| !w.main).collect();
+    let linked: Vec<_> = rows.iter().filter(|(w, _, _, _)| !w.main).collect();
     if !linked.is_empty() {
         let clean = linked
             .iter()
-            .filter(|(_, c, u)| c.clean() && *u == 0)
+            .filter(|(_, c, u, subs)| c.clean() && *u == 0 && !*subs)
             .count();
-        let dirty = linked.iter().filter(|(_, c, _)| c.dirty > 0).count();
+        let dirty = linked.iter().filter(|(_, c, _, _)| c.dirty > 0).count();
         let ignored = linked
             .iter()
-            .filter(|(_, c, u)| c.dirty == 0 && c.ignored > 0 && *u == 0)
+            .filter(|(_, c, u, subs)| c.dirty == 0 && c.ignored > 0 && *u == 0 && !*subs)
             .count();
         println!(
             "\n{} {}: {} clean, {} with uncommitted work, {} with ignored files only",
@@ -174,7 +177,10 @@ fn state(changes: Changes) -> String {
 }
 
 /// The same, plus entries Git status does not check.
-fn row_state(changes: Changes, unverified: usize) -> String {
+fn row_state(changes: Changes, unverified: usize, submodules: bool) -> String {
+    if submodules {
+        return "submodules".to_owned();
+    }
     match unverified {
         0 => state(changes),
         n => format!("{} hidden by Git", n),

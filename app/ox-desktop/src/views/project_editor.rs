@@ -705,7 +705,9 @@ impl Render for Editor {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| worktree.path.display().to_string());
                 let branch = worktree.branch.clone().unwrap_or_else(|| "detached".into());
-                let state = if worktree.unverified > 0 {
+                let state = if worktree.submodules {
+                    "submodules".to_owned()
+                } else if worktree.unverified > 0 {
                     format!("{} hidden by Git", worktree.unverified)
                 } else {
                     match (worktree.dirty, worktree.ignored) {

@@ -79,4 +79,4 @@ export type WorkerMode = "session" | "goal" | "workflow";
 export type WorkerNeeds = { cpus?: number | null; gpu?: boolean; memory_gb?: number | null; os?: string | null };
 export type WorkerStart = { checkout?: string | null; host?: string | null; max_minutes?: number | null; mode: WorkerMode; model?: string | null; needs?: (WorkerNeeds | null); parent: string; permission?: (ModeRequest | null); placement?: string | null; runtime: Runtime; subscription_model?: string | null; task: string; write?: boolean | null; yolo_confirmed?: boolean };
 export type WorkspaceFile = { content?: string | null; is_binary?: boolean; is_directory?: boolean; matched_literal?: boolean; path: string; png?: string | null; total_bytes?: number; truncated?: boolean };
-export type WorktreeInfo = { branch?: string | null; dirty: number; head: string; ignored: number; main: boolean; ox: boolean; path: string; unverified?: number };
+export type WorktreeInfo = { branch?: string | null; dirty: number; head: string; ignored: number; main: boolean; ox: boolean; path: string; submodules?: boolean; unverified?: number };
