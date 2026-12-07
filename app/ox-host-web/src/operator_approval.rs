@@ -9,10 +9,7 @@ use ox_desk_core::{
 };
 use ox_pty::TerminalCommand;
 use serde::Deserialize;
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::{io, path::PathBuf};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
     net::UnixStream,

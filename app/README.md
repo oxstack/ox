@@ -156,6 +156,10 @@ approval. Check the command, working directory, and execution host, then choose
 conversation's terminal. Enter the password there. Closing the preview before
 **Run** leaves the original approval pending.
 
+If Codex offers only a turn cancellation, the preview says **Cancel turn and
+run**. You can reveal the composer while the terminal is running. On Mobile,
+return to the conversation to see the same terminal after navigating away.
+
 The option requires the harness to provide the exact command, its working
 directory, and a supported way to decline the request. Approvals without this
 information keep their standard actions.

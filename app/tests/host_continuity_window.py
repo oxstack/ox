@@ -63,6 +63,7 @@ def run_reviewed_fixture(window, marker, expected):
                 "the composer to accept input while the terminal is still running")
     window.key("ctrl+a")
     window.key("BackSpace")
+    window.wait(lambda s: not s["draft"], "clear the composer test input")
     window.press("inline-terminal-composer")
     window.key("ctrl+l")
     window.key("ctrl+u")  # Clear a Ctrl+L byte if the key was forwarded to the PTY.
@@ -115,9 +116,16 @@ def local_tool_terminal(window, provider, root, project):
     window.press("inline-terminal-close")
     window.wait(lambda s: s["selected_thread"] == owner and s["selected_requests"] and not inline_terminal(s),
                 "closing the preview to leave the approval in its original thread")
-    window.press("Deny")
-    window.wait(lambda s: not s["selected_requests"] and not s["visible_turn"],
-                "the operator to deny the still-live original request")
+    window.press("terminal-approval")
+    window.press("terminal-run")
+    window.wait(
+        lambda s: not s["selected_requests"]
+        and (inline_terminal(s).get("running") or inline_terminal(s).get("exited")),
+        "Run to decline the original approval before the local terminal starts",
+    )
+    window.press("inline-terminal-close")
+    window.wait(lambda s: not s["visible_turn"] and not inline_terminal(s),
+                "the original turn to finish and the command terminal to close")
     provider.review_command = f"{shlex.quote(str(program))} -- fixture-failed 'two words'"
     window.prompt("TERMINAL-REVIEW failed command")
     window.wait(lambda s:s["selected_requests"], "stock non-PTY command request")
@@ -137,7 +145,7 @@ def local_tool_terminal(window, provider, root, project):
     requests = json.dumps(provider.requests)
     assert "PrivateTerminalOutput" not in requests
     assert "fixture-secret-42" not in requests
-    print("PASS approval preview cancellation and one no-echo retry, with exact argv, cwd and private input/output.", flush=True)
+    print("PASS approval cancel and Run, composer focus, and one no-echo retry with exact argv and cwd.", flush=True)
 
 
 def approval_written(marker):

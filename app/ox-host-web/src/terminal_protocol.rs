@@ -733,6 +733,16 @@ mod tests {
         assert_eq!(review, "ox login claude");
         assert_eq!(cwd, PathBuf::from("/work/ox"));
         assert!(!cancels_turn);
+        assert!(matches!(
+            serde_json::from_str::<Control>(
+                r#"{"type":"review","review":"sudo -- true","cwd":"/work/ox","cancels_turn":true}"#
+            )
+            .unwrap(),
+            Control::Review {
+                cancels_turn: true,
+                ..
+            }
+        ));
 
         assert!(matches!(
             serde_json::from_str::<Control>(r#"{"type":"running","running":true}"#).unwrap(),
