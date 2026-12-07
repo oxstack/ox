@@ -177,40 +177,16 @@ impl HostLink {
         literal_path: Option<PathBuf>,
     ) -> io::Result<ox_desk_core::host_protocol::WorkspaceFile> {
         let (mut input, mut socket, caps, _) = self.handshake()?;
-        if !caps
-            .iter()
-            .any(|c| c == ox_desk_core::host_protocol::WORKSPACE_FILES)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "This host does not support workspace file previews yet. Update OX on the host, or copy the path.",
-            ));
-        }
-        let supports_literals = caps
-            .iter()
-            .any(|c| c == ox_desk_core::host_protocol::WORKSPACE_FILE_LITERALS);
         socket.set_read_timeout(Some(Duration::from_secs(10)))?;
-        write_frame(
+        ox_desk_core::host_protocol::read_workspace_file(
+            &mut input,
             &mut socket,
-            &Client::ReadWorkspaceFile {
-                id: "file-preview".into(),
-                project,
-                path,
-                literal_path: supports_literals.then_some(literal_path).flatten(),
-                include_png: true,
-            },
-        )?;
-        loop {
-            match read_frame(&mut input)? {
-                Server::WorkspaceFile { id, file } if id == "file-preview" => return Ok(file),
-                Server::Error { id, message }
-                    if id.as_deref().is_none_or(|id| id == "file-preview") =>
-                {
-                    return Err(io::Error::other(message));
-                }
-                _ => {}
-            }
-        }
+            &caps,
+            "file-preview",
+            project,
+            path,
+            literal_path,
+        )
     }
     pub(crate) fn handoff(
         &self,

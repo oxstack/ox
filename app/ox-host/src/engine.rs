@@ -951,6 +951,7 @@ impl Engine {
                     wire::SCRATCH,
                     wire::WORKSPACE_FILES,
                     wire::WORKSPACE_FILE_LITERALS,
+                    wire::WORKSPACE_FILE_PNG,
                     wire::NEW_THREAD_ROUTE,
                     wire::LIVE_ACTIVITY_STATUS,
                     "host_status",
@@ -13053,6 +13054,7 @@ mod tests {
             panic!("hello");
         };
         assert!(capabilities.iter().any(|c| c == wire::WORKSPACE_FILES));
+        assert!(capabilities.iter().any(|c| c == wire::WORKSPACE_FILE_PNG));
         assert!(
             capabilities
                 .iter()

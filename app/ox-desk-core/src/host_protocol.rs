@@ -9,7 +9,9 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
 mod workspace_png;
+mod workspace_read;
 pub use workspace_png::WorkspacePng;
+pub use workspace_read::read_workspace_file;
 
 pub const IDLE_UPDATE: &str = "idle_update";
 pub const LOCAL_OPENCODE_AVAILABLE: &str = "local_opencode_available";
@@ -236,7 +238,7 @@ pub enum Client {
         /// Hosts check this path first before falling back to `path`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         literal_path: Option<PathBuf>,
-        /// Include bounded image bytes when this client can display them.
+        /// Include bounded still PNG bytes. Send only if the host advertises `WORKSPACE_FILE_PNG`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_png: bool,
     },
@@ -436,6 +438,9 @@ pub const WORKSPACE_FILES: &str = "workspace_files";
 /// Hosts that accept `Client::ReadWorkspaceFile::literal_path` and report
 /// `WorkspaceFile::matched_literal`.
 pub const WORKSPACE_FILE_LITERALS: &str = "workspace_file_literals";
+
+/// Hosts that accept the optional PNG flag on workspace file reads.
+pub const WORKSPACE_FILE_PNG: &str = "workspace_file_png";
 
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";

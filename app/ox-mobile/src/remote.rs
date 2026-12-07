@@ -6,8 +6,7 @@ use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
         Change, Client, ProcessView, Project, ProjectEdit, ProjectQuery, Scope, ScopeState, Server,
-        SessionView, VERSION, WORKSPACE_FILE_LITERALS, WORKSPACE_FILES, WorkspaceFile, read_frame,
-        write_frame,
+        SessionView, VERSION, WorkspaceFile, read_frame, write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -614,33 +613,15 @@ pub(crate) fn read_workspace_file(
     literal_path: Option<PathBuf>,
 ) -> io::Result<WorkspaceFile> {
     let mut link = Link::open(&client)?;
-    if !link.caps.iter().any(|cap| cap == WORKSPACE_FILES) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "This host does not support workspace file previews yet. Update OX on the host, or copy the path.",
-        ));
-    }
-    let supports_literals = link.caps.iter().any(|cap| cap == WORKSPACE_FILE_LITERALS);
-    let id = request_id("mobile-file")?;
-    write_frame(
+    ox_desk_core::host_protocol::read_workspace_file(
+        &mut link.input,
         &mut link.socket,
-        &Client::ReadWorkspaceFile {
-            id: id.clone(),
-            project,
-            path,
-            literal_path: supports_literals.then_some(literal_path).flatten(),
-            include_png: true,
-        },
-    )?;
-    loop {
-        match read_frame(&mut link.input)? {
-            Server::WorkspaceFile { id: got, file } if got == id => return Ok(file),
-            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-                return Err(io::Error::other(message));
-            }
-            _ => {}
-        }
-    }
+        &link.caps,
+        &request_id("mobile-file")?,
+        project,
+        path,
+        literal_path,
+    )
 }
 
 struct Link {

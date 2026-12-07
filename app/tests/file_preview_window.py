@@ -65,7 +65,7 @@ def configured(profile):
     return tomllib.loads(profile.read_text()).get("host", {}).get("allow_outside_workspace_preview", False)
 
 
-def run(gui, harness, claude, root, image, capture):
+def run(gui, harness, claude, root, image, capture, legacy_host, phone_harness):
     with ExitStack() as stack:
         local, remote = root / "local", root / "studio"
         local.mkdir()
@@ -81,9 +81,10 @@ def run(gui, harness, claude, root, image, capture):
             context.update(XDG_STATE_HOME=str(folder / "state"), XDG_RUNTIME_DIR=str(runtime),
                            XDG_CONFIG_HOME=str(folder / "config"), XDG_SESSION_TYPE="x11",
                            OX_NO_BACKGROUND_UPDATE="1", LANG="C.UTF-8")
+            host = legacy_host if folder == remote and legacy_host else gui.with_name("ox-host")
             for name in ("ox", "ox-host"):
-                (folder / "bin" / name).symlink_to(gui.with_name(name))
-            stack.enter_context(session_host(gui.with_name("ox-host"), folder, context))
+                (folder / "bin" / name).symlink_to(host.with_name(name))
+            stack.enter_context(session_host(host, folder, context))
         project = remote / "Beta"
         png = remote / image.name
         # This literal :17 filename exercises the original candidate across the settings retry.
@@ -101,11 +102,16 @@ def run(gui, harness, claude, root, image, capture):
         end = idx + 4 + size
         damaged[end:end+4] = zlib.crc32(damaged[idx:end]).to_bytes(4, "big")
         broken.write_bytes(damaged)
-        links = f"[Contactsheet]({literal.as_uri()}) · [Readme]({note.as_uri()}) · [Broken]({broken.as_uri()})"
+        if legacy_host:
+            links = "\n\n".join(f"[{name}]({path.as_uri()})" for name, path in [
+                ("Contactsheet", literal), ("Readme", note), ("Folder", project),
+            ])
+        else:
+            links = f"[Contactsheet]({literal.as_uri()}) · [Readme]({note.as_uri()}) · [Broken]({broken.as_uri()})"
         provider.script = lambda body, prompt: [{"type": "text", "text": links}]
-        subprocess.run([gui.with_name("ox"), "host", "name", "Preview studio"], check=True, env=target, capture_output=True)
-        subprocess.run([gui.with_name("ox"), "host", "policy", "set", "always_read"], check=True, env=target, capture_output=True)
-        subprocess.run([gui.with_name("ox-host"), "project", "create", "Proof", project], check=True, env=target, capture_output=True)
+        subprocess.run([remote / "bin/ox", "host", "name", "Preview studio"], check=True, env=target, capture_output=True)
+        subprocess.run([remote / "bin/ox", "host", "policy", "set", "always_read"], check=True, env=target, capture_output=True)
+        subprocess.run([remote / "bin/ox-host", "project", "create", "Proof", project], check=True, env=target, capture_output=True)
         scope = {"project": str(project), "route": {"runtime": "claude", "billing": {"api": "fixture/demo"}}}
         peer = Client(target["OX_HOST_SOCKET"])
         stack.callback(peer.close)
@@ -119,9 +125,14 @@ def run(gui, harness, claude, root, image, capture):
                                  and d.get("thread") == thread for d in f.get("changes", [])))
         host_state = Path(target["OX_HOST_STATE_DIR"])
         origin, transport = key_on(host_state)
-        (remote / "code").write_text(invitation_for(host_state)["short_code"])
         env.update(OX_TEST_NATIVE_DIR=str(remote), OX_TEST_ORIGIN=origin, OX_TEST_IROH_ADDR=transport,
                    OX_TEST_PROJECT=str(local / "Alpha"), OX_DESK_STATS_SOCKET=str(local / "stats"))
+        if phone_harness:
+            shutil.copyfile(image, project / "input.png")
+            (remote / "code").write_text(invitation_for(host_state)["short_code"])
+            subprocess.run([phone_harness, "--exact", "client::fixture::paired_phone_file_preview", "--ignored"],
+                           check=True, env=dict(env, OX_TEST_PNG_CAPABILITY=str(int(not legacy_host))))
+        (remote / "code").write_text(invitation_for(host_state)["short_code"])
         app = subprocess.Popen([harness, "--exact", "paired_fleet_window", "--ignored", "--nocapture"], env=env)
         stack.callback(lambda: app.wait(timeout=8))
         stack.callback(app.terminate)
@@ -136,12 +147,20 @@ def run(gui, harness, claude, root, image, capture):
                 window.command("import", "-window", window.id, str(capture / (label + ".png")))
         stack.callback(screenshot, "last-frame")
 
+        def close_preview():
+            window.press("file-preview-close")
+            window.wait(lambda s: all(c["id"] != "file-preview-close" for c in s["layout"]),
+                        "the file sheet to leave the transcript")
+            window.control("Ask for a second opinion")
+
         def press_tree(prefix, text):
             found = window.wait(lambda s: any(c["id"].startswith(prefix) and text in c["label"]
                                              and c["enabled"] for c in s["layout"]), text)
             control = next(c for c in found["layout"] if c["id"].startswith(prefix) and text in c["label"] and c["enabled"])
             window.press(control["id"])
 
+        window.wait(lambda s: s["connected"] and any(c["id"] == "show-fleet-tree" for c in s["layout"]),
+                    "the connected native workspace")
         window.press("show-fleet-tree")
         press_tree("tree-host", "Preview studio · collapsed")
 
@@ -157,8 +176,26 @@ def run(gui, harness, claude, root, image, capture):
                          and thread in c["id"] and c["enabled"]), None)
         tree = window.wait(thread_row, "the seeded remote thread")
         window.press(thread_row(tree)["id"])
+        window.control("Ask for a second opinion")
         window.word("Contactsheet", after_x=240)
         screenshot("transcript")
+        if legacy_host:
+            window.word("Readme", click=True, after_x=240)
+            window.word("Gilded", after_x=240)
+            window.control("file-preview-copy-content")
+            close_preview()
+            window.word("Folder", click=True, after_x=240)
+            window.press("sample.md")
+            window.word("Gilded", after_x=240)
+            close_preview()
+            window.word("Contactsheet", click=True, after_x=240)
+            window.press("allow-outside-preview")
+            err = window.control("file-preview-save-error", enabled=False)
+            assert "Update OX on this host" in err["label"], err
+            window.control("file-preview-copy-path")
+            screenshot("old-host-upgrade")
+            print("PASS older host Markdown, folder entry and upgrade guidance.", flush=True)
+            return
         window.word("Contactsheet", click=True, after_x=240)
         profile = remote / "codex/codeox.toml"
         local_profile = local / "codex/codeox.toml"
@@ -186,7 +223,7 @@ def run(gui, harness, claude, root, image, capture):
 
         assert pixels_alive(window.snapshot()), "the native PNG allocation was not observed"
         window.press("file-preview-copy-path")
-        window.press("file-preview-close")
+        close_preview()
         window.wait(lambda s: not pixels_alive(s), "release of the previous sheet's decoded pixels")
         window.press("choose-local")
         window.press("composer")
@@ -214,14 +251,14 @@ def run(gui, harness, claude, root, image, capture):
             window.press("allow-outside-preview")
             busy = window.control("Saving…", enabled=False)
             assert not busy["enabled"] and not configured(profile)
-            window.press("file-preview-close")
+            close_preview()
             window.word("Readme", click=True, after_x=240)
             assert window.control("file-preview-path", enabled=False)["label"] == str(note)
         window.wait(lambda _: configured(profile), "completion of the first sheet's host edit")
         window.control("file-preview-copy-content")
         window.word("Gilded", after_x=240)
         assert not configured(local_profile)
-        window.press("file-preview-close")
+        close_preview()
         window.word("Broken", click=True, after_x=240)
         window.word("decode", after_x=240)
         window.control("file-preview-copy-path")
@@ -235,6 +272,8 @@ if __name__ == "__main__":
     parser.add_argument("claude", type=Path)
     parser.add_argument("--png", type=Path, default=Path(__file__).resolve().parents[1] / "ox-desktop/assets/workstation.png")
     parser.add_argument("--capture", type=Path)
+    parser.add_argument("--phone-harness", type=Path, help="Also verify signed phone-class reads on this host.")
+    parser.add_argument("--legacy-host", type=Path, help="Verify against a packaged host predating PNG support.")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ox-file-") as tmp:
-        run(args.gui.resolve(), args.desktop_test.resolve(), args.claude.resolve(), Path(tmp), args.png.resolve(), args.capture)
+        run(args.gui.resolve(), args.desktop_test.resolve(), args.claude.resolve(), Path(tmp), args.png.resolve(), args.capture, args.legacy_host, args.phone_harness)

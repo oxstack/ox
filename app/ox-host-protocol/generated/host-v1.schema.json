@@ -1751,7 +1751,7 @@
               "type": "string"
             },
             "include_png": {
-              "description": "Include bounded image bytes when this client can display them.",
+              "description": "Include bounded still PNG bytes. Send only if the host advertises `WORKSPACE_FILE_PNG`.",
               "type": "boolean"
             },
             "literal_path": {

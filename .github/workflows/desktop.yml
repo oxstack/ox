@@ -389,8 +389,9 @@ jobs:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
           harness=$(app/ci/test-bin.sh ox-desktop --release -p ox-desktop)
+          phone=$(app/ci/test-bin.sh ox_host_web --profile release -p ox-host-web --features server,client --lib)
           xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/file_preview_window.py \
-            "$FIXTURE/ox-desktop/ox-desktop" "$harness" "$FIXTURE/node_modules/.bin/claude"
+            "$FIXTURE/ox-desktop/ox-desktop" "$harness" "$FIXTURE/node_modules/.bin/claude" --phone-harness "$phone"
       - name: Exercise concurrent stock sessions in the packaged Linux window
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
