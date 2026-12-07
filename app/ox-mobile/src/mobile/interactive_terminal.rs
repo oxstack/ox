@@ -93,7 +93,13 @@ impl Mobile {
             token: review.token.clone(),
         };
         let pairing = client.local_pairing_id().to_owned();
-        let host = self.origin.clone();
+        let host = self
+            .directory
+            .host_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.origin)
+            .to_owned();
         let terminal = cx.new(|cx| Terminal::reviewed_approval(client, request, host, window, cx));
         self.inline_terminal = Some(InlineTerminal {
             pairing,
