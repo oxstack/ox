@@ -114,7 +114,10 @@ impl Reply {
             Some(Method::List) => Self::Threads(from_value(value)?),
             Some(Method::Read) => {
                 let history = inline_history(&mut value)?;
-                Self::Read(from_value(value)?, history)
+                let guardian = super::guardian::is_guardian(&value["thread"]);
+                let mut read: ReadThread = from_value(value)?;
+                read.guardian = guardian;
+                Self::Read(read, history)
             }
             Some(Method::ThreadStart | Method::Fork) => Self::Opened(from_value(value)?),
             Some(Method::TurnStart) => Self::Turn(from_value::<Started>(value)?.turn),

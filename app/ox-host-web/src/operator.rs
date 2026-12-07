@@ -623,8 +623,20 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     );
     let active_effects = session.effects.clone();
     let effects_app = app.clone();
+    // The PTY keeps the effect queue open, so the loop must not keep the
+    // session alive.
+    let replies = std::sync::Arc::downgrade(&session);
     let _effects = tokio::spawn(async move {
-        active_effects.watch(&effects_app, effects).await;
+        active_effects
+            .watch(&effects_app, effects, |bytes| {
+                let session = replies.upgrade();
+                async move {
+                    if let Some(session) = session {
+                        send_unprompted(&session, bytes).await;
+                    }
+                }
+            })
+            .await;
     });
     attach(
         &app,
@@ -690,6 +702,18 @@ async fn recover_paste(session: &Session, pty: &Terminal) -> bool {
     }
     *session.interrupted_paste.lock().unwrap() = Some(bytes);
     false
+}
+
+/// Writes bytes no client typed, such as an expired clipboard read's reply,
+/// after any paste in progress so they cannot land inside it.
+async fn send_unprompted(session: &Session, bytes: Vec<u8>) {
+    let _input = session.input.lock().await;
+    let pty = session.pty.lock().unwrap().clone();
+    if let Some(pty) = pty
+        && recover_paste(session, &pty).await
+    {
+        let _ = timeout(PASTE_IDLE, pty.send_input_async(bytes)).await;
+    }
 }
 
 async fn attach(
@@ -1163,7 +1187,7 @@ mod tests {
         }
     }
 
-    fn app() -> (tempfile::TempDir, PathBuf, App) {
+    pub(super) fn app() -> (tempfile::TempDir, PathBuf, App) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().canonicalize().unwrap();
         use std::os::unix::fs::PermissionsExt;

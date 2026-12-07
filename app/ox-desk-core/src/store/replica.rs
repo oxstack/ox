@@ -888,8 +888,11 @@ impl Store {
                     self.remote_mut().next_access = Some(next);
                 }
                 self.next_preset = bits(&detail["next_access"]);
-                match detail.get("starting_ceiling") {
-                    // An old host does not publish the bound live; keep the
+                match detail
+                    .get("starting_default")
+                    .or_else(|| detail.get("starting_ceiling"))
+                {
+                    // An old host does not publish the default live; keep the
                     // one its signed Hello advertised.
                     None => {}
                     Some(Value::Null) => self.host_start = None,
@@ -1228,6 +1231,7 @@ impl Store {
     }
 }
 pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
+    t.guardian_review = d["guardian_review"] == true;
     t.set_active_turn(bits(&d["active"]));
     t.last_finished = bits(&d["last_finished"]);
     t.interrupted = d["interrupted"] == true;
@@ -2005,19 +2009,23 @@ mod local_command_tests {
     }
 
     #[test]
-    fn a_host_start_bounds_the_advertised_next_mode() {
+    fn a_host_start_sets_the_default_without_clamping_an_explicit_mode() {
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        assert_eq!(store.starting_default(), None);
         assert_eq!(store.starting_ceiling(), None);
         store.set_host_start(Some(crate::modes::Level::Write));
-        assert_eq!(store.starting_ceiling(), Some(crate::modes::Level::Write));
+        assert_eq!(store.starting_default(), Some(crate::modes::Level::Write));
+        assert_eq!(store.starting_ceiling(), None);
         assert_eq!(
             store.next_access(),
             Some(crate::runtime::Access::Workspace),
-            "a fixed host start clamps the next conversation"
+            "a host default applies when no mode was explicitly chosen"
         );
-        // A lower mode the host published for the draft still wins.
+        // Any explicit mode the operator chooses (lower OR higher, including YOLO) wins.
         store.next_preset = Some(crate::runtime::Access::ReadOnly);
         assert_eq!(store.next_access(), Some(crate::runtime::Access::ReadOnly));
+        store.next_preset = Some(crate::runtime::Access::Yolo);
+        assert_eq!(store.next_access(), Some(crate::runtime::Access::Yolo));
     }
 
     #[test]
@@ -2027,10 +2035,14 @@ mod local_command_tests {
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         // The signed Hello published AlwaysRead before the first scope state.
         store.set_host_start(Some(Level::Read));
-        let state = |bound: Value, next: Value| Change::State {
+        let state = |default_level: Value, next: Value| Change::State {
             connection: "ready".into(),
             capabilities: vec!["start".into(), "access".into()],
-            detail: serde_json::json!({"starting_ceiling": bound, "next_access": next}),
+            detail: serde_json::json!({
+                "starting_ceiling": Value::Null,
+                "starting_default": default_level,
+                "next_access": next
+            }),
         };
 
         store
@@ -2039,19 +2051,17 @@ mod local_command_tests {
                 serde_json::json!("read_only"),
             ))
             .unwrap();
-        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(store.starting_default(), Some(Level::Read));
+        assert_eq!(store.starting_ceiling(), None);
         assert_eq!(store.next_access(), Some(Access::ReadOnly));
 
-        // AlwaysWrite raises the bound without overwriting the host's lower
-        // chosen draft through the local clamp.
+        // AlwaysWrite updates the default while preserving an explicit draft choice.
         store
-            .apply_change(state(
-                serde_json::json!("write"),
-                serde_json::json!("read_only"),
-            ))
+            .apply_change(state(serde_json::json!("write"), serde_json::json!("yolo")))
             .unwrap();
-        assert_eq!(store.starting_ceiling(), Some(Level::Write));
-        assert_eq!(store.next_access(), Some(Access::ReadOnly));
+        assert_eq!(store.starting_default(), Some(Level::Write));
+        assert_eq!(store.starting_ceiling(), None);
+        assert_eq!(store.next_access(), Some(Access::Yolo));
         store
             .apply_change(state(
                 serde_json::json!("write"),
@@ -2061,15 +2071,16 @@ mod local_command_tests {
         assert_eq!(store.next_access(), Some(Access::Workspace));
 
         // Follow interface publishes an explicit null, which clears the old
-        // ceiling instead of leaving it stuck.
+        // default instead of leaving it stuck.
         store
             .apply_change(state(Value::Null, serde_json::json!("auto_review")))
             .unwrap();
+        assert_eq!(store.starting_default(), None);
         assert_eq!(store.starting_ceiling(), None);
         assert_eq!(store.next_access(), Some(Access::AutoReview));
 
-        // An old host that does not publish the optional field keeps what its
-        // signed Hello said.
+        // An old host that does not publish either optional field keeps what
+        // its signed Hello said for the default without clamping next_access.
         store.set_host_start(Some(Level::Read));
         store
             .apply_change(Change::State {
@@ -2078,11 +2089,12 @@ mod local_command_tests {
                 detail: serde_json::json!({"next_access": "yolo"}),
             })
             .unwrap();
-        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(store.starting_default(), Some(Level::Read));
+        assert_eq!(store.starting_ceiling(), None);
         assert_eq!(
             store.next_access(),
             Some(Access::Yolo),
-            "an old host's published next mode is not clamped by its Hello bound"
+            "an old host's published next mode is not clamped by its Hello default"
         );
     }
 

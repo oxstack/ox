@@ -359,18 +359,22 @@ impl Workbench {
             });
         let find_bar = tools::find_bar(view, &id, p, cx);
         let banner = handoff_banner(store, &id, &self.dismissed_handoff_attempts, p, cx);
+        let review_notice = transcript.guardian_history_notice();
         col()
             .flex_1()
             .min_h_0()
             .children(banner)
             .children(find_bar)
-            .when(transcript.is_loading(), |d| {
+            .when(transcript.is_loading() && review_notice.is_none(), |d| {
                 d.child(
                     crate::row()
                         .gap_2()
                         .when_some(self.runner.clone(), |r, ox| r.child(ox))
                         .child(small(p, "Loading history…")),
                 )
+            })
+            .when_some(review_notice, |d, notice| {
+                d.child(col().p_3().child(small(p, notice)))
             })
             .when(transcript.has_older() && !transcript.is_loading(), |d| {
                 let id = id.clone();

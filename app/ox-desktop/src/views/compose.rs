@@ -278,7 +278,7 @@ impl Workbench {
             (Some(id), None)
                 if self.route.runtime == ox_desk_core::runtime::Runtime::Claude
                     && store.is_ended(id)
-                    && store.starting_ceiling().is_none() =>
+                    && store.starting_default().is_none() =>
             {
                 "Claude Code default".to_owned()
             }

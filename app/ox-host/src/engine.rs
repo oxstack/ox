@@ -1827,7 +1827,9 @@ impl Engine {
         };
         // Opening the route also subscribes it for stop, approval and recovery.
         // Actual launches read the policy again and report an unreadable file.
-        store.use_host_policy(HostPolicy::read(&self.state_dir).unwrap_or(HostPolicy::AlwaysRead));
+        store.use_host_policy(
+            HostPolicy::read(&self.state_dir).unwrap_or(HostPolicy::FollowInterface),
+        );
         store.enable_memory(
             ox_desk_core::memory::store_path_for(&self.state_dir),
             self.host_id.to_string(),
@@ -3369,14 +3371,11 @@ impl Engine {
                     let session = parent.as_deref().expect("hosted parent");
                     match self.yolo_grant(ps, session) {
                         Some(grant) => origin.yolo = Some(grant),
-                        None if start.mode_request()
-                            == ox_desk_core::modes::ModeRequest::Inherit =>
-                        {
+                        None => {
                             origin.yolo = Some(YoloAllowance::Inherited {
                                 session: session.to_owned(),
                             });
                         }
-                        None => return self.worker_ask(origin, start, scope),
                     }
                 }
                 Caller::Linked { .. } | Caller::External(_) => {
@@ -3396,16 +3395,19 @@ impl Engine {
         let parent_title = if let Some(link) = &origin.linked {
             format!("Linked host {}", link.host)
         } else {
+            let Some(scope) = origin.parent.scope.as_ref() else {
+                return Err(
+                    "This host's policy is set to 'YOLO asks every time', which requires an open hosted session to approve YOLO workers. Start from an OX hosted session or change the host's starting mode policy."
+                        .into(),
+                );
+            };
             let session = origin
                 .parent
                 .session
                 .as_deref()
                 .ok_or("A YOLO request needs an open parent session.")?;
-            origin
-                .parent
-                .scope
-                .as_ref()
-                .and_then(|scope| self.running.get(scope))
+            self.running
+                .get(scope)
                 .and_then(|live| live.store.catalog_row(session))
                 .map(|row| row.title().to_owned())
                 .unwrap_or_else(|| "OX session".to_owned())
@@ -8127,11 +8129,19 @@ mod tests {
             };
             let caller = thread(&parent, "a");
             save(HostPolicy::AlwaysYolo);
-            let origin = launched(engine.accept_launch(&caller, explicit_yolo(Runtime::Codex)));
+            let origin = launched(engine.accept_launch(&caller, inherit(Runtime::Codex)));
             assert_eq!(origin.yolo, Some(YoloAllowance::HostPolicy));
             assert_eq!(
                 origin.decided,
                 Some(ox_desk_core::modes::Decision::HostPolicy)
+            );
+            let explicit_origin =
+                launched(engine.accept_launch(&caller, explicit_yolo(Runtime::Codex)));
+            assert_eq!(explicit_origin.yolo, Some(YoloAllowance::HostPolicy));
+            assert_eq!(explicit_origin.started, Some(Access::Yolo));
+            assert_eq!(
+                explicit_origin.decided,
+                Some(ox_desk_core::modes::Decision::Inherited)
             );
             save(HostPolicy::AlwaysRead);
             let child = launched(engine.accept_launch(&caller, inherit(Runtime::Codex)));
@@ -8153,13 +8163,222 @@ mod tests {
             let mut requested = explicit_yolo(Runtime::Codex);
             requested.yolo_confirmed = true;
             assert!(matches!(
-                engine.accept_launch(&operator, requested).unwrap(),
+                engine.accept_launch(&operator, requested.clone()).unwrap(),
+                Accepted::Ask(_)
+            ));
+            // Under default-mode policies, an operator's explicit YOLO choice wins
+            // without being clamped down to the host default.
+            for policy in [
+                HostPolicy::AlwaysRead,
+                HostPolicy::AlwaysWrite,
+                HostPolicy::AlwaysClassifier,
+            ] {
+                save(policy);
+                let origin = launched(engine.accept_launch(&operator, requested.clone()));
+                assert_eq!(origin.started, Some(Access::Yolo), "{policy:?}");
+                assert!(
+                    matches!(origin.yolo, Some(YoloAllowance::Operator { .. })),
+                    "{policy:?}: {:?}",
+                    origin.yolo
+                );
+            }
+
+            // Linked workers on a receiving host with AlwaysRead ("Default: Read"):
+            // - Inherit defaults to Read.
+            // - Explicit Level::Yolo starts in YOLO when WorkerGrant.ceiling is Yolo.
+            // - A link with WorkerGrant.ceiling = Write still caps Inherit to Write (under
+            //   AlwaysYolo) and rejects explicit Level::Yolo.
+            save(HostPolicy::AlwaysRead);
+            let linked_caller = |ceiling| Caller::Linked {
+                stamp: Box::new(linked_parent(&parent, Level::Yolo, ceiling)),
+                project: worker.project.clone(),
+                job: 77,
+            };
+            let mut linked_inherit = inherit(Runtime::Codex);
+            linked_inherit.model = Some("fixture".into());
+            let defaulted_linked =
+                launched(engine.accept_launch(&linked_caller(Level::Yolo), linked_inherit.clone()));
+            assert_eq!(defaulted_linked.started, Some(Access::ReadOnly));
+            assert_eq!(
+                defaulted_linked.decided,
+                Some(ox_desk_core::modes::Decision::HostPolicy)
+            );
+            assert!(defaulted_linked.yolo.is_none());
+
+            let mut linked_explicit_yolo = explicit_yolo(Runtime::Codex);
+            linked_explicit_yolo.model = Some("fixture".into());
+            let yolo_linked = launched(
+                engine.accept_launch(&linked_caller(Level::Yolo), linked_explicit_yolo.clone()),
+            );
+            assert_eq!(yolo_linked.started, Some(Access::Yolo));
+            assert_eq!(yolo_linked.yolo, Some(YoloAllowance::HostPolicy));
+
+            // Lower WorkerGrant.ceiling still refuses explicit YOLO and caps Inherit.
+            assert!(
+                engine
+                    .accept_launch(&linked_caller(Level::Write), linked_explicit_yolo)
+                    .is_err()
+            );
+            save(HostPolicy::AlwaysYolo);
+            let capped_linked =
+                launched(engine.accept_launch(&linked_caller(Level::Write), linked_inherit));
+            assert_eq!(capped_linked.started, Some(Access::Workspace));
+            assert_eq!(capped_linked.ceiling, Ceiling::Write);
+            assert!(capped_linked.yolo.is_none());
+        }
+
+        #[test]
+        fn a_verified_yolo_parent_inherits_yolo_for_explicit_yolo_worker_requests() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker, _) = routes(root.path());
+            with_parent(&mut engine, &parent, "yolo");
+            engine
+                .running
+                .insert(worker.clone(), live(&worker, vec![], &[], vec![]).0);
+            let caller = thread(&parent, "a");
+            // Under FollowInterface, explicit permission_mode="yolo" from an already-verified
+            // YOLO parent inherits YoloAllowance::Inherited, symmetric with ModeRequest::Inherit.
+            let origin = launched(engine.accept_launch(&caller, explicit_yolo(Runtime::Codex)));
+            assert_eq!(origin.started, Some(Access::Yolo));
+            assert_eq!(
+                origin.yolo,
+                Some(YoloAllowance::Inherited {
+                    session: "a".into()
+                })
+            );
+            // Under YoloAsksEveryTime, both explicit YOLO and Inherit still ask the operator.
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
+            assert!(matches!(
+                engine
+                    .accept_launch(&caller, explicit_yolo(Runtime::Codex))
+                    .unwrap(),
                 Accepted::Ask(_)
             ));
         }
 
         #[test]
-        fn a_live_policy_refresh_publishes_the_bound_even_when_next_access_is_equal() {
+        fn external_caller_under_yolo_asks_every_time_returns_clear_error_instead_of_orphan_ask() {
+            let root = tempfile::tempdir().unwrap();
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (_parent, worker, _) = routes(root.path());
+            engine
+                .running
+                .insert(worker.clone(), live(&worker, vec![], &[], vec![]).0);
+            // Allow terminal callers up to YOLO so the request reaches the YoloAsksEveryTime gate.
+            let caller = Caller::External(ExternalCaller {
+                project: worker.project.clone(),
+                launch: "ext-launch".into(),
+                runtime: Runtime::Codex,
+                session: Some("ext-session".into()),
+            });
+            let mut start = explicit_yolo(Runtime::Codex);
+            start.yolo_confirmed = false;
+            // Even if terminal_ceiling is below YOLO, test worker_ask directly via a YOLO origin
+            // with no parent scope and no linked host.
+            let origin = crate::workers::origin(
+                &caller,
+                None,
+                &start,
+                99,
+                ox_desk_core::modes::Resolved::new(
+                    Level::Yolo,
+                    Runtime::Codex,
+                    ox_desk_core::modes::Decision::Inherited,
+                ),
+            );
+            let error = match engine.worker_ask(origin, start, worker) {
+                Ok(_) => panic!("expected external YOLO ask to fail cleanly"),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains("YOLO asks every time") && error.contains("hosted session"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn operator_handoff_and_routine_can_choose_yolo_under_default_host_policies() {
+            use ox_desk_core::routines::RoutineRoute;
+            let root = tempfile::tempdir().unwrap();
+            let source = claude_source(root.path());
+            let (_, target) = scopes(root.path());
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+
+            for policy in [
+                HostPolicy::AlwaysRead,
+                HostPolicy::AlwaysWrite,
+                HostPolicy::AlwaysClassifier,
+            ] {
+                policy.save(root.path()).unwrap();
+                // Routines: explicit YOLO is permitted under default-mode policies.
+                let yolo_routine = RoutineRoute {
+                    route: target.route.clone(),
+                    access: Access::Yolo,
+                    model: None,
+                };
+                assert!(
+                    engine.routine_mode(&yolo_routine).is_ok(),
+                    "routine YOLO under {policy:?}"
+                );
+
+                // Handoff: explicit YOLO with confirmation succeeds and is not clamped.
+                engine.running.insert(
+                    source.clone(),
+                    live_with(
+                        &source,
+                        vec![view(&source, "s", "idle", "accept_edits")],
+                        vec![("s", timeline(&[("u1", "user", "hi")], false))],
+                        vec![],
+                    )
+                    .0,
+                );
+                engine
+                    .running
+                    .insert(target.clone(), live(&target, vec![], &[], vec![]).0);
+                let handoff = Action::StartHandoff(HandoffStart {
+                    host: None,
+                    source: "s".into(),
+                    runtime: Runtime::Codex,
+                    model: Some("fixture".into()),
+                    mode: ox_desk_core::modes::ModeRequest::Level(Level::Yolo),
+                    request: "run in yolo".into(),
+                    yolo_confirmed: true,
+                });
+                engine
+                    .act(1, &format!("h-{policy:?}"), &source, handoff, None)
+                    .unwrap();
+                engine.process(&source, vec![], true).unwrap();
+                settle(&mut engine, &target);
+                let origin = &engine.running[&target]
+                    .launching
+                    .as_ref()
+                    .expect("target opening")
+                    .origin;
+                assert_eq!(origin.started, Some(Access::Yolo), "{policy:?}");
+                assert!(
+                    matches!(origin.yolo, Some(YoloAllowance::Operator { .. })),
+                    "{policy:?}: {:?}",
+                    origin.yolo
+                );
+            }
+
+            // YoloAsksEveryTime still rejects unattended YOLO routines.
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
+            let yolo_routine = RoutineRoute {
+                route: target.route.clone(),
+                access: Access::Yolo,
+                model: None,
+            };
+            assert!(engine.routine_mode(&yolo_routine).is_err());
+        }
+
+        #[test]
+        fn a_live_policy_refresh_publishes_the_default_even_when_next_access_is_equal() {
             let root = tempfile::tempdir().unwrap();
             let policy_file = root.path().join("host-mode-policy.json");
             ox_desk_core::state_file::write_json(&policy_file, &HostPolicy::AlwaysRead).unwrap();
@@ -8173,11 +8392,12 @@ mod tests {
                 vec![],
             );
             status.store.use_host_policy(HostPolicy::AlwaysRead);
-            // A chosen draft below the bound keeps `next_access` equal across
-            // the policy change; only the bound itself moves.
+            // A chosen draft keeps `next_access` equal across the policy change;
+            // only `starting_default` moves while `starting_ceiling` stays null.
             status.store.set_next_access(Access::ReadOnly);
             status.state = status.store.host_snapshot(&scope);
-            assert_eq!(status.state.detail["starting_ceiling"], json!("read"));
+            assert_eq!(status.state.detail["starting_ceiling"], Value::Null);
+            assert_eq!(status.state.detail["starting_default"], json!("read"));
             assert_eq!(status.state.detail["next_access"], json!("read_only"));
             engine.running.insert(scope.clone(), status);
             let (peer, frames) = crate::transport::test_peer();
@@ -8200,7 +8420,8 @@ mod tests {
             engine.refresh_mode_policy().unwrap();
 
             let state = engine.running[&scope].state.detail.clone();
-            assert_eq!(state["starting_ceiling"], json!("write"));
+            assert_eq!(state["starting_ceiling"], Value::Null);
+            assert_eq!(state["starting_default"], json!("write"));
             assert_eq!(
                 state["next_access"],
                 json!("read_only"),
@@ -8219,16 +8440,18 @@ mod tests {
                 changes.iter().any(|change| matches!(
                     change,
                     Change::State { detail, .. }
-                        if detail["starting_ceiling"] == json!("write")
+                        if detail["starting_ceiling"].is_null()
+                            && detail["starting_default"] == json!("write")
                             && detail["next_access"] == json!("read_only")
                 )),
-                "the changed bound must be published: {changes:?}"
+                "the changed default must be published: {changes:?}"
             );
         }
 
         #[test]
         fn a_yolo_child_waits_for_the_operator_who_accepts_one_and_declines_another() {
             let root = tempfile::tempdir().unwrap();
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
             let (tx, _rx) = std::sync::mpsc::sync_channel(64);
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let (parent, worker, _) = routes(root.path());
@@ -8553,9 +8776,30 @@ mod tests {
                 launched(engine.accept_launch(&thread(&worker, "w"), inherit(Runtime::Codex)));
             assert!(matches!(nested.yolo, Some(YoloAllowance::Grant { .. })));
             // Revoking affects new spawns only; the running child keeps its stamp.
+            // Under FollowInterface a verified YOLO parent falls back to Inherited
+            // allowance (no grant); under YoloAsksEveryTime it asks the operator.
             engine
                 .act(1, "g2", &parent, Action::YoloGrant("a".into(), false), None)
                 .unwrap();
+            let after_revoke = launched(
+                engine.accept_launch(&thread(&parent, "a"), explicit_yolo(Runtime::Codex)),
+            );
+            assert_eq!(
+                after_revoke.yolo,
+                Some(YoloAllowance::Inherited {
+                    session: "a".into()
+                })
+            );
+            let nested_after_revoke = launched(
+                engine.accept_launch(&thread(&worker, "w"), explicit_yolo(Runtime::Codex)),
+            );
+            assert_eq!(
+                nested_after_revoke.yolo,
+                Some(YoloAllowance::Inherited {
+                    session: "w".into()
+                })
+            );
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
             assert!(matches!(
                 engine.accept_launch(&thread(&parent, "a"), explicit_yolo(Runtime::Codex)),
                 Ok(Accepted::Ask(_))
@@ -8564,6 +8808,7 @@ mod tests {
                 engine.accept_launch(&thread(&worker, "w"), explicit_yolo(Runtime::Codex)),
                 Ok(Accepted::Ask(_))
             ));
+            HostPolicy::FollowInterface.save(root.path()).unwrap();
             assert_eq!(
                 engine.workers.get(&worker, "w").unwrap().origin.started,
                 None
@@ -8609,6 +8854,7 @@ mod tests {
         #[test]
         fn a_host_restart_declines_a_pending_yolo_request() {
             let root = tempfile::tempdir().unwrap();
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
             let (parent, worker, _) = routes(root.path());
             let job = {
                 let (tx, _rx) = std::sync::mpsc::sync_channel(64);
@@ -8664,6 +8910,9 @@ mod tests {
 
         /// A live parent asks for a YOLO worker; the operator has not answered yet.
         fn waiting_yolo_request(engine: &mut Engine, parent: &Scope, worker: &Scope) -> u64 {
+            HostPolicy::YoloAsksEveryTime
+                .save(&engine.state_dir)
+                .unwrap();
             with_parent(engine, parent, "yolo");
             engine
                 .running

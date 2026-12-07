@@ -18,8 +18,9 @@ use ox_desk_core::host_protocol::Scope;
 use ox_host_web::{
     client::{Operator, PairedClient},
     terminal_protocol::{
-        ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal,
-        TerminalKey, TerminalNotice, TerminalSession, normalize_keyboard_text,
+        CLIPBOARD_ANSWER_TIME, ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS,
+        MIN_ROWS, OpenTerminal, TerminalKey, TerminalNotice, TerminalSession,
+        normalize_keyboard_text,
     },
 };
 use std::{io, ops::Range, path::PathBuf, sync::Arc};
@@ -114,6 +115,9 @@ pub(crate) struct Terminal {
     sticky_alt: bool,
     pending_paste: Option<(String, bool)>,
     clipboard_request: Option<u64>,
+    /// Clears `clipboard_request` when the host stops accepting its answer.
+    /// Replacing it cancels the timer of an earlier request or connection.
+    clipboard_expiry: Option<Task<()>>,
     allow_clipboard_reads: bool,
     theme: Option<ClientTheme>,
     focused: bool,
@@ -223,6 +227,7 @@ impl Terminal {
             sticky_alt: false,
             pending_paste: None,
             clipboard_request: None,
+            clipboard_expiry: None,
             allow_clipboard_reads: false,
             theme: None,
             focused: false,
@@ -375,6 +380,7 @@ impl Terminal {
         self.sticky_alt = false;
         self.pending_paste = None;
         self.clipboard_request = None;
+        self.clipboard_expiry = None;
         self.allow_clipboard_reads = false;
         self.program_title = None;
         self.notice = None;
@@ -551,6 +557,7 @@ impl Terminal {
             }
             TerminalNotice::ClipboardRead { id } => {
                 self.clipboard_request = Some(id);
+                self.expire_clipboard_request(id, cx);
                 if self.allow_clipboard_reads
                     && self.focus.is_focused(window)
                     && window.is_window_active()
@@ -575,6 +582,20 @@ impl Terminal {
         self.send_input(|operator| operator.operate(input))
     }
 
+    /// Drops the consent prompt once the host no longer accepts its answer.
+    fn expire_clipboard_request(&mut self, id: u64, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(CLIPBOARD_ANSWER_TIME);
+        self.clipboard_expiry = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |terminal, cx| {
+                if terminal.clipboard_request == Some(id) {
+                    terminal.clipboard_request = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn clipboard_reply(&mut self, allow: bool, cx: &mut Context<Self>) {
         if let Some(id) = self.clipboard_request.take() {
             let text = allow.then(|| input::clipboard(cx)).flatten();
@@ -592,6 +613,7 @@ impl Terminal {
         self.operator = None;
         self.pending_paste = None;
         self.clipboard_request = None;
+        self.clipboard_expiry = None;
         self.blur_keyboard(window, cx);
         if !matches!(self.phase, Phase::Exited(_) | Phase::Failed) {
             self.phase = Phase::Closed;

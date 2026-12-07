@@ -80,7 +80,7 @@ fn timeline_detail(t: &Transcript, prior: Option<&History>) -> Value {
 /// Everything in the detail but the reviews, which hold every loaded turn's diffs.
 fn timeline_detail_without_reviews(t: &Transcript, prior: Option<&History>) -> Value {
     let older = t.has_older() || prior.is_some_and(|history| history.previous.is_some());
-    json!({"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":null,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
+    json!({"guardian_review":t.is_guardian_review(),"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":null,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
 }
 /// The current detail, and whether it differs from the one in `previous`. Reviews
 /// that `previous` was already built from are moved across instead of being
@@ -308,7 +308,8 @@ impl Store {
             _ => None,
         };
         json!({"provider":self.profile.provider,"selected":self.selected(),"error":closed,"notice":self.notice(),
-           "starting_ceiling":self.host_start,
+           "starting_ceiling":Value::Null,
+           "starting_default":self.host_start,
            "next_access":self.next_access(),"applied_draft_access":self.applied_access(None),"default_options":self.options(None),"schema":self.has_command_schema(),"loading_commands":self.commands_loading(),
            "commands":composer_schema(self.command_caps(None)),"usage":self.usage,"archived":self.archived_threads(),"mention":self.mention,
            "palette_query":self.palette_query(),"palette_more":self.palette_has_more(),"palette_error":self.palette_search_error(),"palette_rows":self.palette_rows(),

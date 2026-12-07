@@ -16,7 +16,8 @@ pub(crate) struct Binding {
     pub scope: Scope,
     pub thread: String,
     pub origin: String,
-    pub turn: String,
+    /// The file card pins its turn immediately. Tools can open before history arrives.
+    pub turn: Option<String>,
 }
 
 impl Binding {
@@ -28,7 +29,7 @@ impl Binding {
         thread: Option<&str>,
         origin: &str,
     ) -> bool {
-        !self.turn.is_empty()
+        self.turn.as_deref().is_none_or(|turn| !turn.is_empty())
             && origin == self.origin
             && scope.is_some_and(|scope| {
                 scope.project.as_os_str() == self.scope.project.as_os_str()
@@ -85,6 +86,24 @@ impl State {
             open: None,
             copy_feedback: None,
             line_selection: LineSelection::Off,
+        }
+    }
+
+    /// Tools follows the newest substantive turn until there is a selection.
+    /// File-card jumps and subsequent updates keep their selected turn.
+    pub(crate) fn initial_turn<'a>(&self, reviews: &'a Reviews) -> Option<&'a str> {
+        if self.binding.turn.is_some() {
+            return None;
+        }
+        reviews.content_turns().next().map(|(_, id, _)| id)
+    }
+
+    pub(crate) fn select_turn(&mut self, turn: &str) {
+        if self.binding.turn.as_deref() != Some(turn) {
+            *self = Self::new(Binding {
+                turn: Some(turn.to_owned()),
+                ..self.binding.clone()
+            });
         }
     }
 
@@ -218,7 +237,7 @@ impl CopyTarget {
         {
             return None;
         }
-        changed_files(reviews, &self.binding.turn)?
+        changed_files(reviews, self.binding.turn.as_deref()?)?
             .into_iter()
             .find_map(|(path, patches)| (path == self.path).then_some(patches))
     }
@@ -295,6 +314,28 @@ pub(crate) fn file_spans_pages(diff: &str, page: &Page, offset: usize) -> bool {
             && (!page.lines.is_empty() || file_change::page([diff], 0, PAGE_LINES).more))
 }
 
+pub(crate) struct Neighbors<'a> {
+    pub ordinal: usize,
+    pub older: Option<&'a str>,
+    pub newer: Option<&'a str>,
+}
+
+pub(crate) fn neighbors<'a>(reviews: &'a Reviews, selected: &str) -> Option<Neighbors<'a>> {
+    let mut turns = reviews.content_turns();
+    let mut newer = None;
+    while let Some((ordinal, id, _)) = turns.next() {
+        if id == selected {
+            return Some(Neighbors {
+                ordinal,
+                older: turns.next().map(|(_, id, _)| id),
+                newer,
+            });
+        }
+        newer = Some(id);
+    }
+    None
+}
+
 /// The changed files already projected for this turn by `ox_desk_core`.
 /// A missing projection is `None`, not an empty file list: the screen can say
 /// that the patch has not arrived yet, and a later render picks it up.
@@ -340,8 +381,71 @@ mod tests {
             scope: scope(),
             thread: "thread-a".into(),
             origin: "https://host.example".into(),
-            turn: "turn-1".into(),
+            turn: Some("turn-1".into()),
         }
+    }
+
+    #[test]
+    fn tools_waits_for_content_and_navigation_skips_conversation_only_turns() {
+        let plain = json!({"aggregate":null, "items":[], "steps":[], "plan_text":""});
+        let mut plan = plain.clone();
+        plan["plan_text"] = json!("Stage the rollout.");
+        let mut file = plain.clone();
+        file["aggregate"] = json!([{"path":"src/app.rs", "diff":"+line"}]);
+        let recent: Reviews = serde_json::from_value(json!({
+            "order":["chat3","plan","chat2","file","chat1"],
+            "turns":{"chat3":plain, "plan":plan, "chat2":plain, "file":file, "chat1":plain}
+        }))
+        .unwrap();
+        let mut tools = State::new(Binding {
+            turn: None,
+            ..binding()
+        });
+        assert_eq!(tools.initial_turn(&Reviews::default()), None);
+        let latest = tools.initial_turn(&recent).unwrap();
+        assert_eq!(latest, "plan");
+        tools.select_turn(latest);
+        let nav = neighbors(&recent, latest).unwrap();
+        assert_eq!((nav.ordinal, nav.older, nav.newer), (4, Some("file"), None));
+        tools.select_turn(nav.older.unwrap());
+        assert_eq!(tools.initial_turn(&recent), None);
+        let nav = neighbors(&recent, tools.binding.turn.as_deref().unwrap()).unwrap();
+        assert_eq!((nav.ordinal, nav.older, nav.newer), (2, None, Some("plan")));
+        assert!(neighbors(&recent, "chat2").is_none());
+        // The next history page precedes every loaded turn. Keep the selection by
+        // ID, update its loaded ordinal and make the newly arrived review reachable.
+        let older_page: Reviews = serde_json::from_value(json!({
+            "order":["chat3","plan","chat2","file","chat1","older-plan"],
+            "turns":{"chat3":plain, "plan":plan, "chat2":plain, "file":file, "chat1":plain, "older-plan":plan}
+        })).unwrap();
+        assert_eq!(tools.initial_turn(&older_page), None);
+        let nav = neighbors(&older_page, tools.binding.turn.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (nav.ordinal, nav.older, nav.newer),
+            (3, Some("older-plan"), Some("plan"))
+        );
+        let pinned = State::new(Binding {
+            turn: Some("file".into()),
+            ..binding()
+        });
+        assert_eq!(pinned.initial_turn(&recent), None);
+    }
+
+    #[test]
+    fn changing_turns_clears_open_files_and_invalidates_previous_copy_targets() {
+        let mut state = State::new(binding());
+        state.toggle("src/a.rs");
+        state.toggle_line_selection();
+        state.record_copy(CopyKind::Page, true);
+        let previous = state.copy_target("src/a.rs", 0, "pair", "key");
+        state.select_turn("plan");
+        assert_eq!(state.shown("src/a.rs"), None);
+        assert!(!state.picking_line() && !state.copied(CopyKind::Page));
+        state.select_turn("turn-1");
+        state.toggle("src/a.rs");
+        let current = state.copy_target("src/a.rs", 0, "pair", "key");
+        assert_eq!(current.binding, previous.binding);
+        assert_ne!(current.instance, previous.instance);
     }
 
     #[test]
@@ -411,7 +515,7 @@ mod tests {
         assert!(!state.copied(CopyKind::Page));
         assert!(state.matches_page(&binding, "src/a.rs", 64));
         let other_turn = Binding {
-            turn: "turn-2".into(),
+            turn: Some("turn-2".into()),
             ..binding.clone()
         };
         assert!(!state.matches_page(&other_turn, "src/a.rs", 64));

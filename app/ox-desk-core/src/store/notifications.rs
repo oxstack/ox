@@ -121,10 +121,15 @@ impl Store {
     pub fn set_host_start(&mut self, level: Option<crate::modes::Level>) {
         self.host_start = level;
     }
-    /// The host's fixed starting bound, if it advertised one. A new
-    /// conversation cannot start above it.
-    pub fn starting_ceiling(&self) -> Option<crate::modes::Level> {
+    /// The host's default starting mode, if it advertised one. Operators can
+    /// still override it per session.
+    pub fn starting_default(&self) -> Option<crate::modes::Level> {
         self.host_start
+    }
+    /// `HostPolicy` starting modes are defaults, not ceilings. Kept for
+    /// backwards compatibility with callers expecting an optional ceiling.
+    pub fn starting_ceiling(&self) -> Option<crate::modes::Level> {
+        None
     }
     pub fn restore_worker_ceiling(&mut self, id: &str, level: crate::modes::Level) {
         self.worker_ceilings.insert(id.into(), level);
@@ -136,19 +141,15 @@ impl Store {
         }
         Some(level.preset(self.profile.route.runtime))
     }
-    /// A fixed host start can be narrowed in the draft picker. Once open, the
-    /// operator can use the session's regular mode control.
+    /// A host default starting mode applies when no explicit mode was chosen.
+    /// An explicit operator choice (draft picker or resume selection) always
+    /// wins over the host default.
     pub(super) fn starting_access(
         &self,
-        fixed: Option<crate::runtime::Access>,
+        default: Option<crate::runtime::Access>,
         chosen: Option<crate::runtime::Access>,
     ) -> Option<crate::runtime::Access> {
-        let Some(fixed) = fixed else { return chosen };
-        let runtime = self.profile.route.runtime;
-        let level = |access| crate::modes::Level::of(runtime, access);
-        chosen
-            .filter(|&mode| level(mode).is_some_and(|m| Some(m) <= level(fixed)))
-            .or(Some(fixed))
+        chosen.or(default)
     }
     /// Replace where new sessions read their start mode, for tests and embedders.
     pub fn set_start_mode(
