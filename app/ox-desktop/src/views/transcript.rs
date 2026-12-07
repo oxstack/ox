@@ -806,7 +806,7 @@ impl Workbench {
                                             ("terminal-tool", offset),
                                             "Run in OX terminal",
                                             false,
-                                            true,
+                                            self.inline_terminal_available(&owner),
                                             cx.listener(move |s, _, _, cx| {
                                                 s.review_tool_command(
                                                     source.clone(),

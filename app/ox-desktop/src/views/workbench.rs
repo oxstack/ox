@@ -277,6 +277,7 @@ pub struct Workbench {
     pub(super) link: HostLink,
     workers: Entity<super::host::WorkerIndex>,
     pub(super) pending_local_command: Option<super::terminal_review::Pending>,
+    pub(super) inline_terminals: HashMap<String, super::terminal_review::InlineTerminal>,
     worker_results_open: Option<String>,
     pub(super) enter_sends: bool,
     review: review::ReviewPane,
@@ -540,6 +541,7 @@ impl Workbench {
             launch_error: None,
             launch_notice: None,
             pending_local_command: None,
+            inline_terminals: HashMap::new(),
             mention_index: 0,
             mention_task: None,
             file_hover: None,
@@ -1555,6 +1557,7 @@ impl Workbench {
                 s.state() == &Connection::Ready && s.selected().is_none() && s.asks().is_empty()
             });
         let transcript = (!ready).then(|| self.transcript_panel(cx));
+        let inline_terminal = self.inline_terminal_panel(window, cx);
         if self.pending_row_action.is_some() {
             self.finish_pending_row_action(window, cx);
         }
@@ -2124,6 +2127,7 @@ impl Workbench {
                     )
                 })
                 .children(transcript)
+                .children(inline_terminal)
                 .when_some(
                     self.store.as_ref().and_then(|store| {
                         store.session_mark(store.selected()?, "session_messages")
