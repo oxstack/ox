@@ -599,6 +599,9 @@ pub(crate) struct Mobile {
     /// scope, thread and turn it was opened for.
     turn_review: Option<turn_review::State>,
     host_terminal: Option<Entity<Terminal>>,
+    inline_terminals: HashMap<interactive_terminal::InlineTerminalKey, Entity<Terminal>>,
+    visible_inline_terminal: Option<interactive_terminal::InlineTerminalKey>,
+    composer_over_inline_terminal: Option<interactive_terminal::InlineTerminalKey>,
     host_terminal_back: Screen,
     device_protection_request: Option<Task<()>>,
     creating: bool,
@@ -1102,6 +1105,9 @@ impl Mobile {
             tool_page: None,
             turn_review: None,
             host_terminal: None,
+            inline_terminals: HashMap::new(),
+            visible_inline_terminal: None,
+            composer_over_inline_terminal: None,
             host_terminal_back: Screen::Sessions,
             device_protection_request: None,
             creating: false,
@@ -2044,6 +2050,9 @@ impl Mobile {
 
     #[cfg(target_os = "ios")]
     fn current_composer_owner(&self) -> ComposerOwner {
+        if self.inline_terminal_is_current() {
+            return ComposerOwner::Hidden;
+        }
         match self.screen {
             // The sheet carries its own editor; the message composer would cover
             // it and its draft stays in the store until the sheet closes.
@@ -2340,6 +2349,7 @@ impl Mobile {
                         // the legacy file or one validated pairing reference are
                         // touched, so the reset cannot reach another path.
                         app.abandon_host(window, cx);
+                        app.inline_terminals.clear();
                         let _ = DraftStorage::reset_all();
                         app.drafts.clear();
                         app.hosts.clear();
@@ -2381,6 +2391,7 @@ impl Mobile {
         self.error = None;
         self.notice = None;
         window.blur(cx);
+        let removed = damaged.pairing().to_owned();
         let task = cx.background_spawn(async move { remote::discard_damaged(damaged) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -2388,6 +2399,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(true) => {
+                        app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.damaged_pairing = None;
                         app.open_hosts(window, cx);
                         app.notice = Some(
@@ -2415,6 +2427,10 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if screen != Screen::Conversation {
+            self.hide_inline_terminal(window, cx);
+            self.composer_over_inline_terminal = None;
+        }
         let from = self.screen;
         if screen != Screen::Projects {
             self.cancel_invitation_open();
@@ -3014,6 +3030,8 @@ impl Mobile {
         // Flush and drop the previous host first, while its drafts still have
         // their original pairing and credential identity.
         self.abandon_host(window, cx);
+        self.inline_terminals
+            .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.drafts
             .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
@@ -3049,6 +3067,8 @@ impl Mobile {
     /// into the new host's file.
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_inline_terminal(window, cx);
+        self.composer_over_inline_terminal = None;
         #[cfg(target_os = "android")]
         self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
@@ -3308,6 +3328,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(()) => {
+                        app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         app.hosts.retain(|host| host.pairing != removed);
                         if app.hosts.is_empty() && app.client.is_none() {
@@ -5280,6 +5301,7 @@ impl Mobile {
                     Ok((next, warning)) => {
                         app.abandon_host(window, cx);
                         // Only this host's drafts go; the other hosts keep theirs.
+                        app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         let _ = DraftStorage::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
@@ -6036,6 +6058,7 @@ async fn send_review(
 
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_inline_terminal(window, cx);
         let session_visible = matches!(self.screen, Screen::Sessions | Screen::Conversation);
         if session_visible
             && self.recovery == Recovery::Interrupted
@@ -11225,6 +11248,7 @@ impl Mobile {
     }
 
     fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let inline_terminal = self.inline_terminal_is_current();
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
@@ -11747,7 +11771,11 @@ impl Mobile {
                     )
                 }))
             })
-            .when_some(self.ask(), |view, ask| {
+            .when_some(
+                self.inline_command_terminal(window, cx),
+                |view, terminal| view.child(terminal),
+            )
+            .when_some(self.ask().filter(|_| !inline_terminal), |view, ask| {
                 view.child(self.approval(ask, window, cx))
             })
             .children({
@@ -11841,7 +11869,7 @@ impl Mobile {
                         )
                         .into_any_element(),
                 );
-                controls
+                controls.into_iter().filter(move |_| !inline_terminal)
             })
     }
 
@@ -12160,6 +12188,9 @@ impl Mobile {
                     .overflow_y_scroll()
                     .child(pane),
             )
+            .when_some(self.interactive_terminal_button(ask, cx), |view, button| {
+                view.child(button)
+            })
             .when_some(answers_footer, |view, answers| view.child(answers))
             .when(!ask.decisions().is_empty(), |view| {
                 view.child(arcade::card(palette).child(decisions))
@@ -13867,6 +13898,7 @@ fn excerpt(text: &str) -> String {
 
 mod access_picker;
 mod file_preview;
+mod interactive_terminal;
 mod model_picker;
 mod session_actions;
 mod session_details;

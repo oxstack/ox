@@ -363,6 +363,7 @@ mod tests {
         Event::Review {
             review: "ox login claude".into(),
             cwd: "/work/ox".into(),
+            cancels_turn: false,
         }
     }
 

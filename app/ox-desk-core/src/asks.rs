@@ -195,6 +195,18 @@ pub struct CommandApproval {
     pub command: String,
     pub cwd: Option<std::path::PathBuf>,
     pub decline: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_execution: Option<CodexApprovalExecution>,
+}
+
+/// Execution metadata from a native Codex command approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CodexApprovalExecution {
+    /// A sole native unknown command action that can corroborate the command.
+    pub action: Option<String>,
+    /// Whether the offered decision that stops execution also cancels the turn.
+    pub cancels_turn: bool,
 }
 
 /// Exact decision indices a lock-screen approval action may send: the one that

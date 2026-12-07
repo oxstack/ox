@@ -158,6 +158,9 @@ def run(root, host, helper, log):
         session = result["result"]["session"]
         first_ask = target.until(ask)
         assert first_ask["thread"] == session and first_ask["choices"] == ["Allow once", "Reject once"], first_ask
+        assert first_ask["command"] == {
+            "command": "sudo id", "cwd": target_scope["project"], "decline": 1,
+        }, first_ask
         active = snapshot(target, target_scope)
         timeline = active["transcripts"][session]
         assert FIRST_REPLY in texts(timeline, "assistant"), timeline
@@ -188,6 +191,7 @@ def run(root, host, helper, log):
         target.act(target_scope, "second-prompt", {"send_text": [session, "Cancel this turn"]})
         second_ask = target.until(ask)
         assert second_ask["id"] != first_ask["id"] and second_ask["thread"] == session, second_ask
+        assert "command" not in second_ask, second_ask
         target.act(target_scope, "cancel", {"stop": session})
         target.until(lambda f: (t := timeline_detail(f, session)) and t["interrupted"] and t["active"] is None)
         stopped = snapshot(target, target_scope)

@@ -288,7 +288,7 @@ impl Mobile {
                 return;
             };
             match event {
-                Event::Review { review, cwd } => {
+                Event::Review { review, cwd, .. } => {
                     login.review = Some((review, cwd));
                     login.phase = LoginPhase::Review;
                     false

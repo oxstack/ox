@@ -1487,6 +1487,7 @@ mod local_command_tests {
                 command: "sudo id".into(),
                 cwd: Some("/tool-directory".into()),
                 decline: 2,
+                codex_execution: None,
             }),
             title: "Run command".into(),
             detail: String::new(),

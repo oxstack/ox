@@ -8,7 +8,7 @@ use super::{
     Adapter, Decision, Error, HistoryEntry, HistoryPage, IO_TIMEOUT, NativeSession,
     PermissionRequest, Result,
     asks::{FormField, NativeQuestion, QuestionRequest},
-    check_id,
+    check_id, shell_directory,
 };
 use ox_desk_core::asks::Choice;
 use reqwest::{Method, StatusCode};
@@ -401,7 +401,11 @@ impl Adapter {
     fn tool_input(&self, ask: &Permission) -> Option<Value> {
         let source = ask.source.as_ref()?;
         let (message, call) = (source["messageID"].as_str()?, source["id"].as_str()?);
-        if ask.action != "shell" || check_id(message, "msg_").is_err() {
+        if ask.action != "shell"
+            || source["type"] != "tool"
+            || check_id(&ask.session_id, "ses_").is_err()
+            || check_id(message, "msg_").is_err()
+        {
             return None;
         }
         let found: Data<Value> = self
@@ -413,11 +417,7 @@ impl Adapter {
                 None,
             )
             .ok()?;
-        found.data["content"]
-            .as_array()?
-            .iter()
-            .find(|content| content["type"] == "tool" && content["id"] == call)
-            .map(|content| content["state"]["input"].clone())
+        v2_shell_input(&found.data, message, call).cloned()
     }
 
     pub(super) fn api_reply(&self, session: &str, request: &str, decision: Decision) -> Result<()> {
@@ -503,11 +503,31 @@ impl Adapter {
     }
 }
 
+fn v2_shell_input<'a>(found: &'a Value, message: &str, call: &str) -> Option<&'a Value> {
+    if found["id"] != message {
+        return None;
+    }
+    let mut tools = found["content"]
+        .as_array()?
+        .iter()
+        .filter(|content| content["type"] == "tool" && content["id"] == call);
+    let tool = tools.next()?;
+    (tools.next().is_none() && tool["name"] == "shell").then(|| &tool["state"]["input"])
+}
+
 fn permission(ask: Permission, input: Option<Value>) -> PermissionRequest {
     // OpenCode 2 names the shell tool `shell`. The controller shows a command
     // approval for `bash`, with the command and its directory.
     let shell = ask.action == "shell";
     let mut metadata = ask.metadata;
+    let reviewed_workdir = input
+        .as_ref()
+        .filter(|input| {
+            shell
+                && input["command"].is_string()
+                && (metadata["command"].is_null() || metadata["command"] == input["command"])
+        })
+        .and_then(|input| shell_directory(input, None));
     if shell && metadata["command"].is_null() {
         let input = input.unwrap_or_default();
         let command = match (input["command"].as_str(), ask.resources.as_slice()) {
@@ -526,6 +546,7 @@ fn permission(ask: Permission, input: Option<Value>) -> PermissionRequest {
         patterns: ask.resources,
         tool: ask.source,
         metadata,
+        reviewed_workdir,
     }
 }
 
@@ -816,6 +837,41 @@ mod tests {
     }
 
     #[test]
+    fn v2_shell_approval_resolves_only_its_named_tool_call() {
+        let input = json!({"command": "sudo -k", "workdir": "/work"});
+        let mut message = json!({"id": "msg_1", "content": [
+            {"type": "tool", "id": "toolu_other", "name": "shell", "state": {
+                "input": {"command": "sudo -v", "workdir": "/other"}}},
+            {"type": "tool", "id": "toolu_1", "name": "shell", "state": {"input": input}}
+        ]});
+        assert_eq!(v2_shell_input(&message, "msg_1", "toolu_1"), Some(&input));
+        assert_eq!(v2_shell_input(&message, "msg_2", "toolu_1"), None);
+        message["content"][1]["name"] = json!("read");
+        assert_eq!(v2_shell_input(&message, "msg_1", "toolu_1"), None);
+    }
+
+    #[test]
+    fn v2_permission_display_metadata_cannot_supply_an_executable_directory() {
+        let ask = || {
+            serde_json::from_value(json!({
+                "id": "per_1", "sessionID": "ses_1", "action": "shell",
+                "resources": ["sudo -k"],
+                "metadata": {"command": "sudo -k", "workdir": "/unverified"},
+            }))
+            .unwrap()
+        };
+        assert_eq!(permission(ask(), None).reviewed_workdir, None);
+        assert_eq!(
+            permission(
+                ask(),
+                Some(json!({"command": "sudo -v", "workdir": "/work"}))
+            )
+            .reviewed_workdir,
+            None
+        );
+    }
+
+    #[test]
     fn a_shell_approval_is_shown_as_a_command() {
         let shell = |resources: Value| -> Permission {
             serde_json::from_value(json!({
@@ -828,6 +884,7 @@ mod tests {
         let ask = permission(shell(json!(["printf OK >> allow.txt"])), None);
         assert_eq!(ask.permission, "bash");
         assert_eq!(ask.metadata["command"], "printf OK >> allow.txt");
+        assert_eq!(ask.reviewed_workdir, None);
         // Stock lists a compound command as its simple commands.
         let parts = json!(["printf a > x1.txt", "printf b", "cat", "echo done"]);
         let whole = "printf a > x1.txt; printf b | cat && echo done";
@@ -837,6 +894,7 @@ mod tests {
         );
         assert_eq!(ask.metadata["command"], whole);
         assert_eq!(ask.metadata["workdir"], "/work");
+        assert_eq!(ask.reviewed_workdir, Some("/work".into()));
         assert_eq!(json!(ask.patterns), parts);
         assert!(permission(shell(parts), None).metadata["command"].is_null());
         let ask = permission(

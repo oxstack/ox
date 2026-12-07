@@ -277,6 +277,8 @@ pub struct Workbench {
     pub(super) link: HostLink,
     workers: Entity<super::host::WorkerIndex>,
     pub(super) pending_local_command: Option<super::terminal_review::Pending>,
+    pub(super) inline_terminals: HashMap<String, super::terminal_review::InlineTerminal>,
+    pub(super) visible_inline_terminal: Option<EntityId>,
     worker_results_open: Option<String>,
     pub(super) enter_sends: bool,
     review: review::ReviewPane,
@@ -540,6 +542,8 @@ impl Workbench {
             launch_error: None,
             launch_notice: None,
             pending_local_command: None,
+            inline_terminals: HashMap::new(),
+            visible_inline_terminal: None,
             mention_index: 0,
             mention_task: None,
             file_hover: None,
@@ -843,7 +847,7 @@ impl Workbench {
                 cx.notify();
             }
             self.sync_browser_preview_move(window, cx);
-            self.finish_local_command(local_result, cx);
+            self.finish_local_command(local_result, window, cx);
             self.finish_command_discovery(cx);
             self.finish_pending_row_action(window, cx);
             self.launch_handoff(cx);
@@ -879,7 +883,7 @@ impl Workbench {
     }
 
     fn open_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_local_command = None;
+        self.finish_local_command(Some(false), window, cx);
         // Returning before terminal login finishes must leave the next activation armed.
         if !self.waiting_for_subscription() {
             self.awaiting_login = false;
@@ -1378,6 +1382,7 @@ impl Workbench {
     }
     pub(super) fn set_front(&mut self, front: bool, cx: &mut Context<Self>) {
         if !front {
+            self.visible_inline_terminal = None;
             self.focus_editor_for = None;
             self.clear_browser_preview(None, cx);
         }
@@ -1403,6 +1408,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if !front {
+            self.visible_inline_terminal = None;
             self.focus_editor_for = None;
             self.clear_browser_preview(Some(window), cx);
         }
@@ -1555,6 +1561,7 @@ impl Workbench {
                 s.state() == &Connection::Ready && s.selected().is_none() && s.asks().is_empty()
             });
         let transcript = (!ready).then(|| self.transcript_panel(cx));
+        let inline_terminal = self.inline_terminal_panel(window, cx);
         if self.pending_row_action.is_some() {
             self.finish_pending_row_action(window, cx);
         }
@@ -1646,7 +1653,9 @@ impl Workbench {
             px(24.)
         };
         let measure = px(760.);
-        let composer = self.composer((detail_width - gutter * 2.).min(measure), window, cx);
+        let terminal_owns_input = self.sync_inline_terminal_focus(window, cx);
+        let composer = (!source_reserved && !terminal_owns_input)
+            .then(|| self.composer((detail_width - gutter * 2.).min(measure), window, cx));
         use crate::platform::restore_probe::{self, Milestone};
         if self.front
             && let Some(store) = &self.store
@@ -2124,6 +2133,7 @@ impl Workbench {
                     )
                 })
                 .children(transcript)
+                .children(inline_terminal)
                 .when_some(
                     self.store.as_ref().and_then(|store| {
                         store.session_mark(store.selected()?, "session_messages")
@@ -2167,7 +2177,7 @@ impl Workbench {
                         .children(file_preview)
                         .children(move_panel)
                         .children(asks)
-                        .when(!source_reserved, |dock| dock.child(composer))
+                        .children(composer)
                         .children(usage);
                     if ready {
                         view.child(self.empty_state(p, dock, window.viewport_size().height, cx))
