@@ -51,12 +51,14 @@ impl HostPolicy {
             Self::YoloAsksEveryTime => {
                 "YOLO workers from this link ask for approval here before starting."
             }
-            Self::AlwaysRead => "This host starts workers from this link in Read mode by default.",
+            Self::AlwaysRead => {
+                "This host defaults inherited workers from this link to Read; explicit YOLO requests run when the link and parent permit YOLO."
+            }
             Self::AlwaysWrite => {
-                "This host starts workers from this link in Write or a lower permitted mode by default."
+                "This host defaults inherited workers from this link to Write; explicit YOLO requests run when the link and parent permit YOLO."
             }
             Self::AlwaysClassifier => {
-                "This host starts workers from this link in Auto-review or a lower permitted mode by default."
+                "This host defaults inherited workers from this link to Auto-review; explicit YOLO requests run when the link and parent permit YOLO."
             }
         }
     }
@@ -135,8 +137,9 @@ impl HostPolicy {
         }
     }
 
-    /// The caller's authority has already been checked. A policy can set the
-    /// starting mode within that authority, and an explicit lower request stands.
+    /// The caller's authority has already been checked (`original` is already
+    /// bounded by `ceiling`). A policy sets the default starting mode when the
+    /// request is `Inherit`; an explicit `ModeRequest::Level(_)` stands.
     pub fn child_start(
         self,
         original: Resolved,
@@ -144,13 +147,13 @@ impl HostPolicy {
         ceiling: Level,
         runtime: Runtime,
     ) -> Resolved {
+        if matches!(request, ModeRequest::Level(_)) {
+            return original;
+        }
         let Some(start) = self.starting_level() else {
             return original;
         };
         let start = start.min(ceiling);
-        if matches!(request, ModeRequest::Level(level) if level < start) {
-            return original;
-        }
         Resolved::new(start, runtime, Decision::HostPolicy)
     }
 }
@@ -186,6 +189,58 @@ mod tests {
                 .level,
             Level::Write
         );
+    }
+
+    #[test]
+    fn explicit_requests_within_ceiling_stand_over_default_host_policies() {
+        for rt in Runtime::ALL {
+            for policy in [
+                HostPolicy::AlwaysRead,
+                HostPolicy::AlwaysWrite,
+                HostPolicy::AlwaysClassifier,
+                HostPolicy::AlwaysYolo,
+            ] {
+                // Inherit uses the host default (bounded by ceiling).
+                let inherited =
+                    modes::resolve(Some(Level::Yolo), ModeRequest::Inherit, rt).unwrap();
+                let defaulted =
+                    policy.child_start(inherited, ModeRequest::Inherit, Level::Yolo, rt);
+                assert_eq!(
+                    defaulted.level,
+                    policy.starting_level().unwrap().for_runtime(rt),
+                    "inherit on {rt:?} under {policy:?}"
+                );
+                assert_eq!(
+                    defaulted.decision,
+                    if defaulted.level == policy.starting_level().unwrap() {
+                        Decision::HostPolicy
+                    } else {
+                        Decision::Capped
+                    }
+                );
+
+                // An explicit request within the ceiling (including YOLO) is preserved.
+                let explicit =
+                    modes::resolve(Some(Level::Yolo), ModeRequest::Level(Level::Yolo), rt).unwrap();
+                let resolved =
+                    policy.child_start(explicit, ModeRequest::Level(Level::Yolo), Level::Yolo, rt);
+                assert_eq!(
+                    resolved, explicit,
+                    "explicit YOLO on {rt:?} under {policy:?}"
+                );
+
+                // A lower link/parent ceiling still caps inherited AlwaysYolo.
+                let capped_inherit =
+                    modes::resolve(Some(Level::Write), ModeRequest::Inherit, rt).unwrap();
+                let capped = HostPolicy::AlwaysYolo.child_start(
+                    capped_inherit,
+                    ModeRequest::Inherit,
+                    Level::Write,
+                    rt,
+                );
+                assert_eq!(capped.level, Level::Write);
+            }
+        }
     }
 
     #[test]

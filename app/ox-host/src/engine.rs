@@ -3320,15 +3320,7 @@ impl Engine {
         let ceiling = source.unwrap_or_else(crate::workers::terminal_ceiling);
         let ceiling = max.map_or(ceiling, |m| ceiling.min(m));
         let requested = resolved.level;
-        let resolved = if matches!(caller, Caller::Operator { .. })
-            && matches!(
-                start.mode_request(),
-                ox_desk_core::modes::ModeRequest::Level(_)
-            ) {
-            resolved
-        } else {
-            policy.child_start(resolved, start.mode_request(), ceiling, start.runtime)
-        };
+        let resolved = policy.child_start(resolved, start.mode_request(), ceiling, start.runtime);
         let this_parent = crate::workers::parent_ref(caller, parent.clone());
         self.check_worker_cap(&this_parent, Self::agent_rules(caller, rules.as_ref()))?;
         let project = ox_desk_core::worker_checkout::resolve(
@@ -8119,11 +8111,19 @@ mod tests {
             };
             let caller = thread(&parent, "a");
             save(HostPolicy::AlwaysYolo);
-            let origin = launched(engine.accept_launch(&caller, explicit_yolo(Runtime::Codex)));
+            let origin = launched(engine.accept_launch(&caller, inherit(Runtime::Codex)));
             assert_eq!(origin.yolo, Some(YoloAllowance::HostPolicy));
             assert_eq!(
                 origin.decided,
                 Some(ox_desk_core::modes::Decision::HostPolicy)
+            );
+            let explicit_origin =
+                launched(engine.accept_launch(&caller, explicit_yolo(Runtime::Codex)));
+            assert_eq!(explicit_origin.yolo, Some(YoloAllowance::HostPolicy));
+            assert_eq!(explicit_origin.started, Some(Access::Yolo));
+            assert_eq!(
+                explicit_origin.decided,
+                Some(ox_desk_core::modes::Decision::Inherited)
             );
             save(HostPolicy::AlwaysRead);
             let child = launched(engine.accept_launch(&caller, inherit(Runtime::Codex)));
@@ -8164,6 +8164,49 @@ mod tests {
                     origin.yolo
                 );
             }
+
+            // Linked workers on a receiving host with AlwaysRead ("Default: Read"):
+            // - Inherit defaults to Read.
+            // - Explicit Level::Yolo starts in YOLO when WorkerGrant.ceiling is Yolo.
+            // - A link with WorkerGrant.ceiling = Write still caps Inherit to Write (under
+            //   AlwaysYolo) and rejects explicit Level::Yolo.
+            save(HostPolicy::AlwaysRead);
+            let linked_caller = |ceiling| Caller::Linked {
+                stamp: Box::new(linked_parent(&parent, Level::Yolo, ceiling)),
+                project: worker.project.clone(),
+                job: 77,
+            };
+            let mut linked_inherit = inherit(Runtime::Codex);
+            linked_inherit.model = Some("fixture".into());
+            let defaulted_linked =
+                launched(engine.accept_launch(&linked_caller(Level::Yolo), linked_inherit.clone()));
+            assert_eq!(defaulted_linked.started, Some(Access::ReadOnly));
+            assert_eq!(
+                defaulted_linked.decided,
+                Some(ox_desk_core::modes::Decision::HostPolicy)
+            );
+            assert!(defaulted_linked.yolo.is_none());
+
+            let mut linked_explicit_yolo = explicit_yolo(Runtime::Codex);
+            linked_explicit_yolo.model = Some("fixture".into());
+            let yolo_linked = launched(
+                engine.accept_launch(&linked_caller(Level::Yolo), linked_explicit_yolo.clone()),
+            );
+            assert_eq!(yolo_linked.started, Some(Access::Yolo));
+            assert_eq!(yolo_linked.yolo, Some(YoloAllowance::HostPolicy));
+
+            // Lower WorkerGrant.ceiling still refuses explicit YOLO and caps Inherit.
+            assert!(
+                engine
+                    .accept_launch(&linked_caller(Level::Write), linked_explicit_yolo)
+                    .is_err()
+            );
+            save(HostPolicy::AlwaysYolo);
+            let capped_linked =
+                launched(engine.accept_launch(&linked_caller(Level::Write), linked_inherit));
+            assert_eq!(capped_linked.started, Some(Access::Workspace));
+            assert_eq!(capped_linked.ceiling, Ceiling::Write);
+            assert!(capped_linked.yolo.is_none());
         }
 
         #[test]
