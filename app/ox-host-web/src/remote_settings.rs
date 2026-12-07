@@ -83,6 +83,12 @@ enum DeviceAction {
         #[serde(default)]
         enabled: Option<bool>,
     },
+    /// Read or configure operator pairing inactivity expiry (`days: 1..=3650`,
+    /// `null`, or `"never"`). Omit `days` to read.
+    PairingExpiry {
+        #[serde(default, deserialize_with = "deserialize_pairing_expiry")]
+        days: Option<Option<u32>>,
+    },
     /// Read-only address for one tapped approval. Only a phone may ask.
     LookupApproval {
         reference: String,
@@ -169,6 +175,26 @@ enum DeviceAction {
         /// original `{"enabled": bool}` shape for older callers.
         include_support: Option<bool>,
     },
+}
+
+fn deserialize_pairing_expiry<'de, D>(deserializer: D) -> Result<Option<Option<u32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Days(u32),
+        Text(String),
+    }
+    match Option::<Raw>::deserialize(deserializer)? {
+        None => Ok(Some(None)),
+        Some(Raw::Days(d)) => Ok(Some(Some(d))),
+        Some(Raw::Text(s)) if s.eq_ignore_ascii_case("never") => Ok(Some(None)),
+        Some(Raw::Text(other)) => Err(serde::de::Error::custom(format!(
+            "invalid pairing expiry '{other}'"
+        ))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -587,6 +613,20 @@ pub(super) async fn settings(
                         "confirm_terminal_start": state.confirm_terminal_start()
                     }))
                 }
+                DeviceAction::PairingExpiry { days } => {
+                    if let Some(days) = *days {
+                        state.set_inactive_expiry_days(days).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::InvalidInput {
+                                StatusCode::BAD_REQUEST
+                            } else {
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            }
+                        })?;
+                    }
+                    Some(json!({
+                        "days": state.inactive_expiry_days()
+                    }))
+                }
                 DeviceAction::LookupApproval { reference }
                 | DeviceAction::LookupSessionAlert { reference } => {
                     if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
@@ -769,6 +809,7 @@ pub(super) async fn settings(
             "pending": reply.pending,
             "legacy_tailscale": reply.legacy_tailscale,
             "confirm_terminal_start": reply.confirm_terminal_start,
+            "pairing_expiry_days": reply.pairing_expiry_days,
             "host_name": state.display_name(),
             "legacy_tailscale_help": (!reply.legacy_tailscale.is_empty())
                 .then_some(crate::LEGACY_TAILSCALE_HELP),
@@ -2841,6 +2882,65 @@ mod lookup_tests {
         .unwrap()
         .0;
         assert_eq!(devices_reply["confirm_terminal_start"], true);
+        assert_eq!(devices_reply["pairing_expiry_days"], 30);
+
+        // `pairing_expiry` defaults to 30 days and can be disabled (`null` / `"never"`) or set.
+        let read_expiry = call(
+            app.clone(),
+            &plain_cookie,
+            signed(
+                &app,
+                &plain_id,
+                &plain_key,
+                r#"{"action":"pairing_expiry"}"#,
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(read_expiry["days"], 30);
+        let set_never = call(
+            app.clone(),
+            &plain_cookie,
+            signed(
+                &app,
+                &plain_id,
+                &plain_key,
+                r#"{"action":"pairing_expiry","days":"never"}"#,
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(set_never["days"].is_null());
+        let set_90 = call(
+            app.clone(),
+            &plain_cookie,
+            signed(
+                &app,
+                &plain_id,
+                &plain_key,
+                r#"{"action":"pairing_expiry","days":90}"#,
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(set_90["days"], 90);
+        let set_null = call(
+            app.clone(),
+            &plain_cookie,
+            signed(
+                &app,
+                &plain_id,
+                &plain_key,
+                r#"{"action":"pairing_expiry","days":null}"#,
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(set_null["days"].is_null());
     }
 
     #[tokio::test]

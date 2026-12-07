@@ -205,6 +205,8 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   dismiss-pairing <id>      remove an entry for a dropped Tailscale pairing
   terminal <device> on|off  change a paired device’s terminal grant
   confirm-terminal [on|off] show or require command review before starting paired remote terminals
+  pairing-expiry [30d|never]
+                            show or set inactivity expiry for paired operator devices (default 30d)
   routine-access <device> on|off
                             grant or revoke routine access for a linked host
   memory-sync [<device> on|off]
@@ -323,6 +325,9 @@ fn entry() -> io::Result<()> {
         }
         (Some("confirm-terminal"), [setting]) if matches!(setting.as_str(), "on" | "off") => {
             pairing::confirm_terminal(&paths, Some(setting == "on")).map_err(io::Error::other)
+        }
+        (Some("pairing-expiry"), rest) => {
+            pairing::pairing_expiry(&paths, rest).map_err(io::Error::other)
         }
         (Some("rename"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {
             println!("Usage: ox host rename <device> <name>");

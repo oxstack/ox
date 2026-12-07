@@ -112,8 +112,9 @@ install code that is not ours.
   the app's protected storage or memory can recover the credential and act
   within that pairing's grants until the host revokes or expires it.
 - Revoking a device removes its record and closes its live sockets and
-  terminals. Paired operator devices remain valid until revoked unless an
-  inactivity expiry is configured on the host.
+  terminals. Phone and desktop pairings expire after 30 days unused by default;
+  the operator can adjust or disable this expiry with a host setting
+  (`ox host pairing-expiry`).
 
 ### What is reachable from where
 

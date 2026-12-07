@@ -437,6 +437,9 @@ async fn administer(
                 .unwrap()
                 .set_confirm_terminal_start(enabled)?;
         }
+        Request::PairingExpiry { days } => {
+            app.state.lock().unwrap().set_inactive_expiry_days(days)?;
+        }
         Request::RenameDevice { id, label } => {
             app.state.lock().unwrap().rename_device(&id, &label)?
         }

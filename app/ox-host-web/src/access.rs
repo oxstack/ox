@@ -33,6 +33,7 @@ pub enum Operation {
     DismissLegacyPairing(String),
     TerminalGrant(String, bool),
     ConfirmTerminalStart(bool),
+    PairingExpiry(Option<u32>),
     /// Use the OX relay or the public ones. An own relay is set with
     /// `ox host relay set`, which reads its operator token.
     Relay(crate::relay::Choice),
@@ -105,6 +106,7 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
         Operation::ConfirmTerminalStart(enabled) => {
             request(Request::ConfirmTerminalStart { enabled })?
         }
+        Operation::PairingExpiry(days) => request(Request::PairingExpiry { days })?,
         Operation::Relay(choice) => request(Request::Relay {
             edit: Some(crate::relay::Edit::Use { choice }),
         })?,

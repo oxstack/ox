@@ -228,6 +228,44 @@ pub fn confirm_terminal(paths: &Paths, enabled: Option<bool>) -> Result<(), Stri
     Ok(())
 }
 
+pub fn pairing_expiry(paths: &Paths, args: &[String]) -> Result<(), String> {
+    const EXPIRY_USAGE: &str = "Usage: ox host pairing-expiry [30d|never]";
+    let setting = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["-h" | "--help"] => {
+            println!("{EXPIRY_USAGE}");
+            return Ok(());
+        }
+        [] => None,
+        [raw] if raw.eq_ignore_ascii_case("never") => Some(None),
+        [raw] => {
+            let trimmed = raw
+                .strip_suffix('d')
+                .or_else(|| raw.strip_suffix('D'))
+                .unwrap_or(raw);
+            let days: u32 = trimmed.parse().map_err(|_| EXPIRY_USAGE.to_owned())?;
+            if !(1..=3650).contains(&days) {
+                return Err("Pairing expiry must be between 1 and 3650 days, or never.".into());
+            }
+            Some(Some(days))
+        }
+        _ => return Err(EXPIRY_USAGE.into()),
+    };
+    let reply = match setting {
+        Some(days) => access::run(paths, Operation::PairingExpiry(days))?.host,
+        None => access::status(paths)?,
+    };
+    match reply.pairing_expiry_days {
+        Some(days) => println!("Operator pairing inactivity expiry: {days} days"),
+        None => println!("Operator pairing inactivity expiry: never"),
+    }
+    Ok(())
+}
+
 pub fn deny(paths: &Paths, id: &str) -> Result<(), String> {
     access::run(paths, Operation::DenyPending { id: id.to_owned() }).map_err(|e| e.to_string())?;
     println!("Declined.");

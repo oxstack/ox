@@ -44,6 +44,8 @@ struct RemoteDevices {
     legacy_tailscale: Vec<LegacyPairing>,
     #[serde(default)]
     confirm_terminal_start: bool,
+    #[serde(default = "ox_host_web::admin::default_pairing_expiry_days")]
+    pairing_expiry_days: Option<u32>,
 }
 
 fn check_error(value: &Value) -> Result<(), String> {
@@ -115,6 +117,12 @@ pub fn run_remote(host: &SavedHost, op: Operation) -> Result<Report, String> {
                 "enabled": enabled,
             }))?;
         }
+        Operation::PairingExpiry(days) => {
+            call(json!({
+                "action": "pairing_expiry",
+                "days": days,
+            }))?;
+        }
         Operation::Relay(choice) => {
             call(json!({"action": "host_relay", "choice": choice}))?;
         }
@@ -157,6 +165,7 @@ pub fn run_remote(host: &SavedHost, op: Operation) -> Result<Report, String> {
         pending: devices_reply.pending,
         legacy_tailscale: devices_reply.legacy_tailscale,
         confirm_terminal_start: devices_reply.confirm_terminal_start,
+        pairing_expiry_days: devices_reply.pairing_expiry_days,
     };
     Ok(Report {
         access: access::Report { host: reply },

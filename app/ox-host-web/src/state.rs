@@ -112,7 +112,13 @@ struct WorkerDisk {
 }
 /// The anchor older releases expect for worker grants made on the host key.
 const WORKER_ANCHOR: &str = "iroh";
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_inactive_expiry() -> Option<i64> {
+    Some(INACTIVE)
+}
+fn is_default_inactive_expiry(value: &Option<i64>) -> bool {
+    *value == Some(INACTIVE)
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Disk {
     /// Unused. Older releases require it to read this file.
     #[serde(default)]
@@ -133,10 +139,27 @@ struct Disk {
     /// remote terminals. Off by default once a device holds terminal access.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     confirm_terminal_start: bool,
-    /// Optional inactivity expiry for paired operator devices, in seconds.
-    /// `None` (default) means paired devices remain valid until explicitly revoked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Inactivity expiry for paired operator devices, in seconds.
+    /// Defaults to 30 days (`Some(INACTIVE)`). Explicit `None` (`null` on disk)
+    /// disables automatic expiry when configured by the operator.
+    #[serde(
+        default = "default_inactive_expiry",
+        skip_serializing_if = "is_default_inactive_expiry"
+    )]
     inactive_expiry_secs: Option<i64>,
+}
+impl Default for Disk {
+    fn default() -> Self {
+        Self {
+            port: 0,
+            devices: HashMap::new(),
+            iroh: false,
+            iroh_known: false,
+            legacy_tailscale: Vec::new(),
+            confirm_terminal_start: false,
+            inactive_expiry_secs: Some(INACTIVE),
+        }
+    }
 }
 impl Disk {
     fn split(mut self) -> (Self, WorkerDisk) {
@@ -511,9 +534,22 @@ impl State {
         self.signal();
         Ok(())
     }
-    #[cfg(test)]
-    pub fn set_inactive_expiry_secs(&mut self, secs: Option<i64>) -> io::Result<()> {
-        let secs = secs.filter(|&s| s > 0);
+    pub fn inactive_expiry_days(&self) -> Option<u32> {
+        self.disk
+            .inactive_expiry_secs
+            .map(|secs| (secs / (24 * 3600)).clamp(1, 3650) as u32)
+    }
+    pub fn set_inactive_expiry_days(&mut self, days: Option<u32>) -> io::Result<()> {
+        let secs = match days {
+            None => None,
+            Some(d) if (1..=3650).contains(&d) => Some(i64::from(d) * 24 * 3600),
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Pairing expiry must be between 1 and 3650 days, or never.",
+                ));
+            }
+        };
         if self.disk.inactive_expiry_secs == secs {
             return Ok(());
         }
@@ -559,6 +595,7 @@ impl State {
             pending: self.pending(),
             legacy_tailscale: self.disk.legacy_tailscale.clone(),
             confirm_terminal_start: self.disk.confirm_terminal_start,
+            pairing_expiry_days: self.inactive_expiry_days(),
         }
     }
     /// An invitation made by the operator on this host.
@@ -1886,12 +1923,8 @@ mod tests {
         assert_eq!(read.device.id, id);
         assert!(!read.token_hash.is_empty());
 
-        // By default, paired devices do not auto-expire on inactivity.
+        // A device no longer in use is not vouched for under the default 30-day expiry.
         at(start + INACTIVE + 1);
-        assert_eq!(state.relay_endpoint_ids(), vec![second.clone()]);
-
-        // When inactivity expiry is configured, a stale device is no longer vouched for.
-        state.set_inactive_expiry_secs(Some(INACTIVE)).unwrap();
         assert!(state.relay_endpoint_ids().is_empty());
     }
 
@@ -2631,10 +2664,6 @@ mod tests {
                 registration.last_seen = 0;
             })
             .unwrap();
-        // Default: paired operator devices never auto-expire on inactivity.
-        assert!(state.identity(&cookie).is_some());
-        // Opt-in expiry: configuring an expiry drops inactive operator devices.
-        state.set_inactive_expiry_secs(Some(INACTIVE)).unwrap();
         assert!(!state.active_device(&id));
         assert!(state.identity(&cookie).is_none());
         let reopened = State::load(dir.path()).unwrap();
@@ -2670,15 +2699,8 @@ mod tests {
         let paired = issued + PAIR_TTL - 1;
         let id = s.identity(&cookie).unwrap();
 
-        // By default, paired operator devices remain valid past 30 days of inactivity.
-        at(paired + INACTIVE + 1);
-        assert_eq!(s.identity(&cookie).as_deref(), Some(id.as_str()));
-        assert!(s.alive(&id));
-        assert_eq!(State::load(dir.path()).unwrap().disk.devices.len(), 1);
-
-        // When inactivity expiry is explicitly configured, unused pairings expire on schedule.
-        at(paired);
-        s.set_inactive_expiry_secs(Some(INACTIVE)).unwrap();
+        // By default, a pairing that is not used for 30 days expires, in memory and on reload.
+        assert_eq!(s.inactive_expiry_days(), Some(30));
         at(paired + INACTIVE - 1);
         assert_eq!(s.identity(&cookie).as_deref(), Some(id.as_str()));
         at(paired + INACTIVE);
@@ -2686,6 +2708,29 @@ mod tests {
         assert!(!s.alive(&id));
         assert!(s.reply(None).devices.is_empty());
         assert!(State::load(dir.path()).unwrap().disk.devices.is_empty());
+
+        // Explicitly disabling inactivity expiry (`None`) persists across reload and keeps
+        // unused operator pairings valid past 30 days until revoked.
+        s.set_inactive_expiry_days(None).unwrap();
+        assert_eq!(s.inactive_expiry_days(), None);
+        let reloaded = open(dir.path());
+        assert_eq!(reloaded.inactive_expiry_days(), None);
+        let never_code = long_code(&s.invite(Grants::DEVICE).unwrap());
+        let never_cookie = pair(&mut s, &never_code, "Persistent Phone").unwrap();
+        let never_id = s.identity(&never_cookie).unwrap();
+        at(paired + 3 * INACTIVE);
+        assert_eq!(
+            s.identity(&never_cookie).as_deref(),
+            Some(never_id.as_str())
+        );
+        assert!(s.alive(&never_id));
+        assert_eq!(
+            open(dir.path()).identity(&never_cookie).as_deref(),
+            Some(never_id.as_str())
+        );
+        s.revoke(&never_id).unwrap();
+        s.set_inactive_expiry_days(Some(30)).unwrap();
+        at(paired + INACTIVE);
 
         // Use renews the window: a device used on day 29 survives past day 30.
         let fresh = long_code(&s.invite(Grants::DEVICE).unwrap());

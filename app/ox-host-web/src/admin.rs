@@ -146,6 +146,10 @@ pub enum Request {
     ConfirmTerminalStart {
         enabled: bool,
     },
+    /// Configure inactivity expiry for paired operator devices (`Some(days)` or `None` for never).
+    PairingExpiry {
+        days: Option<u32>,
+    },
 }
 
 /// The login a host of the previous release records for everything that
@@ -315,6 +319,14 @@ pub struct Reply {
     /// remote terminals. Off by default once a device holds terminal access.
     #[serde(default)]
     pub confirm_terminal_start: bool,
+    /// Inactivity expiry for paired operator devices in days (`Some(30)` by default,
+    /// `None` when disabled by the operator).
+    #[serde(default = "default_pairing_expiry_days")]
+    pub pairing_expiry_days: Option<u32>,
+}
+
+pub fn default_pairing_expiry_days() -> Option<u32> {
+    Some(30)
 }
 
 /// What the host key listener knows about its home relay.
