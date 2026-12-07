@@ -286,14 +286,14 @@ fn native_bash_hook_supplies_live_directory_and_keeps_approval_separate() {
         root,
         "u1",
         &[
+            &json!({"type":"control_request","request_id":"native-ask","request":{
+                "subtype":"can_use_tool","tool_use_id":"toolu_1","tool_name":"Bash",
+                "input":{"command":command}
+            }}),
             &json!({"type":"control_request","request_id":"native-hook","request":{
                 "subtype":"hook_callback","callback_id":callback,"tool_use_id":"toolu_1",
                 "input":{"session_id":SESSION,"cwd":cwd,"hook_event_name":"PermissionRequest",
                     "tool_name":"Bash","tool_input":{"command":command}}
-            }}),
-            &json!({"type":"control_request","request_id":"native-ask","request":{
-                "subtype":"can_use_tool","tool_use_id":"toolu_1","tool_name":"Bash",
-                "input":{"command":command}
             }}),
         ],
     );
@@ -307,9 +307,22 @@ fn native_bash_hook_supplies_live_directory_and_keeps_approval_separate() {
         "session".into(),
     );
     let preview = preview.command.unwrap();
-    assert_eq!(preview.cwd.as_ref(), Some(&cwd));
+    assert_eq!(preview.cwd, None);
     assert_eq!(preview.command, command);
     assert_eq!(preview.decline, 1);
+    let Event::Frame(Frame::BashApprovalDirectory {
+        request_id,
+        tool_use_id,
+        command: reviewed_command,
+        cwd: reviewed_cwd,
+    }) = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the live approval directory");
+    };
+    assert_eq!(request_id, ask.request_id);
+    assert_eq!(tool_use_id, ask.tool_use_id);
+    assert_eq!(reviewed_command, command);
+    assert_eq!(reviewed_cwd, cwd);
     let wire = answered(root, 1);
     assert_eq!(
         wire[2],

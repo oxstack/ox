@@ -412,6 +412,31 @@ impl Store {
                     self.changed.mark(Changed::ASK);
                 }
             }
+            Event::BashApprovalDirectory {
+                request_id,
+                tool_use_id,
+                command,
+                cwd,
+            } => {
+                let key = self.claude_ask_id(owner, &request_id);
+                if let Some((stored_owner, ask)) = self.claude_mut().asks.get_mut(&key)
+                    && stored_owner == owner
+                    && ask.tool_use_id == tool_use_id
+                    && ask.tool == "Bash"
+                    && ask.agent_id.is_none()
+                    && ask.parent_tool_use_id.is_none()
+                    && ask.input["command"] == command
+                    && ask.cwd.is_none()
+                {
+                    ask.cwd = Some(cwd.clone());
+                    if let Some(approval) = self.asks.iter_mut().find(|ask| ask.id == key)
+                        && let Some(command) = &mut approval.command
+                    {
+                        command.cwd = Some(cwd);
+                        self.changed.mark(Changed::ASK);
+                    }
+                }
+            }
             Event::CancelAsk(id) => {
                 let key = self.claude_ask_id(owner, &id);
                 self.claude_mut().asks.remove(&key);
@@ -1364,6 +1389,48 @@ mod tests {
         );
         assert!(update(&mut s, &b, 2, Data::Stock(pipe::Event::Frame(elsewhere))).is_err());
     }
+    #[test]
+    fn late_bash_approval_directory_updates_only_the_existing_request() {
+        let (mut s, owner, other) = fixture();
+        let ask = decode(
+            json!({"type":"control_request","request_id":"ask","request":{
+                "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_1",
+                "input":{"command":"sudo id"}
+            }}),
+        );
+        let cwd = std::path::PathBuf::from("/fixture/moved");
+        let directory = |command: &str| wire::Event::BashApprovalDirectory {
+            request_id: "ask".into(),
+            tool_use_id: "toolu_1".into(),
+            command: command.into(),
+            cwd: cwd.clone(),
+        };
+        let frame = |event| Data::Stock(pipe::Event::Frame(event));
+        update(&mut s, &owner, 2, frame(ask)).unwrap();
+        let original = s.asks()[0].id.clone();
+        update(&mut s, &other, 2, frame(directory("sudo id"))).unwrap();
+        update(&mut s, &owner, 2, frame(directory("sudo whoami"))).unwrap();
+        assert_eq!(s.asks()[0].command.as_ref().unwrap().cwd, None);
+
+        update(&mut s, &owner, 2, frame(directory("sudo id"))).unwrap();
+        assert_eq!(s.asks().len(), 1);
+        assert_eq!(s.asks()[0].id, original);
+        assert_eq!(
+            s.asks()[0].command.as_ref().unwrap().cwd.as_ref(),
+            Some(&cwd)
+        );
+
+        update(
+            &mut s,
+            &owner,
+            2,
+            frame(wire::Event::CancelAsk("ask".into())),
+        )
+        .unwrap();
+        update(&mut s, &owner, 2, frame(directory("sudo id"))).unwrap();
+        assert!(s.asks().is_empty());
+    }
+
     #[test]
     fn the_installed_stream_inventory_owns_claude_commands() {
         for name in ["goal", "effort", "mcp", "project:lint", "future-command"] {

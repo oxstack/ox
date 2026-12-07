@@ -46,6 +46,12 @@ pub enum Event {
     },
     ControlReply(ControlReply),
     Ask(Permission),
+    BashApprovalDirectory {
+        request_id: String,
+        tool_use_id: String,
+        command: String,
+        cwd: std::path::PathBuf,
+    },
     CancelAsk(String),
     UnsupportedRequest {
         request_id: String,

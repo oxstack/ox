@@ -208,7 +208,7 @@ impl Link {
                     };
                 }
                 if let Some(id) = bash_approval_callback(&row) {
-                    approvals.observe(&row["request"], &session_id);
+                    let directory = approvals.observe(&row["request"], &session_id);
                     // Record the directory without deciding the tool request.
                     let sent = hook_writer.get().is_some_and(|w| {
                         w.send(
@@ -218,6 +218,9 @@ impl Link {
                         .is_ok()
                     });
                     return if sent {
+                        if let Some(directory) = directory {
+                            output(Event::Frame(directory));
+                        }
                         Ok(())
                     } else {
                         Err(io::Error::other("Claude Code writer closed"))
@@ -248,8 +251,9 @@ impl Link {
                         }
                     }
                     match &mut frame {
-                        Frame::Ask(ask) => ask.cwd = approvals.bind(ask),
-                        Frame::Result(_) => approvals.0.clear(),
+                        Frame::Ask(ask) => approvals.bind(ask),
+                        Frame::CancelAsk(request) => approvals.cancel(request),
+                        Frame::Result(_) => approvals = BashApprovalDirectories::default(),
                         _ => {}
                     }
                     output(Event::Frame(frame));
@@ -391,53 +395,92 @@ struct BashApprovalDirectory {
     cwd: std::path::PathBuf,
 }
 
-/// Claude can change its Bash directory within one turn. The permission hook
-/// supplies the current directory for this tool use, and can_use_tool does not.
+struct WaitingBashApproval {
+    command: String,
+    request_id: Option<String>,
+}
+
+/// Claude may send either the permission hook or the approval first. Correlate
+/// the native cwd using the exact session, tool call, and command in both orders.
 #[derive(Default)]
-struct BashApprovalDirectories(std::collections::HashMap<String, BashApprovalDirectory>);
+struct BashApprovalDirectories {
+    observed: std::collections::HashMap<String, BashApprovalDirectory>,
+    waiting: std::collections::HashMap<String, WaitingBashApproval>,
+}
 
 impl BashApprovalDirectories {
-    fn observe(&mut self, request: &Value, session: &str) {
+    fn observe(&mut self, request: &Value, session: &str) -> Option<Frame> {
         let input = &request["input"];
         if input["hook_event_name"] != "PermissionRequest"
             || input["tool_name"] != "Bash"
             || input["session_id"] != session
             || input["agent_id"].is_string()
         {
-            return;
+            return None;
         }
-        let Some(id) = request["tool_use_id"].as_str().filter(|id| !id.is_empty()) else {
-            return;
-        };
-        let Some(command) = input["tool_input"]["command"].as_str() else {
-            return;
-        };
-        let Some(cwd) = input["cwd"]
+        let id = request["tool_use_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())?;
+        let command = input["tool_input"]["command"].as_str()?;
+        let cwd = input["cwd"]
             .as_str()
             .map(std::path::PathBuf::from)
-            .filter(|cwd| cwd.is_absolute())
-        else {
-            return;
-        };
-        if self.0.len() >= 64 {
-            self.0.clear();
+            .filter(|cwd| cwd.is_absolute())?;
+
+        if let Some(ask) = self.waiting.remove(id) {
+            if ask.command != command {
+                return None;
+            }
+            return Some(Frame::BashApprovalDirectory {
+                request_id: ask.request_id?,
+                tool_use_id: id.to_owned(),
+                command: command.to_owned(),
+                cwd,
+            });
         }
-        self.0.insert(
+        if self.observed.len() >= 64 {
+            self.observed.clear();
+        }
+        self.observed.insert(
             id.to_owned(),
             BashApprovalDirectory {
                 command: command.to_owned(),
                 cwd,
             },
         );
+        None
     }
 
-    fn bind(&mut self, ask: &crate::claude::Permission) -> Option<std::path::PathBuf> {
-        let observed = self.0.remove(&ask.tool_use_id)?;
-        (ask.tool == "Bash"
-            && ask.agent_id.is_none()
-            && ask.parent_tool_use_id.is_none()
-            && ask.input["command"] == observed.command)
-            .then_some(observed.cwd)
+    fn bind(&mut self, ask: &mut crate::claude::Permission) {
+        let observed = self.observed.remove(&ask.tool_use_id);
+        if ask.tool != "Bash" || ask.agent_id.is_some() || ask.parent_tool_use_id.is_some() {
+            return;
+        }
+        let Some(command) = ask.input["command"].as_str() else {
+            return;
+        };
+        if let Some(observed) = observed.filter(|record| record.command == command) {
+            ask.cwd = Some(observed.cwd);
+            return;
+        }
+        if self.waiting.len() >= 64 {
+            self.waiting.clear();
+        }
+        self.waiting.insert(
+            ask.tool_use_id.clone(),
+            WaitingBashApproval {
+                command: command.to_owned(),
+                request_id: Some(ask.request_id.clone()),
+            },
+        );
+    }
+
+    fn cancel(&mut self, request: &str) {
+        for ask in self.waiting.values_mut() {
+            if ask.request_id.as_deref() == Some(request) {
+                ask.request_id = None;
+            }
+        }
     }
 }
 
@@ -598,18 +641,45 @@ mod tests {
         assert_eq!(bash_approval_callback(&callback), Some("hook-1"));
         let mut ask = native_bash_ask();
         assert_eq!(ask.cwd, None);
-        assert_eq!(approvals.bind(&ask), None);
-        approvals.observe(&callback["request"], "session-1");
-        ask.cwd = approvals.bind(&ask);
+        assert!(
+            approvals
+                .observe(&callback["request"], "session-1")
+                .is_none()
+        );
+        approvals.bind(&mut ask);
         assert_eq!(ask.cwd, Some("/project/subdir".into()));
-        assert_eq!(approvals.bind(&ask), None);
+        let mut repeated = native_bash_ask();
+        approvals.bind(&mut repeated);
+        assert_eq!(repeated.cwd, None);
         assert_eq!(
             ask.deny("Denied by user"),
-            json!({
-                "behavior": "deny",
-                "message": "Denied by user"
-            })
+            json!({"behavior":"deny","message":"Denied by user"})
         );
+    }
+
+    #[test]
+    fn bash_approval_enriches_an_ask_that_arrives_before_the_callback() {
+        let callback = native_bash_callback();
+        let request = &callback["request"];
+        let mut approvals = BashApprovalDirectories::default();
+        let mut ask = native_bash_ask();
+
+        approvals.bind(&mut ask);
+        assert_eq!(ask.cwd, None);
+        let update = approvals.observe(request, "session-1").unwrap();
+        let Frame::BashApprovalDirectory {
+            request_id,
+            tool_use_id,
+            command,
+            cwd,
+        } = update
+        else {
+            panic!("expected a directory update for the outstanding request");
+        };
+        assert_eq!(request_id, ask.request_id);
+        assert_eq!(tool_use_id, ask.tool_use_id);
+        assert_eq!(ask.input["command"], command);
+        assert_eq!(cwd, std::path::Path::new("/project/subdir"));
     }
 
     #[test]
@@ -617,32 +687,35 @@ mod tests {
         let callback = native_bash_callback();
         let request = &callback["request"];
         let mut approvals = BashApprovalDirectories::default();
-        let ask = native_bash_ask();
-        approvals.observe(request, "other-session");
-        assert_eq!(approvals.bind(&ask), None);
+        let mut ask = native_bash_ask();
 
+        assert!(approvals.observe(request, "other-session").is_none());
         let mut untrusted = request.clone();
         untrusted["input"]["agent_id"] = json!("child-agent");
-        approvals.observe(&untrusted, "session-1");
-        assert_eq!(approvals.bind(&ask), None);
+        assert!(approvals.observe(&untrusted, "session-1").is_none());
         let mut relative = request.clone();
         relative["input"]["cwd"] = json!("relative-dir");
-        approvals.observe(&relative, "session-1");
-        assert_eq!(approvals.bind(&ask), None);
+        assert!(approvals.observe(&relative, "session-1").is_none());
+        approvals.bind(&mut ask);
+        assert_eq!(ask.cwd, None);
 
-        approvals.observe(request, "session-1");
-        let mut wrong_id = ask.clone();
-        wrong_id.tool_use_id = "other-tool".into();
-        assert_eq!(approvals.bind(&wrong_id), None);
-        let mut wrong_command = ask.clone();
-        wrong_command.input["command"] = json!("sudo apt upgrade");
-        assert_eq!(approvals.bind(&wrong_command), None);
-        assert_eq!(approvals.bind(&ask), None);
+        let mut wrong_id = request.clone();
+        wrong_id["tool_use_id"] = json!("other-tool");
+        assert!(approvals.observe(&wrong_id, "session-1").is_none());
+        let mut wrong_command = request.clone();
+        wrong_command["input"]["tool_input"]["command"] = json!("sudo apt upgrade");
+        assert!(approvals.observe(&wrong_command, "session-1").is_none());
 
-        approvals.observe(request, "session-1");
-        let mut child = ask.clone();
+        approvals.bind(&mut ask);
+        approvals.cancel(&ask.request_id);
+        assert!(approvals.observe(request, "session-1").is_none());
+        assert!(!approvals.observed.contains_key(&ask.tool_use_id));
+
+        let mut child = native_bash_ask();
         child.parent_tool_use_id = Some("parent-tool".into());
-        assert_eq!(approvals.bind(&child), None);
+        assert!(approvals.observe(request, "session-1").is_none());
+        approvals.bind(&mut child);
+        assert_eq!(child.cwd, None);
     }
 
     fn args(billing: Billing, contract: Option<Contract>) -> Vec<String> {
