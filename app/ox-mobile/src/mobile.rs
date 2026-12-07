@@ -602,7 +602,8 @@ pub(crate) struct Mobile {
     host_terminal_back: Screen,
     device_protection_request: Option<Task<()>>,
     creating: bool,
-    sessions_list: scroll_rows::ScrollRows<String>,
+    sessions_list: scroll_rows::ScrollRows<Option<String>>,
+    sessions_other_workers_open: bool,
     sessions_signature: Option<session_tree::StoreTreeSignature>,
     sessions_fold: FoldState,
     sessions_rows: Vec<TreeRow<ThreadRow>>,
@@ -1106,6 +1107,7 @@ impl Mobile {
             device_protection_request: None,
             creating: false,
             sessions_list: scroll_rows::ScrollRows::new(None),
+            sessions_other_workers_open: false,
             sessions_signature: None,
             sessions_fold: FoldState::default(),
             sessions_rows: Vec::new(),
@@ -3137,6 +3139,8 @@ impl Mobile {
         self.directory = Directory::default();
         self.projects_refresh = ProjectsRefresh::Idle;
         self.projects_ui.reset();
+        self.catalog.invalidate_rows();
+        self.conversation_worker_count.set(None);
         self.favorite_models.clear();
         self.favorites_task = None;
         self.last_route = None;
@@ -3146,6 +3150,7 @@ impl Mobile {
         self.sessions_list.scroll_to_start();
         self.sessions_signature = None;
         self.sessions_fold.clear();
+        self.sessions_other_workers_open = false;
         self.sessions_rows.clear();
         self.sessions_counts = TreeCounts::default();
         self.list.reset(0);
@@ -3929,6 +3934,7 @@ impl Mobile {
                     app.sessions_list.replace(Vec::new());
                     app.sessions_list.scroll_to_start();
                     app.sessions_fold.clear();
+                    app.sessions_other_workers_open = false;
                     app.sessions_rows.clear();
                     app.sessions_counts = TreeCounts::default();
                 }
@@ -6329,7 +6335,11 @@ impl Render for Mobile {
             Screen::Routines => self.routines_screen(cx).into_any_element(),
             Screen::Catalog => self
                 .catalog
-                .screen(self.directory.defined.as_deref(), cx)
+                .screen(
+                    self.directory.defined.as_deref(),
+                    self.projects_ui.history(),
+                    cx,
+                )
                 .into_any_element(),
             Screen::Sessions => {
                 let approval = self
@@ -8615,12 +8625,8 @@ impl Mobile {
                     .iter()
                     .map(|thread| {
                         let origin = store.origin(&thread.id);
-                        let role = session_tree::classify_thread(thread, origin);
-                        let parent = session_tree::parent_lookup(
-                            &scope,
-                            origin,
-                            thread.parent_thread_id.as_deref(),
-                        );
+                        let (role, parent) =
+                            self.projects_ui.thread_lineage(&scope, thread, origin);
                         let waiting = store
                             .asks()
                             .iter()
@@ -8646,13 +8652,21 @@ impl Mobile {
                         }
                     })
                     .collect();
-                let (rows, counts) = session_tree::build_tree(
+                let (mut rows, counts) = session_tree::build_tree(
                     inputs,
                     catalog_rows::Sort::Recent,
                     false,
                     &self.sessions_fold,
                 );
-                let keys = rows.iter().map(|node| node.item.id.clone()).collect();
+                if let Some(first) = counts.first_unattached
+                    && !self.sessions_other_workers_open
+                {
+                    rows.truncate(first);
+                }
+                let mut keys: Vec<_> = rows.iter().map(|node| Some(node.item.id.clone())).collect();
+                if let Some(first) = counts.first_unattached {
+                    keys.insert(first, None);
+                }
                 self.sessions_rows = rows;
                 self.sessions_counts = counts;
                 self.sessions_list.replace(keys);
@@ -8675,7 +8689,35 @@ impl Mobile {
             let Some(store) = app.store() else {
                 return div().into_any_element();
             };
-            if let Some(node) = app.sessions_rows.get(index - 1) {
+            let mut row_index = index - 1;
+            if let Some(first) = app.sessions_counts.first_unattached {
+                if row_index == first {
+                    let action = if app.sessions_other_workers_open {
+                        "Hide"
+                    } else {
+                        "Show"
+                    };
+                    return button(
+                        "sessions-other-workers",
+                        format!(
+                            "{action} other workers · {}",
+                            app.sessions_counts.unattached
+                        ),
+                    )
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .w_full()
+                    .on_click(window.listener_for(&entity, |app, _, _, cx| {
+                        app.sessions_other_workers_open = !app.sessions_other_workers_open;
+                        app.sessions_signature = None;
+                        cx.notify();
+                    }))
+                    .into_any_element();
+                }
+                if row_index > first {
+                    row_index -= 1;
+                }
+            }
+            if let Some(node) = app.sessions_rows.get(row_index) {
                 #[cfg(all(target_os = "ios", target_abi = "sim"))]
                 scroll_test::record_row(index);
                 app.session_row(index, store, node, &entity, window, cx)
@@ -10857,14 +10899,14 @@ impl Mobile {
                         && row.id != parent
                         && row.cwd == scope.project
                         && store.has_capability(&row.id, "open")
-                        && (store
-                            .origin(&row.id)
-                            .is_some_and(|origin| origin.is_local_worker_of(scope, parent))
-                            || (row.parent_thread_id.as_deref() == Some(parent)
-                                && store.origin(&row.id).is_none_or(|origin| {
-                                    origin.relation != ox_desk_core::origin::Relation::Handoff
-                                        && origin.handoff.is_none()
-                                })))
+                        && self
+                            .projects_ui
+                            .thread_lineage(scope, row, store.origin(&row.id))
+                            .1
+                            .is_some_and(|lookup| {
+                                lookup.id() == Some(parent)
+                                    && lookup.resolve(scope, [(scope, ())]).is_some()
+                            })
                 })
             })
     }
@@ -10878,7 +10920,7 @@ impl Mobile {
         let local_ids: std::collections::HashSet<&str> =
             self.local_workers().map(|row| row.id.as_str()).collect();
         self.catalog
-            .host_children_of(scope, owner)
+            .host_children_of(scope, owner, self.projects_ui.history())
             .into_iter()
             .filter(|child| !(child.scope == *scope && local_ids.contains(child.id.as_str())))
             .collect()
@@ -11222,26 +11264,32 @@ impl Mobile {
         let worker_count = self.worker_count();
         let current_row = owner.and_then(|id| store?.catalog_row(id));
         let current_origin = owner.and_then(|id| store?.origin(id));
-        let current_role = current_row.map_or(Role::Lead, |row| {
-            session_tree::classify_thread(row, current_origin)
-        });
-        let parent_dest = if current_role.is_subordinate() {
-            self.scope.as_ref().and_then(|scope| {
-                session_tree::parent_destination(
+        let (current_role, lookup) = self
+            .scope
+            .as_ref()
+            .zip(current_row)
+            .map_or((Role::Lead, None), |(scope, row)| {
+                self.projects_ui.thread_lineage(scope, row, current_origin)
+            });
+        let parent_dest = self
+            .scope
+            .as_ref()
+            .zip(lookup.as_ref())
+            .and_then(|(scope, lookup)| {
+                session_tree::parent_destination_for(
                     scope,
-                    current_origin,
-                    current_row.and_then(|row| row.parent_thread_id.as_deref()),
+                    lookup,
                     |pid| {
                         store
-                            .and_then(|s| s.threads().iter().find(|t| t.id == pid))
+                            .and_then(|s| s.catalog_row(pid))
                             .map(|t| t.title().to_owned())
                     },
-                    |sc, pid| self.catalog.title_for(sc, pid),
+                    |lookup| {
+                        self.catalog
+                            .resolve_parent(scope, lookup, self.projects_ui.history())
+                    },
                 )
-            })
-        } else {
-            None
-        };
+            });
         #[cfg(target_os = "android")]
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
         #[cfg(target_os = "android")]

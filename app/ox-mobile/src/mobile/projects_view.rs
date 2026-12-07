@@ -12,10 +12,11 @@ use super::{
 use crate::{
     arcade::{self, Palette, Tone},
     catalog,
-    defined_projects::{self as defined, Recent, RulesDraft},
+    defined_projects::{self as defined, Recent, RecentRow, RulesDraft},
     keyboard_on_tap,
     new_thread_route::{self as new_thread, Start},
     remote, route_picker,
+    session_tree::{self, FoldState, ParentLookup, Role, TreeRow},
 };
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -179,12 +180,16 @@ pub(super) struct ProjectsUi {
     /// The folder "Add folder to project…" adds.
     joining: Option<PathBuf>,
     history: Vec<(Scope, SessionView)>,
+    /// Only sessions with lineage evidence need an index alongside the saved catalog.
+    saved_lineage: HashMap<Scope, HashMap<String, (Role, Option<ParentLookup>)>>,
     home_list: super::scroll_rows::ScrollRows<HomeKey>,
     home_rows: Option<HomeRows>,
     /// De-duplicated and ordered once per catalog/history revision. A keystroke
     /// only rebuilds the visible indexes into these host-local sessions.
     activity_revision: Option<u64>,
     activity: Vec<Recent>,
+    fold: FoldState,
+    show_other_workers: bool,
     project_list: super::scroll_rows::ScrollRows<HomeKey>,
     project_rows: Option<ProjectRows>,
     history_state: History,
@@ -214,19 +219,15 @@ enum HomeKey {
 struct ProjectRows {
     project: String,
     revision: u64,
-    rows: Vec<ProjectRow>,
+    rows: Vec<RecentRow>,
 }
 
-enum ProjectRow {
-    Section(&'static str, usize),
-    Thread(Recent),
-}
-
-impl ProjectRow {
+impl RecentRow {
     fn key(&self) -> HomeKey {
         match self {
             Self::Section(label, _) => HomeKey::Section(label),
-            Self::Thread(thread) => HomeKey::Recent(thread.scope.clone(), thread.id.clone()),
+            Self::Thread(node) => HomeKey::Recent(node.key.0.clone(), node.key.1.clone()),
+            Self::OtherWorkers(_) => HomeKey::Section("OTHER WORKERS"),
         }
     }
 }
@@ -234,7 +235,8 @@ impl ProjectRow {
 struct HomeRows {
     revision: u64,
     rows: Vec<HomeRow>,
-    first_recent: usize,
+    /// Starts of lead families so paging never cuts off an expanded worker.
+    family_starts: Vec<usize>,
     query: gpui::SharedString,
 }
 
@@ -243,20 +245,17 @@ enum HomeRow {
     Project(Project, catalog::ProjectStatus),
     Folder(PathBuf, catalog::ProjectStatus),
     Activity,
-    Recent(usize),
+    Recent(RecentRow),
 }
 
 impl HomeRow {
-    fn key(&self, activity: &[Recent]) -> HomeKey {
+    fn key(&self) -> HomeKey {
         match self {
             Self::Section(label, _) => HomeKey::Section(label),
             Self::Project(project, _) => HomeKey::Project(project.id.clone()),
             Self::Folder(path, _) => HomeKey::Folder(path.clone()),
             Self::Activity => HomeKey::Section("ACTIVITY"),
-            Self::Recent(index) => {
-                let recent = &activity[*index];
-                HomeKey::Recent(recent.scope.clone(), recent.id.clone())
-            }
+            Self::Recent(row) => row.key(),
         }
     }
 }
@@ -267,9 +266,66 @@ impl ProjectsUi {
         &mut self,
         history: Vec<(Scope, SessionView)>,
     ) -> gpui::ListState {
-        self.history = history;
-        self.invalidate_lists();
+        self.replace_history(history);
         self.project_list.list.clone()
+    }
+
+    fn replace_history(&mut self, rows: Vec<(Scope, SessionView)>) {
+        self.saved_lineage.clear();
+        for (scope, row) in &rows {
+            let (role, origin) = session_tree::classify_session(row);
+            if role.is_subordinate() || origin.is_some() {
+                let parent = session_tree::parent_lookup(
+                    scope,
+                    origin.as_ref(),
+                    session_tree::session_parent_id(row),
+                );
+                let entries = self.saved_lineage.entry(scope.clone()).or_default();
+                let handoff = role == Role::Lead;
+                if entries.get(&row.id).is_none_or(|(old, link)| {
+                    defined::lineage_priority(role, parent.as_ref(), handoff)
+                        > defined::lineage_priority(*old, link.as_ref(), *old == Role::Lead)
+                }) {
+                    entries.insert(row.id.clone(), (role, parent));
+                }
+            }
+        }
+        self.history = rows;
+        self.invalidate_lists();
+    }
+
+    pub(super) fn thread_lineage(
+        &self,
+        scope: &Scope,
+        row: &ox_desk_core::store::ThreadRow,
+        origin: Option<&ox_desk_core::origin::Origin>,
+    ) -> (Role, Option<ParentLookup>) {
+        let role = session_tree::classify_thread(row, origin);
+        let parent = session_tree::parent_lookup(scope, origin, row.parent_thread_id.as_deref());
+        if let Some((saved, link)) = self
+            .saved_lineage
+            .get(scope)
+            .and_then(|rows| rows.get(&row.id))
+            && defined::lineage_priority(*saved, link.as_ref(), *saved == Role::Lead)
+                > defined::lineage_priority(
+                    role,
+                    parent.as_ref(),
+                    origin.is_some() && role == Role::Lead,
+                )
+        {
+            (*saved, link.clone())
+        } else {
+            (role, parent)
+        }
+    }
+
+    pub(super) fn history(&self) -> &[(Scope, SessionView)] {
+        &self.history
+    }
+
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(super) fn fixture_activity(&self) -> &[Recent] {
+        &self.activity
     }
 
     pub(super) fn invalidate_lists(&mut self) {
@@ -393,8 +449,10 @@ impl Mobile {
                 }
                 match result {
                     Ok(rows) => {
-                        app.projects_ui.history = rows;
-                        app.projects_ui.invalidate_lists();
+                        app.projects_ui.replace_history(rows);
+                        app.catalog.invalidate_rows();
+                        app.conversation_worker_count.set(None);
+                        app.sessions_signature = None;
                         app.projects_ui.history_state = History::Ready;
                     }
                     Err(error) => {
@@ -416,10 +474,67 @@ impl Mobile {
         self.catalog.recent().into_iter().chain(history)
     }
 
-    fn home_activity(&self) -> Vec<Recent> {
-        let mut activity = defined::recent_activity(self.recent_sessions());
-        activity.sort_by_key(|thread| std::cmp::Reverse(thread.status.rank()));
-        activity
+    fn sync_recent_activity(&mut self) {
+        let revision = self.catalog.data_revision();
+        if self.projects_ui.activity_revision != Some(revision) {
+            self.projects_ui.activity = defined::recent_activity(self.recent_sessions());
+            self.projects_ui.activity_revision = Some(revision);
+        }
+    }
+
+    fn recent_rows(&self, project: Option<&str>, query: &str) -> Vec<RecentRow> {
+        let ui = &self.projects_ui;
+        defined::recent_rows(
+            &ui.activity,
+            self.defined(),
+            project,
+            query,
+            &ui.fold,
+            ui.show_other_workers,
+        )
+    }
+
+    pub(super) fn toggle_recent_branch(
+        &mut self,
+        key: (Scope, String),
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_ui.fold.toggle(key, expanded);
+        self.rebuild_recent_rows(cx);
+    }
+
+    fn rebuild_recent_rows(&mut self, cx: &mut Context<Self>) {
+        self.projects_ui.home_rows = None;
+        self.projects_ui.project_rows = None;
+        cx.notify();
+    }
+
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(super) fn fixture_recent_rows(&self) -> Vec<(String, usize)> {
+        let session = |row: &RecentRow| match row {
+            RecentRow::Thread(node) => Some((node.key.1.clone(), node.depth)),
+            _ => None,
+        };
+        match self.screen {
+            Screen::Projects => self
+                .shown_home_rows()
+                .0
+                .iter()
+                .filter_map(|row| match row {
+                    HomeRow::Recent(row) => session(row),
+                    _ => None,
+                })
+                .collect(),
+            Screen::Project => self
+                .projects_ui
+                .project_rows
+                .iter()
+                .flat_map(|p| &p.rows)
+                .filter_map(session)
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Open a project's hub. One-folder and multi-folder projects behave the
@@ -1078,11 +1193,8 @@ impl Mobile {
 
     /// Home on a host that stores projects.
     pub(super) fn home_screen(&mut self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        self.sync_recent_activity();
         let revision = self.catalog.data_revision();
-        if self.projects_ui.activity_revision != Some(revision) {
-            self.projects_ui.activity = self.home_activity();
-            self.projects_ui.activity_revision = Some(revision);
-        }
         let query = &self.catalog.query;
         let cached = self.projects_ui.home_rows.as_ref();
         let changed_query = cached.is_some_and(|rows| rows.query != *query);
@@ -1147,24 +1259,17 @@ impl Mobile {
             };
             let mut rows = rows;
             rows.push(HomeRow::Activity);
-            let first_recent = rows.len();
-            rows.extend(self.projects_ui.activity.iter().enumerate().filter_map(
-                |(index, thread)| {
-                    // Workers normally live under their lead in Activity. A search can
-                    // find a worker directly, including one loaded from host history.
-                    let visible = if needle.is_empty() {
-                        !thread.role.is_subordinate()
-                            || thread.status == catalog::ProjectStatus::NeedsApproval
-                    } else {
-                        thread.matches(needle, self.defined())
-                    };
-                    visible.then_some(HomeRow::Recent(index))
-                },
-            ));
+            let mut family_starts = Vec::new();
+            for row in self.recent_rows(None, needle) {
+                if row.starts_family() {
+                    family_starts.push(rows.len());
+                }
+                rows.push(HomeRow::Recent(row));
+            }
             self.projects_ui.home_rows = Some(HomeRows {
                 revision,
                 rows,
-                first_recent,
+                family_starts,
                 query: query.clone(),
             });
             self.sync_home_list();
@@ -1187,24 +1292,21 @@ impl Mobile {
     }
 
     fn shown_home_rows(&self) -> (&[HomeRow], usize) {
-        let Some(HomeRows {
-            rows, first_recent, ..
-        }) = &self.projects_ui.home_rows
-        else {
+        let Some(home) = &self.projects_ui.home_rows else {
             return (&[], 0);
         };
-        let recent = rows.len() - first_recent;
-        let shown = defined::recent_shown(recent, self.projects_ui.shown);
-        (&rows[..first_recent + shown], recent - shown)
+        let families = home.family_starts.len();
+        let shown = defined::recent_shown(families, self.projects_ui.shown);
+        let end = home
+            .family_starts
+            .get(shown)
+            .copied()
+            .unwrap_or(home.rows.len());
+        (&home.rows[..end], families - shown)
     }
 
     fn sync_home_list(&mut self) {
-        let keys = self
-            .shown_home_rows()
-            .0
-            .iter()
-            .map(|row| row.key(&self.projects_ui.activity))
-            .collect();
+        let keys = self.shown_home_rows().0.iter().map(HomeRow::key).collect();
         self.projects_ui.home_list.replace(keys);
     }
 
@@ -1276,15 +1378,9 @@ impl Mobile {
                                 .children(self.home_routine_activity(entity, window))
                         })
                         .into_any_element(),
-                    HomeRow::Recent(recent) => self
-                        .recent_row(
-                            index,
-                            &self.projects_ui.activity[*recent],
-                            entity,
-                            window,
-                            cx,
-                        )
-                        .into_any_element(),
+                    HomeRow::Recent(row) => {
+                        self.recent_list_row(row, index, None, entity, window, cx)
+                    }
                 })
                 .into_any_element();
         }
@@ -1434,6 +1530,89 @@ impl Mobile {
             );
         }
         view
+    }
+
+    fn recent_list_row(
+        &self,
+        row: &RecentRow,
+        index: usize,
+        project: Option<&Project>,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let palette = Palette::get(cx);
+        let searching = project.is_none() && !self.catalog.query.trim().is_empty();
+        match row {
+            RecentRow::Section(label, count) => {
+                arcade::section_rule(palette, format!("{label} · {count}"), cx).into_any_element()
+            }
+            RecentRow::OtherWorkers(count) => {
+                let caption = format!("Other workers · {count}");
+                if searching {
+                    return arcade::section_rule(palette, caption, cx).into_any_element();
+                }
+                let arrow = if self.projects_ui.show_other_workers {
+                    "▾"
+                } else {
+                    "▸"
+                };
+                button("other-workers", format!("{arrow} {caption}"))
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(window.listener_for(entity, |app, _, _, cx| {
+                        app.projects_ui.show_other_workers = !app.projects_ui.show_other_workers;
+                        app.rebuild_recent_rows(cx);
+                    }))
+                    .into_any_element()
+            }
+            RecentRow::Thread(node) => {
+                let recent = &self.projects_ui.activity[node.item];
+                let card = if let Some(project) = project {
+                    self.hub_thread_row(
+                        index,
+                        recent,
+                        project.folders.len() > 1,
+                        entity,
+                        window,
+                        cx,
+                    )
+                } else {
+                    self.recent_row(index, recent, entity, window, cx)
+                        .into_any_element()
+                };
+                let TreeRow {
+                    depth,
+                    rollup,
+                    expanded,
+                    ..
+                } = node;
+                let indent = if node.role.is_subordinate() {
+                    (*depth).clamp(1, 3)
+                } else {
+                    0
+                };
+                column()
+                    .pl(px(12. * indent as f32))
+                    .child(card)
+                    .when(rollup.children > 0, |col| {
+                        let label = rollup.branch_label(*expanded);
+                        if searching {
+                            return col.child(arcade::eyebrow(palette, Tone::Muted, label, cx));
+                        }
+                        let key = node.key.clone();
+                        let expanded = *expanded;
+                        col.child(
+                            button(("recent-workers", index), label)
+                                .ghost()
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                                    app.toggle_recent_branch(key.clone(), expanded, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
     }
 
     fn recent_row(
@@ -1848,36 +2027,6 @@ impl Mobile {
         self.find_project(id)?.folders.first().cloned()
     }
 
-    /// Every live and historical thread belonging to `project`, across all its
-    /// folders, newest first. The live catalog's row wins over history.
-    pub(super) fn project_threads(&self, project: &Project) -> Vec<Recent> {
-        let defined = self.defined();
-        let mut kept: HashMap<(Scope, String), Recent> = HashMap::new();
-        for row in self.recent_sessions() {
-            if projects::owner(defined, &row.scope.project)
-                .is_none_or(|owner| owner.id != project.id)
-            {
-                continue;
-            }
-            let key = (row.scope.clone(), row.id.clone());
-            match kept.get(&key) {
-                Some(old) if old.live && !row.live => {}
-                Some(old) if old.live == row.live && old.updated_at >= row.updated_at => {}
-                _ => {
-                    kept.insert(key, row);
-                }
-            }
-        }
-        let mut rows: Vec<_> = kept.into_values().collect();
-        rows.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.title.cmp(&b.title))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        rows
-    }
-
     /// Start a fresh draft in the project's primary folder on the standard or
     /// default route, without a route-picker detour when one is known.
     fn start_project_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1899,7 +2048,9 @@ impl Mobile {
         index: usize,
         recent: &Recent,
         several_folders: bool,
-        cx: &mut Context<Self>,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
     ) -> gpui::AnyElement {
         let palette = Palette::get(cx);
         let pending = self.catalog.pending().is_some();
@@ -1924,7 +2075,7 @@ impl Mobile {
             .when_some(recent.role_caption(), |card, caption| {
                 card.child(arcade::eyebrow(palette, Tone::Muted, caption, cx))
             })
-            .on_click(cx.listener(move |app, _, window, cx| {
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
                 if !disabled {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                     app.open_catalog_row(opened.scope.clone(), opened.id.clone(), window, cx);
@@ -1976,6 +2127,7 @@ impl Mobile {
     }
 
     pub(super) fn project_screen(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.sync_recent_activity();
         let palette = Palette::get(cx);
         let Some(project) = self
             .projects_ui
@@ -2002,22 +2154,7 @@ impl Mobile {
             .as_ref()
             .is_none_or(|cached| cached.project != project.id || cached.revision != revision)
         {
-            let mut groups = [Vec::new(), Vec::new(), Vec::new()];
-            for thread in self.project_threads(project) {
-                let group = match thread.status {
-                    defined::Status::NeedsApproval => 0,
-                    defined::Status::Live => 1,
-                    defined::Status::Idle => 2,
-                };
-                groups[group].push(thread);
-            }
-            let mut rows = Vec::new();
-            for (label, threads) in ["NEEDS YOU", "LIVE", "RECENT"].into_iter().zip(groups) {
-                if !threads.is_empty() {
-                    rows.push(ProjectRow::Section(label, threads.len()));
-                    rows.extend(threads.into_iter().map(ProjectRow::Thread));
-                }
-            }
+            let rows = self.recent_rows(Some(&project.id), "");
             let cached = ProjectRows {
                 project: project.id.clone(),
                 revision,
@@ -2025,23 +2162,28 @@ impl Mobile {
             };
             self.projects_ui
                 .project_list
-                .replace(cached.rows.iter().map(ProjectRow::key).collect());
+                .replace(cached.rows.iter().map(RecentRow::key).collect());
             self.projects_ui.project_rows = Some(cached);
         }
         let entity = cx.weak_entity();
         mobile_list(
             self.projects_ui.project_list.list.clone(),
-            move |index, _, cx| {
+            move |index, window, cx| {
                 let Some(entity) = entity.upgrade() else {
                     return div().into_any_element();
                 };
-                entity.update(cx, |app, cx| app.project_row(index, cx))
+                entity.update(cx, |app, cx| app.project_row(index, window, cx))
             },
         )
         .into_any_element()
     }
 
-    fn project_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn project_row(
+        &self,
+        index: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let Some(cached) = &self.projects_ui.project_rows else {
             return div().into_any_element();
         };
@@ -2053,13 +2195,12 @@ impl Mobile {
             return self.project_controls(project, cx).pb_2().into_any_element();
         }
         let row = match cached.rows.get(index - 1) {
-            Some(ProjectRow::Section(label, count)) => {
-                arcade::section_rule(palette, format!("{label} · {count}"), cx).into_any_element()
-            }
-            Some(ProjectRow::Thread(thread)) => {
+            Some(row) => {
                 #[cfg(all(target_os = "ios", target_abi = "sim"))]
-                super::scroll_test::record_row(index);
-                self.hub_thread_row(index, thread, project.folders.len() > 1, cx)
+                if matches!(row, RecentRow::Thread(_)) {
+                    super::scroll_test::record_row(index);
+                }
+                self.recent_list_row(row, index, Some(project), &cx.entity(), window, cx)
             }
             None if cached.rows.is_empty() => arcade::card(palette)
                 .child(note(

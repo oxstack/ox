@@ -70,3 +70,7 @@ and always pair color with visible text.
   Use a crisp still frame or non-animated transition when motion is reduced.
 - **Restraint:** No scanlines, glow, gradients over content, blurred drop shadows, or
   sentence-length pixel labels. Keep uppercase monospaced labels to 1–4 words.
+
+## Session hierarchy
+
+Home, Activity and each project hub follow the [shared lead and worker rules](../../docs/design-system.md#leads-and-workers-in-session-lists). Tapping the lead opens the conversation. Its separate worker disclosure expands the nested rows and keeps the lead in place. A worker search result includes its lead even when only the child's title matches.
