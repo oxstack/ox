@@ -505,6 +505,17 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             tokio::select! {biased;
                 _=revoked.changed()=>continue,
                 _=&mut review_timeout=>{ws.send_error("Terminal review expired. Open the terminal again.").await;return;},
+                update = async {
+                    match approval.as_mut() {
+                        Some(claim) => claim.receive_preview_update().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if update.is_err() {
+                        ws.send_error("This command approval changed or is unavailable on this host.").await;
+                        return;
+                    }
+                },
                 msg=ws.recv()=>match msg{
                     Some(Message::Ping(_) | Message::Pong(_))=>continue,
                     Some(Message::Text(s)) if matches!(serde_json::from_str::<Input>(&s),Ok(Input::Run))=>break,

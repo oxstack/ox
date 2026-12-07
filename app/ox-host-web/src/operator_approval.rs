@@ -151,6 +151,11 @@ impl Approval {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Approval<S> {
+    pub(super) async fn receive_preview_update(&mut self) -> io::Result<()> {
+        bridge::line(&mut self.peer.stream, &mut self.peer.buffer).await?;
+        Ok(())
+    }
+
     /// The engine checks and removes the exact ask incarnation on the same action.
     /// Do not retry or spawn a PTY on an uncertain or negative receipt.
     pub(super) async fn decline(mut self) -> io::Result<()> {
