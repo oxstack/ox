@@ -79,6 +79,13 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
             rows::discover_provider_models(home, &id, &revision, &expected_catalog_endpoint)
                 .await?
         )),
+        Request::ProbeProvider {
+            id,
+            revision,
+            expected_base_url,
+        } => Ok(serde_json::to_value(
+            rows::probe_provider(home, &id, &revision, &expected_base_url).await?,
+        )?),
         Request::EditKey {
             revision,
             name,

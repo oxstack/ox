@@ -855,6 +855,7 @@ pub(super) async fn settings(
                 | Request::ProviderModels { .. }
                 | Request::TestProvider { .. }
                 | Request::DiscoverProviderModels { .. }
+                | Request::ProbeProvider { .. }
         ) {
             return Err(DENY);
         }
@@ -942,6 +943,10 @@ fn helper(request: Request) -> Result<Value, String> {
         Request::TestProvider { .. } => {
             let count: usize = ox::request(&companion, &path, request)?;
             Ok(json!(count))
+        }
+        Request::ProbeProvider { .. } => {
+            let result: protocol::model::ProbeResult = ox::request(&companion, &path, request)?;
+            encode(serde_json::to_value(result))
         }
         _ => Err("Unsupported settings operation".into()),
     }
