@@ -13,26 +13,29 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use tokio::{io::BufReader, net::UnixStream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, BufReader},
+    net::UnixStream,
+};
 
 const MAX_FRAMES: usize = 32;
 const MAX_SCOPES: usize = 4096;
 const MAX_ASKS: usize = 16384;
 
-pub(super) struct Approval {
-    peer: Peer,
+pub(super) struct Approval<S = UnixStream> {
+    peer: Peer<S>,
     scope: Scope,
     ask: RequestId,
     token: String,
     decline: usize,
 }
 
-struct Peer {
-    stream: BufReader<UnixStream>,
+struct Peer<S> {
+    stream: BufReader<S>,
     buffer: Vec<u8>,
 }
 
-impl Peer {
+impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
     async fn send(&mut self, frame: &Client) -> io::Result<()> {
         bridge::write(self.stream.get_mut(), frame).await
     }
@@ -146,7 +149,9 @@ impl Approval {
             executable,
         ))
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> Approval<S> {
     /// The engine checks and removes the exact ask incarnation on the same action.
     /// Do not retry or spawn a PTY on an uncertain or negative receipt.
     pub(super) async fn decline(mut self) -> io::Result<()> {
@@ -278,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn decline_requires_the_receipt_for_its_own_action() {
         for accept in [false, true] {
-            let (client, host) = UnixStream::pair().unwrap();
+            let (client, host) = tokio::io::duplex(4096);
             let approval = Approval {
                 peer: Peer {
                     stream: BufReader::new(client),
@@ -322,7 +327,12 @@ mod tests {
                 };
                 bridge::write(host.get_mut(), &receipt).await.unwrap();
             });
-            assert_eq!(approval.decline().await.is_ok(), accept);
+            let outcome = approval.decline().await;
+            if accept {
+                outcome.expect("the matching acknowledgement must claim the approval");
+            } else {
+                assert_eq!(outcome.unwrap_err().to_string(), unavailable().to_string());
+            }
             actor.await.unwrap();
         }
     }
