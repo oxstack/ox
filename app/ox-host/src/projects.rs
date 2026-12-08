@@ -7,7 +7,7 @@
 //! The same file holds the host's default route for new threads (`new_thread_route`),
 //! so it shares the projects' revision, lock and repair.
 use ox_desk_core::{
-    host_protocol::{Project, ProjectEdit},
+    host_protocol::{Project, ProjectEdit, SessionStart},
     projects as rules,
     runtime::{Route, Runtime},
     state_file::write_json,
@@ -118,6 +118,7 @@ fn legacy(path: PathBuf, resolve: bool) -> Project {
         folders: vec![path],
         pinned_at: None,
         workers: None,
+        new_session: None,
         yolo_grant_folders: Vec::new(),
     }
 }
@@ -450,6 +451,7 @@ fn apply(
                     folders,
                     pinned_at: None,
                     workers: None,
+                    new_session: None,
                     yolo_grant_folders: Vec::new(),
                 },
                 extra: Map::new(),
@@ -462,6 +464,7 @@ fn apply(
             repository: typed,
             folders,
             workers,
+            new_session,
         } => {
             let at = position(projects, &project)?;
             let p = &mut projects[at].project;
@@ -501,6 +504,10 @@ fn apply(
                         p.name
                     ));
                 }
+            }
+            if let Some(start) = new_session {
+                // `checkout` is the default, so it is stored as none.
+                p.new_session = (start != SessionStart::Checkout).then_some(start);
             }
             if let Some(workers) = workers {
                 rules::validate_workers(&workers)?;
@@ -642,6 +649,7 @@ struct Change {
     repository: Option<Option<String>>,
     folders: Option<Vec<PathBuf>>,
     workers: Option<ox_desk_core::host_protocol::ProjectWorkers>,
+    new_session: Option<SessionStart>,
 }
 fn update(project: impl Into<String>, change: Change) -> ProjectEdit {
     let Change {
@@ -649,6 +657,7 @@ fn update(project: impl Into<String>, change: Change) -> ProjectEdit {
         repository,
         folders,
         workers,
+        new_session,
     } = change;
     ProjectEdit::Update {
         project: project.into(),
@@ -656,6 +665,7 @@ fn update(project: impl Into<String>, change: Change) -> ProjectEdit {
         repository,
         folders,
         workers,
+        new_session,
     }
 }
 
@@ -672,6 +682,9 @@ const USAGE: &str = "Usage: ox host project [list [--long|--json]]
   add-folder PROJECT PATH...
   remove-folder PROJECT PATH...
   set-repo PROJECT REPO|--clear     REPO is owner/repo (GitHub) or a Git URL
+  new-session PROJECT checkout|worktree
+                                    where a new session starts: the project's own
+                                    folder, or a Git worktree made for that session
   pin PROJECT | unpin PROJECT
   delete PROJECT                    forget the project; files and sessions stay
   repair                            make an unreadable projects file usable again;
@@ -894,6 +907,38 @@ fn cli_with(dir: &Path, args: &[String], runnable: Runnable) -> io::Result<()> {
                 },
             )))
         }),
+        ["new-session", project, start] => {
+            let start = match *start {
+                "checkout" => SessionStart::Checkout,
+                "worktree" => SessionStart::Worktree,
+                other => {
+                    return Err(io::Error::other(format!(
+                        "Choose checkout or worktree, not {other}."
+                    )));
+                }
+            };
+            let id = find(&read(dir)?, project)?.id;
+            let saved = edit_at(
+                dir,
+                update(
+                    id,
+                    Change {
+                        new_session: Some(start),
+                        ..Change::default()
+                    },
+                ),
+                None,
+                runnable,
+            )?;
+            for p in saved
+                .projects
+                .iter()
+                .filter(|p| p.name == *project || p.id == *project)
+            {
+                print!("{}", summary(std::slice::from_ref(p)));
+            }
+            return Ok(());
+        }
         [action @ ("pin" | "unpin"), project] => Box::new(move |projects| {
             Ok(Some(ProjectEdit::Pin {
                 project: find(projects, project)?.id,
@@ -978,6 +1023,9 @@ fn summary(projects: &[Project]) -> String {
             out.push_str("  pinned");
         }
         out.push('\n');
+        if p.new_session == Some(SessionStart::Worktree) {
+            out.push_str("  new sessions in a worktree\n");
+        }
         if let Some(repository) = &p.repository {
             out.push_str(&format!("  repository {repository}\n"));
         }
@@ -1242,6 +1290,7 @@ mod tests {
                         repository: Some(Some("oxstack/ox".into())),
                         folders: Some(vec![ox.clone(), web.clone()]),
                         workers: Some(serde_json::from_value(json!({"future": 1})).unwrap()),
+                        ..Change::default()
                     },
                 ),
             )
@@ -1417,6 +1466,56 @@ mod tests {
         run(&["delete", "Both"]).unwrap();
         assert!(read(&state).unwrap().is_empty());
         assert!(run(&["bogus"]).is_err());
+    }
+
+    #[test]
+    fn a_project_records_where_new_sessions_start() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let run = |args: &[&str]| {
+            cli(
+                &state,
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        run(&["create", "OX", ox.to_str().unwrap()]).unwrap();
+        let id = read(&state).unwrap()[0].id.clone();
+        run(&["new-session", "OX", "worktree"]).unwrap();
+        assert_eq!(
+            read(&state).unwrap()[0].new_session,
+            Some(SessionStart::Worktree)
+        );
+        assert!(summary(&read(&state).unwrap()).contains("new sessions in a worktree"));
+        assert!(run(&["new-session", "OX", "somewhere"]).is_err());
+        run(&["new-session", "OX", "checkout"]).unwrap();
+        assert_eq!(read(&state).unwrap()[0].new_session, None);
+        // The setting survives a save of unrelated fields.
+        edit(
+            &state,
+            update(
+                &id,
+                Change {
+                    new_session: Some(SessionStart::Worktree),
+                    ..Change::default()
+                },
+            ),
+        )
+        .unwrap();
+        edit(
+            &state,
+            update(
+                &id,
+                Change {
+                    name: Some("OX app".into()),
+                    ..Change::default()
+                },
+            ),
+        )
+        .unwrap();
+        let saved = read(&state).unwrap().remove(0);
+        assert_eq!(saved.name, "OX app");
+        assert_eq!(saved.new_session, Some(SessionStart::Worktree));
     }
 
     #[test]

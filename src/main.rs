@@ -47,6 +47,7 @@ mod worker_checkout;
 mod worker_cli;
 mod worker_placement;
 mod workers;
+mod worktree_cli;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -209,6 +210,9 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     }
     if args.first().is_some_and(|arg| arg == "memory") {
         return memory_cli::run(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "worktree") {
+        return worktree_cli::run(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "update") {
         return update::run(&args[1..]).await;
@@ -537,7 +541,7 @@ const NO_PROVIDER: &str = "no ox API provider configured. Run `ox setup` to add 
 
 const OX_COMMANDS: &[&str] = &[
     "setup", "doctor", "provider", "serve", "update", "weather", "login", "help", "codex",
-    "claude", "browser", "opencode", "routine",
+    "claude", "browser", "opencode", "routine", "worktree",
 ];
 /// Stock Codex subcommands that `ox <word>` forwards unchanged.
 const CODEX_COMMANDS: &[&str] = &[

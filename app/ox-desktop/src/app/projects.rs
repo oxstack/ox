@@ -47,6 +47,8 @@ pub(crate) struct TreeStart {
     /// The defined project whose folder this is. Its folders open whatever repository
     /// the project records, as on the Projects page.
     pub defined: Option<String>,
+    /// Start in a fresh Git worktree of this checkout instead of the checkout itself.
+    pub worktree: bool,
     pub route: Route,
 }
 impl TreeStart {
@@ -287,6 +289,33 @@ impl Workspace {
                     .flat_map(|(host, p)| p.folders.iter().map(move |f| (host, f)))
                     .filter_map(|(host, folder)| self.choice(host, folder, None, cx))
                     .collect();
+                // A session in a worktree runs in a checkout inside the project's folder.
+                // Offer each one so a new session can join an existing worktree, and so
+                // an unarchived thread can open where it lives.
+                let folders: Vec<(Option<String>, PathBuf)> = row
+                    .members
+                    .iter()
+                    .flat_map(|(host, p)| p.folders.iter().map(move |f| (host.clone(), f.clone())))
+                    .collect();
+                for (host, entry) in &self.inventory {
+                    let inv = entry.read(cx);
+                    for checkout in inv.directory.iter().flat_map(|d| &d.checkouts) {
+                        let owned = folders.iter().any(|(folder_host, folder)| {
+                            folder_host == host
+                                && folder != &checkout.path
+                                && ox_desk_core::projects::contains(folder, &checkout.path)
+                        });
+                        let known = choices
+                            .iter()
+                            .any(|c| c.checkout.path == checkout.path && &c.checkout.host == host);
+                        if owned
+                            && !known
+                            && let Some(c) = self.choice(host, &checkout.path, None, cx)
+                        {
+                            choices.push(c);
+                        }
+                    }
+                }
                 if let crate::defined::RowKey::Repository(repo) = &row.key {
                     for (host, entry) in &self.inventory {
                         let inv = entry.read(cx);
@@ -326,6 +355,7 @@ impl Workspace {
             host_name: self.host_name(&host, cx),
             routes: defined.routes.clone(),
             worker_rules: defined.worker_rules,
+            worktrees: defined.worktrees,
             others: defined.projects.clone(),
             revision: defined.revision,
         };
@@ -470,7 +500,7 @@ impl Workspace {
             let result = task.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 match result {
-                    Ok(path) => s.open_scratch(host, path, route, w, cx),
+                    Ok(path) => s.open_new_checkout(host, path, route, w, cx),
                     Err(e) => s.error = Some(e.to_string()),
                 }
                 cx.notify();
@@ -478,7 +508,9 @@ impl Workspace {
         })
         .detach();
     }
-    fn open_scratch(
+    /// Open a checkout the host just made (a scratch folder or a session's worktree) as
+    /// a new draft.
+    fn open_new_checkout(
         &mut self,
         host: Option<String>,
         path: PathBuf,
@@ -623,6 +655,10 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if start.worktree {
+            self.start_worktree_session(start, w, cx);
+            return;
+        }
         let key = start.key();
         let choice = Choice {
             checkout: start.checkout.clone(),
@@ -638,6 +674,34 @@ impl Workspace {
                 Some("This checkout or route changed. Choose an available project.".into());
             cx.notify();
         }
+    }
+    /// Make a fresh Git worktree on the host and open a draft in it. One session per
+    /// worktree, started from the source checkout's committed HEAD.
+    fn start_worktree_session(
+        &mut self,
+        start: &TreeStart,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inventory.get(&start.checkout.host).cloned() else {
+            return;
+        };
+        let link = entry.read(cx).link.clone();
+        let source = start.checkout.path.clone();
+        let host = start.checkout.host.clone();
+        let route = start.route.clone();
+        let task = cx.background_spawn(async move { link.new_worktree(&source, None) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                match result {
+                    Ok(path) => s.open_new_checkout(host, path, route, w, cx),
+                    Err(e) => s.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     pub(super) fn pick_for_workbench(
         &mut self,
@@ -798,27 +862,85 @@ impl Workspace {
             Ok(remote) => {
                 let route = choice.route.expect("validated project route");
                 let Checkout { host, path } = choice.checkout;
-                if let Some(remote) = remote
-                    && !self.hosts.contains_key(&remote.id)
-                {
-                    self.show_project(remote, path.clone(), route.clone(), w, cx);
+                // The Projects page is another way to start a session, so it follows
+                // the project's policy too; a checkout already inside `.worktrees`
+                // is an existing worktree the person chose to join.
+                let policy = self
+                    .inventory
+                    .get(&host)
+                    .and_then(|entry| entry.read(cx).defined.as_ref())
+                    .and_then(|d| ox_desk_core::projects::owner(&d.projects, &path))
+                    .is_some_and(|p| {
+                        p.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
+                    });
+                let isolated = path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .is_some_and(|name| name == ".worktrees");
+                if policy && !isolated {
+                    let host_name = choice.host_name.clone();
+                    let link = self
+                        .inventory
+                        .get(&host)
+                        .map(|entry| entry.read(cx).link.clone());
+                    let source = path.clone();
+                    let task = cx.background_spawn(async move {
+                        match link {
+                            Some(link) => link.new_worktree(&source, None),
+                            None => Err(std::io::Error::other(
+                                "The host pairing changed. Choose the host again.",
+                            )),
+                        }
+                    });
+                    cx.spawn_in(w, async move |this, cx| {
+                        let result = task.await;
+                        let _ = this.update_in(cx, |s, w, cx| {
+                            match result {
+                                Ok(path) => s.open_draft(host, remote, path, route, w, cx),
+                                Err(error) => {
+                                    s.error = Some(format!("{host_name}: {error}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    return;
                 }
-                let view = match &host {
-                    None => self.local.clone(),
-                    Some(id) => self.hosts.get(id).cloned(),
-                };
-                if let Some(view) = view {
-                    self.set_active(host);
-                    self.page = None;
-                    self.settings = None;
-                    view.update(cx, |h, cx| h.new_project_draft(path.clone(), route, w, cx));
-                    self.remember_project(&path, cx);
-                } else if let Some(picker) = &mut self.chooser {
-                    picker.error = Some("The host pairing changed. Choose the host again.".into());
-                }
+                self.open_draft(host, remote, path, route, w, cx);
             }
         }
         cx.notify();
+    }
+    /// Open a draft in `path`, on `route`, for the chosen host. A paired host this
+    /// desktop has not opened yet is registered first.
+    fn open_draft(
+        &mut self,
+        host: Option<String>,
+        remote: Option<crate::platform::hosts::SavedHost>,
+        path: PathBuf,
+        route: Route,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(remote) = remote
+            && !self.hosts.contains_key(&remote.id)
+        {
+            self.show_project(remote, path.clone(), route.clone(), w, cx);
+        }
+        let view = match &host {
+            None => self.local.clone(),
+            Some(id) => self.hosts.get(id).cloned(),
+        };
+        if let Some(view) = view {
+            self.set_active(host);
+            self.page = None;
+            self.settings = None;
+            view.update(cx, |h, cx| h.new_project_draft(path.clone(), route, w, cx));
+            self.remember_project(&path, cx);
+        } else if let Some(picker) = &mut self.chooser {
+            picker.error = Some("The host pairing changed. Choose the host again.".into());
+        }
     }
     fn cancel_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(focus) = self.chooser.take().and_then(|p| p.previous_focus) {
@@ -1313,6 +1435,7 @@ mod tests {
             host_name: "Studio".into(),
             repository: repository.map(str::to_owned),
             defined: defined.map(str::to_owned),
+            worktree: false,
             route: Route::CODEX_SUBSCRIPTION,
         };
         let chosen = choice(checkout.clone());

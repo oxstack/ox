@@ -25,6 +25,9 @@ pub(crate) struct Defined {
     pub routes: Vec<ox_desk_core::store::Route>,
     /// The host starts threads in a new folder of their own (`host_protocol::SCRATCH`).
     pub scratch: bool,
+    /// The host makes Git worktrees for sessions (`host_protocol::WORKTREES`) and stores
+    /// where a project's new sessions start.
+    pub worktrees: bool,
     /// Why the host cannot read its projects file, as its sentence for the user.
     pub error: Option<String>,
     /// The host can repair that file (`host_protocol::PROJECTS_REPAIR`).
@@ -265,6 +268,7 @@ impl Defined {
             worker_rules: has(WORKER_RULES),
             routes: directory.routes,
             scratch: has(ox_desk_core::host_protocol::SCRATCH),
+            worktrees: has(ox_desk_core::host_protocol::WORKTREES),
             error: directory.projects_error,
             repair: has(ox_desk_core::host_protocol::PROJECTS_REPAIR),
             revision: directory.projects_revision,
@@ -598,6 +602,7 @@ fn with_folders(project: &Project, folders: Vec<PathBuf>) -> ProjectEdit {
         repository: None,
         folders: Some(folders),
         workers: None,
+        new_session: None,
     }
 }
 
@@ -616,6 +621,7 @@ pub(crate) fn add_folders(project: &Project, added: &[PathBuf]) -> Result<Projec
 /// host's copy now; None when that changes nothing. Name and repository are sent only when
 /// the person changed them, folders as `rebase_folders` merges them, and `workers` is
 /// already merged onto the current rules by `workers::Form::rebase`.
+#[cfg(test)]
 pub(crate) fn changes(
     opened: &Project,
     current: &Project,
@@ -623,6 +629,28 @@ pub(crate) fn changes(
     repository_text: &str,
     folders: Vec<PathBuf>,
     workers: Option<ox_desk_core::host_protocol::ProjectWorkers>,
+) -> Result<Option<ProjectEdit>, String> {
+    changes_with_sessions(
+        opened,
+        current,
+        name,
+        repository_text,
+        folders,
+        workers,
+        None,
+    )
+}
+
+/// Like `changes`, and also saves where new sessions of the project start when the
+/// person changed it. `None` leaves the saved choice alone.
+pub(crate) fn changes_with_sessions(
+    opened: &Project,
+    current: &Project,
+    name: &str,
+    repository_text: &str,
+    folders: Vec<PathBuf>,
+    workers: Option<ox_desk_core::host_protocol::ProjectWorkers>,
+    new_session: Option<ox_desk_core::host_protocol::SessionStart>,
 ) -> Result<Option<ProjectEdit>, String> {
     let name = ox_desk_core::projects::name(name)?;
     let folders = rebase_folders(
@@ -642,6 +670,12 @@ pub(crate) fn changes(
             .then_some(repository),
         folders: (folders != current.folders).then_some(folders),
         workers: workers.filter(|w| *w != stored),
+        // Only a change this person made: equal to what the editor opened is not
+        // theirs to resend after another device changed it.
+        new_session: new_session.filter(|start| {
+            *start != opened.new_session.unwrap_or_default()
+                && *start != current.new_session.unwrap_or_default()
+        }),
     };
     Ok(match &edit {
         ProjectEdit::Update {
@@ -649,6 +683,7 @@ pub(crate) fn changes(
             repository: None,
             folders: None,
             workers: None,
+            new_session: None,
             ..
         } => None,
         _ => Some(edit),
@@ -693,6 +728,7 @@ pub(crate) fn fixture(id: &str, folders: &[&str]) -> Project {
         folders: folders.iter().map(PathBuf::from).collect(),
         pinned_at: None,
         workers: None,
+        new_session: None,
         yolo_grant_folders: Vec::new(),
     }
 }
@@ -700,12 +736,85 @@ pub(crate) fn fixture(id: &str, folders: &[&str]) -> Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::host_protocol::SessionStart;
 
     fn defined(projects: Vec<Project>) -> Defined {
         Defined {
             projects,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn where_new_sessions_start_is_saved_only_when_it_changed() {
+        let ox = fixture("ox", &["/w/ox"]);
+        let mut current = ox.clone();
+        current.new_session = None;
+        let edit = changes_with_sessions(
+            &ox,
+            &current,
+            "ox",
+            "",
+            current.folders.clone(),
+            None,
+            Some(SessionStart::Worktree),
+        )
+        .unwrap();
+        assert!(matches!(
+            edit,
+            Some(ProjectEdit::Update {
+                new_session: Some(SessionStart::Worktree),
+                ..
+            })
+        ));
+        // Unchanged is no edit at all.
+        current.new_session = Some(SessionStart::Worktree);
+        assert!(
+            changes_with_sessions(
+                &current,
+                &current,
+                "ox",
+                "",
+                current.folders.clone(),
+                None,
+                Some(SessionStart::Worktree),
+            )
+            .unwrap()
+            .is_none()
+        );
+        // A value this editor opened with is not resent when another device moved it.
+        let mut moved = current.clone();
+        moved.new_session = None;
+        assert!(
+            changes_with_sessions(
+                &current,
+                &moved,
+                "ox",
+                "",
+                current.folders.clone(),
+                None,
+                Some(SessionStart::Worktree),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let cleared = changes_with_sessions(
+            &current,
+            &current,
+            "ox",
+            "",
+            current.folders.clone(),
+            None,
+            Some(SessionStart::Checkout),
+        )
+        .unwrap();
+        assert!(matches!(
+            cleared,
+            Some(ProjectEdit::Update {
+                new_session: Some(SessionStart::Checkout),
+                ..
+            })
+        ));
     }
 
     #[test]

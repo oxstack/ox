@@ -9823,6 +9823,29 @@ impl Mobile {
                     cx.notify();
                 })),
             )
+            .child({
+                let confirm = preferences::load_confirm_worktree_removal();
+                button(
+                    "worktree-confirm-setting",
+                    if confirm.confirms() {
+                        "Remove worktree with local files · Ask first"
+                    } else {
+                        "Remove worktree with local files · Remove immediately"
+                    },
+                )
+                .w_full()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let next = if confirm.confirms() {
+                        preferences::ConfirmWorktreeRemoval::Immediate
+                    } else {
+                        preferences::ConfirmWorktreeRemoval::Confirm
+                    };
+                    app.error = preferences::save_confirm_worktree_removal(next)
+                        .err()
+                        .map(|_| "Could not save the worktree removal setting.".into());
+                    cx.notify();
+                }))
+            })
             .when(cfg!(debug_assertions), |card| {
                 card.child(
                     button("settings-input-test", "Input test")

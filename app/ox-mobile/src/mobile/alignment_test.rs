@@ -44,6 +44,7 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
             folders: vec!["/work/ox".into()],
             pinned_at: None,
             workers: None,
+            new_session: None,
             yolo_grant_folders: Vec::new(),
         }]
     } else {

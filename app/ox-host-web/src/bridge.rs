@@ -391,6 +391,43 @@ impl Access {
             // Project edits are, so they travel as signed settings requests
             // (`project_edits.rs`) and `invalid` answers this frame with where to send it.
             Client::NewScratch { id } if self.ready && id.len() <= 96 && !id.is_empty() => true,
+            // A worktree is a session's checkout, like a scratch folder: not configuration.
+            // The host records the path before it answers, so the client's next
+            // connection lists it in the Hello and may subscribe to it.
+            Client::NewWorktree { id, project, name }
+                if self.ready
+                    && !id.is_empty()
+                    && id.len() <= 96
+                    && name.as_ref().is_none_or(|n| n.len() <= 128) =>
+            {
+                self.projects.contains(project)
+                    || app
+                        .discovered
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| &s.project == project)
+            }
+            Client::Worktrees { id, project } if self.ready && !id.is_empty() && id.len() <= 96 => {
+                self.projects.contains(project)
+                    || app
+                        .discovered
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| &s.project == project)
+            }
+            Client::RemoveWorktree {
+                id, project, path, ..
+            } if self.ready && !id.is_empty() && id.len() <= 96 && !path.as_os_str().is_empty() => {
+                self.projects.contains(project)
+                    || app
+                        .discovered
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| &s.project == project)
+            }
             Client::ReadWorkspaceFile {
                 id,
                 project,
@@ -747,6 +784,7 @@ mod tests {
                     yolo_grant: Some(true),
                     ..Default::default()
                 }),
+                new_session: None,
             },
             revision: None,
         };
@@ -844,6 +882,46 @@ mod tests {
         // OpenCode runs on an API route, which the host validates at launch like any other.
         assert!(a.permit(&app, &opencode));
         assert!(a.invalid(&app, &opencode).is_none());
+        // A worktree of a listed project needs no signed request: it is a checkout.
+        assert!(a.permit(
+            &app,
+            &Client::NewWorktree {
+                id: "w1".into(),
+                project: scope.project.clone(),
+                name: Some("fix".into()),
+            }
+        ));
+        assert!(a.permit(
+            &app,
+            &Client::Worktrees {
+                id: "w2".into(),
+                project: scope.project.clone(),
+            }
+        ));
+        assert!(a.permit(
+            &app,
+            &Client::RemoveWorktree {
+                id: "w3".into(),
+                project: scope.project.clone(),
+                path: scope.project.join(".worktrees/fix"),
+                force: false,
+            }
+        ));
+        assert!(!a.permit(
+            &app,
+            &Client::NewWorktree {
+                id: "w4".into(),
+                project: "/elsewhere".into(),
+                name: None,
+            }
+        ));
+        assert!(!a.permit(
+            &app,
+            &Client::Worktrees {
+                id: "".into(),
+                project: scope.project.clone(),
+            }
+        ));
         assert!(!a.permit(
             &app,
             &Client::Subscribe {

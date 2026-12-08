@@ -154,6 +154,31 @@ impl Preferences {
                 }),
             ));
         }
+        let confirm = self.confirm_worktree_removal;
+        view = view.child(super::layout::field(
+            p,
+            "Remove a worktree holding local files",
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(super::rail::segmented_button(
+                    p,
+                    "worktree-confirm-ask",
+                    "Ask first",
+                    confirm,
+                    !confirm,
+                    cx.listener(|s, _, _, cx| s.set_confirm_worktree_removal(true, cx)),
+                ))
+                .child(super::rail::segmented_button(
+                    p,
+                    "worktree-confirm-immediate",
+                    "Remove immediately",
+                    !confirm,
+                    confirm,
+                    cx.listener(|s, _, _, cx| s.set_confirm_worktree_removal(false, cx)),
+                )),
+        ));
         if let Some(route) = self.new_threads.failed_route.clone() {
             view = view.child(crate::kit::button(
                 p,
@@ -165,5 +190,14 @@ impl Preferences {
             ));
         }
         view
+    }
+
+    /// Ask before removing a worktree that holds uncommitted or ignored files.
+    fn set_confirm_worktree_removal(&mut self, confirm: bool, cx: &mut Context<Self>) {
+        self.confirm_worktree_removal = confirm;
+        self.local_error = crate::workspace_state::set_confirm_worktree_removal(confirm)
+            .err()
+            .map(|e| (e.to_string(), "worktree-confirm-error"));
+        cx.notify();
     }
 }

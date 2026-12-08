@@ -240,6 +240,26 @@ impl Host {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A project that starts new sessions in a worktree does so from every entry
+        // point, not only the sidebar's "+". A checkout this flow already made is
+        // opened as it is when the chosen route reaches here.
+        let isolated = folder
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == ".worktrees");
+        let worktree = !isolated
+            && self
+                .discovery
+                .defined
+                .as_ref()
+                .and_then(|d| ox_desk_core::projects::owner(&d.projects, &folder))
+                .is_some_and(|p| {
+                    p.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
+                });
+        if worktree {
+            self.start_worktree_thread(folder, route, w, cx);
+            return;
+        }
         let scope = self.navigator.project.clone();
         let link = self.link.clone();
         let verify_remote = link.remote().is_some() && self.discovery.defined.is_some();
@@ -280,6 +300,33 @@ impl Host {
                     Ok(false) => {
                         s.message = Some(format!("Folder unavailable: {}", folder.display()))
                     }
+                    Err(error) => s.message = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Make a worktree on the host and open a draft in it, keeping the chosen route.
+    fn start_worktree_thread(
+        &mut self,
+        source: PathBuf,
+        route: Option<Route>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let link = self.link.clone();
+        let scope = self.navigator.project.clone();
+        let task = cx.background_spawn(async move { link.new_worktree(&source, None) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                if s.navigator.project != scope {
+                    return;
+                }
+                match result {
+                    Ok(path) => s.start_thread(Some(path), route, None, true, w, cx),
                     Err(error) => s.message = Some(error.to_string()),
                 }
                 cx.notify();
@@ -747,6 +794,7 @@ impl Host {
                 .map_or_else(|| "This computer".to_owned(), |h| h.name.clone()),
             routes: defined.routes.clone(),
             worker_rules: defined.worker_rules,
+            worktrees: defined.worktrees,
             others: defined.projects.clone(),
             revision: defined.revision,
         };

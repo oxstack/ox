@@ -38,6 +38,13 @@ pub(crate) enum Message {
     Runtime(Scope, u64),
     Schema(Scope, u64, Box<ox_desk_core::slash::Capabilities>),
     Discovered(u64, Box<Server>),
+    /// A finished worktree operation, the path it made or removed, and its reply.
+    Worktree {
+        made: Option<PathBuf>,
+        gone: Option<PathBuf>,
+        id: u64,
+        frame: Box<Server>,
+    },
     ProjectDirectory(wire::ProjectDirectory, Vec<String>),
     HandoffTarget(u64, String, Result<Value, String>),
     HostsListed(PathBuf, Result<Value, String>),
@@ -410,6 +417,8 @@ pub(crate) struct Engine {
     yolo_announced: HashSet<PathBuf>,
     /// Scratch folders this host run made, listed until a session there lists them.
     scratch: std::collections::BTreeSet<PathBuf>,
+    /// Worktrees this host run made, listed until a session there lists them.
+    made_worktrees: std::collections::BTreeSet<PathBuf>,
     /// Where scratch folders go, when not from the environment (tests).
     scratch_root: Option<PathBuf>,
     /// Launch cautions by job number, recorded on the worker when it is stamped.
@@ -525,6 +534,7 @@ impl Engine {
             yolo_projects: Vec::new(),
             yolo_announced: HashSet::new(),
             scratch: Default::default(),
+            made_worktrees: crate::worktrees::load(dir),
             scratch_root: None,
             launch_warnings: HashMap::new(),
             project_queries: Vec::new(),
@@ -839,6 +849,25 @@ impl Engine {
                     }
                     self.reply(id, *frame)?;
                 }
+                Some(Message::Worktree {
+                    made,
+                    gone,
+                    id,
+                    frame,
+                }) => {
+                    let mut changed = false;
+                    if let Some(path) = made {
+                        // Listed from now on, so a fresh connection's Hello reaches it.
+                        changed |= self.made_worktrees.insert(path);
+                    }
+                    if let Some(path) = gone {
+                        changed |= self.made_worktrees.remove(&path);
+                    }
+                    if changed {
+                        crate::worktrees::save(&self.state_dir, &self.made_worktrees);
+                    }
+                    self.reply(id, *frame)?;
+                }
             }
         }
         self.running.clear();
@@ -955,6 +984,7 @@ impl Engine {
                     wire::PROJECT_WORKER_RULES,
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
+                    wire::WORKTREES,
                     wire::WORKSPACE_FILES,
                     wire::WORKSPACE_FILE_LITERALS,
                     wire::WORKSPACE_FILE_PNG,
@@ -1534,6 +1564,178 @@ impl Engine {
                     },
                 };
                 self.reply(id, frame)
+            }
+            Client::NewWorktree {
+                id: key,
+                project,
+                name,
+            } => {
+                if key.is_empty() || key.len() > 256 {
+                    return Err(io::Error::other("Invalid worktree request ID"));
+                }
+                // `git worktree add` checks out a whole tree and can take seconds on a
+                // large repository, so it never runs on the engine loop.
+                let config = self.config.clone();
+                let state_dir = self.state_dir.clone();
+                let scopes = self.scope_projects();
+                let tx = self.tx.clone();
+                let err_key = key.clone();
+                let spawn = thread::Builder::new()
+                    .name("ox-worktree".into())
+                    .spawn(move || {
+                        let project = project.canonicalize().unwrap_or(project);
+                        let known = crate::projects::known(&config, &state_dir, scopes);
+                        let (made, frame) = if !known.contains(&project) {
+                            (
+                                None,
+                                Server::Error {
+                                    id: Some(key),
+                                    message: "This project is not available on this host.".into(),
+                                },
+                            )
+                        } else {
+                            match crate::worktrees::create(&project, name.as_deref()) {
+                                Ok((path, branch, base)) => (
+                                    Some(path.clone()),
+                                    Server::Worktree {
+                                        id: key,
+                                        path,
+                                        branch,
+                                        base,
+                                    },
+                                ),
+                                Err(message) => (
+                                    None,
+                                    Server::Error {
+                                        id: Some(key),
+                                        message,
+                                    },
+                                ),
+                            }
+                        };
+                        let _ = tx.send(Message::Worktree {
+                            made,
+                            gone: None,
+                            id,
+                            frame: Box::new(frame),
+                        });
+                    });
+                if let Err(err) = spawn {
+                    return self.reply(
+                        id,
+                        Server::Error {
+                            id: Some(err_key),
+                            message: format!("Could not start the worktree request: {err}"),
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Client::Worktrees { id: key, project } => {
+                if key.is_empty() || key.len() > 256 {
+                    return Err(io::Error::other("Invalid worktree request ID"));
+                }
+                let config = self.config.clone();
+                let state_dir = self.state_dir.clone();
+                let scopes = self.scope_projects();
+                let tx = self.tx.clone();
+                let err_key = key.clone();
+                let spawn = thread::Builder::new()
+                    .name("ox-worktrees".into())
+                    .spawn(move || {
+                        let project = project.canonicalize().unwrap_or(project);
+                        let known = crate::projects::known(&config, &state_dir, scopes);
+                        let frame = if !known.contains(&project) {
+                            Server::Error {
+                                id: Some(key),
+                                message: "This project is not available on this host.".into(),
+                            }
+                        } else {
+                            match crate::worktrees::list(&project) {
+                                Ok(worktrees) => Server::Worktrees { id: key, worktrees },
+                                Err(message) => Server::Error {
+                                    id: Some(key),
+                                    message,
+                                },
+                            }
+                        };
+                        let _ = tx.send(Message::Worktree {
+                            made: None,
+                            gone: None,
+                            id,
+                            frame: Box::new(frame),
+                        });
+                    });
+                if let Err(err) = spawn {
+                    return self.reply(
+                        id,
+                        Server::Error {
+                            id: Some(err_key),
+                            message: format!("Could not start the worktree request: {err}"),
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Client::RemoveWorktree {
+                id: key,
+                project,
+                path,
+                force,
+            } => {
+                if key.is_empty() || key.len() > 256 {
+                    return Err(io::Error::other("Invalid worktree request ID"));
+                }
+                let config = self.config.clone();
+                let state_dir = self.state_dir.clone();
+                let scopes = self.scope_projects();
+                let tx = self.tx.clone();
+                let err_key = key.clone();
+                let spawn = thread::Builder::new()
+                    .name("ox-worktree-remove".into())
+                    .spawn(move || {
+                        let project = project.canonicalize().unwrap_or(project);
+                        let known = crate::projects::known(&config, &state_dir, scopes);
+                        let (gone, frame) = if !known.contains(&project) {
+                            (
+                                None,
+                                Server::Error {
+                                    id: Some(key),
+                                    message: "This project is not available on this host.".into(),
+                                },
+                            )
+                        } else {
+                            match crate::worktrees::remove(&project, &path, force) {
+                                Ok(()) => (
+                                    Some(path.clone()),
+                                    Server::WorktreeRemoved { id: key, path },
+                                ),
+                                Err(message) => (
+                                    None,
+                                    Server::Error {
+                                        id: Some(key),
+                                        message,
+                                    },
+                                ),
+                            }
+                        };
+                        let _ = tx.send(Message::Worktree {
+                            made: None,
+                            gone,
+                            id,
+                            frame: Box::new(frame),
+                        });
+                    });
+                if let Err(err) = spawn {
+                    return self.reply(
+                        id,
+                        Server::Error {
+                            id: Some(err_key),
+                            message: format!("Could not start the worktree request: {err}"),
+                        },
+                    );
+                }
+                Ok(())
             }
             Client::ReadWorkspaceFile {
                 id: key,
@@ -3091,6 +3293,7 @@ impl Engine {
             .chain(self.cold.keys())
             .map(|s| s.project.clone())
             .chain(self.scratch.iter().cloned())
+            .chain(self.made_worktrees.iter().cloned())
             .collect()
     }
     fn host_info(&mut self) -> wire::HostInfo {
@@ -13753,6 +13956,281 @@ for line in sys.stdin:
             }
             other => panic!("{other:?}"),
         }
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_worktree_request_makes_a_session_checkout_inside_its_repository() {
+        const WAIT: Duration = Duration::from_secs(30);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-C", project.to_str().unwrap()])
+                .args(["-c", "user.email=ox@example.com", "-c", "user.name=OX"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q", "."]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let head = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let state = root.join("state");
+        crate::projects::edit(
+            &state,
+            wire::ProjectEdit::Create {
+                name: "Project".into(),
+                repository: None,
+                folders: vec![project.clone()],
+            },
+        )
+        .unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: root.join("desktop"),
+        };
+        let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
+        let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let host = std::thread::spawn(move || engine.serve(rx));
+        let ask = |client: Client| {
+            mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+            serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("a reply")).unwrap()
+        };
+        let Server::Hello { capabilities, .. } = ask(Client::Hello {
+            version: wire::VERSION,
+        }) else {
+            panic!("hello")
+        };
+        assert!(capabilities.iter().any(|c| c == wire::WORKTREES));
+        let Server::Worktree {
+            id,
+            path,
+            branch,
+            base,
+        } = ask(Client::NewWorktree {
+            id: "w1".into(),
+            project: project.clone(),
+            name: Some("Fix Login".into()),
+        })
+        else {
+            panic!("worktree")
+        };
+        assert_eq!(id, "w1");
+        assert_eq!(branch, "ox/fix-login");
+        assert_eq!(base, head);
+        assert_eq!(path, project.join(".worktrees/fix-login"));
+        assert!(path.is_dir());
+
+        // A freshly made worktree is a checkout before any session opens there.
+        let Server::DiscoveredEnd {
+            directory: Some(directory),
+            ..
+        } = ask(Client::Discover {
+            id: "list".into(),
+            projects: Some(wire::ProjectQuery::List),
+        })
+        else {
+            panic!("list")
+        };
+        assert!(directory.checkouts.iter().any(|c| c.path == path));
+
+        let Server::Worktrees { worktrees, .. } = ask(Client::Worktrees {
+            id: "w2".into(),
+            project: project.clone(),
+        }) else {
+            panic!("worktrees")
+        };
+        assert_eq!(worktrees.len(), 2);
+        assert!(worktrees[0].main && worktrees[0].path == project);
+        assert!(worktrees[1].ox && worktrees[1].dirty == 0 && worktrees[1].ignored == 0);
+
+        // Uncommitted work is never removed without the explicit force.
+        std::fs::write(path.join("notes.txt"), "keep").unwrap();
+        match ask(Client::RemoveWorktree {
+            id: "w3".into(),
+            project: project.clone(),
+            path: path.clone(),
+            force: false,
+        }) {
+            Server::Error {
+                id: Some(id),
+                message,
+            } => {
+                assert_eq!(id, "w3");
+                assert!(message.contains("uncommitted or untracked"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(path.is_dir());
+
+        std::fs::remove_file(path.join("notes.txt")).unwrap();
+        let Server::WorktreeRemoved { id, path: removed } = ask(Client::RemoveWorktree {
+            id: "w4".into(),
+            project: project.clone(),
+            path: path.clone(),
+            force: false,
+        }) else {
+            panic!("remove")
+        };
+        assert_eq!((id.as_str(), removed.as_path()), ("w4", path.as_path()));
+        assert!(!path.exists());
+        // The branch stays, so the session's commits remain reachable.
+        let kept = std::process::Command::new("git")
+            .args(["-C", project.to_str().unwrap(), "rev-parse", "--verify"])
+            .arg("refs/heads/ox/fix-login")
+            .output()
+            .unwrap();
+        assert!(kept.status.success());
+        let Server::Worktrees { worktrees, .. } = ask(Client::Worktrees {
+            id: "w5".into(),
+            project: project.clone(),
+        }) else {
+            panic!("worktrees")
+        };
+        assert_eq!(worktrees.len(), 1);
+        let Server::DiscoveredEnd {
+            directory: Some(directory),
+            ..
+        } = ask(Client::Discover {
+            id: "list".into(),
+            projects: Some(wire::ProjectQuery::List),
+        })
+        else {
+            panic!("list")
+        };
+        assert!(!directory.checkouts.iter().any(|c| c.path == path));
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_unstarted_worktree_is_listed_after_a_host_restart() {
+        const WAIT: Duration = Duration::from_secs(30);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-C", project.to_str().unwrap()])
+                .args(["-c", "user.email=ox@example.com", "-c", "user.name=OX"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q", "."]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let state = root.join("state");
+        crate::projects::edit(
+            &state,
+            wire::ProjectEdit::Create {
+                name: "Project".into(),
+                repository: None,
+                folders: vec![project.clone()],
+            },
+        )
+        .unwrap();
+        let config = || RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: root.join("desktop"),
+        };
+        let start = |state: &Path| {
+            let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(), state, mailbox.clone()).unwrap();
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: None,
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            let host = std::thread::spawn(move || engine.serve(rx));
+            let ask = {
+                let mailbox = mailbox.clone();
+                move |client: Client| {
+                    mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+                    serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("a reply"))
+                        .unwrap()
+                }
+            };
+            (mailbox, ask, host)
+        };
+        let (mailbox, ask, host) = start(&state);
+        let Server::Hello { .. } = ask(Client::Hello {
+            version: wire::VERSION,
+        }) else {
+            panic!("hello")
+        };
+        let Server::Worktree { path, .. } = ask(Client::NewWorktree {
+            id: "w1".into(),
+            project: project.clone(),
+            name: Some("later".into()),
+        }) else {
+            panic!("worktree")
+        };
+        assert!(path.is_dir());
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+
+        // Nothing started a session there, so only the saved registration lists it.
+        let (mailbox, ask, host) = start(&state);
+        let Server::Hello { projects, .. } = ask(Client::Hello {
+            version: wire::VERSION,
+        }) else {
+            panic!("hello")
+        };
+        assert!(projects.contains(&path), "{projects:?}");
+        let Server::DiscoveredEnd {
+            directory: Some(directory),
+            ..
+        } = ask(Client::Discover {
+            id: "list".into(),
+            projects: Some(wire::ProjectQuery::List),
+        })
+        else {
+            panic!("list")
+        };
+        assert!(directory.checkouts.iter().any(|c| c.path == path));
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
     }

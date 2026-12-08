@@ -508,6 +508,9 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
                 host_name: inv.display_name().into(),
                 repository: repository.map(str::to_owned),
                 defined: project.map(|p| p.id.clone()),
+                worktree: project.is_some_and(|p| {
+                    p.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
+                }),
                 route,
             })
         });
@@ -735,7 +738,12 @@ impl TreeRow {
                 format!("{id}-new"),
                 "+",
                 format!(
-                    "New session on {} · {} · {}",
+                    "New {} on {} · {} · {}",
+                    if start.worktree {
+                        "worktree session"
+                    } else {
+                        "session"
+                    },
                     start.host_name,
                     start.checkout.path.display(),
                     start.route.label()

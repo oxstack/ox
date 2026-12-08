@@ -449,6 +449,7 @@ mod tests {
             folders: folders.iter().map(PathBuf::from).collect(),
             pinned_at: None,
             workers: None,
+            new_session: None,
             yolo_grant_folders: Vec::new(),
         }
     }

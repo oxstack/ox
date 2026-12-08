@@ -758,6 +758,95 @@ impl HostLink {
             )),
         }
     }
+    /// Make a Git worktree for one session of `project`, started from its committed
+    /// `HEAD`. The checkout it returns is an ordinary project path from then on.
+    pub(crate) fn new_worktree(
+        &self,
+        project: &std::path::Path,
+        name: Option<&str>,
+    ) -> io::Result<std::path::PathBuf> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+        {
+            return Err(io::Error::other(
+                "Update the host to start sessions in worktrees.",
+            ));
+        }
+        // Checking out a tree can take seconds on a large repository.
+        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+        write_frame(
+            &mut stream,
+            &Client::NewWorktree {
+                id: "worktree".into(),
+                project: project.into(),
+                name: name.map(str::to_owned),
+            },
+        )?;
+        match read_frame(&mut input)? {
+            Server::Worktree { path, .. } => Ok(path),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other("The host did not make a worktree.")),
+        }
+    }
+    /// Every worktree of the repository `project` belongs to.
+    pub(crate) fn worktrees(
+        &self,
+        project: &std::path::Path,
+    ) -> io::Result<Vec<ox_desk_core::host_protocol::WorktreeInfo>> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+        {
+            return Ok(Vec::new());
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        write_frame(
+            &mut stream,
+            &Client::Worktrees {
+                id: "worktrees".into(),
+                project: project.into(),
+            },
+        )?;
+        match read_frame(&mut input)? {
+            Server::Worktrees { worktrees, .. } => Ok(worktrees),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other("The host did not list its worktrees.")),
+        }
+    }
+    /// Remove one worktree, keeping its branch. `force` discards uncommitted and
+    /// ignored files in it.
+    pub(crate) fn remove_worktree(
+        &self,
+        project: &std::path::Path,
+        path: &std::path::Path,
+        force: bool,
+    ) -> io::Result<()> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+        {
+            return Err(io::Error::other("Update the host to remove worktrees."));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        write_frame(
+            &mut stream,
+            &Client::RemoveWorktree {
+                id: "remove-worktree".into(),
+                project: project.into(),
+                path: path.into(),
+                force,
+            },
+        )?;
+        match read_frame(&mut input)? {
+            Server::WorktreeRemoved { .. } => Ok(()),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other("The host did not remove the worktree.")),
+        }
+    }
     /// The host's defined projects now, or None when it does not define projects.
     pub(crate) fn defined_projects(&self) -> io::Result<Option<crate::defined::Defined>> {
         let (mut input, mut stream, caps, _) = self.handshake()?;

@@ -1126,6 +1126,53 @@ host running, the `ox` helper still checks an API model alias or a
 placement rule. If that model exists only on the remote host, name the host in
 the request or repeat the placement in `codeox.toml`.
 
+### Start each session in its own worktree
+
+By default a project's sessions all run in the project's own checkout, like
+stock Codex and Claude Code. A project can instead start each **new session**
+in its own Git worktree, so parallel sessions never touch each other's files:
+
+```sh
+ox host project new-session OX worktree   # new sessions in a worktree
+ox host project new-session OX checkout   # the project's own checkout (default)
+```
+
+The same choice is **New sessions start in** in the project editor on OX
+Desktop and on a paired phone. The `+` on the project starts a session there,
+and the route picker applies as usual.
+
+A worktree is `<repository>/.worktrees/<name>` on branch `ox/<name>`, started
+from the source checkout's committed `HEAD`. The project's folder must be the
+repository's top folder; a project for a subfolder keeps starting in its
+checkout, and the host says so when asked for a worktree. Uncommitted changes
+in the source are never copied. `.worktrees/` is added to the repository's
+`info/exclude`, never to `.gitignore`, so it stays out of `git status` and
+file search. Worktrees are ordinary checkouts from then on: they appear in the
+Projects page, a session can join an existing one, and workers started from
+such a session run there.
+
+Cleanup is explicit, never automatic when a thread is archived. Committed work
+is never at risk, because the branch always stays; uncommitted work and
+ignored files are. Remove a worktree from the project editor's **Worktrees**
+list, from the project screen on a phone, or from a terminal:
+
+```sh
+ox worktree list                 # every worktree and what it holds
+ox worktree list --json
+ox worktree new [NAME]           # make one from HEAD
+ox worktree rm PATH              # clean ones only
+ox worktree rm PATH --force      # also discards uncommitted and ignored files
+```
+
+A worktree with tracked changes, untracked files, ignored files (build output,
+a local `.env`, a database) or entries Git status does not check
+(`assume-unchanged`, `skip-worktree`) is only removed with the confirmation in
+the apps or `--force`. A detached worktree has no branch, so removing it keeps
+its commit under `refs/ox/worktrees/<name>`. `git worktree prune` is not a substitute: it deletes
+administrative records, not checkouts. Resuming a thread whose worktree was
+removed needs the checkout back; recreate it with `git worktree add PATH
+BRANCH`, because the branch holds every commit.
+
 ### Start a thread without a project
 
 **New thread** on OX Desktop or a paired phone asks the host for a new empty

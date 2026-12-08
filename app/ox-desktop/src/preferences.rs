@@ -153,6 +153,8 @@ pub struct Preferences {
     detected_endpoints: HashMap<String, model::ProbeResult>,
     model_filter: Entity<InputState>,
     new_threads: new_threads::NewThreads,
+    /// Ask before removing a worktree that holds files Git would delete with it.
+    confirm_worktree_removal: bool,
 }
 
 impl Preferences {
@@ -256,6 +258,7 @@ impl Preferences {
             detected_endpoints: HashMap::new(),
             model_filter,
             new_threads: Default::default(),
+            confirm_worktree_removal: crate::workspace_state::confirm_worktree_removal(),
         };
         // All operations sharing `saving` notify the view on completion.
         // Drain a queued star edit once, even after a provider test or reload.

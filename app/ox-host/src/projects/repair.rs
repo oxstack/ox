@@ -5,7 +5,7 @@
 //! kept; a field that cannot be read is dropped alone, and each drop is reported.
 use super::{Current, FILE, OnDisk, Saved, Stored, VERSION, legacy, load, parse};
 use ox_desk_core::{
-    host_protocol::{Project, ProjectWorkers},
+    host_protocol::{Project, ProjectWorkers, SessionStart},
     projects as rules,
     runtime::Route,
     state_file::write_json,
@@ -257,6 +257,18 @@ fn project(
     let repository_id = optional("repository_id", "a repository identity");
     let pinned_at = optional("pinned_at", "a time");
     fields.remove("yolo_grant_folders");
+    let new_session = match fields.remove("new_session") {
+        None | Some(Value::Null) => None,
+        Some(value) => match serde_json::from_value::<SessionStart>(value.clone()) {
+            Ok(start) => Some(start),
+            Err(_) => {
+                notes.push(format!(
+                    "{name}: removed new_session, the saved value {value} is not a session start."
+                ));
+                None
+            }
+        },
+    };
     let workers = fields
         .remove("workers")
         .and_then(|w| workers(&name, w, notes));
@@ -269,6 +281,7 @@ fn project(
             folders,
             pinned_at: pinned_at.and_then(|v| v.as_u64()),
             workers,
+            new_session,
             yolo_grant_folders: Vec::new(),
         },
         extra: fields,

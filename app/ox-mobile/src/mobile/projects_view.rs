@@ -30,7 +30,7 @@ use gpui_component::{
 };
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
-    host_protocol::{Project, ProjectEdit, ProjectResults, Scope, SessionView},
+    host_protocol::{Project, ProjectEdit, ProjectResults, Scope, SessionStart, SessionView},
     modes::Level,
     projects,
     runtime::Route,
@@ -206,6 +206,15 @@ pub(super) struct ProjectsUi {
     /// The one default-route edit in flight. It has its own slot so it can run
     /// while the picked route's conversation opens.
     default_task: Option<Task<()>>,
+    /// The open project's worktrees, and a removal awaiting confirmation.
+    worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
+    worktrees_for: Option<String>,
+    /// Why the listing failed; cleared by the next successful listing.
+    worktree_error: Option<String>,
+    /// Why the last removal failed; kept until the next removal, so the reload
+    /// that follows a failure does not wipe the explanation.
+    worktree_action_error: Option<String>,
+    confirming_worktree: Option<PathBuf>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -563,10 +572,217 @@ impl Mobile {
         };
         self.init_project_forms(&project, window, cx);
         self.projects_ui.project_list.scroll_to_start();
+        let worktrees_for = id.clone();
+        self.projects_ui.worktrees.clear();
+        self.projects_ui.worktrees_for = None;
+        self.projects_ui.worktree_error = None;
+        self.projects_ui.worktree_action_error = None;
+        self.projects_ui.confirming_worktree = None;
         self.projects_ui.open = Some(id);
         self.projects_ui.rules_picker = None;
         self.projects_ui.show_settings = false;
         self.navigate(Screen::Project, window, cx);
+        self.load_worktrees(worktrees_for, window, cx);
+    }
+
+    /// Read the open project's worktrees. A host without `WORKTREES` lists none.
+    fn load_worktrees(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.directory.support.worktrees {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(source) = self
+            .find_project(&project)
+            .and_then(|p| p.folders.first().cloned())
+        else {
+            return;
+        };
+        self.projects_ui.worktrees_for = Some(project.clone());
+        let task = cx.background_spawn(async move { remote::worktrees(client, source) });
+        let request = cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.projects_ui.worktrees_for.as_deref() != Some(project.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(worktrees) => {
+                        app.projects_ui.worktrees = worktrees;
+                        app.projects_ui.worktree_error = None;
+                    }
+                    Err(error) => app.projects_ui.worktree_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        });
+        request.detach();
+    }
+
+    fn remove_worktree(
+        &mut self,
+        path: PathBuf,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let Some(project) = self.projects_ui.open.clone() else {
+            return;
+        };
+        let Some(source) = self
+            .find_project(&project)
+            .and_then(|p| p.folders.first().cloned())
+        else {
+            return;
+        };
+        self.projects_ui.confirming_worktree = None;
+        self.projects_ui.worktree_action_error = None;
+        self.busy = true;
+        let task = cx
+            .background_spawn(async move { remote::remove_worktree(client, source, path, force) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if let Err(error) = result {
+                    app.projects_ui.worktree_action_error = Some(error.to_string());
+                }
+                app.load_worktrees(project.clone(), window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The open project's worktrees, each with what it holds and a way to remove it.
+    fn worktrees_section(&self, project: &Project, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.directory.support.worktrees {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        let linked: Vec<_> = self
+            .projects_ui
+            .worktrees
+            .iter()
+            .filter(|w| !w.main)
+            .cloned()
+            .collect();
+        if linked.is_empty() && self.projects_ui.worktree_error.is_none() {
+            return None;
+        }
+        let busy = self.busy;
+        let mut card =
+            arcade::card(palette).child(arcade::eyebrow(palette, Tone::Muted, "WORKTREES", cx));
+        if let Some(error) = &self.projects_ui.worktree_action_error {
+            card = card.child(note(error.clone(), palette));
+        }
+        if let Some(error) = &self.projects_ui.worktree_error {
+            card = card.child(note(error.clone(), palette));
+        }
+        for worktree in linked {
+            let name = worktree
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| worktree.path.display().to_string());
+            let branch = worktree.branch.clone().unwrap_or_else(|| "detached".into());
+            let state = if worktree.submodules {
+                "submodules".to_owned()
+            } else if worktree.unverified > 0 {
+                format!("{} hidden by Git", worktree.unverified)
+            } else {
+                match (worktree.dirty, worktree.ignored) {
+                    (0, 0) => "clean".to_owned(),
+                    (dirty, 0) => format!("{dirty} uncommitted"),
+                    (0, ignored) => format!("{ignored} ignored files"),
+                    (dirty, ignored) => format!("{dirty} uncommitted, {ignored} ignored"),
+                }
+            };
+            let needs_confirmation = worktree.dirty > 0
+                || worktree.ignored > 0
+                || worktree.unverified > 0
+                || worktree.submodules
+                || !worktree.ox;
+            let confirming =
+                self.projects_ui.confirming_worktree.as_deref() == Some(worktree.path.as_path());
+            let confirm_setting = crate::preferences::load_confirm_worktree_removal().confirms();
+            let path = worktree.path.clone();
+            let for_remove = path.clone();
+            let for_force = path.clone();
+            let row = row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{name} · {branch} · {state}")),
+                )
+                .when(!confirming && !busy, |row| {
+                    row.child(
+                        button(
+                            gpui::SharedString::from(format!("worktree-remove-{name}")),
+                            "Remove",
+                        )
+                        .disabled(busy)
+                        .accessibility_label("Remove this worktree")
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                if needs_confirmation && confirm_setting {
+                                    app.projects_ui.confirming_worktree = Some(for_remove.clone());
+                                    cx.notify();
+                                } else {
+                                    app.remove_worktree(
+                                        for_remove.clone(),
+                                        needs_confirmation,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
+                    )
+                })
+                .when(confirming, |row| {
+                    row.child(
+                        button(
+                            gpui::SharedString::from(format!("worktree-force-{name}")),
+                            "Remove anyway",
+                        )
+                        .danger()
+                        .disabled(busy)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.remove_worktree(for_force.clone(), true, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        button(
+                            gpui::SharedString::from(format!("worktree-keep-{name}")),
+                            "Keep",
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.projects_ui.confirming_worktree = None;
+                            cx.notify();
+                        })),
+                    )
+                });
+            card = card.child(row);
+        }
+        card = card.child(note(
+            "The branch stays, so commits remain. Uncommitted and ignored files need Remove anyway.",
+            palette,
+        ));
+        let _ = project;
+        Some(card)
     }
 
     fn init_project_forms(
@@ -844,6 +1060,24 @@ impl Mobile {
         let Some(project) = self.project.clone() else {
             return;
         };
+        // "New thread with…" started from a project follows the same policy as "+".
+        // "New thread with…" follows the project's policy too, but a checkout this
+        // flow already made is not replaced by a second one.
+        let already_isolated = project
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == ".worktrees");
+        if self.route_pick == RoutePick::NewThread
+            && self.directory.support.worktrees
+            && !already_isolated
+            && self.defined_owner(&project).is_some_and(|owner| {
+                owner.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
+            })
+        {
+            let report = self.error_report_route.take();
+            self.start_worktree_thread(project, Some(route), report, window, cx);
+            return;
+        }
         if let Some(report) = self.error_report_route.take() {
             self.open_error_report(project, route, report, window, cx);
             return;
@@ -2028,9 +2262,20 @@ impl Mobile {
     }
 
     /// Start a fresh draft in the project's primary folder on the standard or
-    /// default route, without a route-picker detour when one is known.
+    /// default route, without a route-picker detour when one is known. A project
+    /// whose new sessions start in a worktree gets one of their own instead.
     fn start_project_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(folder) = self.project_primary_folder(id) else {
+        let Some(project) = self.find_project(id).cloned() else {
+            return;
+        };
+        if project.new_session == Some(ox_desk_core::host_protocol::SessionStart::Worktree)
+            && self.directory.support.worktrees
+            && let Some(source) = project.folders.first().cloned()
+        {
+            self.start_worktree_thread(source, None, None, window, cx);
+            return;
+        }
+        let Some(folder) = project.folders.first().cloned() else {
             return;
         };
         self.project = Some(folder);
@@ -2039,6 +2284,75 @@ impl Mobile {
             Start::Open(route, _) => self.open_new_thread_on(route, window, cx),
             Start::Ask { .. } => self.navigate(Screen::Routes, window, cx),
         }
+    }
+
+    /// Make a Git worktree for one session of `source` and open a draft in it.
+    fn start_worktree_thread(
+        &mut self,
+        source: PathBuf,
+        chosen: Option<Route>,
+        report: Option<ox_desk_core::error_report::ErrorReport>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        self.interrupt_tap();
+        self.busy = true;
+        self.error = None;
+        let from = self.screen;
+        let task = cx.background_spawn(async move { remote::new_worktree(client, source) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if app.screen != from
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(path) => {
+                        app.project = Some(path.clone());
+                        app.start_thread_in = Some(path.clone());
+                        app.route_pick = RoutePick::NewThread;
+                        let route = match chosen {
+                            Some(route) => Some(route),
+                            None => match app.new_thread_route() {
+                                Start::Open(route, _) => Some(route),
+                                Start::Ask { .. } => None,
+                            },
+                        };
+                        match (route, report) {
+                            (Some(route), Some(report)) => {
+                                app.open_error_report(path, route, report, window, cx)
+                            }
+                            (Some(route), None) => app.connect_scope(
+                                Scope {
+                                    project: path,
+                                    route,
+                                },
+                                window,
+                                cx,
+                            ),
+                            (None, report) => {
+                                app.error_report_route = report;
+                                app.navigate(Screen::Routes, window, cx)
+                            }
+                        }
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// One thread row in a Project Hub section: amber for Needs you, green for
@@ -2432,6 +2746,9 @@ impl Mobile {
                     ),
             ),
         );
+        if let Some(section) = self.worktrees_section(project, cx) {
+            view = view.child(section);
+        }
         if self.directory.routines {
             let routines_project = project.id.clone();
             view = view.child(
@@ -2532,6 +2849,57 @@ impl Mobile {
                         ),
                     ),
             )
+            .when(self.directory.support.worktrees, |view| {
+                let start = project.new_session.unwrap_or_default();
+                let checkout_id = project.id.clone();
+                let worktree_id = project.id.clone();
+                view.child(arcade::section_rule(palette, "SESSIONS", cx))
+                    .child(
+                        arcade::card(palette)
+                            .child(label("New sessions start in", palette))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        button("session-start-checkout", "Project checkout")
+                                            .selected(start == SessionStart::Checkout)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |app, _, window, cx| {
+                                                app.send_edit(
+                                                    Ok(defined::set_new_session(
+                                                        &checkout_id,
+                                                        SessionStart::Checkout,
+                                                    )),
+                                                    After::Stay,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        button("session-start-worktree", "New worktree")
+                                            .selected(start == SessionStart::Worktree)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |app, _, window, cx| {
+                                                app.send_edit(
+                                                    Ok(defined::set_new_session(
+                                                        &worktree_id,
+                                                        SessionStart::Worktree,
+                                                    )),
+                                                    After::Stay,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .child(note(
+                                "A worktree starts from HEAD under .worktrees/. Uncommitted changes are not copied.",
+                                palette,
+                            )),
+                    )
+            })
     }
 
     /// Edit one choice of the open rules form.

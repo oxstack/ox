@@ -1758,6 +1758,85 @@
         },
         {
           "additionalProperties": false,
+          "description": "Make a Git worktree for one session of `project`, on a branch `ox/<name>` started\nfrom the project's committed `HEAD`. Send only to a host that lists `WORKTREES`.\nAnswered by `Server::Worktree` or `Server::Error { id: Some(id) }`. The client then\nopens the returned path like any other checkout.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "new_worktree",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Every Git worktree of `project`'s repository, with what each one holds. Send only\nto a host that lists `WORKTREES`. Answered by `Server::Worktrees`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "worktrees",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Remove one worktree of `project`'s repository, keeping its branch. `force` is the\nacknowledgement that uncommitted or ignored files in it are discarded. Send only\nto a host that lists `WORKTREES`. Answered by `Server::WorktreeRemoved`.",
+          "properties": {
+            "force": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "remove_worktree",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Read a bounded preview of a file or directory inside a known project or one of\nits git worktrees. Send only to a host that lists `WORKSPACE_FILES`. Answered by\n`Server::WorkspaceFile` or `Server::Error { id: Some(id) }`.",
           "properties": {
             "id": {
@@ -3054,6 +3133,17 @@
         "name": {
           "type": "string"
         },
+        "new_session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a new session of this project starts. Absent is `Checkout`, which is what\nstock Codex and Claude Code do: the project's own folder. `Worktree` makes each\nnew session run in its own Git worktree under the repository's `.worktrees`."
+        },
         "pinned_at": {
           "description": "Unix milliseconds when the project was pinned.",
           "format": "uint64",
@@ -3228,6 +3318,17 @@
                 "string",
                 "null"
               ]
+            },
+            "new_session": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionStart"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where new sessions start. `checkout` is the same as leaving it unset."
             },
             "project": {
               "type": "string"
@@ -4950,6 +5051,81 @@
           "type": "object"
         },
         {
+          "description": "A new Git worktree for one session. Answers `Client::NewWorktree`.",
+          "properties": {
+            "base": {
+              "description": "The commit the worktree was started from.",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "const": "worktree",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "path",
+            "branch",
+            "base"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Every worktree of a repository. Answers `Client::Worktrees`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "worktrees",
+              "type": "string"
+            },
+            "worktrees": {
+              "items": {
+                "$ref": "#/$defs/WorktreeInfo"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "worktrees"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A removed worktree, whose branch is kept. Answers `Client::RemoveWorktree`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "const": "worktree_removed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A bounded read-only preview of a workspace file or directory. Answers\n`Client::ReadWorkspaceFile`.",
           "properties": {
             "file": {
@@ -4994,6 +5170,21 @@
         }
       ],
       "title": "Server"
+    },
+    "SessionStart": {
+      "description": "Where a new session of a project starts.",
+      "oneOf": [
+        {
+          "const": "checkout",
+          "description": "The project's own checkout. The stock behaviour, and the default.",
+          "type": "string"
+        },
+        {
+          "const": "worktree",
+          "description": "A Git worktree of the repository, one per session, under `.worktrees/`.",
+          "type": "string"
+        }
+      ]
     },
     "SessionView": {
       "properties": {
@@ -5394,6 +5585,66 @@
       },
       "required": [
         "path"
+      ],
+      "type": "object"
+    },
+    "WorktreeInfo": {
+      "description": "One worktree of a project's repository, as the host reports it.",
+      "properties": {
+        "branch": {
+          "description": "The short branch name; None for a detached checkout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dirty": {
+          "description": "Staged, modified or untracked entries.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "head": {
+          "description": "The commit it currently holds.",
+          "type": "string"
+        },
+        "ignored": {
+          "description": "Ignored entries, such as build output or a local `.env`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "main": {
+          "description": "The repository's own checkout, which OX never removes.",
+          "type": "boolean"
+        },
+        "ox": {
+          "description": "The branch is one OX made for a session (`ox/...`).",
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "submodules": {
+          "default": false,
+          "description": "The checkout has submodules, which Git refuses to remove without force.",
+          "type": "boolean"
+        },
+        "unverified": {
+          "default": 0,
+          "description": "Entries Git status does not check (`assume-unchanged`, `skip-worktree`),\nwhose edits a removal would discard silently.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "head",
+        "main",
+        "ox",
+        "dirty",
+        "ignored"
       ],
       "type": "object"
     }

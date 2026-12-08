@@ -2312,6 +2312,7 @@ mod lookup_tests {
                 yolo_grant: Some(true),
                 ..Default::default()
             }),
+            new_session: None,
         };
         let request = json!({"action":"edit_project","edit":edit,"revision":3}).to_string();
         let envelope = signed(&app, &id, &key, &request);
