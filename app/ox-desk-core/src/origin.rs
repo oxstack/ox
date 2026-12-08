@@ -423,8 +423,8 @@ impl WorkerStart {
         if self.max_minutes.is_some_and(|m| m == 0 || m > 7 * 24 * 60) {
             return Err("max_minutes must be between 1 and 10080.".into());
         }
-        if self.task.trim().is_empty() || self.task.len() > 32 * 1024 {
-            return Err("Provide a task of up to 32 KiB.".into());
+        if self.task.trim().is_empty() || self.task.len() > 128 * 1024 {
+            return Err("Provide a task of up to 128 KiB.".into());
         }
         if self.mode == WorkerMode::Goal
             && (!matches!(self.runtime, Runtime::Codex | Runtime::Antigravity)

@@ -4094,8 +4094,8 @@ impl Engine {
             }
             ParentCall::Steer { text, .. } => {
                 let text = text.trim();
-                if text.is_empty() || text.len() > 24 * 1024 {
-                    return Err("Send a nonempty worker message of at most 24 KiB.".into());
+                if text.is_empty() || text.len() > 64 * 1024 {
+                    return Err("Send a nonempty worker message of at most 64 KiB.".into());
                 }
                 let status = self.job_status(job_id)?;
                 let live = self

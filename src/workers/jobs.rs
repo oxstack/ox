@@ -22,8 +22,10 @@ fn env_limit(name: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
 }
-const MAX_RETAINED: usize = 24;
-const MAX_TEXT: usize = 24 * 1024;
+const MAX_RETAINED: usize = 128;
+const MAX_TEXT: usize = 64 * 1024;
+const MAX_TASK_BYTES: usize = 128 * 1024;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
@@ -235,8 +237,9 @@ impl State {
         if self.messages.len() == 32 {
             self.messages.pop_front();
         }
-        self.messages
-            .push_back(json!({"role":role,"text":&text[..text.floor_char_boundary(4096)]}));
+        self.messages.push_back(
+            json!({"role":role,"text":&text[..text.floor_char_boundary(MAX_MESSAGE_BYTES)]}),
+        );
     }
 
     fn summary(&self, job_id: u64) -> Value {
@@ -288,7 +291,7 @@ impl Jobs {
         }
         let text = request.text.trim();
         if text.is_empty() || text.len() > MAX_TEXT {
-            return Err("Send a nonempty worker message of at most 24 KiB.".into());
+            return Err("Send a nonempty worker message of at most 64 KiB.".into());
         }
         let (reply, received) = oneshot::channel();
         job.sender
@@ -554,8 +557,8 @@ impl Start {
         if let Some(mode) = &self.permission_mode {
             permission_level(mode)?;
         }
-        if self.task.trim().is_empty() || self.task.len() > 32 * 1024 {
-            return Err("Provide a task of up to 32 KiB.".into());
+        if self.task.trim().is_empty() || self.task.len() > MAX_TASK_BYTES {
+            return Err("Provide a task of up to 128 KiB.".into());
         }
         if self.runtime == Runtime::OpenCode && self.model.is_none() {
             return Err(
@@ -832,7 +835,7 @@ async fn run_claude(
         pin_claude_model(&mut input, &mut lines, requested, state, home).await?;
     }
     let user_message = |text: &str| json!({"type":"user","message":{"role":"user","content":text},"parent_tool_use_id":null,"session_id":""});
-    let task = clean(request.task.trim(), secrets);
+    let task = task_text(request.task.trim(), secrets);
     let task = if request.mode == Mode::Workflow {
         format!(
             "Run this task as a Claude Code workflow using your Workflow tool. If the tool is unavailable, explain that and stop. Objective:\n{task}"
@@ -982,7 +985,7 @@ async fn run_codex(
             .models
             .answered(&clean(model, secrets));
     }
-    let task = clean(request.task.trim(), secrets);
+    let task = task_text(request.task.trim(), secrets);
     let (method, params) = if request.mode == Mode::Goal {
         (
             "thread/goal/set",
@@ -1245,7 +1248,7 @@ async fn run_antigravity(
         acp_rpc(
             prompt_id,
             "session/prompt",
-            json!({"sessionId": session_id, "prompt": [{"type":"text","text": clean(&prompt_text, secrets)}]}),
+            json!({"sessionId": session_id, "prompt": [{"type":"text","text": task_text(&prompt_text, secrets)}]}),
         ),
     )
     .await?;
@@ -1579,6 +1582,12 @@ fn turn_error(event: &Value, secrets: &[String]) -> Option<String> {
 fn clean(text: &str, secrets: &[String]) -> String {
     let text = crate::upstream::redact(text, secrets);
     text[..text.floor_char_boundary(MAX_TEXT)].to_owned()
+}
+
+/// The task a runtime receives. Validation already bounds it, and only redaction
+/// belongs here: the retained-text cut is for history, not for the work itself.
+fn task_text(text: &str, secrets: &[String]) -> String {
+    crate::upstream::redact(text, secrets).into_owned()
 }
 
 #[cfg(test)]
@@ -2113,5 +2122,134 @@ for line in sys.stdin:
         ]);
         let status = command.status().await.expect("check allowlisted env");
         assert!(status.success());
+    }
+
+    #[test]
+    fn raised_task_text_message_and_retention_caps_work_as_expected() {
+        assert_eq!(MAX_RETAINED, 128);
+        assert_eq!(MAX_TEXT, 64 * 1024);
+
+        let max_task = "a".repeat(128 * 1024);
+        assert_eq!(
+            start(json!({
+                "runtime": "claude", "mode": "session", "task": max_task
+            }))
+            .validate(),
+            Ok(())
+        );
+        let over_task = "a".repeat(128 * 1024 + 1);
+        assert!(
+            start(json!({
+                "runtime": "claude", "mode": "session", "task": over_task
+            }))
+            .validate()
+            .is_err()
+        );
+
+        let mut state = State {
+            checkout: ".".into(),
+            runtime: Runtime::Codex,
+            mode: Mode::Session,
+            can_steer: false,
+            messages: VecDeque::new(),
+            status: "running",
+            native_session: None,
+            progress: String::new(),
+            result: None,
+            error: None,
+            model: String::new(),
+            started: std::time::Instant::now(),
+            max_minutes: None,
+            warning: None,
+            models: Models::default(),
+        };
+        state.record("assistant", &"b".repeat(16 * 1024 + 500));
+        assert_eq!(state.messages[0]["text"].as_str().unwrap().len(), 16 * 1024);
+    }
+
+    #[test]
+    fn a_task_accepted_at_the_raised_limit_reaches_the_runtime_whole() {
+        let task = format!("{}END OF TASK", "a".repeat(100 * 1024));
+        let delivered = task_text(&task, &[]);
+        assert_eq!(delivered.len(), task.len());
+        assert!(delivered.ends_with("END OF TASK"));
+        let secrets = ["sk-test-123".to_owned()];
+        let redacted = task_text("use sk-test-123 then finish", &secrets);
+        assert_eq!(redacted, "use [redacted] then finish");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_worker_preserves_full_task_above_64k_and_redacts_secrets() {
+        const SCRIPT: &str = r#"
+python3 -u -c '
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"agy-large"}}), flush=True)
+    elif m == "session/set_mode":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        assert len(prompt_text) > 64 * 1024, len(prompt_text)
+        assert prompt_text.endswith("END_OF_AGY_TASK"), prompt_text[-64:]
+        assert "sk-agy-secret" not in prompt_text
+        assert "[redacted]" in prompt_text
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"agy-large","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Large task received."}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        break
+'
+"#;
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", SCRIPT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let long_task = format!(
+            "use sk-agy-secret {}END_OF_AGY_TASK",
+            "a".repeat(100 * 1024)
+        );
+        let request = start(json!({
+            "runtime": "antigravity", "mode": "session", "task": long_task,
+            "permission_mode": "read"
+        }));
+        assert_eq!(request.validate(), Ok(()));
+        let state = Mutex::new(State {
+            checkout: ".".into(),
+            runtime: Runtime::Antigravity,
+            mode: Mode::Session,
+            can_steer: false,
+            messages: VecDeque::new(),
+            status: "running",
+            native_session: None,
+            progress: String::new(),
+            result: None,
+            error: None,
+            model: "Google Antigravity".into(),
+            started: std::time::Instant::now(),
+            max_minutes: None,
+            warning: None,
+            models: Models::of(&request),
+        });
+        let secrets = vec!["sk-agy-secret".to_owned()];
+        let (_tx, rx) = mpsc::channel::<Instruction>(1);
+        let status = run_antigravity(command, &request, &state, &secrets, rx)
+            .await
+            .expect("antigravity ACP worker completes large task");
+        assert_eq!(status, "completed");
+        assert_eq!(
+            state.lock().unwrap().result.as_deref(),
+            Some("Large task received.")
+        );
     }
 }

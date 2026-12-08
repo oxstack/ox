@@ -112,8 +112,8 @@ pub fn valid_upload_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-pub const MAX_UPLOAD_BYTES: usize = 6 * 1024 * 1024;
-pub const MAX_UPLOAD_FILES: usize = 4;
+pub const MAX_UPLOAD_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_UPLOAD_FILES: usize = 10;
 const MAX_LOCAL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 impl ImageInput {

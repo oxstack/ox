@@ -1,6 +1,6 @@
 //! One-turn design consultations through the official, signed-in Antigravity CLI.
 use super::{
-    Delegate, MAX_ANSWER_BYTES, MAX_REPLY_BYTES, Service, WORKER_TIMEOUT, jobs::WorkerProcess,
+    Delegate, MAX_ANSWER_BYTES, MAX_REPLY_BYTES, Service, consult_timeout, jobs::WorkerProcess,
 };
 use serde_json::{Value, json};
 use std::{
@@ -176,7 +176,7 @@ impl Service {
             &program,
             &args,
             Some(format!("{message}\n")),
-            WORKER_TIMEOUT,
+            consult_timeout(),
         )
         .await?;
         let answer = final_answer(ok, &bytes)

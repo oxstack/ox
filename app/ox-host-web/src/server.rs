@@ -826,8 +826,8 @@ async fn upgrade(
         .get(crate::client::HISTORY_BLOCKS_HEADER)
         .is_some_and(|v| v == "1");
     Ok(ws
-        .max_frame_size(9 * 1024 * 1024)
-        .max_message_size(9 * 1024 * 1024)
+        .max_frame_size(crate::bridge::MAX_CLIENT_MESSAGE_BYTES)
+        .max_message_size(crate::bridge::MAX_CLIENT_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
             bridge::session(app, id, socket, history_blocks).await

@@ -35,7 +35,7 @@ pub(crate) fn encode(
     inline_images: bool,
 ) -> Result<ImageInput, &'static str> {
     if bytes.len() > budget.min(MAX_BYTES) {
-        return Err("Choose up to four attachments totaling 6 MiB or less.");
+        return Err("Choose up to 10 attachments totaling 24 MiB or less.");
     }
     let mime = match bytes {
         [137, b'P', b'N', b'G', 13, 10, 26, 10, ..] => Some("image/png"),
