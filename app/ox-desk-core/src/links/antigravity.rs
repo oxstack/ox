@@ -58,8 +58,9 @@ const STDERR_LINES: usize = 12;
 const STDERR_LINE_CHARS: usize = 512;
 
 /// Inherit the user's host environment cleanly like stock `agy`, stripping only
-/// OX host IPC/control variables, relay/gateway secrets, and OX-managed provider
-/// API keys so credentials never leak into the stock subprocess.
+/// OX host IPC/control variables, relay/gateway secrets, and OX-managed/native
+/// provider credentials so sign-in tokens and API keys never leak into the stock
+/// subprocess.
 fn strip_managed_env(command: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if key
@@ -81,13 +82,26 @@ fn strip_managed_env(command: &mut Command) {
         "CODEOX_TOKEN",
         "OX_GATEWAY_KEY",
         "BRAVE_API_KEY",
+        "BRAVE_SEARCH_API_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+        "ANTHROPIC_AWS_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+        "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_GATEWAY_TOKEN",
         "OPENROUTER_API_KEY",
+        "OPENCODE_API_KEY",
     ] {
         command.env_remove(key);
     }
@@ -515,6 +529,18 @@ os._exit(7)
             "GEMINI_API_KEY",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+            "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_GATEWAY_TOKEN",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+            "ANTHROPIC_AWS_API_KEY",
+            "AWS_BEARER_TOKEN_BEDROCK",
             "CUSTOM_PROVIDER_SECRET",
             "SEARCH_SECRET_KEY",
         ] {
