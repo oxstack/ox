@@ -640,14 +640,7 @@ impl Mobile {
             .as_ref()
             .map(|field| field.text(cx))
             .unwrap_or_default();
-        let name = match defined::normalize_worktree_name(&raw) {
-            Ok(name) => name,
-            Err(error) => {
-                self.projects_ui.worktree_action_error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
+        let name = defined::normalize_worktree_name(&raw);
         self.projects_ui.confirming_worktree = None;
         self.projects_ui.worktree_action_error = None;
         self.busy = true;

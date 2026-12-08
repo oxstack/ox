@@ -112,18 +112,10 @@ struct Editor {
     saved: Saved,
 }
 
-fn normalize_worktree_name(raw: &str) -> Result<Option<String>, String> {
+/// Trim an optional worktree name and delegate slug normalization and truncation to the host.
+fn normalize_worktree_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.len() > 128 {
-        return Err("Worktree name must be 128 characters or fewer.".into());
-    }
-    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
-        return Err("Give the worktree a name with a letter or digit in it.".into());
-    }
-    Ok(Some(trimmed.to_owned()))
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn level_label(level: Level) -> &'static str {
@@ -263,14 +255,7 @@ impl Editor {
             return;
         }
         let raw = self.worktree_name.read(cx).value().to_string();
-        let name = match normalize_worktree_name(&raw) {
-            Ok(name) => name,
-            Err(error) => {
-                self.worktree_action_error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
+        let name = normalize_worktree_name(&raw);
         self.busy = true;
         self.confirming = None;
         self.worktree_action_error = None;
@@ -1040,14 +1025,14 @@ mod tests {
     use super::normalize_worktree_name;
 
     #[::core::prelude::v1::test]
-    fn worktree_name_validation_accepts_blank_and_slugs_and_rejects_invalid() {
-        assert_eq!(normalize_worktree_name(""), Ok(None));
-        assert_eq!(normalize_worktree_name("   "), Ok(None));
+    fn worktree_name_trims_blank_and_forwards_long_names_to_host() {
+        assert_eq!(normalize_worktree_name(""), None);
+        assert_eq!(normalize_worktree_name("   "), None);
         assert_eq!(
             normalize_worktree_name(" fix-auth "),
-            Ok(Some("fix-auth".into()))
+            Some("fix-auth".into())
         );
-        assert!(normalize_worktree_name("---").is_err());
-        assert!(normalize_worktree_name(&"a".repeat(129)).is_err());
+        let long = "a".repeat(200);
+        assert_eq!(normalize_worktree_name(&long), Some(long));
     }
 }

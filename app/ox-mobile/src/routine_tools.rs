@@ -1,9 +1,8 @@
 //! Pure builders and validators for manual routine event emission and GitHub webhook setup.
 use ox_desk_core::{
     host_protocol::Project,
-    routines::{GithubWebhookRequest, GithubWebhookSecret, RoutineEvent, RoutineRequest},
+    routines::{self, RoutineRequest},
 };
-use serde_json::{Value, json};
 
 pub(crate) fn github_repo_seed(project: &Project) -> String {
     project
@@ -21,42 +20,8 @@ pub(crate) fn build_emit_request(
     project: Option<String>,
     payload_raw: &str,
 ) -> Result<RoutineRequest, String> {
-    let source = source.trim();
-    if source.is_empty() {
-        return Err("Enter an event source.".into());
-    }
-    if source == "github" {
-        return Err("GitHub events require a verified workspace webhook delivery.".into());
-    }
-    if source == "ox.worker" {
-        return Err("OX publishes worker events from its own worker ledger.".into());
-    }
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Enter an event name.".into());
-    }
-    let id = event_id.trim();
-    let id = if id.is_empty() {
-        format!("manual-{}", uuid::Uuid::new_v4())
-    } else {
-        id.to_owned()
-    };
-    let payload_trimmed = payload_raw.trim();
-    let payload: Value = if payload_trimmed.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(payload_trimmed)
-            .map_err(|_| "Payload must be valid JSON.".to_owned())?
-    };
-    Ok(RoutineRequest::Emit {
-        event: RoutineEvent {
-            source: source.to_owned(),
-            name: name.to_owned(),
-            id,
-            project,
-            payload,
-        },
-    })
+    let fallback_id = format!("manual-{}", uuid::Uuid::new_v4());
+    routines::manual_event(source, name, event_id, &fallback_id, project, payload_raw)
 }
 
 pub(crate) fn build_github_webhook_configure(
@@ -64,51 +29,20 @@ pub(crate) fn build_github_webhook_configure(
     repository: &str,
     secret: &str,
 ) -> Result<RoutineRequest, String> {
-    let project = project
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| "Choose a registered project for the GitHub webhook.".to_owned())?;
-    let repository = repository.trim();
-    let Some((owner, repo)) = repository.split_once('/') else {
-        return Err("Enter the GitHub repository as OWNER/REPO.".into());
-    };
-    if ![owner, repo].into_iter().all(|part| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-    }) {
-        return Err("Enter the GitHub repository as OWNER/REPO.".into());
-    }
-    if secret.is_empty() {
-        return Err("Enter the webhook signing secret.".into());
-    }
-    Ok(RoutineRequest::GithubWebhook {
-        request: GithubWebhookRequest::Configure {
-            project: project.to_owned(),
-            repository: repository.to_owned(),
-            secret: GithubWebhookSecret(secret.to_owned()),
-        },
-    })
+    routines::github_webhook_configure(project, repository, secret)
 }
 
 pub(crate) fn build_github_webhook_disable(
     project: Option<&str>,
 ) -> Result<RoutineRequest, String> {
-    let project = project
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| "Choose a registered project to disable its GitHub webhook.".to_owned())?;
-    Ok(RoutineRequest::GithubWebhook {
-        request: GithubWebhookRequest::Disable {
-            project: project.to_owned(),
-        },
-    })
+    routines::github_webhook_disable(project)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::routines::{GithubWebhookRequest, GithubWebhookSecret};
+    use serde_json::json;
 
     #[test]
     fn emit_request_validates_source_name_and_json_payload() {

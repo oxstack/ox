@@ -63,7 +63,7 @@ pub(crate) struct Reply {
     /// Devices the host dropped because they had paired through Tailscale.
     #[serde(default)]
     pub legacy_tailscale: Vec<LegacyPairing>,
-    #[serde(default = "ox_host_web::admin::default_pairing_expiry_days")]
+    #[serde(default = "crate::pairing_expiry::default_pairing_expiry_days")]
     pub pairing_expiry_days: Option<u32>,
 }
 

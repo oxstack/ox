@@ -2,6 +2,10 @@
 use serde_json::{Value, json};
 use std::io;
 
+pub(crate) fn default_pairing_expiry_days() -> Option<u32> {
+    Some(30)
+}
+
 pub(crate) const PRESETS: [(Option<u32>, &str); 3] = [
     (Some(30), "30 days"),
     (Some(90), "90 days"),
@@ -82,6 +86,7 @@ mod tests {
 
     #[test]
     fn summary_and_notice_cover_presets_custom_and_never() {
+        assert_eq!(default_pairing_expiry_days(), Some(30));
         for (preset, label) in PRESETS {
             assert!(!label.is_empty());
             assert!(!notice(preset).is_empty());
