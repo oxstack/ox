@@ -236,6 +236,18 @@ impl Store {
         self.remote()
             .is_some_and(|remote| remote.can(id, capability))
     }
+    /// Whether the active turn on `id` accepts a steer message.
+    /// Remote stores follow the host's advertised `"steer"` capability directly.
+    pub fn can_steer(&self, id: &str) -> bool {
+        if let Some(remote) = self.remote() {
+            return remote.can(id, "steer");
+        }
+        !self.is_opencode()
+            && self
+                .transcript(id)
+                .is_some_and(|t| t.active_turn().is_some())
+            && self.can_send(Some(id))
+    }
     /// Whether this host advertised image input for the selected draft.
     pub fn replica_can_attach_image(&self, id: Option<&str>) -> bool {
         self.replica_composer_capability(id, "attach_image")

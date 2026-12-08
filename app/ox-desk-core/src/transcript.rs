@@ -217,6 +217,9 @@ impl Transcript {
     pub fn entry(&self, key: &ItemKey) -> Option<&Entry> {
         self.entries.get(key)
     }
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
     pub fn prepended(&self) -> usize {
         self.prepended
     }

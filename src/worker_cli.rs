@@ -319,8 +319,10 @@ fn parse_start(args: &[&str]) -> Result<(Value, bool), RelayError> {
         return Err("Provide an ox model alias of up to 256 bytes.".into());
     }
     if let Some(pinned) = subscription_model {
-        if !matches!(runtime, "claude" | "antigravity") {
-            return Err("--subscription-model pins a Claude or Antigravity account model.".into());
+        if !matches!(runtime, "codex" | "claude" | "antigravity") {
+            return Err(
+                "--subscription-model pins a Codex, Claude, or Antigravity account model.".into(),
+            );
         }
         if model.is_some() {
             return Err(
@@ -330,7 +332,7 @@ fn parse_start(args: &[&str]) -> Result<(Value, bool), RelayError> {
         }
         if !crate::claude_models::valid_model(pinned) {
             return Err(
-                "Provide an account model ID such as claude-fable-5-2 or gemini-4-neon-high."
+                "Provide an account model ID such as gpt-5.4, claude-fable-5-2, or gemini-4-neon-high."
                     .into(),
             );
         }
@@ -524,6 +526,12 @@ mod tests {
         assert!(claude_sub["model"].is_null());
         assert_eq!(claude_sub["subscription_model"], "claude-fable-5-2");
         assert_eq!(claude_sub["mode"], "workflow");
+
+        let codex_sub =
+            start(&["codex", "--subscription-model", "gpt-5.4", "review changes"]).unwrap();
+        assert_eq!(codex_sub["runtime"], "codex");
+        assert!(codex_sub["model"].is_null());
+        assert_eq!(codex_sub["subscription_model"], "gpt-5.4");
 
         let opencode = start(&["opencode:openrouter/fast", "check tests"]).unwrap();
         assert_eq!(opencode["runtime"], "opencode");

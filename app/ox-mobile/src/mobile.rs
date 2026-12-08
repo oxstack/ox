@@ -4844,7 +4844,10 @@ impl Mobile {
             || self.creating
             || store.state() != &Connection::Ready
             || store.selected() != Some(thread)
-            || !matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude)
+            || !matches!(
+                scope.route.runtime,
+                Runtime::Codex | Runtime::Claude | Runtime::Antigravity
+            )
             || !(store.has_capability(thread, "send")
                 || store
                     .session_mark(thread, "terminal")

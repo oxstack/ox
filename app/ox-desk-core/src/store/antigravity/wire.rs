@@ -717,12 +717,14 @@ pub(super) struct Permission {
     pub title: String,
     pub detail: String,
     pub command: Option<crate::asks::CommandApproval>,
+    pub lock_screen: Option<crate::asks::LockScreenDecisions>,
     pub choices: Vec<PermissionChoice>,
 }
 
 pub(super) struct PermissionChoice {
     pub id: String,
     pub label: String,
+    allow_once: bool,
     reject_once: bool,
     pub detail: Option<String>,
 }
@@ -736,6 +738,7 @@ pub(super) fn permission(mut params: Value) -> Option<Permission> {
         .iter()
         .filter_map(|option| {
             let kind = option["kind"].as_str();
+            let allow_once = kind == Some("allow_once");
             let reject_once = kind == Some("reject_once");
             let id = option["optionId"].as_str()?.to_owned();
             if id.is_empty() || !seen.insert(id.clone()) {
@@ -751,6 +754,7 @@ pub(super) fn permission(mut params: Value) -> Option<Permission> {
             Some(PermissionChoice {
                 id,
                 label,
+                allow_once,
                 reject_once,
                 detail,
             })
@@ -771,6 +775,15 @@ pub(super) fn permission(mut params: Value) -> Option<Permission> {
         .filter(|option| option["kind"] == "allow_once")
         .count()
         == 1;
+    let lock_screen = if choices.len() == 2 && choices.len() == options.len() {
+        let allow_once = choices.iter().position(|option| option.allow_once);
+        let deny = choices.iter().position(|option| option.reject_once);
+        allow_once.zip(deny).and_then(|(allow_once, deny)| {
+            crate::asks::LockScreenDecisions { allow_once, deny }.validate(choices.len(), 0)
+        })
+    } else {
+        None
+    };
     let command = match (rejects.next(), rejects.next()) {
         (Some((decline, _)), None)
             if choices.len() == options.len() && known_options && one_allow_once =>
@@ -795,6 +808,7 @@ pub(super) fn permission(mut params: Value) -> Option<Permission> {
             .unwrap_or_default(),
         tool_id: tool.id,
         command,
+        lock_screen,
         choices,
     })
 }
@@ -979,10 +993,60 @@ mod tests {
         assert_eq!(request.choices[0].id, "once");
         assert_eq!(request.choices[0].label, "Allow this time");
         assert!(request.choices[1].reject_once);
+        assert_eq!(request.lock_screen, None);
         assert_eq!(
             request.choices[2].detail.as_deref(),
             Some("Apply to later commands too")
         );
+    }
+
+    #[test]
+    fn permission_sets_lock_screen_only_for_exact_allow_once_and_reject_once_pair() {
+        let two_choice = permission(json!({
+            "sessionId": "s",
+            "toolCall": {"toolCallId": "edit", "title": "Edit file"},
+            "options": [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Reject", "kind": "reject_once"},
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            two_choice.lock_screen,
+            Some(crate::asks::LockScreenDecisions {
+                allow_once: 0,
+                deny: 1
+            })
+        );
+
+        let reversed = permission(json!({
+            "sessionId": "s",
+            "toolCall": {"toolCallId": "edit", "title": "Edit file"},
+            "options": [
+                {"optionId": "deny", "name": "Reject", "kind": "reject_once"},
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            reversed.lock_screen,
+            Some(crate::asks::LockScreenDecisions {
+                allow_once: 1,
+                deny: 0
+            })
+        );
+
+        // Two options with allow_always instead of allow_once must not enable lock screen.
+        let persistent = permission(json!({
+            "sessionId": "s",
+            "toolCall": {"toolCallId": "edit", "title": "Edit file"},
+            "options": [
+                {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+                {"optionId": "deny", "name": "Reject", "kind": "reject_once"},
+            ]
+        }))
+        .unwrap();
+        assert_eq!(persistent.lock_screen, None);
     }
 
     #[test]
