@@ -84,6 +84,8 @@ enum Pending {
     Resume(String),
     History(String),
     NativeTail(String),
+    NativeGuardianTail(String),
+    NativeFullTail(String),
     ReadFullHistory(String),
     GuardianHistory(String),
     ResumeFullHistory(String),
@@ -96,6 +98,8 @@ impl Pending {
             | Self::Resume(thread)
             | Self::History(thread)
             | Self::NativeTail(thread)
+            | Self::NativeGuardianTail(thread)
+            | Self::NativeFullTail(thread)
             | Self::GuardianHistory(thread)
             | Self::ReadFullHistory(thread)
             | Self::ResumeFullHistory(thread) => thread == id,
@@ -687,6 +691,8 @@ impl Store {
             | Pending::Resume(id)
             | Pending::History(id)
             | Pending::NativeTail(id)
+            | Pending::NativeGuardianTail(id)
+            | Pending::NativeFullTail(id)
             | Pending::GuardianHistory(id)
             | Pending::ReadFullHistory(id)
             | Pending::ResumeFullHistory(id) => {
@@ -730,6 +736,8 @@ impl Store {
             | Pending::Resume(id)
             | Pending::History(id)
             | Pending::NativeTail(id)
+            | Pending::NativeGuardianTail(id)
+            | Pending::NativeFullTail(id)
             | Pending::GuardianHistory(id)
             | Pending::ReadFullHistory(id)
             | Pending::ResumeFullHistory(id) => self.changed.transcript(id),
@@ -923,6 +931,7 @@ impl Store {
                         self.full_history_read(id, read, page);
                     }
                     (pending @ Pending::ReadFullHistory(_), Reply::Read(_, None))
+                    | (pending @ Pending::NativeFullTail(_), Reply::Read(_, None))
                     | (pending @ Pending::ResumeFullHistory(_), Reply::Resume(_, None)) => {
                         self.failed(
                             pending,
@@ -934,6 +943,18 @@ impl Store {
                     }
                     (Pending::NativeTail(id), Reply::Turns(page)) => {
                         self.native_tail_page(&id, page)?
+                    }
+                    (Pending::NativeFullTail(id), Reply::Read(read, Some(page))) => {
+                        self.native_full_tail_read(id, read, page);
+                    }
+                    (Pending::NativeGuardianTail(id), Reply::Read(read, Some(page)))
+                        if read.guardian =>
+                    {
+                        if let Err(error) = self.verify_identity(&id, &read.thread) {
+                            self.failed(Pending::NativeGuardianTail(id), error.to_string());
+                        } else {
+                            self.apply_native_tail(&id, page);
+                        }
                     }
                     (Pending::GuardianHistory(id), Reply::Read(read, Some(page)))
                         if read.guardian =>

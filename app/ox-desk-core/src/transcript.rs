@@ -513,7 +513,6 @@ impl Transcript {
             .find(|t| t.status == "inProgress")
             .map(|t| t.id.clone());
         for turn in page.data.into_iter().rev() {
-            let completed = turn.status != "inProgress";
             self.reviews.turn(&turn.id, false);
             for row in turn.items {
                 if row.item.is_blank_reasoning() {
@@ -530,7 +529,9 @@ impl Transcript {
                 {
                     continue;
                 }
-                self.observe_item(turn.id.clone(), row.id, row.item, completed, None);
+                // Treat each polled item as an authoritative snapshot so changed
+                // content in an inProgress turn replaces the prior entry in place.
+                self.observe_item(turn.id.clone(), row.id, row.item, true, None);
             }
         }
         Ok(())
@@ -1294,7 +1295,23 @@ mod tests {
         assert_eq!(t.prepended(), 1);
         assert_eq!(t.older_cursor(), Some("c0"));
 
-        // Native live refresh arrives with updated t2 + brand-new t3.
+        // Native live refresh arrives while t2 is still inProgress with updated text.
+        t.merge_native_tail(TurnPage {
+            data: vec![Turn {
+                id: "t2".into(),
+                status: "inProgress".into(),
+                items: vec![msg("m2", "working harder")],
+            }],
+            next_cursor: Some("c1".into()),
+        })
+        .unwrap();
+        assert_eq!(t.active_turn(), Some("t2"));
+        assert!(matches!(
+            &t.entry(&ItemKey { turn: "t2".into(), item: "m2".into() }).unwrap().item,
+            Item::AgentMessage { text, .. } if text == "working harder"
+        ));
+
+        // Next refresh completes t2 and appends brand-new t3.
         t.merge_native_tail(TurnPage {
             data: vec![
                 Turn {

@@ -370,11 +370,17 @@ impl Store {
         }
         let fallback = match &pending {
             Pending::Resume(id) => self.request_resume(id, true),
-            Pending::History(id) | Pending::NativeTail(id) => self.request(
+            Pending::History(id) => self.request(
                 Call::ReadFullHistory(id.clone()),
                 Pending::ReadFullHistory(id.clone()),
             ),
-            Pending::ReadFullHistory(id) | Pending::ResumeFullHistory(id) => {
+            Pending::NativeTail(id) => self.request(
+                Call::ReadFullHistory(id.clone()),
+                Pending::NativeFullTail(id.clone()),
+            ),
+            Pending::ReadFullHistory(id)
+            | Pending::NativeFullTail(id)
+            | Pending::ResumeFullHistory(id) => {
                 let action = if self.transcript(id).is_some_and(Transcript::has_older) {
                     "Load earlier turns again"
                 } else {
@@ -530,8 +536,38 @@ impl Store {
                 .transcript(id)
                 .is_some_and(Transcript::is_guardian_review)
         {
-            return self.request_guardian_history(id, None);
+            return self.request(
+                Call::GuardianHistory {
+                    thread: id.into(),
+                    before: None,
+                },
+                Pending::NativeGuardianTail(id.into()),
+            );
         }
+        self.apply_native_tail(id, page);
+        Ok(())
+    }
+
+    pub(super) fn native_full_tail_read(&mut self, id: String, read: ReadThread, page: TurnPage) {
+        if let Err(error) = self.verify_identity(&id, &read.thread) {
+            return self.failed(Pending::NativeFullTail(id), error.to_string());
+        }
+        if read.guardian && page.data.is_empty() {
+            if let Err(error) = self.request(
+                Call::GuardianHistory {
+                    thread: id.clone(),
+                    before: None,
+                },
+                Pending::NativeGuardianTail(id.clone()),
+            ) {
+                self.failed(Pending::NativeGuardianTail(id), error.to_string());
+            }
+            return;
+        }
+        self.apply_native_tail(&id, page);
+    }
+
+    pub(super) fn apply_native_tail(&mut self, id: &str, page: TurnPage) {
         self.history_preview(id, &page);
         let result = self
             .transcripts
@@ -541,7 +577,6 @@ impl Store {
         if let Err(err) = result {
             self.failed(Pending::NativeTail(id.into()), err.to_string());
         }
-        Ok(())
     }
 
     /// Fixture for host tests: the selected thread is held by another Codex client, its

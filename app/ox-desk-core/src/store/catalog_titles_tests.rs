@@ -256,4 +256,66 @@ fn held_guardian_recovers_an_empty_stock_page_and_projects_the_decision_to_the_r
             matches!(&t.entry(&ItemKey{turn:"t".into(),item:"decision".into()}).unwrap().item,Item::AgentMessage{text,..} if text=="Denied")
         );
     }
+
+    // A subsequent live poll on a natively-held Guardian with updated_at bumped must
+    // preserve tail-merge semantics through the Guardian fallback (even when the tail
+    // page returns the same cursor again).
+    let mut updated_read = read();
+    updated_read.thread.updated_at = 2;
+    host.transcripts.get_mut(id).unwrap().cursor = Some("ox:guardian:before:t".into());
+    host.transcripts.get_mut(id).unwrap().add_history(
+        serde_json::from_value(json!({
+            "data": [{"id": "t0", "status": "completed", "items": [{"id": "old", "type": "agentMessage", "text": "{\"outcome\":\"allow\"}"}]}],
+            "nextCursor": "ox:guardian:before:t0"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    host.checked_read(id, updated_read);
+    respond(
+        &mut host,
+        Err(RpcError {
+            invalid_reply: false,
+            code: -32600,
+            message: Store::WRITER_LOCK.into(),
+            data: None,
+        }),
+    );
+    assert!(matches!(&host.pending[&host.seq].1, Pending::NativeTail(thread) if thread == id));
+    respond(
+        &mut host,
+        Ok(Reply::Turns(TurnPage {
+            data: vec![],
+            next_cursor: None,
+        })),
+    );
+    assert!(
+        matches!(&host.pending[&host.seq].1, Pending::NativeGuardianTail(thread) if thread == id)
+    );
+    let refreshed = serde_json::from_value(json!({
+        "data": [
+            {"id": "t2", "status": "completed", "items": [{"id": "d2", "type": "agentMessage", "text": "{\"outcome\":\"allow\"}"}]},
+            {"id": "t", "status": "completed", "items": [{"id": "decision", "type": "agentMessage", "text": "{\"outcome\":\"deny\"}"}]}
+        ],
+        "nextCursor": "ox:guardian:before:t"
+    }))
+    .unwrap();
+    respond(&mut host, Ok(Reply::Read(read(), Some(refreshed))));
+    let t = host.transcript(id).unwrap();
+    assert_eq!(t.error(), None);
+    assert_eq!(t.older_cursor(), Some("ox:guardian:before:t0"));
+    assert!(
+        t.entry(&ItemKey {
+            turn: "t0".into(),
+            item: "old".into()
+        })
+        .is_some()
+    );
+    assert!(
+        t.entry(&ItemKey {
+            turn: "t2".into(),
+            item: "d2".into()
+        })
+        .is_some()
+    );
 }
