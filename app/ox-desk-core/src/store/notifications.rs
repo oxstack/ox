@@ -450,7 +450,7 @@ impl Store {
                 }
                 if let Some(t) = self.transcripts.get_mut(&thread) {
                     t.usage = Some(usage);
-                    self.changed.transcript(&thread);
+                    self.changed.transcript_content(&thread);
                 }
             }
             Notification::RateLimits(limits) if self.profile.route == Route::CODEX_SUBSCRIPTION => {
@@ -461,7 +461,7 @@ impl Store {
                 if let Some(t) = self.transcripts.get_mut(&thread) {
                     t.reviews.turn(&turn, false).diff(diff);
                     t.remeasure_turn_end(&turn);
-                    self.changed.transcript(&thread);
+                    self.changed.transcript_content(&thread);
                 }
             }
             Notification::FilePatch {
@@ -473,7 +473,7 @@ impl Store {
                 if let Some(t) = self.transcripts.get_mut(&thread) {
                     t.reviews.turn(&turn, false).files(&item, &changes, false);
                     t.remeasure_turn_end(&turn);
-                    self.changed.transcript(&thread);
+                    self.changed.transcript_content(&thread);
                 }
             }
             Notification::Plan {
@@ -492,7 +492,7 @@ impl Store {
                             status: s.status,
                         })
                         .collect();
-                    self.changed.transcript(&thread);
+                    self.changed.transcript_content(&thread);
                 }
             }
             Notification::Resolved(id) => {

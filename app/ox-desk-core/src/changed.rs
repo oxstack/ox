@@ -3,6 +3,10 @@
 pub struct Changed {
     bits: u32,
     transcripts: Vec<String>,
+    /// Threads whose transcript changed in a way that may also affect their
+    /// `SessionView` (turn state, error, access, options, capabilities, etc.).
+    /// Pure streaming content/usage/review updates mark `transcripts` only.
+    session_rows: Vec<String>,
     replaced: Vec<String>,
 }
 impl Changed {
@@ -14,7 +18,16 @@ impl Changed {
     pub fn mark(&mut self, bits: u32) {
         self.bits |= bits;
     }
+    /// Mark a thread's transcript dirty and also request a `SessionView` check.
     pub fn transcript(&mut self, id: &str) {
+        self.transcript_content(id);
+        if !self.session_rows.iter().any(|t| t == id) {
+            self.session_rows.push(id.to_owned());
+        }
+    }
+    /// Mark only a thread's transcript content dirty (e.g., streaming text/tool
+    /// deltas, token usage, or turn reviews) without rebuilding `SessionView`.
+    pub fn transcript_content(&mut self, id: &str) {
         if !self.transcripts.iter().any(|t| t == id) {
             self.transcripts.push(id.to_owned());
         }
@@ -29,13 +42,19 @@ impl Changed {
     pub fn replaced_threads(&self) -> &[String] {
         &self.replaced
     }
+    pub fn session_row_dirty(&self, id: &str) -> bool {
+        self.session_rows.iter().any(|t| t == id)
+    }
     pub fn merge(&mut self, other: Changed) {
         self.bits |= other.bits;
         for id in other.replaced {
             self.replace_transcript(&id);
         }
-        for id in other.transcripts {
+        for id in other.session_rows {
             self.transcript(&id);
+        }
+        for id in other.transcripts {
+            self.transcript_content(&id);
         }
     }
     pub fn dirty_threads(&self) -> &[String] {

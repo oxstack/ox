@@ -305,6 +305,7 @@ impl SavedScope {
                     }
                 })
                 .collect(),
+            synced: Default::default(),
         }
     }
 }
@@ -938,6 +939,7 @@ mod tests {
             transcripts: [("worker".into(), timeline)].into(),
             capabilities: vec![],
             detail: serde_json::Value::Null,
+            synced: Default::default(),
         };
         let mut db = Ledger::open(tmp.path()).unwrap();
         db.reserve(42).unwrap();

@@ -128,6 +128,7 @@ impl Mobile {
                         asks: vec![],
                         transcripts: Default::default(),
                         detail: serde_json::json!({"ready":true}),
+                        synced: Default::default(),
                     }],
                 })));
                 store.dispatch(Action::SelectThread(thread.into())).unwrap();

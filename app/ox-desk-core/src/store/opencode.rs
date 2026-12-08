@@ -610,7 +610,9 @@ impl Store {
                     });
                     if let Ok(id) = &result {
                         self.moving_threads.insert(id.clone());
-                        self.unpublished_move_writers.insert(id.clone());
+                        if self.unpublished_move_writers.insert(id.clone()) {
+                            self.unpublished_stamp = super::catalog::fresh_stamp();
+                        }
                         self.prepared_move_writers
                             .insert(operation.clone(), id.clone());
                     }
@@ -752,7 +754,7 @@ impl Store {
             crate::transcript::DeltaTarget::Agent,
             delta,
         );
-        self.changed.transcript(&thread);
+        self.changed.transcript_content(&thread);
         self.opencode_mut()
             .volatile
             .entry(thread)

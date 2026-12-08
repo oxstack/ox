@@ -12,16 +12,20 @@ use ox_desk_core::{
 };
 use ox_host_service::{RouteInputs, route_inputs};
 use std::{
+    collections::HashMap,
     env,
     ffi::OsString,
     io,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
+
+const PREPARED_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) struct Prepared {
     alias: Vec<String>,
@@ -29,17 +33,31 @@ pub(crate) struct Prepared {
     pub routes: Vec<Route>,
     pub yolo_grant_projects: Vec<PathBuf>,
     inputs: Option<RouteInputs>,
-    when: std::time::Instant,
+    when: Instant,
 }
 impl Prepared {
     pub(crate) fn has_api_provider(&self) -> bool {
         self.provider.is_some()
     }
     fn current(&self) -> bool {
-        self.when.elapsed() < std::time::Duration::from_secs(5)
-            && self.inputs.is_some()
-            && self.inputs == route_inputs()
+        self.when.elapsed() < PREPARED_TTL && self.inputs.is_some() && self.inputs == route_inputs()
     }
+}
+#[derive(Clone)]
+struct CachedSnapshot {
+    models: Vec<String>,
+    api_provider: Option<String>,
+    chatgpt_account: bool,
+    claude_account: bool,
+    yolo_grant_projects: Vec<PathBuf>,
+}
+type OxMeta = (u64, u64, u64, i64, i64);
+type SnapshotCache = HashMap<(PathBuf, OsString), (OxMeta, RouteInputs, Instant, CachedSnapshot)>;
+static SNAPSHOT_CACHE: OnceLock<Mutex<SnapshotCache>> = OnceLock::new();
+
+fn ox_meta(ox: &std::path::Path) -> Option<OxMeta> {
+    let m = std::fs::metadata(ox).ok()?;
+    Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
 }
 #[derive(Default)]
 struct CatalogCache {
@@ -146,31 +164,85 @@ impl RuntimeConfig {
         })
     }
     pub(crate) fn prepare(&self) -> io::Result<Prepared> {
-        let before = route_inputs();
-        let s = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
-        let after = route_inputs();
+        self.prepare_with_inputs(route_inputs, route_inputs)
+    }
+    fn prepare_with_inputs(
+        &self,
+        read_before: impl FnOnce() -> Option<RouteInputs>,
+        read_after: impl FnOnce() -> Option<RouteInputs>,
+    ) -> io::Result<Prepared> {
+        let before = read_before();
+        let meta = ox_meta(&self.ox);
+        let (s, inputs) = if let (Some(inputs), Some(meta)) = (before, meta) {
+            let cache = SNAPSHOT_CACHE.get_or_init(Default::default);
+            let hit = {
+                let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&(self.ox.clone(), self.path.clone()))
+                    .filter(|(m, cached_inputs, at, _)| {
+                        *m == meta && *cached_inputs == inputs && at.elapsed() < PREPARED_TTL
+                    })
+                    .map(|(_, _, _, snap)| snap.clone())
+            };
+            if let Some(snap) = hit {
+                (snap, Some(inputs))
+            } else {
+                let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
+                let after = read_after();
+                let snap = CachedSnapshot {
+                    models: fresh.models,
+                    api_provider: fresh.api_provider,
+                    chatgpt_account: fresh.chatgpt_account.is_some(),
+                    claude_account: fresh.claude_account,
+                    yolo_grant_projects: fresh.yolo_grant_projects,
+                };
+                let stable = if before == after { after } else { None };
+                if let Some(stable_inputs) = stable {
+                    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        (self.ox.clone(), self.path.clone()),
+                        (meta, stable_inputs, Instant::now(), snap.clone()),
+                    );
+                }
+                (snap, stable)
+            }
+        } else {
+            let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
+            let after = read_after();
+            let snap = CachedSnapshot {
+                models: fresh.models,
+                api_provider: fresh.api_provider,
+                chatgpt_account: fresh.chatgpt_account.is_some(),
+                claude_account: fresh.claude_account,
+                yolo_grant_projects: fresh.yolo_grant_projects,
+            };
+            (snap, if before == after { after } else { None })
+        };
         // Stars only order: the snapshot's static and starred aliases first, then every other
         // catalog alias. Discovery asks the providers, so it runs off the caller's thread and
         // the list fills in once it lands.
-        let models = self.catalog(&s.models, after);
+        let models = self.catalog(&s.models, inputs);
+        let antigravity = ox_desk_core::links::antigravity::executable(&self.path).is_some();
+        let opencode = self.installed(Runtime::OpenCode);
         let routes = Runtime::routes(&models)
             .filter(|r| {
                 r.is_api()
                     || match r.runtime {
-                        Runtime::Codex => s.chatgpt_account.is_some(),
+                        Runtime::Codex => s.chatgpt_account,
                         Runtime::Claude => s.claude_account,
                         Runtime::OpenCode => false,
-                        Runtime::Antigravity => {
-                            ox_desk_core::links::antigravity::executable(&self.path).is_some()
-                        }
+                        Runtime::Antigravity => antigravity,
                     }
             })
             // OpenCode runs on OX API models only, and only where it is installed.
             .chain(
-                models
-                    .iter()
-                    .filter(|_| self.installed(Runtime::OpenCode))
-                    .map(|alias| Runtime::OpenCode.route(Some(alias.clone()))),
+                opencode
+                    .then(|| {
+                        models
+                            .iter()
+                            .map(|alias| Runtime::OpenCode.route(Some(alias.clone())))
+                    })
+                    .into_iter()
+                    .flatten(),
             )
             .collect();
         Ok(Prepared {
@@ -178,8 +250,8 @@ impl RuntimeConfig {
             provider: s.api_provider,
             routes,
             yolo_grant_projects: s.yolo_grant_projects,
-            inputs: if before == after { after } else { None },
-            when: std::time::Instant::now(),
+            inputs,
+            when: Instant::now(),
         })
     }
     /// `base` followed by the cached discovered catalog; stale or missing entries start a
@@ -590,5 +662,67 @@ else: sys.exit("unsupported")
         };
         let store = config.open(&scope, None, |_| ());
         assert!(store.is_ok(), "{:?}", store.err().map(|e| e.to_string()));
+    }
+
+    #[test]
+    fn prepare_caches_settings_snapshot_until_route_inputs_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("read_rows.count");
+        let snapshot = Snapshot {
+            version: VERSION,
+            models: vec![STOCK.into()],
+            api_provider: Some("codeox".into()),
+            claude_account: true,
+            chatgpt_account: Some("me".into()),
+            ..Default::default()
+        };
+        script(
+            &dir.path().join("ox"),
+            &format!(
+                r#"import json, pathlib, sys
+req = json.load(sys.stdin)
+a = req["action"]
+if a == "read_rows":
+    p = pathlib.Path({counter:?})
+    n = int(p.read_text()) + 1 if p.exists() else 1
+    p.write_text(str(n))
+    print({snap:?})
+elif a == "models":
+    print(json.dumps(["{STOCK}"]))
+else:
+    sys.exit("unsupported")
+"#,
+                counter = counter.display().to_string(),
+                snap = serde_json::to_string(&snapshot).unwrap(),
+            ),
+        );
+        let config = RuntimeConfig {
+            ox: dir.path().join("ox"),
+            path: std::env::join_paths([
+                dir.path(),
+                std::path::Path::new("/usr/bin"),
+                "/bin".as_ref(),
+            ])
+            .unwrap(),
+            desktop: dir.path().join("state"),
+        };
+        let inputs_a: RouteInputs = [Some((1, 2, 3, 4, 5, 6, 7)), None, None, None];
+        let inputs_b: RouteInputs = [Some((1, 2, 4, 4, 5, 6, 7)), None, None, None];
+
+        // First call spawns ox; second call with identical RouteInputs hits cache.
+        let first = config
+            .prepare_with_inputs(|| Some(inputs_a), || Some(inputs_a))
+            .unwrap();
+        let second = config
+            .prepare_with_inputs(|| Some(inputs_a), || Some(inputs_a))
+            .unwrap();
+        assert_eq!(first.routes, second.routes);
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
+
+        // Changing RouteInputs invalidates the cache immediately.
+        let _third = config
+            .prepare_with_inputs(|| Some(inputs_b), || Some(inputs_b))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
     }
 }

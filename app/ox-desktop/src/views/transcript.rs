@@ -1200,6 +1200,7 @@ mod tests {
                 ]
                 .into(),
                 detail: json!({}),
+                synced: Default::default(),
             }],
         })));
         let key = |turn: &str, id: &str| ItemKey {

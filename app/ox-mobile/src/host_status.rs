@@ -231,6 +231,7 @@ mod tests {
                 "request_threads": ["approval", "archived", "missing"],
                 "draft_requests": ["draft"]
             }),
+            synced: Default::default(),
         }]);
         assert_eq!(
             activity,

@@ -180,6 +180,7 @@ impl Engine {
                     asks: Vec::new(),
                     transcripts: Default::default(),
                     detail: serde_json::json!({}),
+                    synced: Default::default(),
                 });
             if let Some(previous) = state
                 .sessions
@@ -411,6 +412,7 @@ impl Engine {
                     asks: Vec::new(),
                     transcripts: Default::default(),
                     detail: serde_json::json!({}),
+                    synced: Default::default(),
                 });
         }
         if !session

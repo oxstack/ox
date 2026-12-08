@@ -695,9 +695,54 @@ fn deliver_cancellation(destination: &SavedHost, cancelled: &Cancelled) -> io::R
     Ok(())
 }
 
+/// Cached parsed `worker-links.json`, invalidated whenever the file's
+/// `(dev, ino, size, mtime, mtime_nsec)` changes or the file disappears.
+fn cached_worker_links(path: &Path) -> io::Result<Vec<SavedHost>> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (u64, u64, u64, i64, i64);
+    type Cache = HashMap<PathBuf, (Key, Result<Vec<SavedHost>, String>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let key = (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
+    if let Some((k, hit)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path)
+        && *k == key
+    {
+        return hit.clone().map_err(io::Error::other);
+    }
+    let result = match ox_host_web::paired_hosts::worker_links(path) {
+        Ok(hosts) => Ok(hosts),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            return Ok(Vec::new());
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (key, result.clone()));
+    result.map_err(io::Error::other)
+}
+
 fn linked_host(state: &Path, id: Uuid) -> io::Result<SavedHost> {
     let id = id.to_string();
-    ox_host_web::paired_hosts::worker_links(&state.join("worker-links.json"))?
+    cached_worker_links(&state.join("worker-links.json"))?
         .into_iter()
         .find(|candidate| candidate.id == id)
         .ok_or_else(|| io::Error::other("The destination host link is unavailable."))
@@ -786,4 +831,53 @@ fn offer(destination: &SavedHost, plan: &Plan, manifest: &Manifest) -> io::Resul
         transfer: plan.id.to_string(),
         manifest: manifest.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_worker_links_caches_by_metadata_and_invalidates_on_change_or_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+        let links = dir.path().join("worker-links.json");
+
+        // Missing file returns empty without error.
+        assert!(cached_worker_links(&links).unwrap().is_empty());
+        assert!(linked_host(dir.path(), id_a).is_err());
+
+        let write_links = |entries: &[(Uuid, &str)]| {
+            let body: Vec<_> = entries
+                .iter()
+                .map(|(id, name)| {
+                    json!({
+                        "id": id.to_string(),
+                        "name": name,
+                        "origin": format!("https://{name}.example"),
+                        "key_id": "key-1",
+                        "storage": "PrivateFile"
+                    })
+                })
+                .collect();
+            std::fs::write(&links, serde_json::to_vec(&body).unwrap()).unwrap();
+        };
+
+        write_links(&[(id_a, "alpha")]);
+        let first = linked_host(dir.path(), id_a).unwrap();
+        assert_eq!(first.name, "alpha");
+        let second = linked_host(dir.path(), id_a).unwrap();
+        assert_eq!(second.name, "alpha");
+
+        // Replacing the file with a different size/content invalidates the cache.
+        write_links(&[(id_a, "alpha-updated"), (id_b, "beta-host")]);
+        assert_eq!(linked_host(dir.path(), id_a).unwrap().name, "alpha-updated");
+        assert_eq!(linked_host(dir.path(), id_b).unwrap().name, "beta-host");
+
+        // Removing the file invalidates the cached entries immediately.
+        std::fs::remove_file(&links).unwrap();
+        assert!(cached_worker_links(&links).unwrap().is_empty());
+        assert!(linked_host(dir.path(), id_a).is_err());
+    }
 }

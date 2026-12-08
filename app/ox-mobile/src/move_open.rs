@@ -218,6 +218,7 @@ mod tests {
             asks: vec![],
             transcripts: Default::default(),
             detail: json!({"provider": "openai", "archived": []}),
+            synced: Default::default(),
         }
     }
 

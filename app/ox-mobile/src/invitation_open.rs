@@ -69,6 +69,7 @@ mod tests {
             asks: Vec::new(),
             transcripts: Default::default(),
             detail: json!({"provider": "codex"}),
+            synced: Default::default(),
         }
     }
 

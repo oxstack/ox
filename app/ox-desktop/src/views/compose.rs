@@ -695,6 +695,7 @@ mod tests {
                     asks: vec![],
                     transcripts: Default::default(),
                     detail: serde_json::json!({}),
+                    synced: Default::default(),
                 }],
             }))
         };

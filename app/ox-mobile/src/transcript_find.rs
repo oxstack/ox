@@ -223,6 +223,7 @@ mod tests {
                 )]
                 .into(),
                 detail: serde_json::Value::Null,
+                synced: Default::default(),
             }],
         })));
         let transcript = store.transcript("thread").unwrap();
@@ -331,6 +332,7 @@ mod tests {
                 )]
                 .into(),
                 detail: serde_json::Value::Null,
+                synced: Default::default(),
             }],
         })));
         let transcript = store.transcript("thread").unwrap();
@@ -408,6 +410,7 @@ mod tests {
                 )]
                 .into(),
                 detail: serde_json::Value::Null,
+                synced: Default::default(),
             }],
         })));
         let transcript = store.transcript("thread").unwrap();

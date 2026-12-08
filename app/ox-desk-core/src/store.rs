@@ -133,6 +133,7 @@ pub struct Store {
     move_writer_preparations: Vec<MoveWriterPreparation>,
     prepared_move_writers: HashMap<String, String>,
     unpublished_move_writers: HashSet<String>,
+    unpublished_stamp: u64,
     moved_history: HashMap<String, moves::History>,
     terminal_threads: HashSet<String>,
     /// Threads whose live process this client ended. Cleared lazily: a thread
@@ -278,6 +279,7 @@ impl Store {
             move_writer_preparations: Vec::new(),
             prepared_move_writers: HashMap::new(),
             unpublished_move_writers: HashSet::new(),
+            unpublished_stamp: catalog::fresh_stamp(),
             moved_history: HashMap::new(),
             terminal_threads: Default::default(),
             ended_threads: Default::default(),
@@ -388,6 +390,7 @@ impl Store {
         self.terminal_threads = std::mem::take(&mut previous.terminal_threads);
         self.moving_threads = std::mem::take(&mut previous.moving_threads);
         self.unpublished_move_writers = std::mem::take(&mut previous.unpublished_move_writers);
+        self.unpublished_stamp = catalog::fresh_stamp();
         self.moved_history = std::mem::take(&mut previous.moved_history);
         self.ended_threads = previous.ended_threads.clone();
         self.resume_access = std::mem::take(&mut previous.resume_access);
@@ -1060,6 +1063,11 @@ impl Store {
                 if let Some(t) = self.transcripts.get_mut(&activity.thread) {
                     if t.verified && t.ready {
                         let active = t.active_turn.is_some();
+                        let content_only = matches!(
+                            activity.change,
+                            crate::codex::activity::Change::Delta { .. }
+                                | crate::codex::activity::Change::Item { .. }
+                        );
                         let completed = matches!(
                             activity.change,
                             crate::codex::activity::Change::TurnCompleted { .. }
@@ -1068,7 +1076,11 @@ impl Store {
                             || self.selected.as_deref() != Some(activity.thread.as_str()))
                             && !t.unread;
                         t.unread |= unread;
-                        self.changed.transcript(&activity.thread);
+                        if content_only {
+                            self.changed.transcript_content(&activity.thread);
+                        } else {
+                            self.changed.transcript(&activity.thread);
+                        }
                         t.apply_activity(activity);
                         if active != t.active_turn.is_some() || unread || completed {
                             self.changed.mark(Changed::THREADS);

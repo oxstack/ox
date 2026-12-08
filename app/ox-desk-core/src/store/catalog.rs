@@ -11,7 +11,6 @@ pub(super) enum PromptSource {
     History { oldest_page: bool },
 }
 
-#[derive(Default)]
 pub(super) struct Catalog {
     pub(super) titles: crate::titles::Index,
     pub(super) rows: Vec<ThreadRow>,
@@ -21,9 +20,31 @@ pub(super) struct Catalog {
     // Child id to parent id, mirroring the store's lineage so a list refresh can keep workers
     // whose cwd is a project subdirectory. The first page only reports project-root rows.
     children: HashMap<String, String>,
+    stamp: u64,
+}
+
+pub(super) fn fresh_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            titles: Default::default(),
+            rows: Vec::new(),
+            positions: HashMap::new(),
+            inferred_previews: HashMap::new(),
+            children: HashMap::new(),
+            stamp: fresh_stamp(),
+        }
+    }
 }
 
 impl Catalog {
+    pub(super) fn stamp(&self) -> u64 {
+        self.stamp
+    }
     pub(super) fn clear(&mut self) {
         *self = Self {
             titles: self.titles.clone(),
@@ -42,6 +63,7 @@ impl Catalog {
     }
     pub(super) fn insert(&mut self, mut row: ThreadRow) {
         self.titles.decorate(&mut row);
+        self.stamp = fresh_stamp();
         match self.positions.entry(row.id.clone()) {
             std::collections::hash_map::Entry::Vacant(pos) => {
                 pos.insert(self.rows.len());
@@ -117,6 +139,7 @@ impl Catalog {
     pub(super) fn remove(&mut self, id: &str) {
         self.inferred_previews.remove(id);
         if let Some(pos) = self.positions.remove(id) {
+            self.stamp = fresh_stamp();
             self.rows.swap_remove(pos);
             if let Some(row) = self.rows.get(pos) {
                 *self.positions.get_mut(&row.id).unwrap() = pos;

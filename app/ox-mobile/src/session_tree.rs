@@ -1366,6 +1366,7 @@ mod tests {
                             asks: vec![],
                             transcripts: Default::default(),
                             detail: serde_json::json!({}),
+                            synced: Default::default(),
                         }],
                     }))));
                     assert_eq!(store.origin("worker"), Some(&origin), "{case}");
@@ -1739,6 +1740,7 @@ mod tests {
                 asks: vec![],
                 transcripts: Default::default(),
                 detail: serde_json::json!({"archived": ["archived"]}),
+                synced: Default::default(),
             }],
         })));
         assert_eq!(thread_open(&store, "recent"), ThreadOpen::Listed);

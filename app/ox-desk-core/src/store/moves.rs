@@ -87,7 +87,9 @@ impl Store {
 
     pub fn recover_prepared_move_writer(&mut self, operation: String, thread: &str) {
         self.moving_threads.insert(thread.into());
-        self.unpublished_move_writers.insert(thread.into());
+        if self.unpublished_move_writers.insert(thread.into()) {
+            self.unpublished_stamp = super::catalog::fresh_stamp();
+        }
         self.prepared_move_writers.insert(operation, thread.into());
     }
 
@@ -168,7 +170,9 @@ impl Store {
         }
         self.prepared_move_writers.remove(operation);
         self.moving_threads.remove(id);
-        self.unpublished_move_writers.remove(id);
+        if self.unpublished_move_writers.remove(id) {
+            self.unpublished_stamp = super::catalog::fresh_stamp();
+        }
         self.changed.transcript(id);
         self.changed.mark(Changed::THREADS);
         true
@@ -201,7 +205,9 @@ impl Store {
     ) -> io::Result<()> {
         let thread = reply.thread.id.clone();
         self.moving_threads.insert(thread.clone());
-        self.unpublished_move_writers.insert(thread.clone());
+        if self.unpublished_move_writers.insert(thread.clone()) {
+            self.unpublished_stamp = super::catalog::fresh_stamp();
+        }
         self.verify_opened(&thread, &reply)?;
         let mut row = reply.thread;
         row.model = Some(reply.model.clone());

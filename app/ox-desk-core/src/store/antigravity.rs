@@ -1996,7 +1996,7 @@ impl Store {
                     if size > 0 {
                         self.context_windows.push((t.model.clone(), size));
                     }
-                    self.changed.transcript(&id);
+                    self.changed.transcript_content(&id);
                 }
             }
             update => {
@@ -2009,7 +2009,7 @@ impl Store {
                     // Buffer session/load replay chunks until Pending::Open completes
                     // so host projection does not re-serialize O(M^2) frames mid-load.
                     if !opening {
-                        self.changed.transcript(&id);
+                        self.changed.transcript_content(&id);
                     }
                     true
                 } else {

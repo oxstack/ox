@@ -82,27 +82,49 @@ fn timeline_detail_without_reviews(t: &Transcript, prior: Option<&History>) -> V
     let older = t.has_older() || prior.is_some_and(|history| history.previous.is_some());
     json!({"guardian_review":t.is_guardian_review(),"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":null,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
 }
-/// The current detail, and whether it differs from the one in `previous`. Reviews
-/// that `previous` was already built from are moved across instead of being
-/// serialized and compared again: a streamed reply changes nothing in them.
+/// The current full detail (kept on the host for snapshots and protocol downgrades),
+/// plus the wire detail to send in `Change::TimelineState` when anything changed.
+/// Reviews that `previous` was already built from are moved across instead of being
+/// serialized and compared again, and omitted from the wire detail when unchanged.
 fn next_timeline_detail(
     t: &Transcript,
     prior: Option<&History>,
     previous: &mut Timeline,
-) -> (Value, bool) {
+) -> (Value, Option<Value>) {
     let stamp = t.reviews.stamp();
     if previous.synced.reviews == 0 || previous.synced.reviews != stamp {
         // A new stamp says the reviews may have changed, not that they did.
         previous.synced.reviews = stamp;
-        let detail = timeline_detail(t, prior);
-        let changed = detail != previous.detail;
-        return (detail, changed);
+        let mut detail = timeline_detail(t, prior);
+        if detail == previous.detail {
+            return (detail, None);
+        }
+        let reviews_changed = detail.get("reviews") != previous.detail.get("reviews");
+        let wire = if reviews_changed {
+            detail.clone()
+        } else {
+            let reviews = detail["reviews"].take();
+            let mut wire = detail.clone();
+            if let Value::Object(map) = &mut wire {
+                map.remove("reviews");
+            }
+            detail["reviews"] = reviews;
+            wire
+        };
+        return (detail, Some(wire));
     }
     let mut detail = timeline_detail_without_reviews(t, prior);
     let reviews = previous.detail["reviews"].take();
     let changed = detail != previous.detail;
+    let wire = changed.then(|| {
+        let mut wire = detail.clone();
+        if let Value::Object(map) = &mut wire {
+            map.remove("reviews");
+        }
+        wire
+    });
     detail["reviews"] = reviews;
-    (detail, changed)
+    (detail, wire)
 }
 fn timeline(t: &Transcript, prior: Option<&History>) -> Timeline {
     Timeline {
@@ -119,9 +141,26 @@ fn timeline(t: &Transcript, prior: Option<&History>) -> Timeline {
         },
     }
 }
+/// O(1) suffix check when `only_appended_since` guarantees `after` only grew at
+/// the end since `before`. Verifies the last 64 bytes of `before` still match.
+fn fast_suffix<'a>(after: &'a str, before: &str) -> Option<&'a str> {
+    let rest = after.get(before.len()..)?;
+    let end = before.len().saturating_sub(64);
+    if after.as_bytes()[end..before.len()] == before.as_bytes()[end..] {
+        Some(rest)
+    } else {
+        None
+    }
+}
+fn suffix_since<'a>(after: &'a str, before: &str, only_appended: bool) -> Option<&'a str> {
+    if only_appended && let Some(rest) = fast_suffix(after, before) {
+        return Some(rest);
+    }
+    after.strip_prefix(before)
+}
 /// Bring the host's copy `old` of one item up to `entry`, whose revision differs,
-/// and say what a client needs for the same: the text added to a reply, what a
-/// command printed, or else the item.
+/// and say what a client needs for the same: the text added to a reply/plan/
+/// thinking block, what a command or file change printed, or else the item.
 fn update_item(
     thread: &str,
     old: &mut TimelineItem,
@@ -130,24 +169,47 @@ fn update_item(
     out: &mut Vec<Change>,
     items: &mut Vec<TimelineItem>,
 ) {
+    let only_appended = Transcript::only_appended_since(entry, old.revision);
     let (suffix, target) = if let Item::AgentMessage { text, is_update } = &entry.item
         && old.role == "assistant"
         && old.detail["update"] == *is_update
-        && let Some(suffix) = text.strip_prefix(&old.text)
+        && let Some(suffix) = suffix_since(text, &old.text, only_appended)
     {
+        old.text.push_str(suffix);
         (suffix, AppendTarget::Reply)
-    } else if let Some(suffix) = printed_since(old, entry) {
+    } else if let Item::Plan { text } = &entry.item
+        && old.role == "plan"
+        && old.detail.is_null()
+        && let Some(suffix) = suffix_since(text, &old.text, only_appended)
+    {
+        old.text.push_str(suffix);
+        (suffix, AppendTarget::Plan)
+    } else if let Some(suffix) = printed_since(old, entry, only_appended) {
         if let Value::String(output) = &mut old.detail["item"][COMMAND][AGGREGATED_OUTPUT] {
             output.push_str(suffix);
         }
+        old.text.push_str(suffix);
         (suffix, AppendTarget::Output)
+    } else if let Some(suffix) = file_delta_since(old, entry, only_appended) {
+        if let Value::String(output) = &mut old.detail["output"] {
+            output.push_str(suffix);
+        }
+        (suffix, AppendTarget::File)
+    } else if let Some(suffix) = thinking_delta_since(old, entry, only_appended) {
+        if let Some(Value::String(last)) = old.detail[REASONING][SUMMARY]
+            .as_array_mut()
+            .and_then(|parts| parts.last_mut())
+        {
+            last.push_str(suffix);
+        }
+        old.text.push_str(suffix);
+        (suffix, AppendTarget::Thinking)
     } else {
         let item = item_view(k, entry);
         *old = item.clone();
         items.push(item);
         return;
     };
-    old.text.push_str(suffix);
     old.revision = entry.revision;
     out.push(Change::Append {
         thread: thread.to_owned(),
@@ -158,13 +220,16 @@ fn update_item(
         target,
     });
 }
-/// Where a tool row's detail keeps a command and, inside it, what it printed.
+/// Where a tool or thinking row's detail keeps streamed fields.
 const COMMAND: &str = "CommandExecution";
 const AGGREGATED_OUTPUT: &str = "aggregated_output";
+const FILE_CHANGE: &str = "FileChange";
+const REASONING: &str = "Reasoning";
+const SUMMARY: &str = "summary";
 /// What a running command printed since `old` was sent, when that is all that
 /// changed in it. A build log grows by a line at a time; sending the item again
 /// for each line costs the whole log each time.
-fn printed_since<'a>(old: &TimelineItem, entry: &'a Entry) -> Option<&'a str> {
+fn printed_since<'a>(old: &TimelineItem, entry: &'a Entry, only_appended: bool) -> Option<&'a str> {
     let Item::CommandExecution {
         cwd,
         command,
@@ -188,16 +253,60 @@ fn printed_since<'a>(old: &TimelineItem, entry: &'a Entry) -> Option<&'a str> {
     if !same {
         return None;
     }
-    if Transcript::only_printed_since(entry, old.revision) {
-        // Comparing megabytes of a build log on every line it prints is the cost
-        // this avoids. The end of what was sent is still checked.
-        let rest = output.get(before.len()..)?;
-        let end = before.len().saturating_sub(64);
-        if output.as_bytes()[end..before.len()] == before.as_bytes()[end..] {
-            return Some(rest);
-        }
+    suffix_since(output, before, only_appended)
+}
+/// Streamed output added to an in-progress `FileChange` since `old` was sent.
+fn file_delta_since<'a>(
+    old: &TimelineItem,
+    entry: &'a Entry,
+    only_appended: bool,
+) -> Option<&'a str> {
+    let Item::FileChange { status, changes } = &entry.item else {
+        return None;
+    };
+    if old.role != "tool" || old.text != "File changes" {
+        return None;
     }
-    output.strip_prefix(before)
+    let before = old.detail["output"].as_str()?;
+    let sent = old.detail["item"].get(FILE_CHANGE)?;
+    if only_appended && let Some(suffix) = fast_suffix(&entry.output, before) {
+        return Some(suffix);
+    }
+    if sent["status"] == *status && sent["changes"] == json!(changes) {
+        return entry.output.strip_prefix(before);
+    }
+    None
+}
+/// Text appended to the last summary part of a `Reasoning` item since `old` was sent.
+fn thinking_delta_since<'a>(
+    old: &TimelineItem,
+    entry: &'a Entry,
+    only_appended: bool,
+) -> Option<&'a str> {
+    let Item::Reasoning { summary } = &entry.item else {
+        return None;
+    };
+    if old.role != "thinking" || summary.is_empty() {
+        return None;
+    }
+    let old_summary = old.detail[REASONING][SUMMARY].as_array()?;
+    if old_summary.len() != summary.len() {
+        return None;
+    }
+    let last = summary.len() - 1;
+    let before = old_summary[last].as_str()?;
+    let after = &summary[last];
+    if only_appended && let Some(suffix) = fast_suffix(after, before) {
+        return Some(suffix);
+    }
+    let prefix_same = old_summary[..last]
+        .iter()
+        .zip(&summary[..last])
+        .all(|(old_part, part)| old_part.as_str() == Some(part.as_str()));
+    if !prefix_same {
+        return None;
+    }
+    after.strip_prefix(before)
 }
 /// The items of `t` that come before `sent`, when `sent` is exactly the end of
 /// what `t` now holds. Empty when nothing was put in front, or when the rest
@@ -531,6 +640,10 @@ impl Store {
                 .map(|(id, t)| (id.clone(), timeline(t, self.moved_history.get(id))))
                 .collect::<BTreeMap<_, _>>(),
             detail: self.host_detail(),
+            synced: ScopeSynced {
+                catalog: self.catalog.stamp(),
+                unpublished: self.unpublished_stamp,
+            },
         }
     }
     pub fn host_project(
@@ -600,8 +713,11 @@ impl Store {
                 out.push(Change::Asks { asks });
             }
         }
-        let refresh_sessions =
-            changed.affects_catalog() || self.threads().len() != state.sessions.len();
+        let catalog_stamp = self.catalog.stamp();
+        let unpublished_stamp = self.unpublished_stamp;
+        let refresh_sessions = changed.affects_catalog()
+            || state.synced.catalog != catalog_stamp
+            || state.synced.unpublished != unpublished_stamp;
         if refresh_sessions {
             let previous_results: HashMap<_, _> = state
                 .sessions
@@ -625,6 +741,8 @@ impl Store {
                 out.extend(session_changes(&state.sessions, &sessions));
                 state.sessions = sessions;
             }
+            state.synced.catalog = catalog_stamp;
+            state.synced.unpublished = unpublished_stamp;
         }
         for id in changed.dirty_threads() {
             if self.move_writer_is_unpublished(id) {
@@ -641,6 +759,7 @@ impl Store {
                 continue;
             };
             if !refresh_sessions
+                && (changed.session_row_dirty(id) || !state.transcripts.contains_key(id))
                 && let Some(row) = self.catalog_row(id)
                 && let Some(prev) = state.sessions.iter_mut().find(|r| r.id == *id)
             {
@@ -683,17 +802,17 @@ impl Store {
                 t.items_read();
                 continue;
             }
-            let (detail, detail_changed) = next_timeline_detail(t, prior, previous);
+            let (detail, wire_detail) = next_timeline_detail(t, prior, previous);
             if previous.detail["last_finished"] != detail["last_finished"]
                 && !detail["last_finished"].is_null()
             {
                 out.extend(self.finish_note(id, t));
             }
             previous.detail = detail;
-            if detail_changed {
+            if let Some(wire_detail) = wire_detail {
                 out.push(Change::TimelineState {
                     thread: id.clone(),
-                    detail: previous.detail.clone(),
+                    detail: wire_detail,
                 });
             }
             let prior_items = prior.map_or(0, |history| history.items.len());
@@ -1970,5 +2089,396 @@ mod session_change_tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(details, ["All tests pass."]);
+    }
+
+    #[test]
+    fn streaming_delta_with_recovered_rows_or_unpublished_move_writer_does_not_broadcast_sessions()
+    {
+        use crate::transcript::DeltaTarget;
+        let (mut store, scope) = lead_store();
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "turn".into(),
+            "reply".into(),
+            DeltaTarget::Agent,
+            "Hello".into(),
+        );
+        // Add a second catalog row marked as an unpublished move writer.
+        store.catalog.insert(
+            serde_json::from_value(json!({
+                "id":"staged","cwd":scope.project,"modelProvider":"openai","name":"Staged",
+            }))
+            .unwrap(),
+        );
+        store.recover_prepared_move_writer("op-1".into(), "staged");
+
+        let mut state = store.host_snapshot(&scope);
+        // Simulate engine.rs restoring an extra recovered row not present in store.threads().
+        state.sessions.push(row("recovered-only", "Recovered"));
+        assert_eq!(state.sessions.len(), 2);
+
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "turn".into(),
+            "reply".into(),
+            DeltaTarget::Agent,
+            " world".into(),
+        );
+        let mut streaming = Changed::default();
+        streaming.transcript_content("lead");
+        let changes = store
+            .host_project_rows(&streaming, &mut state, |_| {
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { text, target: AppendTarget::Reply, .. }] if text == " world"),
+            "expected only Append, got {changes:?}"
+        );
+        assert!(
+            state.sessions.iter().any(|s| s.id == "recovered-only"),
+            "recovered row must stay intact when catalog did not change"
+        );
+        assert!(
+            !state.sessions.iter().any(|s| s.id == "staged"),
+            "unpublished move writer stays hidden"
+        );
+
+        // Publishing the move writer bumps unpublished_stamp and emits the session.
+        assert!(store.enable_prepared_move_writer("op-1", "staged"));
+        let published = store
+            .host_project_rows(&Changed::default(), &mut state, |_| {
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert!(
+            published
+                .iter()
+                .any(|c| matches!(c, Change::Sessions { .. } | Change::Session { .. })),
+            "expected catalog update after publishing move writer, got {published:?}"
+        );
+        assert!(state.sessions.iter().any(|s| s.id == "staged"));
+    }
+
+    #[test]
+    fn usage_and_active_updates_omit_unchanged_reviews_and_preserve_replica_summaries() {
+        use crate::usage::{TokenCounts, TokenUsage};
+        let (mut store, scope) = lead_store();
+        let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n";
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.reviews.turn("turn", false).diff(diff.into());
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        let before_summary = client
+            .reviews
+            .get("turn")
+            .and_then(|r| r.change_summary())
+            .expect("initial summary");
+        client.take_remeasure();
+
+        // Usage tick: reviews did not change -> TimelineState omits "reviews".
+        let counts = TokenCounts {
+            total_tokens: 42,
+            input_tokens: 20,
+            output_tokens: 22,
+            cached_input_tokens: 0,
+            reasoning_output_tokens: 0,
+        };
+        store.transcripts.get_mut("lead").unwrap().usage = Some(TokenUsage {
+            total: counts.clone(),
+            last: counts,
+            model_context_window: Some(128_000),
+        });
+        let changes = project_lead(&mut store, &mut state);
+        let [Change::TimelineState { detail, .. }] = changes.as_slice() else {
+            panic!("expected TimelineState, got {changes:?}");
+        };
+        assert!(
+            detail.as_object().unwrap().get("reviews").is_none(),
+            "unchanged reviews must be omitted on the wire: {detail}"
+        );
+        assert!(
+            state.transcripts["lead"].detail["reviews"]
+                .to_string()
+                .contains("diff --git"),
+            "host snapshot detail keeps full reviews"
+        );
+        // Older protocol clients (< v6) get "reviews" restored from state.
+        let downgraded =
+            changes_for_version(&changes, &state, COMPACT_TIMELINE_DELTAS_VERSION - 1).unwrap();
+        let [Change::TimelineState { detail: v5, .. }] = downgraded.as_slice() else {
+            panic!("expected downgraded TimelineState, got {downgraded:?}");
+        };
+        assert!(v5["reviews"].to_string().contains("diff --git"));
+        assert!(changes_for_version(&changes, &state, COMPACT_TIMELINE_DELTAS_VERSION).is_none());
+
+        // Applying the compact TimelineState to a replica preserves reviews & summary.
+        crate::store::replica::tests_support::apply(&mut client, changes);
+        assert_eq!(
+            client.reviews.get("turn").and_then(|r| r.change_summary()),
+            Some(before_summary)
+        );
+        assert!(client.take_remeasure().is_empty());
+
+        // A real review change DOES include "reviews" and updates the replica.
+        let updated_diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1,2 @@\n-a\n+c\n+d\n";
+        store
+            .transcripts
+            .get_mut("lead")
+            .unwrap()
+            .reviews
+            .turn("turn", false)
+            .diff(updated_diff.into());
+        let changes = project_lead(&mut store, &mut state);
+        let [Change::TimelineState { detail, .. }] = changes.as_slice() else {
+            panic!("expected TimelineState with updated reviews, got {changes:?}");
+        };
+        assert!(detail["reviews"].to_string().contains("+c"));
+        crate::store::replica::tests_support::apply(&mut client, changes);
+        let after_summary = client
+            .reviews
+            .get("turn")
+            .and_then(|r| r.change_summary())
+            .expect("updated summary");
+        assert_eq!(after_summary.added, 2);
+    }
+
+    #[test]
+    fn incremental_appends_cover_thinking_plan_and_file_change_with_protocol_downgrade() {
+        use crate::transcript::DeltaTarget;
+        let (mut store, scope) = lead_store();
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+
+        // 1. AgentMessage O(chunk) suffix append across multiple deltas.
+        for chunk in ["Alpha", " beta", " gamma"] {
+            store.transcripts.get_mut("lead").unwrap().observe_delta(
+                "t1".into(),
+                "msg".into(),
+                DeltaTarget::Agent,
+                chunk.into(),
+            );
+            let changes = project_lead(&mut store, &mut state);
+            if chunk != "Alpha" {
+                assert!(
+                    matches!(changes.as_slice(), [Change::Append { text, target: AppendTarget::Reply, .. }] if text == chunk),
+                    "{changes:?}"
+                );
+                assert_eq!(min_version_for_changes(&changes), MIN_VERSION);
+            }
+            crate::store::replica::tests_support::apply(&mut client, changes);
+        }
+
+        // 2. Reasoning (Thinking) deltas within part 0, new part 1, then within part 1.
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.observe_delta(
+            "t1".into(),
+            "think".into(),
+            DeltaTarget::Summary(0),
+            "Step 1".into(),
+        );
+        let first = project_lead(&mut store, &mut state);
+        crate::store::replica::tests_support::apply(&mut client, first);
+
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "t1".into(),
+            "think".into(),
+            DeltaTarget::Summary(0),
+            " done".into(),
+        );
+        let think_append = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(think_append.as_slice(), [Change::Append { text, target: AppendTarget::Thinking, .. }] if text == " done"),
+            "{think_append:?}"
+        );
+        assert_eq!(
+            min_version_for_changes(&think_append),
+            COMPACT_TIMELINE_DELTAS_VERSION
+        );
+        // v5 client receives full item instead of Thinking append.
+        let v5 = changes_for_version(&think_append, &state, COMPACT_TIMELINE_DELTAS_VERSION - 1)
+            .unwrap();
+        assert!(
+            matches!(v5.as_slice(), [Change::Items { items, .. }] if items[0].text == "Step 1 done"),
+            "{v5:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, think_append);
+
+        // New summary part sends Change::Items once, then appends to part 1 incrementally.
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "t1".into(),
+            "think".into(),
+            DeltaTarget::Summary(1),
+            "Step 2".into(),
+        );
+        let new_part = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(new_part.as_slice(), [Change::Items { .. }]),
+            "{new_part:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, new_part);
+
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "t1".into(),
+            "think".into(),
+            DeltaTarget::Summary(1),
+            " refined".into(),
+        );
+        let part1_append = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(part1_append.as_slice(), [Change::Append { text, target: AppendTarget::Thinking, .. }] if text == " refined"),
+            "{part1_append:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, part1_append);
+
+        // 3. Plan deltas emit AppendTarget::Plan and do NOT double plan_text on replica.
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "t1".into(),
+            "plan".into(),
+            DeltaTarget::Plan,
+            "1. Inspect".into(),
+        );
+        let first_plan = project_lead(&mut store, &mut state);
+        crate::store::replica::tests_support::apply(&mut client, first_plan);
+
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "t1".into(),
+            "plan".into(),
+            DeltaTarget::Plan,
+            "\n2. Fix".into(),
+        );
+        let plan_changes = project_lead(&mut store, &mut state);
+        assert!(
+            plan_changes.iter().any(
+                |c| matches!(c, Change::Append { text, target: AppendTarget::Plan, .. } if text == "\n2. Fix")
+            ),
+            "{plan_changes:?}"
+        );
+        let v5_plan =
+            changes_for_version(&plan_changes, &state, COMPACT_TIMELINE_DELTAS_VERSION - 1)
+                .unwrap();
+        assert!(
+            v5_plan
+                .iter()
+                .any(|c| matches!(c, Change::Items { items, .. } if items[0].text == "1. Inspect\n2. Fix")),
+            "{v5_plan:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, plan_changes);
+        assert_eq!(
+            client.reviews.get("t1").unwrap().plan_text,
+            "1. Inspect\n2. Fix"
+        );
+
+        // 4. FileChange output deltas emit AppendTarget::File and keep label "File changes".
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "t1".into(),
+            "patch".into(),
+            DeltaTarget::File,
+            "@@ -1 +1 @@\n".into(),
+        );
+        let first_file = project_lead(&mut store, &mut state);
+        crate::store::replica::tests_support::apply(&mut client, first_file);
+
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "t1".into(),
+            "patch".into(),
+            DeltaTarget::File,
+            "-old\n+new\n".into(),
+        );
+        let file_changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(file_changes.as_slice(), [Change::Append { text, target: AppendTarget::File, .. }] if text == "-old\n+new\n"),
+            "{file_changes:?}"
+        );
+        let v5_file =
+            changes_for_version(&file_changes, &state, COMPACT_TIMELINE_DELTAS_VERSION - 1)
+                .unwrap();
+        assert!(
+            matches!(v5_file.as_slice(), [Change::Items { items, .. }] if items[0].text == "File changes" && items[0].detail["output"] == "@@ -1 +1 @@\n-old\n+new\n"),
+            "{v5_file:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, file_changes);
+
+        let host = store.transcripts.get("lead").unwrap();
+        assert_eq!(shown(&client), shown(host));
+        assert_eq!(state.transcripts["lead"], timeline(host, None));
+    }
+
+    #[test]
+    fn pure_streaming_delta_skips_session_view_rebuild_while_metadata_changes_emit_session() {
+        use crate::codex::frame::Frame;
+        let (mut store, scope) = lead_store();
+        store.catalog.get_mut("lead").unwrap().unread = true;
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.set_active_turn(Some("turn-1".into()));
+        t.unread = true;
+        t.observe_delta(
+            "turn-1".into(),
+            "reply".into(),
+            crate::transcript::DeltaTarget::Agent,
+            "Hello".into(),
+        );
+        let mut state = store.host_snapshot(&scope);
+
+        // Apply a real Codex streaming delta frame: marks transcript_content only.
+        let delta_frame = Frame::decode(
+            &serde_json::to_vec(&json!({
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "lead", "turnId": "turn-1", "itemId": "reply", "delta": " world"}
+            }))
+            .unwrap(),
+            |_| None,
+        )
+        .unwrap();
+        store.changed = Changed::default();
+        store.apply(crate::links::codex::LinkEvent::Frame(delta_frame));
+
+        let mut decorate_calls = 0usize;
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(
+            decorate_calls, 0,
+            "pure streaming delta must skip session_view and decorate"
+        );
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { text, .. }] if text == " world"),
+            "{changes:?}"
+        );
+
+        // A metadata change (error banner) DOES rebuild SessionView and emit Change::Session.
+        let error_frame = Frame::decode(
+            &serde_json::to_vec(&json!({
+                "method": "error",
+                "params": {"threadId": "lead", "turnId": "turn-1", "error": {"message": "rate limited"}, "willRetry": false}
+            }))
+            .unwrap(),
+            |_| None,
+        )
+        .unwrap();
+        store
+            .transcripts
+            .get_mut("lead")
+            .unwrap()
+            .set_active_turn(None);
+        store.changed = Changed::default();
+        store.apply(crate::links::codex::LinkEvent::Frame(error_frame));
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert!(
+            decorate_calls > 0,
+            "metadata change must rebuild SessionView"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::Session { session } if session.status == "failed")),
+            "expected Change::Session with failed status, got {changes:?}"
+        );
     }
 }

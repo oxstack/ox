@@ -285,6 +285,7 @@ mod tests {
                 }],
                 transcripts: Default::default(),
                 detail: serde_json::Value::Null,
+                synced: Default::default(),
             }],
         };
         let HostReply::Snapshot { scopes: mut live } =

@@ -4700,38 +4700,50 @@ impl Engine {
                 });
             }
         }
-        // A client from before incremental timelines gets whole items instead. The
-        // translation reads the scope's state, which already holds these changes.
-        let older = |c: &ClientState| {
-            c.version
-                .is_some_and(|version| version < wire::INCREMENTAL_TIMELINE_VERSION)
-        };
-        let incremental = wire::needs_incremental_timeline(&changes);
-        let translated = if incremental && self.clients.values().any(older) {
-            self.running
-                .get(scope)
-                .and_then(|live| wire::changes_before_incremental_timeline(&changes, &live.state))
-                .map(|changes| {
-                    encode(&Server::Delta {
-                        cursor: self.replay.cursor.clone(),
-                        scope: scope.clone(),
-                        changes,
-                    })
-                })
-                .transpose()?
-        } else {
-            None
-        };
+        // A client on an older protocol version gets whole items, whole timelines, or
+        // full `TimelineState` (with `reviews`) instead. The translation reads the
+        // scope's state, which already holds these changes.
+        let min_version = wire::min_version_for_changes(&changes);
+        let mut translated: Vec<(u32, crate::transport::Packet)> = Vec::new();
+        if min_version > wire::MIN_VERSION
+            && let Some(live) = self.running.get(scope)
+        {
+            for c in self.clients.values() {
+                if let Some(version) = c.version
+                    && version < min_version
+                    && !translated.iter().any(|(v, _)| *v == version)
+                    && let Some(downgraded) =
+                        wire::changes_for_version(&changes, &live.state, version)
+                {
+                    translated.push((
+                        version,
+                        encode(&Server::Delta {
+                            cursor: self.replay.cursor.clone(),
+                            scope: scope.clone(),
+                            changes: downgraded,
+                        })?,
+                    ));
+                }
+            }
+        }
         let packet = encode(&Server::Delta {
             cursor: self.replay.cursor.clone(),
             scope: scope.clone(),
             changes,
         })?;
         self.replay
-            .append(scope.clone(), packet.clone(), incremental);
+            .append(scope.clone(), packet.clone(), min_version);
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
-            let packet = translated.as_ref().filter(|_| older(c)).unwrap_or(&packet);
+            let packet = c
+                .version
+                .and_then(|version| {
+                    translated
+                        .iter()
+                        .find(|(v, _)| *v == version)
+                        .map(|(_, packet)| packet)
+                })
+                .unwrap_or(&packet);
             !c.supports_scope(scope)
                 || match c.subscription.as_ref() {
                     Some(Some(s)) if s == scope => c.peer.send_for(packet.clone(), &what),
@@ -4860,6 +4872,7 @@ fn catalog_snapshot(state: &ScopeState) -> ScopeState {
         asks: vec![],
         transcripts: BTreeMap::new(),
         detail: catalog_detail(state),
+        synced: Default::default(),
     }
 }
 
@@ -6450,6 +6463,7 @@ mod tests {
                         .map(|(id, t)| (id.to_owned(), t))
                         .collect(),
                     detail: json!({}),
+                    synced: Default::default(),
                 }],
             })));
             let _ = store.drain(vec![], Instant::now());
@@ -14744,5 +14758,177 @@ for line in sys.stdin:
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn streaming_delta_with_recovered_rows_does_not_broadcast_change_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().to_owned(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        use ox_desk_core::{
+            actions::Action,
+            codex::{frame::RequestId, reply::Reply},
+        };
+        let read = |v: Value| {
+            LinkEvent::Frame(Frame::decode(&serde_json::to_vec(&v).unwrap(), |_| None).unwrap())
+        };
+        // Bring the Codex store to Ready and open a live thread with a verified transcript.
+        store.apply(LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(1),
+            result: Ok(Reply::Acknowledged),
+        }));
+        store.apply(LinkEvent::Frame(Frame::Reply {
+            id: RequestId::Number(2),
+            result: Ok(Reply::Account(
+                serde_json::from_value(json!({"account": {"type": "chatgpt"}})).unwrap(),
+            )),
+        }));
+        assert_eq!(store.state(), &Connection::Ready);
+        store
+            .dispatch(Action::SendText(None, "Start".into()))
+            .unwrap();
+        let opened_json = json!({
+            "thread":{"id":"lead","modelProvider":"openai","cwd":scope.project,"name":"Lead"},
+            "modelProvider":"openai","model":"stock-model",
+            "sandbox":{"type":"dangerFullAccess"},"approvalPolicy":"on-request",
+            "approvalsReviewer":"user","activePermissionProfile":null
+        });
+        for seq in 3..=10 {
+            if store.transcript("lead").is_some() {
+                break;
+            }
+            store.apply(LinkEvent::Frame(Frame::Reply {
+                id: RequestId::Number(seq),
+                result: Ok(Reply::Opened(
+                    serde_json::from_value(opened_json.clone()).unwrap(),
+                )),
+            }));
+        }
+        assert!(
+            store.transcript("lead").is_some_and(|t| t.is_ready()),
+            "lead transcript must be ready"
+        );
+        store.apply(read(json!({
+            "method": "turn/started",
+            "params": {"threadId": "lead", "turn": {"id": "turn-1"}}
+        })));
+        store.apply(read(json!({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "lead", "turnId": "turn-1", "itemId": "reply", "delta": "First"}
+        })));
+        let _ = store.drain(vec![], Instant::now());
+
+        let recovered_row = wire::SessionView {
+            id: "recovered-only".into(),
+            title: "Recovered".into(),
+            parent: None,
+            status: "interrupted".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: json!({"owned": false, "recovered": true}),
+        };
+        let mut state = store.host_snapshot(&scope);
+        restore(&mut state.sessions, std::slice::from_ref(&recovered_row));
+        assert!(state.sessions.iter().any(|r| r.id == "recovered-only"));
+
+        engine.running.insert(
+            scope.clone(),
+            Live {
+                state,
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![recovered_row],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: Some(Some(scope.clone())),
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+
+        engine
+            .process(
+                &scope,
+                vec![read(json!({
+                    "method": "item/agentMessage/delta",
+                    "params": {"threadId": "lead", "turnId": "turn-1", "itemId": "reply", "delta": " token"}
+                }))],
+                false,
+            )
+            .unwrap();
+
+        let raw = frames
+            .recv_timeout(Duration::from_secs(2))
+            .expect("delta frame");
+        let Server::Delta { changes, .. } = serde_json::from_slice::<Server>(&raw).unwrap() else {
+            panic!("expected Server::Delta");
+        };
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, Change::Sessions { .. } | Change::Session { .. })),
+            "streaming token with recovered rows must not broadcast Sessions/Session: {changes:?}"
+        );
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                Change::Append {
+                    thread,
+                    text,
+                    target: wire::AppendTarget::Reply,
+                    ..
+                } if thread == "lead" && text == " token"
+            )),
+            "expected Append change, got {changes:?}"
+        );
+        assert!(
+            engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .any(|r| r.id == "recovered-only"),
+            "recovered row must remain in live state"
+        );
     }
 }

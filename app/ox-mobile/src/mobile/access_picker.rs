@@ -974,6 +974,7 @@ mod tests {
                     asks: vec![],
                     transcripts: Default::default(),
                     detail,
+                    synced: Default::default(),
                 }],
             }))],
             Instant::now(),
