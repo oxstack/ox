@@ -1,6 +1,6 @@
 use super::*;
 use crate::{keyboard_on_tap, new_thread_route::Start};
-use ox_desk_core::runtime::{Access, Route};
+use ox_desk_core::runtime::{Access, Route, Runtime};
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,13 +53,16 @@ fn supports_access(route: &Route) -> bool {
 }
 
 fn default_route(route: Route) -> RoutineRoute {
-    let access = Access::choices(route.runtime)
-        .first()
-        .copied()
-        .unwrap_or(Access::Configured);
-    let access = match access {
-        Access::ReadOnly => Access::Workspace,
-        other => other,
+    let access = match route.runtime {
+        Runtime::Codex | Runtime::OpenCode => Access::Workspace,
+        _ => match Access::choices(route.runtime)
+            .first()
+            .copied()
+            .unwrap_or(Access::Configured)
+        {
+            Access::ReadOnly => Access::Workspace,
+            other => other,
+        },
     };
     RoutineRoute {
         route,

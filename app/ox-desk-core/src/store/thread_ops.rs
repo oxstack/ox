@@ -29,7 +29,7 @@ impl Store {
         if let Some(remote) = self.remote() {
             return remote.scope_caps.iter().any(|x| x == "edit_metadata");
         }
-        !self.is_session_scoped() && !self.is_antigravity()
+        !self.is_session_scoped() && !self.is_antigravity() && !self.is_opencode()
     }
     pub fn can_manage_thread(&self, id: &str) -> bool {
         if let Some(remote) = self.remote() {

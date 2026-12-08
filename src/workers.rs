@@ -1,7 +1,7 @@
 //! Launch-scoped MCP tools for sending a task to an API model from a
 //! subscription session. The stock client retains its own inference and tools.
 
-mod antigravity;
+pub(crate) mod antigravity;
 mod jobs;
 mod picker;
 mod routines;
@@ -1156,6 +1156,13 @@ impl Service {
         runtime: jobs::Runtime,
         model: &str,
     ) -> Result<(), String> {
+        if runtime == jobs::Runtime::Codex {
+            if !crate::native::has_saved_account(ClientKind::Codex, &self.home) {
+                return Err("Run ox login chatgpt on this host to use a ChatGPT subscription worker. Nothing was started.".into());
+            }
+            // Codex's own `model/list` checks the pinned model before turn 1.
+            return Ok(());
+        }
         if runtime == jobs::Runtime::Antigravity {
             let program = antigravity::executable().ok_or(
                 "Install the official Antigravity CLI (agy) on this host and run agy acp --login. Nothing was started.",
@@ -1625,7 +1632,7 @@ fn tools() -> Value {
             },
             {
                 "name": "start_ox_worker",
-                "description": "Start a background coding job in this project and return its job ID at once. Choose by fit: a Codex or Antigravity goal for one long objective with a checkable stop condition; a Claude workflow for work Claude Code splits into steps with its Workflow tool and subagents; a session for ordinary coding on Codex, Claude Code, or Antigravity. Task up to 128 KiB. There is no time or count limit by default; set max_minutes per job, or OX_WORKER_MAX_MINUTES and OX_WORKER_MAX_PER_PARENT, to add one. With the session host, the project's worker rules (see project_rules in list_ox_hosts) can set a default time limit, a per-session count, the allowed routes and the highest mode; follow them. A write worker starting while another writes in the same project returns a warning: consider a separate git worktree. Without the OX session host they stop when this launch exits. Inherit uses your mode only with the session host; without it, inherit is read. Lower with permission_mode, never raise it. For ordinary work, omit permission_mode to inherit the hosted parent’s verified mode, including YOLO. Request read for a read-only review. Explicit YOLO requests can require operator acceptance. Pin a Claude or Antigravity account model with subscription_model. Status reports the actual_model that answered.",
+                "description": "Start a background coding job in this project and return its job ID at once. Choose by fit: a Codex or Antigravity goal for one long objective with a checkable stop condition; a Claude workflow for work Claude Code splits into steps with its Workflow tool and subagents; a session for ordinary coding on Codex, Claude Code, or Antigravity. Task up to 128 KiB. There is no time or count limit by default; set max_minutes per job, or OX_WORKER_MAX_MINUTES and OX_WORKER_MAX_PER_PARENT, to add one. With the session host, the project's worker rules (see project_rules in list_ox_hosts) can set a default time limit, a per-session count, the allowed routes and the highest mode; follow them. A write worker starting while another writes in the same project returns a warning: consider a separate git worktree. Without the OX session host they stop when this launch exits. Inherit uses your mode only with the session host; without it, inherit is read. Lower with permission_mode, never raise it. For ordinary work, omit permission_mode to inherit the hosted parent’s verified mode, including YOLO. Request read for a read-only review. Explicit YOLO requests can require operator acceptance. Pin a Codex, Claude, or Antigravity account model with subscription_model. Status reports the actual_model that answered.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1633,7 +1640,7 @@ fn tools() -> Value {
                         "mode": {"enum": ["session", "goal", "workflow"], "description": "session: background coding session on Codex, Claude Code, Antigravity, or OpenCode. goal: Codex or Antigravity; task becomes the /goal objective, at most 4,000 characters. workflow: Claude Code only; the job fails if the Workflow tool is not used."},
                         "model": {"type": "string", "description": "Exact ox API model alias, billed by its provider (Codex, Claude, and OpenCode). Leave out to use the selected runtime’s subscription or Google Antigravity account."},
                         "billing": {"enum": ["api", "subscription"], "description": "Who pays. api: the provider of model. subscription: the user's ChatGPT, Claude, or Google Antigravity account for the selected runtime. Optional: a model means api, none means subscription. A conflicting model is refused."},
-                        "subscription_model": {"type": "string", "description": "Exact Claude subscription model (such as claude-fable-5-2, from list_ox_models subscription_models) or Antigravity model (such as gemini-4-neon or gemini-4-neon-high, from antigravity_models) to pin before the first turn. Checked before turn 1: an unoffered model is refused and nothing runs or bills. Leave out for the account's default model."},
+                        "subscription_model": {"type": "string", "description": "Exact Codex ChatGPT subscription model (such as gpt-5.4), Claude subscription model (such as claude-fable-5-2, from list_ox_models subscription_models), or Antigravity model (such as gemini-4-neon or gemini-4-neon-high, from antigravity_models) to pin before the first turn. Checked before turn 1: an unoffered model is refused and nothing runs or bills. Leave out for the account's default model."},
                         "task": {"type": "string", "description": "The job objective, desired validation, and stopping condition."},
                         "permission_mode": {"enum": ["inherit", "read", "write", "classifier", "yolo"], "default": "inherit", "description": "read: Codex Read only, Claude Plan, or Antigravity Plan. Standalone Claude read workers get only read tools. write: workspace edits and shell access (Codex Workspace, Claude Accept edits, Antigravity Accept edits). classifier: Codex Auto-review, Claude Auto, or Antigravity Auto. yolo: Codex YOLO, Claude bypass, or Antigravity --dangerously-skip-permissions. Above your mode is refused."},
                         "max_minutes": {"type": "integer", "minimum": 1, "maximum": 10080, "description": "Optional wall-clock limit for this worker in minutes. No limit by default (the project's default_max_minutes or OX_WORKER_MAX_MINUTES sets one)."},
@@ -1988,6 +1995,11 @@ mod tests {
         let explicit = start(json!({"runtime":"claude","mode":"session","task":"t",
             "billing":"subscription","subscription_model":"claude-fable-5-2"}));
         assert_eq!(explicit.validate(), Ok(()));
+        let codex_sub = start(json!({"runtime":"codex","mode":"session","task":"t",
+            "subscription_model":"gpt-5.4"}));
+        assert_eq!(codex_sub.validate(), Ok(()));
+        assert_eq!(codex_sub.host_start(&[])["subscription_model"], "gpt-5.4");
+        assert!(codex_sub.host_start(&[])["model"].is_null());
         for refused in [
             json!({"runtime":"claude","mode":"session","task":"t","model":"alias","subscription_model":"claude-fable-5-2"}),
             json!({"runtime":"claude","mode":"session","task":"t","model":"alias","billing":"subscription"}),

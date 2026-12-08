@@ -39,6 +39,7 @@ pub struct Launcher {
     pub profiles: Profiles,
     pub index: PathBuf,
     pub aliases: Vec<String>,
+    pub alias_efforts: HashMap<String, crate::settings_protocol::ModelEfforts>,
 }
 
 pub struct Project {
@@ -1669,13 +1670,7 @@ impl Store {
                 let caps = self.command_caps(id);
                 let active_model = self.options(id).model;
                 let advertised = caps
-                    .models
-                    .get(&active_model)
-                    .or_else(|| {
-                        caps.models
-                            .values()
-                            .find(|info| info.resolved.as_deref() == Some(active_model.as_str()))
-                    })
+                    .model_info(&active_model)
                     .map(|info| info.efforts.as_slice())
                     .unwrap_or(&[]);
                 if !advertised.iter().any(|e| e.reasoning_effort == effort) {

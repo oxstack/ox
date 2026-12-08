@@ -9,10 +9,7 @@ use gpui::{
     px, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::Button, input::Input};
-use ox_desk_core::{
-    runtime::Runtime,
-    store::{Connection, Store, routes_thread::Choice},
-};
+use ox_desk_core::store::{Connection, Store, routes_thread::Choice};
 
 pub(super) use crate::session_usage::Binding;
 
@@ -112,7 +109,6 @@ fn option_rows(
                     let options = store.options(Some(thread));
                     let current = conversation_options::current_model(&options, &schema);
                     if editable(store, thread)
-                        && store.thread_route(Some(thread)).runtime == Runtime::Codex
                         && current == model.as_str()
                         && conversation_options::advertised(&schema, current, &choice)
                         && !conversation_options::selected(&options, &choice)
@@ -221,14 +217,8 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         .collect();
 
     let can_choose = editable(store, thread);
-    let (effort_rows, speed_rows) = if store.thread_route(Some(thread)).runtime == Runtime::Codex {
-        (
-            conversation_options::efforts(&schema, current, &options),
-            conversation_options::speeds(&schema, current, &options),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let effort_rows = conversation_options::efforts(&schema, current, &options);
+    let speed_rows = conversation_options::speeds(&schema, current, &options);
     let mut view = view
         .child(
             arcade::card(p)

@@ -85,9 +85,12 @@ pub(crate) fn report_saved_accounts(home: &Path) -> bool {
     if claude {
         println!("Claude Code: saved Claude account found. Start with `ox claude`.");
     }
-    println!(
-        "To share API models between both clients, choose Add an API key provider in `ox setup`."
-    );
+    if crate::workers::antigravity::installed() {
+        println!(
+            "Antigravity: agy CLI installed. Sign in with `ox login antigravity` or open it in OX Desktop."
+        );
+    }
+    println!("To share API models between clients, choose Add an API key provider in `ox setup`.");
     true
 }
 
@@ -146,8 +149,10 @@ async fn login(account: Option<&str>, args: &[OsString], home: &Path) -> Result<
             command.args(["auth", "login", "--claudeai"]);
             launch(command).await
         }
+        (Some("antigravity"), []) => launch(antigravity_login_command(home)?).await,
         _ => Err(
-            "usage: ox login chatgpt [--device-auth | status], or ox login claude [status]".into(),
+            "usage: ox login chatgpt [--device-auth | status], ox login claude [status], or ox login antigravity"
+                .into(),
         ),
     }
 }
@@ -477,6 +482,12 @@ pub(crate) fn claude_account_command(home: &Path) -> Result<Command, RelayError>
     Ok(command)
 }
 
+pub(crate) fn antigravity_login_command(home: &Path) -> Result<Command, RelayError> {
+    let mut command = command("agy", home)?;
+    command.args(["acp", "--login"]);
+    Ok(command)
+}
+
 pub(crate) fn codex_command(home: &Path) -> Result<Command, RelayError> {
     let mut command = command("codex", home)?;
     command
@@ -538,5 +549,24 @@ mod tests {
             assert_eq!(settings["apiKeyHelper"], "");
             assert_eq!(settings["sandbox"]["enabled"] == true, sandbox);
         }
+    }
+
+    #[tokio::test]
+    async fn antigravity_login_command_delegates_to_agy_acp_login_and_rejects_extra_args() {
+        let home = std::env::temp_dir().join("ox-native-agy-login-test");
+        let cmd = antigravity_login_command(&home).unwrap();
+        assert_eq!(cmd.as_std().get_program(), "agy");
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["acp", "--login"]);
+
+        let err = login(Some("antigravity"), &[OsString::from("--extra")], &home)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ox login antigravity"), "{err}");
     }
 }

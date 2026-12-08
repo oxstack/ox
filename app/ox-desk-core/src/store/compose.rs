@@ -636,7 +636,7 @@ impl Store {
             return self.resume_and_send(thread);
         }
         if self.is_antigravity() {
-            return self.antigravity_submit(id);
+            return self.antigravity_submit(id, None);
         }
         if self.is_session_scoped() {
             return self.claude_submit(id, None);

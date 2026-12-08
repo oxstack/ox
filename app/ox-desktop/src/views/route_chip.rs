@@ -98,8 +98,7 @@ fn choices(caps: &Capabilities, settings: &Options, kind: Kind) -> Vec<(String, 
     match kind {
         Kind::Model => vec![],
         Kind::Effort => caps
-            .models
-            .get(&settings.model)
+            .model_info(&settings.model)
             .into_iter()
             .flat_map(|m| &m.efforts)
             .map(|e| {
@@ -400,8 +399,7 @@ impl Workbench {
                 if (kind == Kind::Speed && !caps.speed)
                     || (kind == Kind::Effort
                         && caps
-                            .models
-                            .get(&settings.model)
+                            .model_info(&settings.model)
                             .is_none_or(|m| m.efforts.is_empty()))
                 {
                     continue;

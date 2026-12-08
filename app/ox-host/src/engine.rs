@@ -302,6 +302,11 @@ struct AwaitingInput {
     digest: [u8; 32],
 }
 
+/// Maximum number of discovered native catalog rows retained in memory.
+const MAX_DISCOVERED: usize = 4096;
+/// Maximum number of completed linked worker result reports retained in memory.
+const MAX_WORKER_RESULTS: usize = 512;
+
 /// How long a terminal handoff waits for a client to take it before it is dropped.
 const HELD_HANDOFF_TTL: Duration = Duration::from_secs(600);
 
@@ -416,6 +421,7 @@ pub(crate) struct Engine {
     workers: Registry,
     result_maintenance: Option<thread::JoinHandle<()>>,
     worker_results: HashMap<u64, linked::ResultState>,
+    worker_result_seq: u64,
     receipts: Receipts,
     notice_attempts: HashMap<u64, Instant>,
     notice_history: HashMap<u64, notices::HistoryPage>,
@@ -536,6 +542,7 @@ impl Engine {
             workers,
             result_maintenance: None,
             worker_results: Default::default(),
+            worker_result_seq: 0,
             receipts: Receipts::default(),
             notice_attempts: HashMap::new(),
             notice_history: HashMap::new(),
@@ -748,14 +755,7 @@ impl Engine {
                 }
                 Some(Message::Outbound(event)) => self.outbound(*event)?,
                 Some(Message::WorkerResult(id, result)) => {
-                    let state = match *result {
-                        Ok(report) => linked::ResultState::Ready(report),
-                        Err(error) => linked::ResultState::Retry {
-                            error,
-                            after: Instant::now() + Duration::from_secs(60),
-                        },
-                    };
-                    self.worker_results.insert(id, state);
+                    self.record_worker_result(id, *result);
                 }
                 Some(Message::RoutineAgentReply(reply, result)) => self.answer(reply, result)?,
                 Some(Message::LinkedJob(job, reply)) => self.linked_job(*job, reply)?,
@@ -896,15 +896,47 @@ impl Engine {
     /// The runtime's native record reopens the session. Paired catalog clients
     /// also need the immutable OX launch origin, even when its scope is cold.
     fn index_discovered(&mut self, scope: &Scope, rows: &mut [wire::SessionView]) {
+        let mut fresh = HashSet::new();
         for entry in rows {
             if let Some(row) = ox_desk_core::store::replica::row(entry) {
-                self.discovered
-                    .insert((scope.clone(), entry.id.clone()), row);
+                let key = (scope.clone(), entry.id.clone());
+                self.discovered.insert(key.clone(), row);
+                fresh.insert(key);
             }
             if let Some(worker) = self.workers.get(scope, &entry.id) {
                 entry.parent = worker.origin.local_catalog_parent().map(str::to_owned);
                 entry.detail["worker"] = worker.origin.is_worker().into();
                 entry.detail["origin"] = json!(worker.origin);
+            }
+        }
+        self.prune_discovered(MAX_DISCOVERED, &fresh);
+    }
+
+    fn prune_discovered(&mut self, max: usize, keep: &HashSet<(Scope, String)>) {
+        if self.discovered.len() <= max {
+            return;
+        }
+        let excess = self.discovered.len() - max;
+        let mut victims: Vec<((Scope, String), i64)> = self
+            .discovered
+            .iter()
+            .filter(|(k, _)| !keep.contains(*k))
+            .map(|(k, row)| (k.clone(), row.updated_at))
+            .collect();
+        victims.sort_by_key(|(_, updated_at)| *updated_at);
+        for (key, _) in victims.into_iter().take(excess) {
+            self.discovered.remove(&key);
+        }
+        if self.discovered.len() > max {
+            let still_excess = self.discovered.len() - max;
+            let mut all: Vec<((Scope, String), i64)> = self
+                .discovered
+                .iter()
+                .map(|(k, row)| (k.clone(), row.updated_at))
+                .collect();
+            all.sort_by_key(|(_, updated_at)| *updated_at);
+            for (key, _) in all.into_iter().take(still_excess) {
+                self.discovered.remove(&key);
             }
         }
     }
@@ -945,6 +977,9 @@ impl Engine {
         match message {
             Client::ReserveIdleUpdate => {
                 self.refresh_mode_policy()?;
+                if !self.clients.contains_key(&id) {
+                    return Ok(());
+                }
                 let (ready, busy) = self.reserve_idle_update(id);
                 self.reply(id, Server::IdleUpdate { ready, busy })
             }
@@ -1913,36 +1948,37 @@ impl Engine {
         after: Option<Cursor>,
     ) -> io::Result<()> {
         let scope = scope.map(canonical_scope).transpose()?;
-        let client = self.clients.get_mut(&id).expect("connected client");
+        let Some(client) = self.clients.get_mut(&id) else {
+            return Ok(());
+        };
         let old = client.subscription.take();
+        let old_catalog = std::mem::replace(&mut client.catalog, false);
         let same_subscription = old.as_ref().is_none_or(|previous| previous == &scope);
         let prepared = client.prepared.take();
         let fresh = if let Some(scope) = &scope {
             match self.ensure(scope, prepared) {
                 Ok(fresh) => fresh,
                 Err(e) => {
-                    self.clients
-                        .get_mut(&id)
-                        .expect("connected client")
-                        .subscription = old;
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        client.subscription = old;
+                        client.catalog = old_catalog;
+                    }
                     return Err(e);
                 }
             }
         } else {
             false
         };
-        let client = self.clients.get_mut(&id).expect("connected client");
-        client.catalog = false;
+        let Some(client) = self.clients.get_mut(&id) else {
+            return Ok(());
+        };
         client.subscription = Some(scope.clone());
         let mut replayed = None;
         if !fresh
             && same_subscription
             && let Some(cursor) = after
-            && let Some(mut frames) = self.replay.after(
-                scope.as_ref(),
-                &cursor,
-                client.version.expect("negotiated subscription"),
-            )
+            && let Some(version) = client.version
+            && let Some(mut frames) = self.replay.after(scope.as_ref(), &cursor, version)
         {
             replayed = Some(frames.all(|p| client.peer.send_for(p, "replay")));
         }
@@ -3222,6 +3258,7 @@ impl Engine {
         let Some(f) = launched else {
             return Ok(());
         };
+        self.launch_warnings.remove(&f.origin.job_id);
         if let Some(record) = &f.record {
             let error = f.result.as_ref().err().cloned();
             self.ledger.change(|d| match error {
@@ -3340,6 +3377,9 @@ impl Engine {
     }
 
     fn reserve_idle_update(&mut self, id: u64) -> (bool, Option<String>) {
+        if !self.clients.contains_key(&id) {
+            return (false, None);
+        }
         if let Some(mut busy) = self.idle_blockers_without_terminals() {
             let terminals = ox_host_web::host_updates::TERMINALS.active_count();
             if terminals > 0 && busy != "another update is in progress" {
@@ -3354,10 +3394,10 @@ impl Engine {
         }
         match ox_host_web::host_updates::TERMINALS.try_reserve() {
             Ok(lease) => {
-                self.clients
-                    .get_mut(&id)
-                    .expect("connected client")
-                    .update_lease = Some(lease);
+                let Some(client) = self.clients.get_mut(&id) else {
+                    return (false, None);
+                };
+                client.update_lease = Some(lease);
                 (true, None)
             }
             Err(ox_host_web::host_updates::TerminalReserveError::AlreadyReserved) => {
@@ -3647,11 +3687,11 @@ impl Engine {
         };
         let mut origin = crate::workers::origin(caller, parent.clone(), &start, job_id, resolved);
         origin.ceiling = requested.max(resolved.level);
-        if let Some(warning) = self.write_overlap(&scope, resolved.level) {
-            self.launch_warnings.insert(job_id, warning.clone());
-            if let Some(live) = caller_scope(caller).and_then(|s| self.running.get_mut(s)) {
-                live.store.post_notice(warning);
-            }
+        let overlap_warning = self.write_overlap(&scope, resolved.level);
+        if let Some(warning) = &overlap_warning
+            && let Some(live) = caller_scope(caller).and_then(|s| self.running.get_mut(s))
+        {
+            live.store.post_notice(warning.clone());
         }
         if resolved.level.needs_person() {
             match caller {
@@ -3659,7 +3699,11 @@ impl Engine {
                     origin.yolo = Some(YoloAllowance::HostPolicy)
                 }
                 _ if policy == HostPolicy::YoloAsksEveryTime => {
-                    return self.worker_ask(origin, start, scope);
+                    let accepted = self.worker_ask(origin, start, scope)?;
+                    if let Some(warning) = overlap_warning {
+                        self.launch_warnings.insert(job_id, warning);
+                    }
+                    return Ok(accepted);
                 }
                 Caller::Operator { device, .. } if start.yolo_confirmed => {
                     origin.yolo = Some(YoloAllowance::Operator {
@@ -3686,6 +3730,9 @@ impl Engine {
             }
         }
         let launching = self.prepare_launch(&scope, origin, Payload::Worker(start))?;
+        if let Some(warning) = overlap_warning {
+            self.launch_warnings.insert(job_id, warning);
+        }
         Ok(Accepted::Launch(scope, launching))
     }
     fn worker_ask(
@@ -4296,6 +4343,7 @@ impl Engine {
                 live.launching.take()
             })
             .expect("found launching");
+        self.launch_warnings.remove(&job_id);
         const MESSAGE: &str = "The worker launch was cancelled before it started.";
         if l.detached {
             let origin = l.origin.clone();
@@ -5003,6 +5051,11 @@ fn advance_launch(live: &mut Live) -> Option<String> {
         return result;
     }
     let goal = matches!(&l.payload, Payload::Worker(w) if w.mode == WorkerMode::Goal);
+    let pinned_model = match &l.payload {
+        Payload::Worker(w) if !l.origin.route.is_api() => w.subscription_model.clone(),
+        _ => None,
+    };
+    let needs_schema = goal || pinned_model.is_some();
     match l.stage {
         Stage::Opening if live.store.can_send(None) => {
             l.stage = Stage::AccessRequested;
@@ -5012,7 +5065,8 @@ fn advance_launch(live: &mut Live) -> Option<String> {
             advance_launch(live)
         }
         Stage::AccessRequested
-            if goal && (!live.store.has_command_schema() || live.store.commands_loading()) =>
+            if needs_schema
+                && (!live.store.has_command_schema() || live.store.commands_loading()) =>
         {
             None
         }
@@ -5020,10 +5074,34 @@ fn advance_launch(live: &mut Live) -> Option<String> {
             Some("Codex Goal mode is not enabled on the worker's route.".into())
         }
         Stage::AccessRequested
+            if pinned_model
+                .as_deref()
+                .is_some_and(|model| !live.store.command_caps(None).models.contains_key(model)) =>
+        {
+            let requested = pinned_model.as_deref().unwrap_or_default();
+            Some(format!(
+                "Codex did not advertise the requested subscription model \"{requested}\". Nothing was run."
+            ))
+        }
+        Stage::AccessRequested
             if live.store.can_send(None)
                 && (live.store.next_access() == Some(preset)
                     || live.store.applied_access(None) == Some(preset)) =>
         {
+            let saved_draft = if let Some(requested) = pinned_model {
+                let saved = live.store.swap_draft_launch_settings(Some(preset), None);
+                if let Err(error) = live.store.dispatch(Action::ModelOptions(
+                    None,
+                    ox_desk_core::store::routes_thread::Choice::Model(requested.clone()),
+                )) {
+                    live.store.swap_draft_launch_settings(saved.0, saved.1);
+                    return Some(error.to_string());
+                }
+                l.origin.pinned_model = Some(requested);
+                Some(saved)
+            } else {
+                None
+            };
             l.stage = Stage::Sent;
             let sender = l.payload.sender();
             let action = match &mut l.payload {
@@ -5042,6 +5120,9 @@ fn advance_launch(live: &mut Live) -> Option<String> {
                 .err()
                 .map(|e| e.to_string());
             live.store.set_memory_brief_override(None);
+            if let Some((access, options)) = saved_draft {
+                live.store.swap_draft_launch_settings(access, options);
+            }
             result
         }
         _ => None,
@@ -10007,6 +10088,7 @@ mod tests {
                     },
                     index: root.join("index.json"),
                     aliases: vec![],
+                    alias_efforts: Default::default(),
                 },
                 move |event| {
                     let _ = etx.send(event);
@@ -12540,6 +12622,7 @@ for line in sys.stdin:
                     },
                     index: root.path().join("index.json"),
                     aliases: vec![],
+                    alias_efforts: Default::default(),
                 },
                 move |event| {
                     let _ = etx.send(event);
@@ -14748,5 +14831,322 @@ for line in sys.stdin:
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn subscribe_and_reserve_idle_update_handle_client_eviction_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let scope = Scope {
+            project: project.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: dir.path().join("desktop"),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(config, dir.path(), tx).unwrap();
+
+        // Install a live OpenCode-backed store (no external process) so policy refresh
+        // broadcasts a delta when the host mode policy changes on disk.
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::sync_channel(8);
+        let store = Store::open_opencode(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: String::new(),
+            },
+            cmd_tx,
+        );
+        engine.running.insert(
+            scope.clone(),
+            Live {
+                state: store.host_snapshot(&scope),
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+
+        // Client 1 is a subscribed client whose peer receiver is dropped right before
+        // ReserveIdleUpdate. Changing the policy forces refresh_mode_policy() to broadcast
+        // and evict client 1; ReserveIdleUpdate must neither panic nor leak a terminal lease.
+        let (peer1, frames1) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer: peer1,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: Some(Some(scope.clone())),
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        drop(frames1);
+        HostPolicy::AlwaysYolo.save(dir.path()).unwrap();
+        engine.request(1, Client::ReserveIdleUpdate).unwrap();
+        assert!(!engine.clients.contains_key(&1));
+        assert!(
+            !engine.update_reserved(),
+            "evicted client must not leave an update lease behind"
+        );
+
+        // Client 2 confirms the terminal reservation slot was not leaked by client 1.
+        let (peer2, frames2) = crate::transport::test_peer();
+        engine.clients.insert(
+            2,
+            ClientState {
+                update_lease: None,
+                peer: peer2,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        engine.request(2, Client::ReserveIdleUpdate).unwrap();
+        let reply: Server =
+            serde_json::from_slice(&frames2.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+        assert!(matches!(
+            reply,
+            Server::IdleUpdate {
+                ready: true,
+                busy: None
+            }
+        ));
+        engine.clients.remove(&2);
+
+        // Client 3 has catalog=true and a dropped receiver, subscribing to a scope whose
+        // runtime cannot launch (ensure returns Err) and then to an already-live scope.
+        let (peer3, frames3) = crate::transport::test_peer();
+        engine.clients.insert(
+            3,
+            ClientState {
+                update_lease: None,
+                peer: peer3,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: true,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        drop(frames3);
+        let missing_scope = Scope {
+            project: project.clone(),
+            route: Runtime::Claude.route(None),
+        };
+        assert!(engine.subscribe(3, Some(missing_scope), None).is_err());
+        // catalog flag must be restored on ensure error when client is still present.
+        assert!(engine.clients.get(&3).is_some_and(|c| c.catalog));
+        // Subscribing to the already-live scope clears catalog before ensure and handles
+        // send failure gracefully without panicking.
+        engine.subscribe(3, Some(scope), None).unwrap();
+        assert!(!engine.clients.contains_key(&3));
+    }
+
+    #[test]
+    fn daemon_maps_bound_discovered_worker_results_and_launch_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let scope = Scope {
+            project: project.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: dir.path().join("desktop"),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(config, dir.path(), tx).unwrap();
+
+        // 1. discovered map evicts oldest rows beyond the cap while retaining fresh rows.
+        for i in 0..10i64 {
+            let id = format!("old-{i}");
+            engine.discovered.insert(
+                (scope.clone(), id.clone()),
+                ox_desk_core::store::ThreadRow {
+                    id,
+                    cwd: project.clone(),
+                    model_provider: "openai".into(),
+                    name: None,
+                    updated_at: i,
+                    model: None,
+                    worker: false,
+                    parent_thread_id: None,
+                    agent_nickname: None,
+                    preview: String::new(),
+                    generated_title: None,
+                    status: None,
+                    unread: false,
+                    activity_order: 0,
+                },
+            );
+        }
+        let mut keep = HashSet::new();
+        keep.insert((scope.clone(), "old-0".into()));
+        engine.prune_discovered(4, &keep);
+        assert_eq!(engine.discovered.len(), 4);
+        assert!(
+            engine
+                .discovered
+                .contains_key(&(scope.clone(), "old-0".into())),
+            "freshly indexed entry must be retained"
+        );
+        assert!(
+            engine
+                .discovered
+                .contains_key(&(scope.clone(), "old-9".into())),
+            "newest entry must be retained"
+        );
+        assert!(
+            !engine
+                .discovered
+                .contains_key(&(scope.clone(), "old-1".into())),
+            "oldest non-fresh entry must be evicted"
+        );
+
+        // 2. worker_results bounds Ready entries while retaining Preparing and Retry entries.
+        let dummy_report = || ox_host_web::worker_result::Report {
+            increment: None,
+            summary: ox_host_service::checkout::results::ChangeSummary {
+                snapshot: "0000".into(),
+                commit: "1111".into(),
+                diffstat: String::new(),
+                private_files: 0,
+            },
+            remote_ref: None,
+            note: None,
+            bytes: 0,
+            sha256: "abc".into(),
+        };
+        engine
+            .worker_results
+            .insert(9001, linked::ResultState::Preparing);
+        engine.worker_results.insert(
+            9002,
+            linked::ResultState::Retry {
+                error: "transient".into(),
+                after: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        for job_id in [500u64, 10, 999, 42, 77] {
+            engine.record_worker_result(job_id, Ok(dummy_report()));
+        }
+        engine.prune_worker_results(2);
+        assert!(matches!(
+            engine.worker_results.get(&9001),
+            Some(linked::ResultState::Preparing)
+        ));
+        assert!(matches!(
+            engine.worker_results.get(&9002),
+            Some(linked::ResultState::Retry { .. })
+        ));
+        // Only the two most recently recorded Ready entries (42 and 77) stay.
+        assert!(engine.worker_results.contains_key(&42));
+        assert!(engine.worker_results.contains_key(&77));
+        assert!(!engine.worker_results.contains_key(&500));
+        assert!(!engine.worker_results.contains_key(&10));
+        assert!(!engine.worker_results.contains_key(&999));
+
+        // 3. launch_warnings are cleaned up on finish_launch failure and withdraw_with.
+        let make_origin = |job_id: u64| Origin {
+            linked: None,
+            relation: ox_desk_core::origin::Relation::Worker,
+            parent: ox_desk_core::origin::ParentRef {
+                scope: None,
+                session: None,
+                project: project.clone(),
+                runtime: None,
+            },
+            launch: "test".into(),
+            by_operator: false,
+            runtime: Runtime::Codex,
+            route: Route::CODEX_SUBSCRIPTION,
+            mode: WorkerMode::Session,
+            requested: Level::Write,
+            ceiling: Level::Write,
+            source: None,
+            started: None,
+            decided: None,
+            yolo: None,
+            handoff: None,
+            requested_model: None,
+            pinned_model: None,
+            job_id,
+        };
+        let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+        engine.launch_warnings.insert(701, "overlap warning".into());
+        engine
+            .finish_launch(
+                &scope,
+                Some(Finished {
+                    reply: Replier::Channel(reply_tx),
+                    result: Err("launch failed".into()),
+                    thread: None,
+                    origin: make_origin(701),
+                    record: None,
+                    detached: false,
+                    retire: false,
+                }),
+            )
+            .unwrap();
+        assert!(!engine.launch_warnings.contains_key(&701));
+
+        engine.launch_warnings.insert(702, "overlap warning".into());
+        engine.asking.insert(
+            702,
+            Asking {
+                origin: make_origin(702),
+                start: WorkerStart {
+                    parent: String::new(),
+                    runtime: Runtime::Codex,
+                    mode: WorkerMode::Session,
+                    model: None,
+                    subscription_model: None,
+                    task: "check".into(),
+                    write: None,
+                    permission: None,
+                    max_minutes: None,
+                    host: None,
+                    placement: None,
+                    needs: None,
+                    checkout: None,
+                    yolo_confirmed: false,
+                },
+                target: scope.clone(),
+                parent_title: "parent".into(),
+                linked_job: None,
+                memory_brief: None,
+            },
+        );
+        assert!(engine.withdraw(702).unwrap().is_some());
+        assert!(!engine.launch_warnings.contains_key(&702));
     }
 }

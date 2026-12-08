@@ -94,10 +94,12 @@ impl Process {
         });
         // Stock stderr can contain arbitrary provider/project diagnostics. Recognize the
         // helper's account failure without forwarding potentially sensitive lines to the GUI.
-        let diagnostics = thread::spawn(move || {
+        let needs_login_flag = Arc::new(AtomicBool::new(false));
+        let needs_login_reader = Arc::clone(&needs_login_flag);
+        let (stderr_done_tx, stderr_done_rx) = mpsc::channel();
+        thread::spawn(move || {
             let mut stream = BufReader::new(stderr);
             let mut bytes = Vec::new();
-            let mut needs_login = false;
             loop {
                 bytes.clear();
                 if Read::by_ref(&mut stream)
@@ -108,10 +110,13 @@ impl Process {
                 {
                     break;
                 }
-                needs_login |= String::from_utf8_lossy(&bytes)
-                    .contains("no Claude subscription sign-in found. Run ox login claude first");
+                if String::from_utf8_lossy(&bytes)
+                    .contains("no Claude subscription sign-in found. Run ox login claude first")
+                {
+                    needs_login_reader.store(true, Ordering::Release);
+                }
             }
-            needs_login
+            let _ = stderr_done_tx.send(());
         });
         thread::spawn(move || {
             let reason = match ends.recv_timeout(Duration::from_secs(30)) {
@@ -138,11 +143,12 @@ impl Process {
                 .0
                 .store(child.wait().is_ok(), Ordering::Release);
             // A command launched by Claude can retain stderr after its session exits.
-            // The helper's sign-in error is relevant only before initialization.
+            // Bound waiting for stderr EOF on all exit paths so Closed always fires.
             let needs_login = if was_ready && reason == CLOSED_BY_DESKTOP {
                 false
             } else {
-                diagnostics.join().unwrap_or_default()
+                let _ = stderr_done_rx.recv_timeout(Duration::from_millis(250));
+                needs_login_flag.load(Ordering::Acquire)
             };
             closed(reason, needs_login);
         });
@@ -243,6 +249,55 @@ mod tests {
         assert_eq!(reason, CLOSED_BY_DESKTOP);
         assert!(!needs_login);
         // The detached writer cannot exit until the test closes its stdin.
+        drop(release);
+    }
+
+    #[test]
+    fn unexpected_eof_closes_promptly_with_stderr_inherited_by_a_detached_child() {
+        const HELPER: &str = "OX_TEST_CLAUDE_EOF_DETACHED_STDERR_HELPER";
+        if let Some(socket) = std::env::var_os(HELPER) {
+            let release = UnixStream::connect(socket).unwrap();
+            eprintln!("no Claude subscription sign-in found. Run ox login claude first");
+            // Intentionally exit without waiting so the detached grandchild keeps
+            // stderr open after the direct child exits until the test drops `release`.
+            #[allow(clippy::zombie_processes)]
+            let _detached = Command::new("cat")
+                .process_group(0)
+                .stdin(Stdio::from(OwnedFd::from(release)))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("release");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "links::claude::process::tests::unexpected_eof_closes_promptly_with_stderr_inherited_by_a_detached_child",
+            "--nocapture",
+        ]);
+        child.env(HELPER, socket);
+        let ready = Arc::new(AtomicBool::new(false));
+        let (report, closed) = mpsc::channel();
+        let _process = Process::spawn(
+            child,
+            |_| Ok(()),
+            ready,
+            move |reason, needs_login| {
+                let _ = report.send((reason, needs_login));
+            },
+        )
+        .unwrap();
+
+        let (release, _) = listener.accept().unwrap();
+        let (reason, needs_login) = closed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("EOF exit must not hang waiting for a detached stderr writer");
+        assert_eq!(reason, "Claude Code closed its output");
+        assert!(needs_login);
         drop(release);
     }
 }
