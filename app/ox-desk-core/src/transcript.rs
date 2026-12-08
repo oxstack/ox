@@ -82,6 +82,8 @@ pub struct Transcript {
     prepended: usize,
     pub(crate) last_finished: Option<String>,
     pub(crate) last_result: Option<SessionResult>,
+    /// The turn whose completion this process watched, as opposed to one restored from history.
+    pub(crate) live_result: Option<String>,
     goal_complete: bool,
     goal_reached_turn: Option<String>,
     /// The turn the user asked to stop, so its completion reads as stopped, not done.
@@ -601,6 +603,7 @@ impl Transcript {
         }
     }
     pub(crate) fn record_result(&mut self, turn: &str, failed: bool, stopped: bool) {
+        self.live_result = Some(turn.into());
         if self.last_result.as_ref().is_none_or(|r| r.turn != turn) {
             let outcome = if stopped {
                 SessionOutcome::Stopped
