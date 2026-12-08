@@ -17,63 +17,25 @@ impl Workbench {
     /// return to the conversation that started it even in another project.
     fn parent_link(&self, id: &str, cx: &App) -> Option<ParentLink> {
         let store = self.store.as_ref()?;
-        if let Some(origin) = store.origin(id) {
-            if origin.relation == ox_desk_core::origin::Relation::Handoff
-                || origin.handoff.is_some()
-            {
-                return None;
-            }
-            let session = origin.parent.session.clone()?;
-            let from_store = store
-                .threads()
-                .iter()
-                .find(|row| row.id == session)
-                .map(|row| row.title().to_owned());
-            let fallback = ParentLink {
-                project: origin.parent.scope.as_ref().map_or_else(
-                    || origin.parent.project.clone(),
-                    |scope| scope.project.clone(),
-                ),
-                route: origin
-                    .parent
-                    .scope
-                    .as_ref()
-                    .map(|scope| scope.route.clone()),
-                id: session,
-                title: from_store,
-            };
-            return Some(
-                self.workers
-                    .read(cx)
-                    .parents
-                    .get(&(self.project.clone(), id.to_owned()))
-                    .cloned()
-                    .unwrap_or(fallback),
-            );
+        let index = self.workers.read(cx);
+        let identity = (self.project.clone(), (&self.route).into(), id.to_owned());
+        let origin = store.origin(id).or_else(|| index.origins.get(&identity));
+        if let Some(origin) = origin {
+            return ParentLink::navigable(origin, index.parents.get(&identity));
         }
-        // Native subagents carry `parent_thread_id` without a host-owned origin stamp.
-        let parent_id = store
-            .catalog_row(id)
-            .and_then(|row| row.parent_thread_id.clone())?;
-        let from_store = store
-            .threads()
-            .iter()
-            .find(|row| row.id == parent_id)
-            .map(|row| row.title().to_owned());
-        let fallback = ParentLink {
+        if let Some(link) = index.parents.get(&identity) {
+            return link.title.is_some().then(|| link.clone());
+        }
+        let parent_id = store.catalog_row(id)?.parent_thread_id.as_deref()?;
+        let parent = store
+            .catalog_row(parent_id)
+            .filter(|row| row.cwd == self.project)?;
+        Some(ParentLink {
             project: self.project.clone(),
-            route: Some(self.route.clone()),
-            id: parent_id,
-            title: from_store,
-        };
-        Some(
-            self.workers
-                .read(cx)
-                .parents
-                .get(&(self.project.clone(), id.to_owned()))
-                .cloned()
-                .unwrap_or(fallback),
-        )
+            route: Some(store.thread_route(Some(parent_id))),
+            id: parent_id.to_owned(),
+            title: Some(parent.title().to_owned()),
+        })
     }
 
     /// The subordinate banner under the title of an open worker or native subagent:
@@ -81,13 +43,19 @@ impl Workbench {
     pub(super) fn worker_crumb(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.as_ref()?;
         let id = store.selected()?;
-        let origin = store.origin(id).filter(|origin| {
-            origin.relation != ox_desk_core::origin::Relation::Handoff && origin.handoff.is_none()
-        });
+        let index = self.workers.read(cx);
+        let identity = (self.project.clone(), (&self.route).into(), id.to_owned());
+        let recorded = store.origin(id).or_else(|| index.origins.get(&identity));
+        if recorded.is_some_and(|origin| {
+            origin.relation == ox_desk_core::origin::Relation::Handoff || origin.handoff.is_some()
+        }) {
+            return None;
+        }
+        let origin = recorded;
         let row_ref = store.catalog_row(id);
-        let is_subagent =
-            origin.is_none() && row_ref.is_some_and(|row| row.parent_thread_id.is_some());
-        if origin.is_none() && !is_subagent {
+        let worker = row_ref.is_some_and(|row| row.worker);
+        let is_subagent = row_ref.is_some_and(|row| row.parent_thread_id.is_some());
+        if origin.is_none() && !worker && !is_subagent && !index.parents.contains_key(&identity) {
             return None;
         }
         let parent = origin
@@ -101,6 +69,7 @@ impl Workbench {
                 .and_then(|workspace| workspace.read(cx).linked_worker_lead(lead, cx))
                 .unwrap_or_else(|| ("Lead on another host".into(), None))
         });
+        let lead_missing = parent.is_none() && linked_lead.is_none();
         let parent_label = parent.as_ref().map(|parent| {
             let name = parent
                 .title
@@ -131,6 +100,8 @@ impl Workbench {
                     .map_or("this computer", |host| host.name.as_str());
                 format!("WORKER #{} · {host}", origin.job_id)
             }
+        } else if worker {
+            "WORKER".into()
         } else {
             "SUBAGENT".into()
         };
@@ -197,33 +168,20 @@ impl Workbench {
                     parent.zip(parent_label).zip(parent_path),
                     |line, ((parent, label), path)| {
                         line.child(
-                            div()
-                                .id("worker-parent")
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(crate::kit::CONTROL_RADIUS))
-                                .bg(rgb(crate::appearance::mix(p.panel, p.accent, 16)))
-                                .border_1()
-                                .border_color(rgb(p.accent))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.accent))
-                                .hover(move |d| {
-                                    d.bg(rgb(crate::appearance::mix(p.panel, p.accent, 28)))
-                                })
-                                .child(label)
-                                .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(format!(
-                                        "Return to lead in {path}"
-                                    ))
-                                    .build(window, cx)
-                                })
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(OpenThread(parent.clone()))
-                                })),
+                            crate::kit::toolbar_button(
+                                p,
+                                "worker-parent",
+                                label,
+                                true,
+                                cx.listener(move |_, _, _, cx| cx.emit(OpenThread(parent.clone()))),
+                            )
+                            .tooltip(format!("Return to lead in {path}")),
                         )
                     },
                 )
+                .when(lead_missing, |line| {
+                    line.child(crate::small(p, "Lead unavailable"))
+                })
                 .when_some(ceiling, |line, ceiling| {
                     line.child(crate::small(p, ceiling))
                 })
@@ -241,7 +199,7 @@ impl Workbench {
         self.workers
             .read(cx)
             .trees
-            .get(&(self.project.clone(), id.to_owned()))
+            .get(&(self.project.clone(), (&self.route).into(), id.to_owned()))
             .map_or(0, |tree| tree.running)
     }
     /// Open the Workers panel of `id`, the thread being selected.
@@ -268,12 +226,20 @@ impl Workbench {
             .session_mark(id, "linked_workers")
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
-        let subagents: Vec<WorkerRow> = store
+        let index = self.workers.read(cx);
+        let mut subagents: Vec<WorkerRow> = store
             .threads()
             .iter()
             .filter(|row| {
                 row.parent_thread_id.as_deref() == Some(id)
-                    && !workers.iter().any(|w| w.target.id == row.id)
+                    && !index.origins.contains_key(&(
+                        self.project.clone(),
+                        (&self.route).into(),
+                        row.id.clone(),
+                    ))
+                    && !workers
+                        .iter()
+                        .any(|w| w.target.project == self.project && w.target.id == row.id)
             })
             .map(|row| {
                 let active = store
@@ -306,6 +272,14 @@ impl Workbench {
                 }
             })
             .collect();
+        if let Some(native) =
+            index
+                .native_results
+                .get(&(self.project.clone(), (&self.route).into(), owner.clone()))
+        {
+            // The host index also sees native children that run in another checkout.
+            subagents.extend(native.iter().cloned());
+        }
         let count = workers.len() + subagents.len() + linked.len();
         if count > 0 {
             let is_open = self.worker_results_open.as_deref() == Some(id);
@@ -370,11 +344,11 @@ impl Workbench {
                 }),
             )).into_any_element());
         }
-        let tree = self
-            .workers
-            .read(cx)
-            .trees
-            .get(&(self.project.clone(), id.to_owned()))?;
+        let tree = self.workers.read(cx).trees.get(&(
+            self.project.clone(),
+            (&self.route).into(),
+            id.to_owned(),
+        ))?;
         if tree.running == 0 {
             return None;
         }
@@ -392,14 +366,9 @@ impl Workbench {
                 .child(activity::Scene::Worker.sprite(p, 0))
                 .child(crate::small(p, label))
                 .when_some(first, |line, first| {
-                    line.on_click(cx.listener(move |s, _, _, cx| {
-                        cx.emit(OpenThread(ParentLink {
-                            project: s.project.clone(),
-                            route: None,
-                            id: first.clone(),
-                            title: None,
-                        }))
-                    }))
+                    line.on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(OpenThread(first.clone()))),
+                    )
                 })
                 .into_any_element(),
         )

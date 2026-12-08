@@ -154,6 +154,8 @@ install code that is not ours.
   preview before cancelling an active turn).
 - Change host settings (including enabling or disabling the host's login service for future logins) with a signed request; worker host links cannot call `/api/settings`.
 
+Workspace file previews use the policy of the host serving the file. A paired operator can enable previews outside the workspace from a refused preview or change the setting in Host & Fleet. Reads still require a known project and exclude OX credentials, host state and special filesystem nodes.
+
 A paired device doing any of this is the user acting remotely.
 
 ### Permission modes

@@ -301,17 +301,30 @@ impl Decoder {
                 });
             }
         }
-        if let Some(text) = tools::text(content).filter(|s| !s.is_empty()) {
-            let item = Item::UserMessage {
-                content: vec![Content {
+        let text = tools::text(content).filter(|s| !s.is_empty());
+        let images = content
+            .as_array()
+            .map(|blocks| blocks.iter().filter(|b| b["type"] == "image").count())
+            .unwrap_or(0);
+        if text.is_some() || images > 0 {
+            let mut items = Vec::with_capacity(images + usize::from(text.is_some()));
+            if let Some(text) = text {
+                items.push(Content {
                     text: Some(text),
                     path: None,
-                }],
-            };
+                });
+            }
+            items.resize(
+                items.len() + images,
+                Content {
+                    text: None,
+                    path: None,
+                },
+            );
             out.push(Event::Item {
                 scope,
                 id: required(row, "uuid")?,
-                item,
+                item: Item::UserMessage { content: items },
                 completed: true,
                 output: None,
             });

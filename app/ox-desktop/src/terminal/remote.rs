@@ -12,8 +12,8 @@ use gpui::{prelude::*, *};
 use ox_host_web::{
     client,
     terminal_protocol::{
-        ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, OpenTerminal,
-        Pointer, TerminalNotice,
+        CLIPBOARD_ANSWER_TIME, ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS,
+        MIN_ROWS, OpenTerminal, Pointer, TerminalNotice,
     },
 };
 use std::io;
@@ -79,6 +79,9 @@ pub(crate) struct Panel {
     size: Option<(u16, u16)>,
     pending_paste: Option<String>,
     clipboard_request: Option<u64>,
+    /// Clears `clipboard_request` when the host stops accepting its answer.
+    /// Replacing it cancels the timer of an earlier request or connection.
+    clipboard_expiry: Option<Task<()>>,
     allow_clipboard_reads: bool,
     theme: Option<ClientTheme>,
     focused: Option<bool>,
@@ -116,6 +119,7 @@ impl Panel {
             size: None,
             pending_paste: None,
             clipboard_request: None,
+            clipboard_expiry: None,
             allow_clipboard_reads: false,
             theme: None,
             focused: None,
@@ -257,6 +261,7 @@ impl Panel {
             }
             TerminalNotice::ClipboardRead { id } if focused => {
                 self.clipboard_request = Some(id);
+                self.expire_clipboard_request(id, cx);
                 if self.allow_clipboard_reads {
                     self.clipboard_reply(true, cx);
                 }
@@ -313,6 +318,20 @@ impl Panel {
             self.send(input);
         }
         action.apply(&mut self.display, &self.focus, window, cx);
+    }
+
+    /// Drops the consent prompt once the host no longer accepts its answer.
+    fn expire_clipboard_request(&mut self, id: u64, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(CLIPBOARD_ANSWER_TIME);
+        self.clipboard_expiry = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |terminal, cx| {
+                if terminal.clipboard_request == Some(id) {
+                    terminal.clipboard_request = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn clipboard_reply(&mut self, allow: bool, cx: &mut Context<Self>) {

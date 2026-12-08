@@ -121,19 +121,36 @@ impl Engine {
         })
     }
 
-    /// Refuse a worker start when this parent already runs the maximum number of workers:
-    /// the project's `max_per_parent`, else `OX_WORKER_MAX_PER_PARENT`.
+    /// Refuse an agent-initiated worker start when this parent already runs the maximum
+    /// number of workers: the project's `max_per_parent`, else `OX_WORKER_MAX_PER_PARENT`.
+    /// Human operators are never capped by agent limits.
     pub(super) fn check_worker_cap(
         &self,
+        caller: &Caller,
         parent: &ParentRef,
         rules: Option<&crate::project_workers::Governing>,
     ) -> Result<(), String> {
-        match rules.and_then(|g| g.cap()) {
+        self.check_worker_cap_with_env(
+            caller,
+            parent,
+            rules,
+            crate::workers::env_limit("OX_WORKER_MAX_PER_PARENT").map(|c| c as usize),
+        )
+    }
+
+    pub(super) fn check_worker_cap_with_env(
+        &self,
+        caller: &Caller,
+        parent: &ParentRef,
+        rules: Option<&crate::project_workers::Governing>,
+        env_cap: Option<usize>,
+    ) -> Result<(), String> {
+        if caller.is_operator() {
+            return Ok(());
+        }
+        match Self::agent_rules(caller, rules).and_then(|g| g.cap()) {
             Some(cap) => self.check_worker_cap_limit(parent, Some(cap)),
-            None => self.check_worker_cap_with(
-                parent,
-                crate::workers::env_limit("OX_WORKER_MAX_PER_PARENT").map(|c| c as usize),
-            ),
+            None => self.check_worker_cap_with(parent, env_cap),
         }
     }
 
@@ -590,33 +607,36 @@ impl Engine {
             return Err(io::Error::other(reason));
         }
         let policy = HostPolicy::read(&self.state_dir)?;
-        if mode_approval.is_none() && policy.starting_level().is_none() {
-            let source = &start.source;
-            let current = self.running[scope].store.applied_ceiling(Some(source));
-            let stamp = self.workers.get(scope, source).map(|e| &e.origin);
-            let verified = crate::workers::source_level(current, stamp);
-            let saved = self.saved_handoff_start(&start);
-            let resolved = modes::resolve_handoff(verified, start.mode, saved, start.runtime)
-                .map_err(io::Error::other)?;
-            if resolved.level.needs_person()
-                && policy == HostPolicy::FollowInterface
-                && !start.yolo_confirmed
-                && saved.is_none()
-                && self.yolo_grant(scope, source).is_none()
-            {
-                return Err(io::Error::other(
-                    "This handoff would start in YOLO. Choose YOLO to confirm it, or select a lower mode.",
-                ));
-            }
-            if resolved.level.needs_person() && policy == HostPolicy::YoloAsksEveryTime {
-                return self.ask_activation(
-                    scope,
-                    mode_requests::Activation::Handoff {
-                        client,
-                        key: key.into(),
-                        start,
-                    },
-                );
+        if mode_approval.is_none() && policy != HostPolicy::AlwaysYolo {
+            let uses_host_default =
+                policy.starting_level().is_some() && start.mode == modes::ModeRequest::Inherit;
+            if !uses_host_default {
+                let source = &start.source;
+                let current = self.running[scope].store.applied_ceiling(Some(source));
+                let stamp = self.workers.get(scope, source).map(|e| &e.origin);
+                let verified = crate::workers::source_level(current, stamp);
+                let saved = self.saved_handoff_start(&start);
+                let resolved = modes::resolve_handoff(verified, start.mode, saved, start.runtime)
+                    .map_err(io::Error::other)?;
+                if resolved.level.needs_person() && policy == HostPolicy::YoloAsksEveryTime {
+                    return self.ask_activation(
+                        scope,
+                        mode_requests::Activation::Handoff {
+                            client,
+                            key: key.into(),
+                            start,
+                        },
+                    );
+                }
+                if resolved.level.needs_person()
+                    && !start.yolo_confirmed
+                    && saved.is_none()
+                    && self.yolo_grant(scope, source).is_none()
+                {
+                    return Err(io::Error::other(
+                        "This handoff would start in YOLO. Choose YOLO to confirm it, or select a lower mode.",
+                    ));
+                }
             }
         }
         // The helper may run provider model discovery, so the catalog lookup
@@ -798,17 +818,29 @@ impl Engine {
             Err(error) => fail!(format!("Could not read the host mode policy: {error}")),
         };
         let saved = self.saved_handoff_start(&start);
-        let resolved = if let Some(fixed) = policy.starting_level() {
+        let resolved = if let Some(default_level) = policy.starting_level() {
             let ceiling = src_origin
                 .as_ref()
                 .and_then(Origin::limits_children)
                 .unwrap_or(modes::Level::Yolo);
-            let start_level = match start.mode {
-                modes::ModeRequest::Inherit => fixed,
-                modes::ModeRequest::Level(requested) => requested.min(fixed),
+            match start.mode {
+                modes::ModeRequest::Inherit => modes::Resolved::new(
+                    default_level.min(ceiling),
+                    start.runtime,
+                    Decision::HostPolicy,
+                ),
+                modes::ModeRequest::Level(requested) => {
+                    let start_level = requested.min(ceiling);
+                    let decision = if start_level < requested {
+                        Decision::Capped
+                    } else if Some(start_level) == level {
+                        Decision::Inherited
+                    } else {
+                        Decision::Operator
+                    };
+                    modes::Resolved::new(start_level, start.runtime, decision)
+                }
             }
-            .min(ceiling);
-            modes::Resolved::new(start_level, start.runtime, Decision::HostPolicy)
         } else {
             match modes::resolve_handoff(level, start.mode, saved, start.runtime) {
                 Ok(r) => r,

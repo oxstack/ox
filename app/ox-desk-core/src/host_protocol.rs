@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
+mod workspace_png;
+mod workspace_read;
+pub use workspace_png::WorkspacePng;
+pub use workspace_read::read_workspace_file;
+
 pub const IDLE_UPDATE: &str = "idle_update";
 pub const LOCAL_OPENCODE_AVAILABLE: &str = "local_opencode_available";
 pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
@@ -233,6 +238,9 @@ pub enum Client {
         /// Hosts check this path first before falling back to `path`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         literal_path: Option<PathBuf>,
+        /// Include bounded still PNG bytes. Send only if the host advertises `WORKSPACE_FILE_PNG`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_png: bool,
     },
     /// The parent-agent tools of such a gateway.
     WorkerCall {
@@ -430,6 +438,9 @@ pub const WORKSPACE_FILES: &str = "workspace_files";
 /// Hosts that accept `Client::ReadWorkspaceFile::literal_path` and report
 /// `WorkspaceFile::matched_literal`.
 pub const WORKSPACE_FILE_LITERALS: &str = "workspace_file_literals";
+
+/// Hosts that accept the optional PNG flag on workspace file reads.
+pub const WORKSPACE_FILE_PNG: &str = "workspace_file_png";
 
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";
@@ -763,6 +774,10 @@ pub struct WorkspaceFile {
     /// `None` when `is_binary` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// A complete, bounded still PNG. Older hosts return only binary metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub png: Option<WorkspacePng>,
     /// Whether `content` was truncated at the host's preview budget.
     #[serde(default)]
     pub truncated: bool,

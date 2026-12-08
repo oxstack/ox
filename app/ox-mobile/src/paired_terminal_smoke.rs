@@ -12,10 +12,11 @@ pub(crate) struct Config {
     origin: String,
     port: u16,
     code: String,
+    pub(crate) preview: Option<crate::mobile::preview_smoke::Fixture>,
 }
 
 impl Config {
-    fn pair(self) -> io::Result<PairedClient> {
+    pub(crate) fn pair(self) -> io::Result<PairedClient> {
         client::know_simulator_host(&self.origin, self.port)?;
         let invitation = Invitation::parse(&self.origin, &self.code)?;
         let (_, identity) = crate::device_identity::local();
@@ -75,7 +76,7 @@ fn launch_argument() -> Option<String> {
     .unwrap_or_default()
 }
 
-fn report(message: &str) {
+pub(crate) fn report(message: &str) {
     #[cfg(target_os = "ios")]
     eprintln!("OX paired terminal {message}");
     #[cfg(target_os = "android")]

@@ -158,6 +158,7 @@ pub enum Access {
     Auto,
     AcceptEdits,
     Plan,
+    DontAsk,
     BypassPermissions,
 }
 
@@ -197,6 +198,7 @@ impl Access {
             Self::Auto => "Auto",
             Self::AcceptEdits => "Accept edits",
             Self::Plan => "Plan mode",
+            Self::DontAsk => "Don't ask",
             Self::BypassPermissions => "YOLO · bypass permissions",
             Self::ReadOnly => "Read only",
             Self::Workspace => "Workspace",
@@ -212,6 +214,7 @@ impl Access {
             Self::Auto => "Let the agent’s classifier review tool actions before they run.",
             Self::AcceptEdits => "Let the agent apply edits without asking about each edit.",
             Self::Plan => "Let the agent explore and plan before making changes.",
+            Self::DontAsk => "Deny tools that would prompt; run only pre-approved actions.",
             Self::BypassPermissions => "Run Claude Code tools without permission prompts.",
             Self::ReadOnly => "Read files. Ask before writing or running outside the sandbox.",
             Self::Workspace => "Edit the workspace. Ask you before leaving the sandbox.",

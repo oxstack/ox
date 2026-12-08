@@ -180,6 +180,20 @@ pub enum Outcome {
     ChangedOnDisk { revision: String },
 }
 
+/// Result of probing a saved provider endpoint (and same-origin `/v1` or protocol variants
+/// when the saved endpoint fails with an HTTP/catalog error).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    /// True when the saved `base_url` and `wire_api` succeeded without changes.
+    pub matched_saved: bool,
+    /// Working `base_url` on the provider's origin.
+    pub base_url: String,
+    /// Working `wire_api` (`responses`, `chat_completions`, or `anthropic_messages`).
+    pub wire_api: String,
+    /// Sanitized model IDs discovered from the working catalog endpoint.
+    pub models: Vec<String>,
+}
+
 /// Private ASCII credential buffer. It never implements Debug, Clone or Display.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]

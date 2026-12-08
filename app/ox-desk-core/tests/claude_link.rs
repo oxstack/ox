@@ -48,6 +48,7 @@ fn spawn(
             permission_mode: Some(mode.to_owned()).filter(|m| !m.is_empty()),
             contract: None,
             model: None,
+            effort: None,
         },
         move |e| {
             let _ = tx.send(e);

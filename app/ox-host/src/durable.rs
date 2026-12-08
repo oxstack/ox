@@ -64,8 +64,14 @@ pub(crate) fn record_window(windows: &mut Vec<Window>, window: Window) {
     windows.drain(..excess);
 }
 
-/// An API handoff names its model. Subscription handoffs let the stock
-/// client select a model, so an observed window can only lower the fallback.
+/// Maximum context window accepted from an observed runtime report for handoff
+/// budgeting, so a bogus report cannot request an unbounded allocation.
+pub(crate) const MAX_HANDOFF_CONTEXT: u64 = 2_000_000;
+
+/// An API handoff names its model (and may also have a catalog window).
+/// Subscription handoffs use the tightest observed context window for that route
+/// (up to `MAX_HANDOFF_CONTEXT`), falling back to `DEFAULT_CONTEXT` only when no
+/// window has been observed yet.
 pub(crate) fn handoff_window(
     windows: &[Window],
     route: &ox_desk_core::runtime::Route,
@@ -84,7 +90,7 @@ pub(crate) fn handoff_window(
     reports
         .map(|w| w.tokens)
         .min()
-        .map(|limit| limit.min(ox_desk_core::handoff::DEFAULT_CONTEXT))
+        .map(|limit| limit.min(MAX_HANDOFF_CONTEXT))
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Grant {
@@ -144,6 +150,8 @@ pub(crate) struct SavedSession {
     parent: Option<String>,
     updated_at: i64,
     active: bool,
+    #[serde(default)]
+    worker: bool,
     /// The immutable worker stamp. No task, prompt or result is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<ox_desk_core::origin::Origin>,
@@ -187,6 +195,7 @@ impl SavedScope {
                         r.status.as_str(),
                         "running" | "needs_input" | "interrupted" | "Last seen running"
                     ),
+                    worker: r.detail["worker"] == true,
                     origin: serde_json::from_value(r.detail["origin"].clone()).ok(),
                     marks: serde_json::from_value(r.detail["worker_marks"].clone()).ok(),
                     access: access("access").or_else(|| access("resume_access")),
@@ -233,10 +242,16 @@ impl SavedScope {
                 .sessions
                 .iter()
                 .map(|s| {
+                    let (worker, parent) = s
+                        .origin
+                        .as_ref()
+                        .map_or((s.worker, s.parent.as_deref()), |origin| {
+                            (origin.is_worker(), origin.local_catalog_parent())
+                        });
                     let mut detail = serde_json::json!({
                         "owned": true,
                         "recovered": true,
-                        "worker": s.origin.is_some(),
+                        "worker": worker,
                         "origin": s.origin,
                         "worker_marks": s.marks,
                         "resume_access": s.requested_resume_access.or(s.access),
@@ -262,7 +277,7 @@ impl SavedScope {
                     SessionView {
                         id: s.id.clone(),
                         title: s.title.clone(),
-                        parent: s.parent.clone(),
+                        parent: parent.map(str::to_owned),
                         updated_at: s.updated_at,
                         status: if s.active { "interrupted" } else { "idle" }.into(),
                         // No process is open, so the thread shows Ended and a send reopens it.
@@ -599,13 +614,14 @@ mod tests {
                 tokens: 200_000,
             },
         );
-        assert_eq!(handoff_window(&windows, &sub, None), Some(64_000));
+        assert_eq!(handoff_window(&windows, &sub, None), Some(200_000));
         assert_eq!(
             handoff_window(&windows, &api, None),
             None,
             "windows are per route"
         );
-        // A subscription can launch yet another model, independent of report order.
+        // A subscription uses the tightest observed window across its reported models,
+        // without artificially clamping to the 64k fallback.
         record_window(
             &mut windows,
             Window {
@@ -623,7 +639,31 @@ mod tests {
             },
         );
         assert_eq!(windows.len(), 2);
-        assert_eq!(handoff_window(&windows, &sub, None), Some(64_000));
+        assert_eq!(handoff_window(&windows, &sub, None), Some(180_000));
+        // A single 1M subscription route preserves its full 1M observed context window,
+        // while bogus huge reports stay bounded by MAX_HANDOFF_CONTEXT.
+        let big_sub = Runtime::Antigravity.route(None);
+        record_window(
+            &mut windows,
+            Window {
+                route: big_sub.clone(),
+                model: Some("gemini-4-neon".into()),
+                tokens: 1_000_000,
+            },
+        );
+        assert_eq!(handoff_window(&windows, &big_sub, None), Some(1_000_000));
+        record_window(
+            &mut windows,
+            Window {
+                route: big_sub.clone(),
+                model: Some("gemini-4-neon".into()),
+                tokens: 10_000_000,
+            },
+        );
+        assert_eq!(
+            handoff_window(&windows, &big_sub, None),
+            Some(MAX_HANDOFF_CONTEXT)
+        );
         // Reported and catalog windows together: the tighter one.
         record_window(
             &mut windows,
@@ -724,6 +764,7 @@ mod tests {
             parent: None,
             updated_at: 42,
             active: false,
+            worker: false,
             origin,
             marks: None,
             access: None,
@@ -741,17 +782,22 @@ mod tests {
             sessions,
             pending: vec![],
         };
-        let codex_row = session("existing-codex", None);
+        let mut codex_row = session("existing-codex", None);
+        codex_row.worker = true;
+        let mut continued = session("continued", Some(origin.clone()));
+        // Older ledgers considered all stamped sessions workers, including handoffs.
+        continued.worker = true;
+        let recovered = saved(&codex, vec![continued.clone(), codex_row.clone()]).recover();
+        assert_eq!(recovered.sessions[0].detail["worker"], false);
+        assert_eq!(
+            recovered.sessions[0].detail["origin"]["relation"],
+            "handoff"
+        );
+        assert_eq!(recovered.sessions[1].detail["worker"], true);
         let claude_row = session("existing-claude", None);
         for state in [
             saved(&agy, vec![session("antigravity:native", None)]),
-            saved(
-                &codex,
-                vec![
-                    session("continued", Some(origin.clone())),
-                    codex_row.clone(),
-                ],
-            ),
+            saved(&codex, vec![continued, codex_row.clone()]),
             saved(&claude, vec![claude_row.clone()]),
         ] {
             db.update(state).unwrap();

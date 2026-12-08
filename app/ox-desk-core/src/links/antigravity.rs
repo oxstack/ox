@@ -2,12 +2,13 @@
 use crate::runtime::RequestId;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
@@ -53,10 +54,52 @@ pub fn executable(path: &OsStr) -> Option<PathBuf> {
         })
 }
 
-#[path = "../../../ox-pty/src/environment.rs"]
-mod environment;
+const STDERR_LINES: usize = 12;
+const STDERR_LINE_CHARS: usize = 512;
 
-fn command(path: &OsStr, project: &Path, yolo: bool) -> io::Result<Command> {
+/// Inherit the user's host environment cleanly like stock `agy`, stripping only
+/// OX host IPC/control variables, relay/gateway secrets, and OX-managed provider
+/// API keys so credentials never leak into the stock subprocess.
+fn strip_managed_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with("OX_HOST_"))
+        {
+            command.env_remove(key);
+        }
+    }
+    for key in [
+        "OX_HOST_LIFETIME_SOCKET",
+        "OX_HOST_HELPER_TOKEN",
+        "OX_HOST_PARENT_LEASE",
+        "OX_HOST_STOCK_ENV",
+        "OX_HOST_WORKER_ROUTE",
+        "OX_HOST_WORKER_PARENT",
+        "OX_WORKER_SESSION",
+        "OX_MEMORY_MAX_SENSITIVITY",
+        "CODEOX_TOKEN",
+        "OX_GATEWAY_KEY",
+        "BRAVE_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENROUTER_API_KEY",
+    ] {
+        command.env_remove(key);
+    }
+}
+
+fn command_with(
+    path: &OsStr,
+    project: &Path,
+    yolo: bool,
+    options: &crate::stock_options::Options,
+    extra_strip: &[String],
+) -> io::Result<Command> {
     let program = executable(path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -64,11 +107,16 @@ fn command(path: &OsStr, project: &Path, yolo: bool) -> io::Result<Command> {
         )
     })?;
     let mut command = Command::new(program);
-    environment::configure(&mut command);
-    if let Some(preference) = std::env::var_os("AGY_CLI_DISABLE_AUTO_UPDATE") {
-        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", preference);
+    strip_managed_env(&mut command);
+    for key in extra_strip {
+        command.env_remove(key);
     }
-    command.arg("acp").current_dir(project).env("PATH", path);
+    options.apply_environment(&mut command)?;
+    command
+        .arg("acp")
+        .args(&options.args)
+        .current_dir(project)
+        .env("PATH", path);
     // Antigravity's bypass switch applies to the entire process, independently of its ACP mode.
     if yolo {
         command.arg("--dangerously-skip-permissions");
@@ -76,14 +124,25 @@ fn command(path: &OsStr, project: &Path, yolo: bool) -> io::Result<Command> {
     Ok(command)
 }
 
+fn command(
+    path: &OsStr,
+    project: &Path,
+    yolo: bool,
+    extra_strip: &[String],
+) -> io::Result<Command> {
+    let options = crate::stock_options::Options::load("antigravity")?;
+    command_with(path, project, yolo, &options, extra_strip)
+}
+
 impl Link {
     pub fn spawn(
         path: &OsStr,
         project: &Path,
         yolo: bool,
+        extra_strip: &[String],
         deliver: impl Fn(Event) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::from_command(command(path, project, yolo)?, deliver)
+        Self::from_command(command(path, project, yolo, extra_strip)?, deliver)
     }
 
     fn from_command(
@@ -93,15 +152,34 @@ impl Link {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // ACP reserves stderr for logs. Keep raw provider diagnostics off the host wire.
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .process_group(0)
             .spawn()?;
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
         let mut input = BufWriter::new(child.stdin.take().expect("piped stdin"));
+        let stderr = child.stderr.take().expect("piped stderr");
         let (writes, messages) = mpsc::channel::<Outgoing>();
         let (close, closing) = mpsc::channel();
         let deliver = Arc::new(deliver);
+
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(STDERR_LINES)));
+        let stderr_capture = Arc::clone(&stderr_tail);
+        let (stderr_done_tx, stderr_done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let bounded: String = trimmed.chars().take(STDERR_LINE_CHARS).collect();
+                let mut tail = stderr_capture.lock().unwrap_or_else(|e| e.into_inner());
+                if tail.len() == STDERR_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(bounded);
+            }
+            let _ = stderr_done_tx.send(());
+        });
 
         let output_event = deliver.clone();
         let read_close = close.clone();
@@ -140,7 +218,14 @@ impl Link {
             thread::sleep(grace);
             unsafe { libc::kill(group, libc::SIGKILL) };
             let status = child.wait();
-            let reason = match ended {
+            let _ = stderr_done_rx.recv_timeout(grace);
+            let diagnostics: Vec<String> = stderr_tail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            let mut reason = match ended {
                 Closing::Dropped => return,
                 Closing::Failed(reason) => reason,
                 Closing::OutputClosed => match status {
@@ -149,6 +234,10 @@ impl Link {
                     Err(e) => format!("Antigravity closed its output: {e}"),
                 },
             };
+            if !diagnostics.is_empty() {
+                reason.push('\n');
+                reason.push_str(&diagnostics.join("\n"));
+            }
             deliver(Event::Closed(reason));
         });
 
@@ -313,7 +402,7 @@ send(id='ask:1', method='session/request_permission', params={'sessionId': 's'})
 assert receive() == {'id': 'ask:1', 'result': {'outcome': {'outcome': 'selected', 'optionId': 'allow'}}}
 assert receive() == {'method': 'session/cancel', 'params': {'sessionId': 's'}}
 send(id=43, error={'code': -32000, 'message': 'Authentication required'})
-print('Provider diagnostic never sent over the OX wire', file=sys.stderr)
+print('Startup auth failed: login required', file=sys.stderr)
 os._exit(29)
 "#,
         ]);
@@ -343,12 +432,45 @@ os._exit(29)
             matches!(next(), Event::Reply { id: 43, result: Err(error) } if error == "Antigravity ACP error -32000: Authentication required")
         );
         assert!(
-            matches!(next(), Event::Closed(reason) if reason == "Antigravity closed its output (exit status: 29)")
+            matches!(next(), Event::Closed(reason) if reason == "Antigravity closed its output (exit status: 29)\nStartup auth failed: login required")
         );
     }
 
     #[test]
-    fn agy_uses_an_absolute_executable_and_only_bypasses_on_request() {
+    fn stderr_capture_keeps_a_bounded_rolling_tail() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-c",
+            r#"
+import os, sys
+for i in range(20):
+    print(f"diag-{i:02d}-" + "x" * 600, file=sys.stderr)
+os._exit(7)
+"#,
+        ]);
+        let (sender, receiver) = mpsc::channel();
+        let _link = Link::from_command(command, move |event| sender.send(event).unwrap()).unwrap();
+        let Event::Closed(reason) = receiver.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected close event");
+        };
+        let mut lines = reason.lines();
+        assert_eq!(
+            lines.next(),
+            Some("Antigravity closed its output (exit status: 7)")
+        );
+        let captured: Vec<&str> = lines.collect();
+        assert_eq!(captured.len(), STDERR_LINES);
+        assert!(captured[0].starts_with("diag-08-"));
+        assert!(captured[STDERR_LINES - 1].starts_with("diag-19-"));
+        assert!(
+            captured
+                .iter()
+                .all(|line| line.chars().count() <= STDERR_LINE_CHARS)
+        );
+    }
+
+    #[test]
+    fn agy_inherits_host_env_strips_managed_keys_and_applies_stock_options() {
         let skipped = tempfile::tempdir().unwrap();
         let trusted = tempfile::tempdir().unwrap();
         std::fs::write(skipped.path().join("agy"), "no execute permission").unwrap();
@@ -356,12 +478,78 @@ os._exit(29)
         std::fs::write(&binary, "executable placeholder").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::join_paths([Path::new("."), skipped.path(), trusted.path()]).unwrap();
-        let stock = command(&path, skipped.path(), false).unwrap();
-        assert_eq!(stock.get_program(), binary);
-        assert_eq!(stock.get_current_dir(), Some(skipped.path()));
-        assert!(stock.get_args().eq(["acp"]));
 
-        let bypass = command(&path, skipped.path(), true).unwrap();
+        let managed_keys = vec![
+            "CUSTOM_PROVIDER_SECRET".to_owned(),
+            "SEARCH_SECRET_KEY".to_owned(),
+        ];
+
+        let options: crate::stock_options::Options = serde_json::from_value(json!({
+            "args": ["--verbose"],
+            "env": {
+                "GOOGLE_CLOUD_PROJECT": "demo-proj",
+                "GEMINI_API_KEY": "must-not-override"
+            }
+        }))
+        .unwrap();
+        let cmd = command_with(&path, skipped.path(), false, &options, &managed_keys).unwrap();
+        assert_eq!(cmd.get_program(), binary);
+        assert_eq!(cmd.get_current_dir(), Some(skipped.path()));
+        assert!(cmd.get_args().eq(["acp", "--verbose"]));
+
+        // Verify env_clear() was NOT used: only specific managed/secret vars are removed.
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(
+                OsStr::new("GOOGLE_CLOUD_PROJECT"),
+                Some(OsStr::new("demo-proj"))
+            )),
+            "{envs:?}"
+        );
+        for stripped in [
+            "OX_HOST_LIFETIME_SOCKET",
+            "OX_HOST_HELPER_TOKEN",
+            "CODEOX_TOKEN",
+            "OX_GATEWAY_KEY",
+            "BRAVE_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "CUSTOM_PROVIDER_SECRET",
+            "SEARCH_SECRET_KEY",
+        ] {
+            assert!(
+                envs.contains(&(OsStr::new(stripped), None)),
+                "{stripped} must be removed"
+            );
+        }
+        // Host proxy/tooling variables are never explicitly removed.
+        for preserved in [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "SSH_AUTH_SOCK",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GOPATH",
+            "KUBECONFIG",
+            "DOCKER_HOST",
+        ] {
+            assert!(
+                !envs.contains(&(OsStr::new(preserved), None)),
+                "{preserved} must not be stripped"
+            );
+        }
+
+        let bypass = command_with(
+            &path,
+            skipped.path(),
+            true,
+            &crate::stock_options::Options::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             bypass
                 .get_args()

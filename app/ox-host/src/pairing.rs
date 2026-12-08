@@ -781,7 +781,7 @@ pub fn mode_policy(paths: &Paths, args: &[String]) -> io::Result<()> {
     use ox_desk_core::host_policy::HostPolicy;
     const HELP: &str = "ox host policy [set POLICY]
 
-Policies: follow-interface (default), always-read, always-write, always-classifier, always-yolo, yolo-asks-every-time.";
+Policies: follow-interface (default), default-read, default-write, default-classifier, default-yolo, yolo-asks-every-time (always-* aliases also accepted).";
     let policy = match args {
         [help] if help == "--help" || help == "-h" => {
             println!("{HELP}");

@@ -1,7 +1,12 @@
 //! Local stdin/stdout protocol between the desktop and its matching ox executable.
 use serde::{Deserialize, Serialize};
+#[path = "settings_protocol/endpoint.rs"]
+pub mod endpoint;
 #[path = "settings_protocol/model.rs"]
 pub mod model;
+#[allow(dead_code)] // The standalone CLI produces the status; the native apps also consume it.
+#[path = "settings_protocol/workspace_preview.rs"]
+pub mod workspace_preview;
 
 pub const VERSION: u32 = 1;
 fn legacy_version() -> u32 {
@@ -56,6 +61,9 @@ pub struct TransferredKey {
 pub enum Request {
     Read,
     ReadRows,
+    WorkspacePreview {
+        enabled: Option<bool>,
+    },
     ClaudeProfiles,
     CodexProfiles,
     ReadAdvanced,
@@ -80,6 +88,11 @@ pub enum Request {
         id: String,
         revision: String,
         expected_catalog_endpoint: String,
+    },
+    ProbeProvider {
+        id: String,
+        revision: String,
+        expected_base_url: String,
     },
     EditKey {
         revision: String,

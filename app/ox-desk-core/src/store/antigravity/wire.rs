@@ -101,7 +101,7 @@ fn native_access(id: &str) -> Option<Access> {
         "default" => Access::Default,
         "auto" => Access::Auto,
         "plan" => Access::Plan,
-        "accept-edits" => Access::AcceptEdits,
+        "accept-edits" | "acceptEdits" | "accept_edits" => Access::AcceptEdits,
         _ => return None,
     })
 }
@@ -164,11 +164,27 @@ impl SessionOptions {
     }
 
     pub(super) fn available_access(&self) -> Vec<Access> {
+        let mut seen = HashSet::new();
         self.modes()
             .into_iter()
             .flat_map(|modes| modes.values.iter())
             .filter_map(|(id, _)| native_access(id))
+            .filter(|access| seen.insert(*access))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_mode_id(&self) -> Option<&str> {
+        self.modes()
+            .map(|modes| modes.current.as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(super) fn mode_values(&self) -> &[(String, String)] {
+        self.modes()
+            .map(|modes| modes.values.as_slice())
+            .unwrap_or(&[])
     }
 
     pub(super) fn capabilities(&self) -> Capabilities {
@@ -1150,5 +1166,50 @@ mod tests {
         assert!(!options.matches_model("gemini-4-neon"));
         assert!(options.matches_model("gemini-4-carbon"));
         assert!(options.matches_model("gemini-4-carbon-low"));
+    }
+
+    #[test]
+    fn unknown_acp_modes_are_preserved_without_dropping_known_modes_or_capabilities() {
+        let mut options = SessionOptions::default();
+        options.apply(&json!({
+            "configOptions": [
+                {
+                    "type": "select", "id": "mode", "category": "mode", "currentValue": "research-preview",
+                    "options": [
+                        {"value": "default", "name": "Default"},
+                        {"value": "acceptEdits", "name": "Accept edits"},
+                        {"value": "research-preview", "name": "Research preview"}
+                    ]
+                },
+                {
+                    "type": "select", "id": "model", "category": "model", "currentValue": "gemini-4-neon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"}
+                    ]
+                },
+                {
+                    "type": "select", "id": "thought_level", "category": "thought_level", "currentValue": "high",
+                    "options": [
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]
+        }));
+        assert_eq!(options.access(), None);
+        assert_eq!(options.current_mode_id(), Some("research-preview"));
+        assert_eq!(options.mode_values().len(), 3);
+        assert_eq!(
+            options.available_access(),
+            [Access::Default, Access::AcceptEdits]
+        );
+        assert_eq!(
+            options.set_access("s", Access::AcceptEdits),
+            Some((
+                "session/set_config_option",
+                json!({"sessionId": "s", "configId": "mode", "value": "acceptEdits"}),
+            ))
+        );
+        assert_eq!(options.capabilities().model, "gemini-4-neon");
+        assert_eq!(options.effort().as_deref(), Some("high"));
     }
 }

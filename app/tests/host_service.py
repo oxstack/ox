@@ -41,10 +41,11 @@ def exited(pid):
 
 def wait(predicate):
     until = time.monotonic() + 8
-    while not predicate():
+    while not (value := predicate()):
         if time.monotonic() >= until:
             raise AssertionError("Session host did not change service state")
         time.sleep(.025)
+    return value
 
 
 LEGACY_HELP = ("This pairing used Tailscale, which OX no longer uses. Pair again: run "
@@ -66,21 +67,33 @@ def legacy_tailscale_registry(state):
     path.chmod(0o600)
 
 
+def admin_request(state, kind, **args):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(8 if kind == "host_service" else 4)
+        client.connect(str(state / "remote-admin.sock"))
+        client.sendall(json.dumps({"type": kind, **args}).encode() + b"\n")
+        with client.makefile("rb") as reader:
+            line = reader.readline()
+    return json.loads(line) if line else None
+
+
+def admin_status_when_ready(state):
+    # bind() publishes the socket path before listen() can accept a connection.
+    # Wait for the first status reply on each install. All later commands run once.
+    def status():
+        try:
+            return admin_request(state, "status")
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None
+    return wait(status)["Ok"]
+
+
 def remote_access_by_key(state):
     """Remote access is the host key, administered over the private socket."""
-    endpoint = state / "remote-admin.sock"
-    wait(endpoint.is_socket)
-
     def request(kind, **args):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.connect(str(endpoint))
-            client.settimeout(4)
-            client.sendall(json.dumps({"type": kind, **args}).encode() + b"\n")
-            with client.makefile("rb") as reader:
-                line = reader.readline()
-        return json.loads(line) if line else None
+        return admin_request(state, kind, **args)
 
-    status = request("status")["Ok"]
+    status = admin_status_when_ready(state)
     # The Tailscale pairing is gone, and the host says why.
     assert [row["id"] for row in status["devices"]] == ["key-phone"], status
     assert [(row["label"], row["class"]) for row in status["legacy_tailscale"]] == [("Old phone", "phone")]
@@ -197,14 +210,7 @@ def run(ox, host, root):
         # Toggling the login service off over the admin socket removes the unit
         # file, returns cleanly with stopping=True, and stops the active login
         # service so switching it off in the UI matches `ox host uninstall`.
-        def admin(req):
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.connect(str(directories["state"] / "remote-admin.sock"))
-                client.settimeout(8)
-                client.sendall(json.dumps(req).encode() + b"\n")
-                with client.makefile("rb") as reader:
-                    return json.loads(reader.readline())
-        toggled_off = admin({"type": "host_service", "enabled": False})["Ok"]
+        toggled_off = admin_request(directories["state"], "host_service", enabled=False)["Ok"]
         assert toggled_off["host_service"]["installed"] is False, toggled_off
         assert toggled_off["host_service"]["stopping"] is True, toggled_off
         assert not unit.exists()
@@ -215,18 +221,13 @@ def run(ox, host, root):
         # socket while already installed keeps the running PID intact.
         command("install")
         wait(sock.is_socket)
-        def admin_ready():
-            try:
-                return "Ok" in admin({"type": "status"})
-            except (OSError, ValueError):
-                return False
-        wait(admin_ready)
+        admin_status_when_ready(directories["state"])
         # A peer that connects and closes immediately must not exit the admin
         # loop (on macOS, getpeereid fails with ENOTCONN on a closed peer).
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             probe.connect(str(directories["state"] / "remote-admin.sock"))
         reinstalled = (directories["state"] / "mock-service-pid").read_text()
-        toggled_on = admin({"type": "host_service", "enabled": True})["Ok"]
+        toggled_on = admin_request(directories["state"], "host_service", enabled=True)["Ok"]
         assert toggled_on["host_service"]["installed"] is True, toggled_on
         assert not toggled_on["host_service"].get("stopping", False), toggled_on
         assert unit.is_file() and sock.is_socket()

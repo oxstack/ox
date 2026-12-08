@@ -69,6 +69,12 @@ impl Store {
         Ok(())
     }
 
+    fn is_external_worker(&self, row: &ThreadRow) -> bool {
+        // Codex uses this catalog bit for native subagents with no parent yet.
+        // Their identity is still verified by the same local server as any saved Codex thread.
+        row.worker && self.profile.route.runtime != crate::runtime::Runtime::Codex
+    }
+
     /// Open metadata from another connection to the same project. Read and resume
     /// still verify the identity and applied route with the owning server.
     pub fn select_from_catalog(&mut self, row: ThreadRow) -> io::Result<()> {
@@ -77,7 +83,10 @@ impl Store {
     /// Add a catalog row without opening the thread, so a send can resume a thread the
     /// freshly reopened route has not listed yet.
     pub fn adopt_catalog_row(&mut self, row: ThreadRow) -> io::Result<()> {
-        if self.remote().is_some() || row.worker || self.catalog.get(&row.id).is_some() {
+        if self.remote().is_some()
+            || self.is_external_worker(&row)
+            || self.catalog.get(&row.id).is_some()
+        {
             return Ok(());
         }
         self.check_route(&row)?;
@@ -107,7 +116,7 @@ impl Store {
                 "The saved billing origin changed; select this session again",
             ));
         }
-        if row.worker {
+        if self.is_external_worker(&row) {
             if self.is_session_scoped()
                 && self
                     .child_threads
@@ -201,6 +210,15 @@ impl Store {
     }
 
     fn request_history(&mut self, id: &str, cursor: Option<String>) -> io::Result<()> {
+        if let Some(before) = cursor
+            .as_deref()
+            .and_then(|value| value.strip_prefix(crate::codex::guardian::CURSOR_PREFIX))
+            && self
+                .transcript(id)
+                .is_some_and(Transcript::is_guardian_review)
+        {
+            return self.request_guardian_history(id, Some(before.to_owned()));
+        }
         self.request(
             Call::History {
                 thread: id.into(),
@@ -212,16 +230,45 @@ impl Store {
         Ok(())
     }
 
-    fn verify_identity(&self, id: &str, identity: &ThreadRow) -> io::Result<()> {
+    fn request_guardian_history(&mut self, id: &str, before: Option<String>) -> io::Result<()> {
+        self.request(
+            Call::GuardianHistory {
+                thread: id.into(),
+                before,
+            },
+            Pending::GuardianHistory(id.into()),
+        )?;
+        self.mark_loading(id);
+        Ok(())
+    }
+
+    pub(super) fn stock_history_page(&mut self, id: &str, page: TurnPage) -> io::Result<()> {
+        if page.data.is_empty()
+            && page.next_cursor.is_none()
+            && let Some(t) = self.transcript(id).filter(|t| t.is_guardian_review())
+        {
+            return self.request_guardian_history(id, t.oldest_paged_turn().map(str::to_owned));
+        }
+        self.history_page(id, page);
+        Ok(())
+    }
+
+    pub(super) fn verify_identity(&self, id: &str, identity: &ThreadRow) -> io::Result<()> {
         let profile = &self.profile;
         let directory_ok = match (&identity.parent_thread_id, self.child_threads.get(id)) {
             (None, None) => identity.cwd == profile.project,
+            (None, Some((_, cwd))) => {
+                identity.cwd == *cwd && identity.cwd.starts_with(&profile.project)
+            }
             (Some(parent), Some((expected, cwd))) => {
                 parent == expected
                     && cwd == &identity.cwd
                     && identity.cwd.starts_with(&profile.project)
             }
-            _ => false,
+            (Some(_), None) => {
+                identity.cwd == profile.project
+                    && self.catalog.get(id).is_some_and(|row| row.worker)
+            }
         };
         if identity.id != id
             || !directory_ok
@@ -252,6 +299,10 @@ impl Store {
                 ));
             }
             self.sync_title(&identity);
+            self.transcripts
+                .entry(id.into())
+                .or_default()
+                .guardian_review = read.guardian;
             self.transcripts.entry(id.into()).or_default().read_updated = identity.updated_at;
             self.request_resume(id, false)
         })();
@@ -392,7 +443,11 @@ impl Store {
             t.ceiling = reply.permissions.ceiling;
             t.verified = true;
             if let Some(page) = initial {
-                t.add_history(page)?;
+                if t.is_guardian_review() && page.data.is_empty() && page.next_cursor.is_none() {
+                    self.request_guardian_history(id, None)?;
+                } else {
+                    t.add_history(page)?;
+                }
             } else {
                 self.request_history(id, None)?;
             }
@@ -426,7 +481,9 @@ impl Store {
             // The journal moved: replace the shown history rather than splice into it.
             let seen = t.read_updated;
             let next = t.native_next;
+            let guardian = t.guardian_review;
             *t = Transcript::default();
+            t.guardian_review = guardian;
             t.native_live = true;
             t.native_next = next;
             t.read_updated = seen;
@@ -501,6 +558,16 @@ impl Store {
     pub(super) fn full_history_read(&mut self, id: String, read: ReadThread, mut page: TurnPage) {
         if let Err(error) = self.verify_identity(&id, &read.thread) {
             return self.failed(Pending::ReadFullHistory(id), error.to_string());
+        }
+        if read.guardian && page.data.is_empty() {
+            let before = self
+                .transcript(&id)
+                .and_then(Transcript::oldest_paged_turn)
+                .map(str::to_owned);
+            if let Err(error) = self.request_guardian_history(&id, before) {
+                self.failed(Pending::History(id), error.to_string());
+            }
+            return;
         }
         if let Some(t) = self.transcripts.get(&id)
             && let Err(error) = t.trim_full_history_to_cursor(&mut page)

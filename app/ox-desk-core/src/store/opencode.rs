@@ -943,14 +943,7 @@ impl Store {
         session.detail["route"] = json!(self.profile.route);
         session.detail["options"] = json!(self.options(Some(id)));
         session.detail["sending"] = json!(self.opencode_sending(Some(id)));
-        if let Some((nest, extra)) = self.host_annotations.get(id) {
-            if let (Some(target), Some(fields)) =
-                (session.detail.as_object_mut(), extra.as_object())
-            {
-                target.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
-            session.parent = session.parent.or_else(|| nest.clone());
-        }
+        self.apply_host_annotation(&mut session);
         session
     }
 }
@@ -971,6 +964,7 @@ fn as_ask(view: &AskView) -> Ask {
         .and_then(|pair| pair.validate(decisions.len(), view.questions.len()));
     Ask {
         reply_as_message: false,
+        elicit_fields: Vec::new(),
         command: view.command.clone(),
         id: view.id.clone(),
         thread: view.thread.clone(),

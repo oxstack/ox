@@ -19,7 +19,7 @@ If something is off
   ox doctor --fix    Repair what ox can repair itself (files are backed up first)
   ox setup           Add a provider, paste a key, sign in, or enable web search
   ox help settings   Find providers, accounts and remote access in the apps
-  ox worker hosts    Find worker destinations and placement rules
+  ox worker <cmd>    List worker hosts, start, inspect, or cancel workers
   ox ps              List the live sessions and workers the OX host runs
   ox send <id> \"msg\"  Send information to a live session on this OX host
   ox end <id>        End a session (or --idle, --all); ox ps shows the ids
@@ -34,7 +34,7 @@ More
   ox login chatgpt|claude              Sign in with a ChatGPT or Claude plan
   ox serve [--port PORT]               Share one gateway with desktop apps and devices
   ox update [--check]                  Install or check for the newest ox release
-  ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode|routine]
+  ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode|routine|worker]
   ox --version
 
 Guides, source locations and verification commands: https://github.com/oxstack/ox/blob/main/docs/README.md
@@ -306,6 +306,7 @@ const HELP_TOPICS: &[&str] = &[
     "subscriptions",
     "opencode",
     "routine",
+    "worker",
 ];
 const PS_USAGE: &str = "\
 Usage: ox ps [--json]
@@ -326,7 +327,7 @@ End sessions on the OX host. A thread stays resumable after it ends.
   --all               end every session. Asks y/N unless --yes is given.
 A running session loses its current turn when it ends. ox ps lists the ids.";
 
-const TOPICS: &str = "Usage: ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode|routine]";
+const TOPICS: &str = "Usage: ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode|routine|worker]";
 
 pub(crate) fn overview() {
     println!("{OVERVIEW}");
@@ -352,6 +353,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<Result<u8, RelayError>> {
             Some("subscriptions") => println!("{SUBSCRIPTIONS}"),
             Some("opencode") => println!("{OPENCODE}"),
             Some("routine") => crate::routine_cli::print_usage(),
+            Some("worker") => println!("{}", crate::worker_cli::USAGE),
             _ => {
                 let topic = topic.to_string_lossy();
                 let fix = crate::ui::closest(&topic, HELP_TOPICS.iter().copied())

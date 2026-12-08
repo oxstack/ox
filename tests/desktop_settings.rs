@@ -56,6 +56,111 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn workspace_preview_edits_only_the_selected_host_field_under_the_config_lock() {
+    let f = Fixture::new();
+    let other = Fixture::new();
+    let read = json!({"action":"workspace_preview"});
+    let set = |enabled: bool| json!({"action":"workspace_preview","enabled":enabled});
+    let off = json!({"configured":false, "environment":false});
+    let on = json!({"configured":true, "environment":false});
+    assert_eq!(f.request(read.clone()).unwrap(), off);
+    assert!(!f.0.join("codeox.toml").exists());
+    let path = f.0.join("codeox.toml");
+    for raw in [
+        "# installed config\n[host]\nallow_outside_workspace_preview = false # keep me\nname = 'render'\n[workers]\nhost = 'auto'\n",
+        "host = { name = 'render', allow_outside_workspace_preview = false } # inline\n",
+    ] {
+        fs::write(&path, raw).unwrap();
+        assert_eq!(f.request(set(true)).unwrap(), on);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            raw.replace("false", "true")
+        );
+        assert_eq!(f.request(set(true)).unwrap(), on);
+        assert_eq!(f.request(set(false)).unwrap(), off);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+    let lock = fs::File::open(f.0.join(".codeox.toml.lock")).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|scope| {
+        let update = scope.spawn(|| f.request(set(true)));
+        // Simulate another OX writer holding the same lock, editing another
+        // field by replacement while the preview write is in flight.
+        let temporary = f.0.join("updated-config");
+        fs::write(&temporary, "[host]\nname = 'new name'\n").unwrap();
+        fs::rename(temporary, &path).unwrap();
+        lock.unlock().unwrap();
+        assert_eq!(update.join().unwrap().unwrap(), on);
+    });
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("name = 'new name'")
+    );
+    assert_eq!(other.request(read).unwrap(), off);
+    assert_eq!(
+        f.request_using(set(false), &[("OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW", "1")])
+            .unwrap(),
+        json!({"configured":false,"environment":true})
+    );
+    for invalid in [
+        "[broken",
+        "host = 'render'\n",
+        "[host]\nallow_outside_workspace_preview = 'yes'\n",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(f.request(set(true)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn workspace_preview_on_a_subscription_or_legacy_host_keeps_the_existing_provider_mode() {
+    let f = Fixture::new();
+    let path = f.0.join("codeox.toml");
+    f.request(json!({"action":"workspace_preview","enabled":true}))
+        .unwrap();
+    assert_eq!(f.read()["api_provider"], Value::Null);
+    assert_eq!(
+        f.request(json!({"action":"model_contexts"})).unwrap(),
+        json!({})
+    );
+    fs::write(f.0.join("config.toml"), "model_provider = 'old'\nmodel = 'example'\n[model_providers.old]\nbase_url = 'https://example.org/v1'\nenv_key = 'LEGACY_KEY'\n").unwrap();
+    let snapshot = f.read();
+    assert_eq!(snapshot["api_provider"], "old");
+    assert_eq!(snapshot["models"], json!(["example"]));
+    f.request(json!({"action":"key","name":"LEGACY_KEY","scope":"https://example.org/v1","value":"fixture-value"})).unwrap();
+    let host_config = fs::read_to_string(&path).unwrap();
+    let doctor = Command::new(env!("CARGO_BIN_EXE_ox"))
+        .args(["doctor", "--fix"])
+        .env_clear()
+        .env("HOME", &f.0)
+        .env("CODEX_HOME", &f.0)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(doctor.stdout)
+            .unwrap()
+            .contains("nothing needed repair")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), host_config);
+    // Adding and later removing a provider still leaves the host policy intact.
+    let provider = |row: Value| json!({"section":"providers","changes":[{"row":row,"models":[]}]});
+    let add = provider(
+        json!({"original":null,"id":"local","fields":{"base_url":text("http://127.0.0.1:9/v1"),"discovery":{"type":"bool","value":false}}}),
+    );
+    row_save(&f, &row_read(&f)["revisions"]["registry"], add).unwrap();
+    assert_eq!(f.read()["api_provider"], "codeox");
+    let remove = provider(json!({"original":"local","id":null,"fields":{}}));
+    row_save(&f, &row_read(&f)["revisions"]["registry"], remove).unwrap();
+    assert_eq!(f.read()["api_provider"], "old");
+    assert_eq!(
+        f.request(json!({"action":"workspace_preview"})).unwrap()["configured"],
+        true
+    );
+}
+
+#[test]
 fn provider_models_use_route_ownership_with_custom_aliases() {
     let fixture = Fixture::new();
     fs::write(
@@ -1150,4 +1255,227 @@ fn importing_a_preset_does_not_replace_a_legacy_provider_or_an_occupied_id() {
         fs::read_to_string(occupied.0.join("codeox.toml")).unwrap(),
         registry
     );
+}
+
+#[test]
+fn custom_preset_enables_discovery_and_multi_endpoint_batch_saves_together() {
+    let fixture = Fixture::new();
+    let initial = row_read(&fixture);
+    let custom = initial["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry[0] == "Custom")
+        .expect("Custom preset must exist");
+    assert_eq!(
+        custom[1]["fields"]["discovery"],
+        json!({"type": "bool", "value": true})
+    );
+    assert_eq!(custom[1]["models"], json!([]));
+
+    let edit = json!({
+        "section": "providers",
+        "changes": [
+            {
+                "row": {
+                    "original": null,
+                    "id": "demo",
+                    "fields": {
+                        "name": text("Demo Cloud"),
+                        "base_url": text("https://demo.example.com/compatible-mode/v1"),
+                        "wire_api": text("chat_completions"),
+                        "env_key": text("DEMO_API_KEY"),
+                        "discovery": {"type": "bool", "value": true}
+                    }
+                },
+                "models": []
+            },
+            {
+                "row": {
+                    "original": null,
+                    "id": "demo-messages",
+                    "fields": {
+                        "name": text("Demo Cloud"),
+                        "base_url": text("https://demo.example.com/apps/anthropic/v1"),
+                        "wire_api": text("anthropic_messages"),
+                        "env_key": text("DEMO_MESSAGES_API_KEY"),
+                        "discovery": {"type": "bool", "value": true}
+                    }
+                },
+                "models": []
+            }
+        ]
+    });
+    assert_eq!(
+        row_save(&fixture, &initial["revisions"]["registry"], edit).unwrap(),
+        json!({"status": "applied"})
+    );
+    let after = row_read(&fixture);
+    let ids: Vec<&str> = after["registry"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["demo", "demo-messages"]);
+}
+
+#[test]
+fn probe_provider_auto_detects_v1_and_protocol_on_same_origin() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    fn serve_requests(
+        listener: TcpListener,
+        expected: usize,
+        handler: impl Fn(&str, &[String]) -> (u16, &'static str) + Send + 'static,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut seen_paths = Vec::new();
+            for _ in 0..expected {
+                let (socket, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(socket);
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+                seen_paths.push(path.clone());
+                let mut headers = Vec::new();
+                for line in (&mut r).lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    headers.push(line.to_lowercase());
+                }
+                let (status, body) = handler(&path, &headers);
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    _ => "Not Found",
+                };
+                write!(
+                    r.get_mut(),
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            seen_paths
+        })
+    }
+
+    // 1. Missing `/v1`: saved without trailing slash (`http://127.0.0.1:PORT`),
+    // server only serves `/v1/models`. Also verifies canonical URL matching when
+    // `expected_base_url` omits the root trailing slash.
+    let f = Fixture::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let root_url = format!("http://{addr}");
+    let v1_url = format!("http://{addr}/v1");
+    fs::write(
+        f.0.join("codeox.toml"),
+        format!("[providers.demo]\nbase_url={root_url:?}\nwire_api=\"chat_completions\"\nenv_key=\"DEMO_KEY\"\ndiscovery=true\n"),
+    )
+    .unwrap();
+    let s = row_read(&f);
+    let rev = s["revisions"]["registry"].as_str().unwrap().to_owned();
+    // Stale revision or wrong expected_base_url is refused before any network request.
+    assert!(
+        f.request(json!({"action":"probe_provider","id":"demo","revision":"stale","expected_base_url":root_url}))
+            .unwrap_err()
+            .contains("changed")
+    );
+    assert!(
+        f.request(
+            json!({"action":"probe_provider","id":"demo","revision":rev,"expected_base_url":v1_url})
+        )
+        .unwrap_err()
+        .contains("changed")
+    );
+    let responder = serve_requests(listener, 2, |path, headers| {
+        assert!(headers.contains(&"authorization: bearer fixture-key".into()));
+        if path == "/v1/models" {
+            (200, r#"{"data":[{"id":"qwen-a"},{"id":"qwen-b"}]}"#)
+        } else {
+            (404, r#"{"error":"not found"}"#)
+        }
+    });
+    let reply = f
+        .request_using(
+            json!({"action":"probe_provider","id":"demo","revision":rev,"expected_base_url":root_url}),
+            &[("DEMO_KEY", "fixture-key")],
+        )
+        .unwrap();
+    assert_eq!(responder.join().unwrap(), vec!["/models", "/v1/models"]);
+    assert_eq!(reply["matched_saved"], false);
+    assert_eq!(reply["base_url"], v1_url);
+    assert_eq!(reply["wire_api"], "chat_completions");
+    assert_eq!(reply["models"], json!(["qwen-a", "qwen-b"]));
+
+    // 2. Extra `/v1`: saved with `/v1`, server serves `/models` without `/v1`.
+    let f2 = Fixture::new();
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let root_url2 = format!("http://{addr2}/");
+    let v1_url2 = format!("http://{addr2}/v1");
+    fs::write(
+        f2.0.join("codeox.toml"),
+        format!("[providers.demo]\nbase_url={v1_url2:?}\nwire_api=\"chat_completions\"\nenv_key=\"DEMO_KEY\"\ndiscovery=true\n"),
+    )
+    .unwrap();
+    let s2 = row_read(&f2);
+    let rev2 = s2["revisions"]["registry"].as_str().unwrap().to_owned();
+    let responder2 = serve_requests(listener2, 2, |path, _| {
+        if path == "/models" {
+            (200, r#"{"data":[{"id":"local-1"}]}"#)
+        } else {
+            (404, r#"{"error":"not found"}"#)
+        }
+    });
+    let reply2 = f2
+        .request_using(
+            json!({"action":"probe_provider","id":"demo","revision":rev2,"expected_base_url":v1_url2}),
+            &[("DEMO_KEY", "fixture-key")],
+        )
+        .unwrap();
+    assert_eq!(responder2.join().unwrap(), vec!["/v1/models", "/models"]);
+    assert_eq!(reply2["matched_saved"], false);
+    assert_eq!(reply2["base_url"], root_url2);
+    assert_eq!(reply2["models"], json!(["local-1"]));
+
+    // 3. Protocol mismatch: saved as chat_completions (Bearer), server requires Anthropic x-api-key.
+    let f3 = Fixture::new();
+    let listener3 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let v1_url3 = format!("http://{addr3}/v1");
+    fs::write(
+        f3.0.join("codeox.toml"),
+        format!("[providers.demo]\nbase_url={v1_url3:?}\nwire_api=\"chat_completions\"\nenv_key=\"DEMO_KEY\"\ndiscovery=true\n"),
+    )
+    .unwrap();
+    let s3 = row_read(&f3);
+    let rev3 = s3["revisions"]["registry"].as_str().unwrap().to_owned();
+    let responder3 = serve_requests(listener3, 3, |path, headers| {
+        if path == "/v1/models" && headers.contains(&"x-api-key: fixture-key".into()) {
+            (200, r#"{"data":[{"id":"claude-fixture"}]}"#)
+        } else if path == "/v1/models" {
+            (401, r#"{"error":"x-api-key required"}"#)
+        } else {
+            (404, r#"{"error":"not found"}"#)
+        }
+    });
+    let reply3 = f3
+        .request_using(
+            json!({"action":"probe_provider","id":"demo","revision":rev3,"expected_base_url":v1_url3}),
+            &[("DEMO_KEY", "fixture-key")],
+        )
+        .unwrap();
+    assert_eq!(
+        responder3.join().unwrap(),
+        vec!["/v1/models", "/models", "/v1/models"]
+    );
+    assert_eq!(reply3["matched_saved"], false);
+    assert_eq!(reply3["base_url"], v1_url3);
+    assert_eq!(reply3["wire_api"], "anthropic_messages");
+    assert_eq!(reply3["models"], json!(["claude-fixture"]));
 }

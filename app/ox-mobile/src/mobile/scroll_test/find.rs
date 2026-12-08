@@ -1,17 +1,34 @@
 //! Simulator checks for the Model return route, transcript Find, and Project Hub.
-use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD, TOOL_TURNS};
+use super::{ACTIVE_TURN, BUILT, SESSIONS, THREAD};
 use crate::mobile::{Mobile, Screen, model_picker};
-use gpui::{Context, Div, ListOffset, Pixels, Point, Window, px};
+use gpui::{
+    AnyElement, Context, Div, IntoElement, ListOffset, ListState, ParentElement, Pixels,
+    PlatformInput, Point, TouchEvent, TouchId, TouchPhase, WeakEntity, Window, div, px,
+};
 use ox_desk_core::{
     host_protocol::{Cursor, Scope, Server, SessionView},
     links::LinkEvent,
     transcript::ItemKey,
 };
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+const PROJECT: &str = "scroll-project";
+const LEAD: &str = "release-lead";
+const GUARDIAN: &str = "review-thread";
+const FILE: &str = "edit-turn";
+const PLAN: &str = "plan-turn";
+const REVIEW_TAPS: [&str; 5] = [
+    "conversation-tools",
+    "conversation-changes-plan",
+    "review-older",
+    "review-file-0",
+    "review-newer",
+];
 
 thread_local! {
     static MEASURE_ROW: Cell<Option<usize>> = const { Cell::new(None) };
+    static REVIEW_TAP: RefCell<Option<(usize, WeakEntity<Mobile>)>> = const { RefCell::new(None) };
     static ROW_CENTER: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
 }
 
@@ -22,6 +39,46 @@ pub(in crate::mobile) fn observe_highlight(index: usize, row: Div) -> Div {
         return row;
     }
     row.on_children_prepainted(|children, _, _| ROW_CENTER.set(Some(children[0].center())))
+}
+
+/// Use the real button's laid-out hitbox, including on small simulators.
+pub(in crate::mobile) fn review_control(id: &str, control: impl IntoElement) -> AnyElement {
+    if !REVIEW_TAP.with_borrow(|tap| {
+        tap.as_ref()
+            .is_some_and(|(step, _)| REVIEW_TAPS[*step] == id)
+    }) {
+        return control.into_any_element();
+    }
+    div()
+        .child(control)
+        .on_children_prepainted(|bounds, window, _| {
+            let Some((step, entity)) = REVIEW_TAP.take() else {
+                return;
+            };
+            let position = bounds.first().expect("review control laid out").center();
+            assert!(window.fully_visible_bounds().contains(&position));
+            window.on_next_frame(move |window, cx| {
+                for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                    window.dispatch_event(
+                        PlatformInput::Touch(TouchEvent {
+                            id: TouchId(1),
+                            position,
+                            phase,
+                            ..TouchEvent::default()
+                        }),
+                        cx,
+                    );
+                }
+                window.on_next_frame(move |window, cx| {
+                    entity
+                        .upgrade()
+                        .unwrap()
+                        .update(cx, |app, cx| app.check_review_step(step + 1, window, cx))
+                });
+                window.refresh();
+            });
+        })
+        .into_any_element()
 }
 
 pub(super) fn fixture_models() -> ox_desk_core::slash::Capabilities {
@@ -138,23 +195,105 @@ impl Mobile {
                     let viewport = app.list.viewport_bounds();
                     assert!(viewport.contains(&center), "command center {center:?} outside {viewport:?}");
                     eprintln!("OX Mobile open Find gained a streamed output match and jumped to its command");
-                    app.check_project_hub(window, cx);
+                    app.check_review_navigation(window, cx);
                 }));
             });
         });
     }
 
+    fn check_review_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use ox_desk_core::host_protocol::{Change, TimelineItem};
+        let items = [
+            (
+                FILE,
+                "tool",
+                "",
+                json!({"item": {"FileChange": {"status": "completed",
+                "changes": [{"path":"src/review.rs","diff":"+an edit"}]}}}),
+            ),
+            (PLAN, "plan", "Exercise mobile review", Value::Null),
+            ("plain-turn", "assistant", "Finished.", Value::Null),
+        ]
+        .into_iter()
+        .map(|(turn, role, text, detail)| TimelineItem {
+            turn: turn.into(),
+            id: role.into(),
+            role: role.into(),
+            text: text.into(),
+            detail,
+            revision: 1,
+        })
+        .collect();
+        let delta = Server::Delta {
+            scope: self.scope.clone().unwrap(),
+            cursor: Cursor {
+                epoch: "scroll-fixture".into(),
+                seq: 3,
+            },
+            changes: vec![Change::Items {
+                thread: THREAD.into(),
+                items,
+            }],
+        };
+        self.store_mut().unwrap().drain(
+            vec![LinkEvent::Host(Box::new(delta))],
+            std::time::Instant::now(),
+        );
+        self.refresh_conversation(window, cx);
+        self.check_review_step(0, window, cx);
+    }
+
+    fn check_review_step(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
+        assert_eq!(self.owner(), Some(THREAD));
+        if step < 2 {
+            assert!(self.screen == Screen::Conversation);
+            assert_eq!(self.conversation_tools_open, step == 1);
+        } else {
+            assert!(self.screen == Screen::TurnReview && !self.conversation_tools_open);
+            let state = self.turn_review.as_ref().unwrap();
+            assert!(
+                state
+                    .binding
+                    .is_current(self.scope.as_ref(), Some(THREAD), &self.origin)
+            );
+            let expected = if matches!(step, 3 | 4) { FILE } else { PLAN };
+            assert_eq!(state.binding.turn.as_deref(), Some(expected));
+            let reviews = &self.store().unwrap().transcript(THREAD).unwrap().reviews;
+            assert_eq!(reviews.turns().next().unwrap().0, "plain-turn");
+            let review = reviews.get(expected).unwrap();
+            if expected == FILE {
+                assert_eq!(review.file_groups()[0].0, "src/review.rs");
+                assert_eq!(state.shown("src/review.rs"), (step == 4).then_some(0));
+            } else {
+                assert_eq!(review.plan_text, "Exercise mobile review");
+                assert!(review.file_groups().is_empty());
+            }
+        }
+        if step == REVIEW_TAPS.len() {
+            self.handle_edge_back(window, cx);
+            assert!(self.screen == Screen::Conversation && self.owner() == Some(THREAD));
+            eprintln!(
+                "OX Mobile tapped Tools, Changes & plan, earlier file, patch and later plan on the selected conversation"
+            );
+            self.check_project_hub(window, cx);
+        } else {
+            REVIEW_TAP.replace(Some((step, cx.weak_entity())));
+            cx.notify();
+        }
+    }
+
     fn check_project_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scope = self.scope.clone().unwrap();
-        let project = "scroll-project";
+        self.directory.support.projects = true;
         self.client = None;
+        self.catalog.stop();
         self.directory.defined = Some(vec![
             serde_json::from_value(json!({
-                "id": project, "name": "Scroll fixture", "folders": [scope.project]
+                "id": PROJECT, "name": "Scroll fixture", "folders": [scope.project]
             }))
             .unwrap(),
         ]);
-        let history: Vec<_> = (0..SESSIONS)
+        let mut history: Vec<_> = (0..SESSIONS)
             .map(|index| {
                 (
                     scope.clone(),
@@ -170,25 +309,111 @@ impl Mobile {
                 )
             })
             .collect();
-        let lead = history[499].1.clone();
+        // The live Guardian has the current title. Its historical copy
+        // carries the raw Codex parent recorded by an older host.
+        history[SESSIONS - 2].1.id = LEAD.into();
+        let guardian = &mut history[SESSIONS - 1].1;
+        guardian.id = GUARDIAN.into();
+        guardian.title = "Earlier title".into();
+        guardian.detail = json!({"row": {"id": GUARDIAN, "parentThreadId": LEAD,
+            "threadSource": "guardian_review"}});
+        let mut live_guardian = guardian.clone();
+        live_guardian.title = "Guardian review".into();
+        live_guardian.detail = Value::Null;
         self.catalog.receive_fixture_event(
-            ox_desk_core::live_catalog::LiveCatalogEvent::Replace(scope.clone(), vec![lead]),
+            ox_desk_core::live_catalog::LiveCatalogEvent::Replace(
+                scope.clone(),
+                vec![history[499].1.clone(), live_guardian],
+            ),
             cx,
         );
         let list = self.projects_ui.scroll_fixture_history(history);
-        let project_rows = self.project_threads(&self.directory.defined.as_ref().unwrap()[0]);
-        let child = project_rows
-            .iter()
-            .find(|row| row.id == "history-500")
-            .unwrap();
-        assert!(!child.live);
-        assert_eq!(child.role, crate::session_tree::Role::Subagent);
-        assert_eq!(
-            child.parent_hint.as_deref(),
-            Some("Under Historical conversation 499")
-        );
+        self.navigate(Screen::Projects, window, cx);
+        self.after_list_frame(window, cx, move |app, window, cx| {
+            app.assert_guardian_collapsed();
+            let activity = app.projects_ui.fixture_activity();
+            let guardian = activity.iter().find(|row| row.id == GUARDIAN).unwrap();
+            assert!(guardian.live);
+            assert_eq!(guardian.role, crate::session_tree::Role::Subagent);
+            assert_eq!(guardian.title, "Guardian review");
+            assert_eq!(activity.iter().filter(|row| row.id == GUARDIAN).count(), 1);
+            let child = activity.iter().find(|row| row.id == "history-500").unwrap();
+            assert!(!child.live);
+            assert_eq!(child.role, crate::session_tree::Role::Subagent);
+            assert_eq!(
+                child.parent_hint.as_deref(),
+                Some("Under Historical conversation 499")
+            );
+
+            app.toggle_recent_branch((scope.clone(), LEAD.into()), false, cx);
+            app.after_list_frame(window, cx, move |app, window, cx| {
+                app.assert_guardian_expanded();
+                app.toggle_recent_branch((scope.clone(), LEAD.into()), true, cx);
+                app.check_guardian_search(scope, list, window, cx);
+            });
+        });
+    }
+
+    fn check_guardian_search(
+        &mut self,
+        scope: Scope,
+        list: ListState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog.fixture_search("Guardian review", window, cx);
+        self.after_list_frame(window, cx, move |app, window, cx| {
+            assert_eq!(
+                app.fixture_recent_rows(),
+                [(LEAD.into(), 0), (GUARDIAN.into(), 1)]
+            );
+            app.catalog.clear_search(window, cx);
+            cx.notify();
+            app.after_list_frame(window, cx, move |app, window, cx| {
+                app.assert_guardian_collapsed();
+                app.check_project_scroll(scope, list, window, cx);
+            });
+        });
+    }
+
+    fn assert_guardian_expanded(&self) {
+        let rows = self.fixture_recent_rows();
+        let lead = rows.iter().position(|(id, _)| id == LEAD).unwrap();
+        assert_eq!(rows[lead], (LEAD.into(), 0));
+        assert_eq!(rows[lead + 1], (GUARDIAN.into(), 1));
+        assert_eq!(rows.iter().filter(|(id, _)| id == GUARDIAN).count(), 1);
+    }
+
+    fn assert_guardian_collapsed(&self) {
+        let rows = self.fixture_recent_rows();
+        assert!(rows.iter().any(|(id, depth)| id == LEAD && *depth == 0));
+        assert!(!rows.iter().any(|(id, _)| id == GUARDIAN));
+    }
+
+    fn after_list_frame(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        check: impl FnOnce(&mut Mobile, &mut Window, &mut Context<Mobile>) + 'static,
+    ) {
+        let entity = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            entity
+                .upgrade()
+                .unwrap()
+                .update(cx, |app, cx| check(app, window, cx));
+        });
+    }
+
+    fn check_project_scroll(
+        &mut self,
+        scope: Scope,
+        list: ListState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         BUILT.with(|built| built.set(Some((0, 0))));
-        self.open_project_screen(project.into(), window, cx);
+        self.open_project_screen(PROJECT.into(), window, cx);
         let view = cx.weak_entity();
         window.on_next_frame(move |window, _| {
             window.on_next_frame(move |window, _| {
@@ -211,7 +436,15 @@ impl Mobile {
                     assert!(list.bounds_for_item(SESSIONS / 2).is_some());
                     eprintln!("OX Mobile Project Hub built {count} initial rows and {middle} midpoint rows for {SESSIONS} historical sessions");
                     view.upgrade().unwrap().update(cx, |app, cx| {
-                        app.check_hub_archive(scope, list, window, cx);
+                        app.assert_guardian_collapsed();
+                        app.toggle_recent_branch((scope.clone(), LEAD.into()), false, cx);
+                        app.toggle_recent_branch((scope.clone(), "history-499".into()), false, cx);
+                        app.after_list_frame(window, cx, move |app, window, cx| {
+                            app.assert_guardian_expanded();
+                            assert!(app.fixture_recent_rows().contains(&("history-500".into(), 1)));
+                            eprintln!("OX Mobile nested Guardian review under its lead on Home, in search and in Project Hub");
+                            app.check_hub_archive(scope, list, window, cx);
+                        });
                     });
                 });
             });
@@ -248,7 +481,7 @@ impl Mobile {
                     "unarchived history row stayed hidden"
                 );
                 eprintln!("OX Mobile Project Hub applied archive and restore to cached history");
-                eprintln!("OX Mobile verified Find and Project Hub navigation");
+                eprintln!("OX Mobile verified Find, Changes & plan and Project Hub navigation");
             });
         });
     }

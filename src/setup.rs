@@ -179,7 +179,7 @@ pub(crate) fn desktop_presets() -> Vec<(String, String)> {
             (preset.name.into(), text)
         })
         .collect();
-    templates.push(("Custom".into(),"[providers.custom]\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"chat_completions\"\nenv_key = \"CUSTOM_API_KEY\"\ndiscovery = false\n\n[[providers.custom.models]]\nid = \"my-model\"\n".into()));
+    templates.push(("Custom".into(),"[providers.custom]\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"chat_completions\"\nenv_key = \"CUSTOM_API_KEY\"\ndiscovery = true\n".into()));
     templates.push(("Brave Search".into(),"[search]\nenabled = true\nenv_key = \"BRAVE_SEARCH_API_KEY\"\nmax_results = 8\ntimeout_seconds = 30\n".into()));
     templates
 }
@@ -389,8 +389,9 @@ fn save_guided_route(
     let path = CodeoxConfig::path(home);
     let existing = read_existing_codeox(&path)?
         .as_deref()
-        .map(parse_config_for_validation)
-        .transpose()?;
+        .map(CodeoxConfig::from_optional_str)
+        .transpose()?
+        .flatten();
     if id == "alibaba"
         && existing.as_ref().is_some_and(|config| {
             config
@@ -576,13 +577,18 @@ pub(crate) fn save_key(
 pub(crate) fn enable_brave(home: &Path) -> Result<(), RelayError> {
     let path = CodeoxConfig::path(home);
     let lock = lock_config(home)?;
-    let Some(existing) = read_existing_codeox(&path)? else {
+    let existing = read_existing_codeox(&path)?;
+    let config = existing
+        .as_deref()
+        .map(CodeoxConfig::from_optional_str)
+        .transpose()?
+        .flatten();
+    let (Some(existing), Some(config)) = (existing, config) else {
         println!(
             "Choose 3 to add an API provider first. Brave search runs through the API gateway."
         );
         return Ok(());
     };
-    let config = parse_config_for_validation(&existing)?;
     let settings = if let Some(settings) = config.search {
         settings
     } else {
@@ -2578,11 +2584,16 @@ fn doctor_report(home: &Path, env: &crate::provider::Env<'_>) -> DoctorReport {
     }
     doctor_saved_keys(&mut report, home);
     let codeox_path = CodeoxConfig::path(home);
-    if codeox_path.exists() {
+    if CodeoxConfig::registry_present(&codeox_path).unwrap_or(true) {
         report.mode = "multi-vendor (codeox.toml)".to_owned();
         doctor_multi_vendor(&mut report, home, &codeox_path, env);
     } else {
-        report.mode = "legacy (no codeox.toml; using config.toml)".to_owned();
+        report.mode = if codeox_path.exists() {
+            "legacy (host settings only; using config.toml)"
+        } else {
+            "legacy (no codeox.toml; using config.toml)"
+        }
+        .to_owned();
         doctor_legacy(&mut report, home, env);
     }
     report
@@ -3427,6 +3438,7 @@ pub(crate) fn repair(home: &Path) -> Result<Vec<String>, RelayError> {
     if let Ok(Some(text)) = read_existing_codeox(&config_path) {
         let unusable = match Document::parse(&text) {
             Err(_) => true,
+            Ok(document) if CodeoxConfig::host_only(document.as_table()) => false,
             Ok(document) => !document
                 .get("providers")
                 .and_then(Item::as_table)

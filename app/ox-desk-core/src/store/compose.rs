@@ -470,11 +470,6 @@ impl Store {
             return Err(io::Error::other("Enter a message"));
         }
         if self.is_session_scoped() {
-            if has_images {
-                return Err(io::Error::other(
-                    "Remove the attachment before submitting to Claude Code",
-                ));
-            }
             return self.claude_resume_send(id, None);
         }
         if !self.is_antigravity() && self.is_slash_input(Some(id), text) {
@@ -2140,21 +2135,60 @@ mod tests {
     }
 
     #[test]
-    fn fixed_host_start_honors_a_lower_draft_and_never_restores_a_broader_preset() {
-        use crate::{host_policy::HostPolicy, runtime::Access};
+    fn host_start_policy_acts_as_default_and_explicit_draft_mode_wins_for_all_runtimes() {
+        use crate::{
+            host_policy::HostPolicy,
+            modes::Level,
+            runtime::{Access, Runtime},
+        };
         let mut store = ready();
         store.set_start_mode(|_| Some(Access::Yolo));
         assert_eq!(store.next_access(), Some(Access::Yolo));
         store.use_host_policy(HostPolicy::AlwaysRead);
         assert_eq!(store.next_access(), Some(Access::ReadOnly));
         store.use_host_policy(HostPolicy::AlwaysWrite);
-        store.set_next_access(Access::Yolo);
         assert_eq!(store.next_access(), Some(Access::Workspace));
+        // An explicit choice in the draft picker (including YOLO) overrides any default policy.
+        store.set_next_access(Access::Yolo);
+        assert_eq!(store.next_access(), Some(Access::Yolo));
+        store.use_host_policy(HostPolicy::AlwaysRead);
+        assert_eq!(store.next_access(), Some(Access::Yolo));
+        store.use_host_policy(HostPolicy::AlwaysClassifier);
+        assert_eq!(store.next_access(), Some(Access::Yolo));
         store.set_next_access(Access::ReadOnly);
         assert_eq!(store.next_access(), Some(Access::ReadOnly));
+        // Clearing the explicit draft falls back to the host default.
+        store.set_next_access(Access::Configured);
+        assert_eq!(store.next_access(), Some(Access::AutoReview));
         store.use_host_policy(HostPolicy::FollowInterface);
         store.set_next_access(Access::Yolo);
         assert_eq!(store.next_access(), Some(Access::Yolo));
+
+        // Verify across all 4 runtimes: Codex, Claude, Antigravity, OpenCode.
+        for runtime in Runtime::ALL {
+            let mut s = ready();
+            s.profile.route = runtime.route((runtime == Runtime::OpenCode).then(|| "m".into()));
+            for (policy, expected_level) in [
+                (HostPolicy::AlwaysRead, Level::Read),
+                (HostPolicy::AlwaysWrite, Level::Write),
+                (HostPolicy::AlwaysClassifier, Level::Classifier),
+            ] {
+                s.set_next_access(Access::Configured);
+                s.use_host_policy(policy);
+                assert_eq!(
+                    s.next_access(),
+                    Some(expected_level.preset(runtime)),
+                    "default for {runtime:?} under {policy:?}"
+                );
+                let yolo = Level::Yolo.preset(runtime);
+                s.set_next_access(yolo);
+                assert_eq!(
+                    s.next_access(),
+                    Some(yolo),
+                    "explicit YOLO override for {runtime:?} under {policy:?}"
+                );
+            }
+        }
     }
 
     #[test]
