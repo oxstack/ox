@@ -190,6 +190,10 @@ struct Binding {
 }
 
 impl Picker {
+    pub(super) fn is_encoding(&self) -> bool {
+        self.encoding.is_some()
+    }
+
     pub(super) fn invalidate(&mut self) {
         if let Some(pending) = self.pending.as_mut() {
             // Keep one native picker/read in flight until the platform reports it.
@@ -218,7 +222,7 @@ impl Mobile {
     }
 
     fn attachment_budget(&self) -> Option<usize> {
-        if !self.can_submit() {
+        if !self.can_compose_turn() {
             return None;
         }
         let store = self.store()?;

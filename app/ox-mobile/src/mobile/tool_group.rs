@@ -31,12 +31,14 @@ impl Mobile {
         self.tool_page = next;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn tool_group(
         &self,
         index: usize,
         keys: &VecDeque<ItemKey>,
         transcript: &Transcript,
         entity: &Entity<Self>,
+        layout: MarkdownLayout,
         window: &Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -102,10 +104,9 @@ impl Mobile {
         );
         if let Some(start) = start {
             let end = (start + PAGE).min(keys.len());
-            group = group.children(
-                keys.range(start..end)
-                    .map(|key| self.transcript_item(index, key, transcript, entity, window, cx)),
-            );
+            group = group.children(keys.range(start..end).map(|key| {
+                self.transcript_item(index, key, transcript, entity, layout, window, cx)
+            }));
             if start > 0 || end < keys.len() {
                 let mut pager = div().flex().flex_wrap().items_center().gap_2();
                 for (id, title, offset) in [

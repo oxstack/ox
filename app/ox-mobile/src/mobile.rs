@@ -4904,11 +4904,15 @@ impl Mobile {
         }
     }
 
-    fn can_submit(&self) -> bool {
+    fn can_compose_turn(&self) -> bool {
         let owner = self.owner();
         self.store().is_some_and(|store| {
             store.can_send(owner) && !store.sending(owner) && store.state() == &Connection::Ready
         })
+    }
+
+    fn can_submit(&self) -> bool {
+        self.can_compose_turn() && !self.image_picker.is_encoding()
     }
 
     /// Slash commands the phone can run from the conversation itself. The
@@ -5180,6 +5184,9 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_picker.is_encoding() {
+            return;
+        }
         self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
@@ -12373,10 +12380,23 @@ impl Mobile {
                 )
             })
             .when(has_transcript, |view| {
+                // Snapshot list layout before GPUI's `List::prepaint` borrows `self.list` mutably
+                // to invoke the row callback; borrowing `self.list` inside the callback panics.
+                let viewport_h = self.list.viewport_bounds().size.height;
+                let layout = MarkdownLayout {
+                    following_tail: self.list.is_following_tail(),
+                    doc_height: if viewport_h > px(0.) {
+                        (viewport_h * 0.8).max(px(140.))
+                    } else {
+                        (window.viewport_size().height * 0.65).max(px(180.))
+                    },
+                };
                 view.child(mobile_list(self.list.clone(), move |index, window, cx| {
                     weak.upgrade().map_or_else(
                         || div().into_any_element(),
-                        |app| app.update(cx, |view, cx| view.message_row(index, window, cx)),
+                        |app| {
+                            app.update(cx, |view, cx| view.message_row(index, layout, window, cx))
+                        },
                     )
                 }))
             })
@@ -13168,7 +13188,13 @@ impl Mobile {
         div().into_any_element()
     }
 
-    fn message_row(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn message_row(
+        &self,
+        index: usize,
+        layout: MarkdownLayout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let entity = cx.entity();
         let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
             return div().into_any_element();
@@ -13177,12 +13203,14 @@ impl Mobile {
         scroll_test::record_row(index);
         let body = match transcript.row(index) {
             Some(Row::Message(key)) => {
-                self.transcript_item(index, key, transcript, &entity, window, cx)
+                self.transcript_item(index, key, transcript, &entity, layout, window, cx)
             }
             Some(Row::Tools(keys)) if keys.len() == 1 => {
-                self.transcript_item(index, &keys[0], transcript, &entity, window, cx)
+                self.transcript_item(index, &keys[0], transcript, &entity, layout, window, cx)
             }
-            Some(Row::Tools(keys)) => self.tool_group(index, keys, transcript, &entity, window, cx),
+            Some(Row::Tools(keys)) => {
+                self.tool_group(index, keys, transcript, &entity, layout, window, cx)
+            }
             None => return div().into_any_element(),
         };
         let Some((turn, summary)) = transcript.turn_change_summary(index) else {
@@ -13256,19 +13284,21 @@ impl Mobile {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn transcript_item(
         &self,
         index: usize,
         key: &ItemKey,
         transcript: &Transcript,
         entity: &Entity<Self>,
+        layout: MarkdownLayout,
         window: &Window,
         cx: &mut App,
     ) -> AnyElement {
         let Some(entry) = transcript.entry(key) else {
             return div().into_any_element();
         };
-        let element = self.message(index, key, entry, transcript, entity, window, cx);
+        let element = self.message(index, key, entry, transcript, entity, layout, window, cx);
         if self.find_highlight(key) {
             let palette = Palette::get(cx);
             let highlight = div()
@@ -13293,6 +13323,7 @@ impl Mobile {
         entry: &Entry,
         transcript: &Transcript,
         entity: &Entity<Self>,
+        layout: MarkdownLayout,
         window: &Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -13361,7 +13392,7 @@ impl Mobile {
                         text,
                         link_app,
                         link_cwd,
-                        window,
+                        layout,
                         cx,
                     );
                     column()
@@ -13386,7 +13417,7 @@ impl Mobile {
                         text,
                         link_app,
                         link_cwd,
-                        window,
+                        layout,
                         cx,
                     );
                     div()
@@ -13406,7 +13437,7 @@ impl Mobile {
                         &body,
                         link_app,
                         link_cwd,
-                        window,
+                        layout,
                         cx,
                     );
                     column()
@@ -14521,7 +14552,7 @@ impl Mobile {
         text: &str,
         app: WeakEntity<Self>,
         cwd: PathBuf,
-        window: &Window,
+        layout: MarkdownLayout,
         cx: &mut App,
     ) -> TextView {
         let style = StyleKey {
@@ -14542,7 +14573,7 @@ impl Mobile {
             cached.revision = revision;
         }
         let scrollable = MarkdownCache::<Entity<TextViewState>>::should_scroll(text.len());
-        if scrollable && !cached.scrollable && self.list.is_following_tail() {
+        if scrollable && !cached.scrollable && layout.following_tail {
             cached
                 .state
                 .read(cx)
@@ -14551,12 +14582,7 @@ impl Mobile {
             cached.state.read(cx).list_state().scroll_to_end();
         }
         cached.scrollable = scrollable;
-        let viewport_h = self.list.viewport_bounds().size.height;
-        let doc_height = if viewport_h > px(0.) {
-            (viewport_h * 0.8).max(px(140.))
-        } else {
-            (window.viewport_size().height * 0.65).max(px(180.))
-        };
+        let doc_height = layout.doc_height;
         let card = StyleRefinement::default()
             .pt(px(code_copy::CODE_BLOCK_TOP_PAD))
             .pb(px(14.))
@@ -14630,6 +14656,12 @@ impl Mobile {
         self.markdown_cache.borrow_mut().put(style, cached);
         view
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MarkdownLayout {
+    following_tail: bool,
+    doc_height: gpui::Pixels,
 }
 
 fn tool_activity(name: &str, status: &str, palette: Palette, cx: &App) -> impl IntoElement {
