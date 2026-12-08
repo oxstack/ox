@@ -500,6 +500,8 @@ pub(crate) struct Mobile {
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
     pairing_epoch: u64,
+    _handoff_broker: Option<remote::HandoffBroker>,
+    handoff_dest_broker: Option<(String, remote::HandoffBroker)>,
     move_offer: Option<(MoveSource, Option<remote::MovePairing>)>,
     move_offer_generation: u64,
     move_offer_task: Option<Task<()>>,
@@ -1056,6 +1058,8 @@ impl Mobile {
             advanced_configuration: None,
             key_transfer: KeyTransferState::default(),
             pairing_epoch: 0,
+            _handoff_broker: None,
+            handoff_dest_broker: None,
             move_offer: None,
             move_offer_generation: 0,
             move_offer_task: None,
@@ -3080,7 +3084,13 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         // Flush and drop the previous host first, while its drafts still have
-        // their original pairing and credential identity.
+        // their original pairing and credential identity. Preserve a broker
+        // already watching this destination from a just-finished handoff.
+        let promoted_broker = self
+            .handoff_dest_broker
+            .take()
+            .filter(|(saved, _)| saved == &pairing)
+            .map(|(_, broker)| broker);
         self.abandon_host(window, cx);
         self.inline_terminals
             .retain(|key, _| key.pairing != pairing || key.credential == identity);
@@ -3089,6 +3099,8 @@ impl Mobile {
         self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
         self.pairing = Some(pairing);
         self.origin = origin;
+        self._handoff_broker =
+            promoted_broker.or_else(|| Some(remote::HandoffBroker::start(client.clone())));
         self.client = Some(client);
         if self.screen == Screen::Settings {
             self.refresh_preview_access(window, cx);
@@ -3129,6 +3141,8 @@ impl Mobile {
         self.cancel_linked_worker_open();
         self.fleet.pause_home();
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
+        self._handoff_broker = None;
+        self.handoff_dest_broker = None;
         self.temporary_host = false;
         self.clear_move_offer();
         self.key_transfer.reset();
@@ -5424,7 +5438,9 @@ impl Mobile {
             }
         };
         if let Some(dest) = target_host.remote().cloned() {
-            let Some(source_client) = self.client.clone() else {
+            let (Some(source_pairing), Some(source_client)) =
+                (self.pairing.clone(), self.client.clone())
+            else {
                 if let Some(form) = self.handoff.as_mut() {
                     form.error = Some("Reconnect to the host before starting a handoff.".into());
                 }
@@ -5439,6 +5455,7 @@ impl Mobile {
             let (phase_tx, phase_rx) = flume::unbounded();
             let task = cx.background_spawn(async move {
                 remote::execute_remote_handoff(
+                    source_pairing,
                     source_client,
                     source_scope,
                     start,
@@ -5482,7 +5499,7 @@ impl Mobile {
                     form._remote_task = None;
                     form._phase_task = None;
                     match result {
-                        Ok((target_scope, session)) => {
+                        Ok((target_scope, session, dest_broker)) => {
                             form.remote_phase = handoff::RemotePhase::Completed;
                             form.status = Some(format!(
                                 "Continued on {} ({}).",
@@ -5490,6 +5507,7 @@ impl Mobile {
                                 target_scope.route.label()
                             ));
                             form.done = true;
+                            app.handoff_dest_broker = Some((dest.pairing.clone(), dest_broker));
                             app.handoff_request
                                 .update(cx, |input, cx| input.set_value("", window, cx));
                             app.connect(

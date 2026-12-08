@@ -1176,11 +1176,15 @@ impl Engine {
                 self.reply(id, Server::LocalOpenCodeAvailable { available })
             }
             Client::WatchHandoffReads { proof } => {
-                if self
-                    .clients
-                    .get(&id)
-                    .is_some_and(|c| c.surface == Some(ox_desk_core::surface::Surface::Desktop))
-                {
+                if self.clients.get(&id).is_some_and(|c| {
+                    matches!(
+                        c.surface,
+                        Some(
+                            ox_desk_core::surface::Surface::Desktop
+                                | ox_desk_core::surface::Surface::Phone
+                        )
+                    )
+                }) {
                     self.relays.watch(id, &proof);
                 }
                 Ok(())
