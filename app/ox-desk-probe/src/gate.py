@@ -784,6 +784,9 @@ def review_navigation(f):
     f.x("key", "ctrl+v")
     patch = f.wait_for("the copied turn patch in the composer", lambda: f.stats().get("draft"))
     assert patch.count("@@ -1 +1 @@") == 11 and "+new ledger 4" in patch, patch
+    # The roster arrives from the host after the transcript; press only once the
+    # toggle is laid out, as every other control this probe presses is waited for.
+    f.wait_for("the lead's Workers list", lambda: f.control("worker-results-toggle"))
     f.press("worker-results-toggle")
     f.wait_for("Guardian review in the lead's Workers list", lambda: f.control("Guardian review"))
     f.press("Guardian review")
@@ -792,6 +795,7 @@ def review_navigation(f):
     f.press("worker-parent")
     f.wait_for("the original lead from its Guardian", lambda: f.stats()["selected_thread"] == "desk-0000")
     if not f.control("Pending Guardian review"):
+        f.wait_for("the lead's Workers list", lambda: f.control("worker-results-toggle"))
         f.press("worker-results-toggle")
     f.wait_for("the metadata-only Guardian in the lead's Workers list", lambda: f.control("Pending Guardian review"))
     f.press("Pending Guardian review")
