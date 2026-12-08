@@ -83,12 +83,15 @@ impl Host {
                     Command::Answer(choice) => {
                         if let Some(ask) = store.asks().get(pane.visible_ask_index(store))
                             && choice < ask.decisions().len()
+                            && !store.answering_ask(&ask.id)
                         {
                             pane.action(cx, DeskAction::AnswerAsk(ask.id.clone(), choice));
                         }
                     }
                     Command::SubmitAnswers => {
-                        if let Some(ask) = store.asks().get(pane.visible_ask_index(store)) {
+                        if let Some(ask) = store.asks().get(pane.visible_ask_index(store))
+                            && !store.answering_ask(&ask.id)
+                        {
                             pane.submit_question_answers(ask.id.clone(), cx);
                         }
                     }
