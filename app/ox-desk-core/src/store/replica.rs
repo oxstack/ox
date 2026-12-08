@@ -22,6 +22,8 @@ pub struct Remote {
     pub(super) scope_caps: Vec<String>,
     caps: HashMap<String, Vec<String>>,
     tokens: HashMap<RequestId, String>,
+    /// In-flight ask answers keyed by ask `RequestId`, storing `(ask_token, receipt_id)`.
+    answering_asks: HashMap<RequestId, (String, String)>,
     pub(super) routes: HashMap<String, Route>,
     pub(super) access: HashMap<String, Access>,
     /// The mode a saved session will resume in, published by the host before
@@ -139,6 +141,7 @@ impl Store {
             scope_caps: vec![],
             caps: HashMap::new(),
             tokens: HashMap::new(),
+            answering_asks: HashMap::new(),
             routes: HashMap::new(),
             access: HashMap::new(),
             resume_access: HashMap::new(),
@@ -260,6 +263,11 @@ impl Store {
             _ => unreachable!("remote state requires a host subscription"),
         }
     }
+    /// Whether an answer for `id` is currently in flight to the host.
+    pub fn answering_ask(&self, id: &RequestId) -> bool {
+        self.remote()
+            .is_some_and(|r| r.answering_asks.contains_key(id))
+    }
     /// A local confirmation must still refer to the exact incarnation the user reviewed.
     pub fn command_review_token(&self, id: &RequestId) -> Option<&str> {
         self.remote()?.tokens.get(id).map(String::as_str)
@@ -280,22 +288,38 @@ impl Store {
             Some(token.to_owned()),
         )
     }
-    pub(crate) fn forward(&self, action: Action) -> io::Result<()> {
-        let r = self
-            .remote()
-            .ok_or_else(|| io::Error::other("No host connection"))?;
-        let token = match &action {
+    pub(crate) fn forward(&mut self, action: Action) -> io::Result<()> {
+        let ask_id = match &action {
             Action::AnswerAsk(id, _)
             | Action::AnswerQuestions(id, _)
-            | Action::AnswerOpenCodeQuestions(id, _) => Some(
-                r.tokens
-                    .get(id)
-                    .cloned()
-                    .ok_or_else(|| io::Error::other("This request has already been resolved"))?,
-            ),
+            | Action::AnswerOpenCodeQuestions(id, _) => Some(id.clone()),
             _ => None,
         };
-        (r.writer)(action, token).map(|_| ())
+        let token =
+            {
+                let r = self
+                    .remote()
+                    .ok_or_else(|| io::Error::other("No host connection"))?;
+                if let Some(id) = &ask_id {
+                    if r.answering_asks.contains_key(id) {
+                        return Ok(());
+                    }
+                    Some(r.tokens.get(id).cloned().ok_or_else(|| {
+                        io::Error::other("This request has already been resolved")
+                    })?)
+                } else {
+                    None
+                }
+            };
+        let receipt =
+            (self.remote().expect("checked host connection").writer)(action, token.clone())?;
+        if let (Some(id), Some(token)) = (ask_id, token) {
+            self.remote_mut()
+                .answering_asks
+                .insert(id, (token, receipt));
+            self.changed.mark(Changed::ASK);
+        }
+        Ok(())
     }
     pub(super) fn pending_input(&self, owner: Option<&str>) -> bool {
         self.remote().is_some_and(|r| {
@@ -677,6 +701,16 @@ impl Store {
             }
             Server::Error { id, message } => {
                 let error_id = id.clone();
+                if let Some(ref error_id) = error_id {
+                    let remote = self.remote_mut();
+                    let before = remote.answering_asks.len();
+                    remote
+                        .answering_asks
+                        .retain(|_, (_, receipt)| receipt != error_id);
+                    if remote.answering_asks.len() != before {
+                        self.changed.mark(Changed::ASK);
+                    }
+                }
                 if let Some(thread) = id
                     .as_ref()
                     .and_then(|id| self.remote_mut().unconfirmed_options.remove(id))
@@ -839,6 +873,7 @@ impl Store {
     }
     fn apply_scope(&mut self, s: ScopeState) -> io::Result<()> {
         let before = self.threads().len();
+        self.remote_mut().answering_asks.clear();
         for id in self.transcripts.keys() {
             self.changed.replace_transcript(id);
         }
@@ -871,7 +906,10 @@ impl Store {
                 self.state = match connection.as_str() {
                     "ready" => Connection::Ready,
                     "sign_in_required" => Connection::SignInRequired,
-                    "closed" => Connection::Closed(bits(&detail["error"]).unwrap_or_default()),
+                    "closed" => {
+                        self.remote_mut().answering_asks.clear();
+                        Connection::Closed(bits(&detail["error"]).unwrap_or_default())
+                    }
                     _ => Connection::Connecting,
                 };
                 self.profile.provider = bits(&detail["provider"]).unwrap_or_default();
@@ -997,6 +1035,13 @@ impl Store {
                         }
                     })
                     .collect();
+                let remote = self.remote_mut();
+                remote.answering_asks.retain(|id, (token, _)| {
+                    remote
+                        .tokens
+                        .get(id)
+                        .is_some_and(|current| current == token)
+                });
                 self.changed.mark(Changed::ASK);
             }
             Change::Transcript { thread, timeline } => {
@@ -2763,5 +2808,110 @@ mod local_command_tests {
         // The same identity in the next snapshot is not a change.
         let again = drain_one(&mut store, restored_snapshot("restore-1", "same text"));
         assert_eq!(again.surfaces() & Changed::DRAFT, 0);
+    }
+
+    #[test]
+    fn in_flight_ask_answers_deduplicate_and_clear_on_error_or_resolution() {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = sent.clone();
+        let mut store = Store::remote_client(profile(), move |_action, _| {
+            let mut log = log.lock().unwrap();
+            let id = format!("r{}", log.len() + 1);
+            log.push(id.clone());
+            Ok(id)
+        });
+        let ask_id = RequestId::Text("ask-1".into());
+        let scope = crate::host_protocol::Scope {
+            project: profile().project,
+            route: profile().route,
+        };
+        let ask_view = |token: &str| crate::host_protocol::AskView {
+            id: ask_id.clone(),
+            token: token.into(),
+            thread: Some("t00000".into()),
+            turn: None,
+            item: None,
+            title: "Approve".into(),
+            detail: "Run".into(),
+            choices: vec!["Allow".into(), "Deny".into()],
+            choice_details: vec![None, None],
+            command: None,
+            lock_screen: None,
+            questions: vec![],
+            held_for_parent: false,
+        };
+        store
+            .apply_host(Server::Delta {
+                cursor: crate::host_protocol::Cursor {
+                    epoch: "n".into(),
+                    seq: 1,
+                },
+                scope: scope.clone(),
+                changes: vec![Change::Asks {
+                    asks: vec![ask_view("tok-1")],
+                }],
+            })
+            .unwrap();
+        assert!(!store.answering_ask(&ask_id));
+
+        // First answer sends once and marks ask in flight.
+        store.answer(&ask_id, 0).unwrap();
+        assert!(store.answering_ask(&ask_id));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        // Second answer while in flight is suppressed without error.
+        store.answer(&ask_id, 0).unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        // An unrelated Server::Error leaves it in flight.
+        store
+            .apply_host(Server::Error {
+                id: Some("unrelated".into()),
+                message: "other".into(),
+            })
+            .unwrap();
+        assert!(store.answering_ask(&ask_id));
+
+        // A matching Server::Error clears in-flight state so retry succeeds.
+        store
+            .apply_host(Server::Error {
+                id: Some("r1".into()),
+                message: "temporary failure".into(),
+            })
+            .unwrap();
+        assert!(!store.answering_ask(&ask_id));
+
+        // Retry sends a fresh receipt ("r2").
+        store.answer(&ask_id, 0).unwrap();
+        assert!(store.answering_ask(&ask_id));
+        assert_eq!(sent.lock().unwrap().len(), 2);
+
+        // Change::Asks with the same ask and token keeps it in flight.
+        store
+            .apply_host(Server::Delta {
+                cursor: crate::host_protocol::Cursor {
+                    epoch: "n".into(),
+                    seq: 2,
+                },
+                scope: scope.clone(),
+                changes: vec![Change::Asks {
+                    asks: vec![ask_view("tok-1")],
+                }],
+            })
+            .unwrap();
+        assert!(store.answering_ask(&ask_id));
+
+        // Change::Asks removing the ask clears it.
+        store
+            .apply_host(Server::Delta {
+                cursor: crate::host_protocol::Cursor {
+                    epoch: "n".into(),
+                    seq: 3,
+                },
+                scope,
+                changes: vec![Change::Asks { asks: vec![] }],
+            })
+            .unwrap();
+        assert!(!store.answering_ask(&ask_id));
     }
 }

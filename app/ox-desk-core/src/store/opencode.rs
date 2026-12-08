@@ -1764,4 +1764,140 @@ mod tests {
         assert_eq!(store.transcript("thread").unwrap().prepended(), 2);
         assert!(!store.transcript("thread").unwrap().has_older());
     }
+
+    #[test]
+    fn store_answer_and_answer_questions_dispatch_through_opencode() {
+        let (mut store, _scope, commands) = fixture();
+        let session = SessionView {
+            id: "thread".into(),
+            title: "Worker".into(),
+            parent: None,
+            status: "waiting".into(),
+            updated_at: 100,
+            capabilities: vec![],
+            detail: json!({}),
+        };
+
+        let approval_id = RequestId::Text("perm-1".into());
+        let question_id = RequestId::Text("q-1".into());
+        let asks = vec![
+            AskView {
+                id: approval_id.clone(),
+                token: "tok-perm".into(),
+                thread: Some("thread".into()),
+                turn: None,
+                item: None,
+                title: "Approve tool".into(),
+                detail: "Run command".into(),
+                choices: vec!["Allow once".into(), "Deny".into()],
+                choice_details: vec![None, None],
+                command: None,
+                lock_screen: None,
+                questions: vec![],
+                held_for_parent: false,
+            },
+            AskView {
+                id: question_id.clone(),
+                token: "tok-q".into(),
+                thread: Some("thread".into()),
+                turn: None,
+                item: None,
+                title: "Pick options".into(),
+                detail: String::new(),
+                choices: vec![],
+                choice_details: vec![],
+                command: None,
+                lock_screen: None,
+                questions: vec![
+                    crate::asks::Question {
+                        id: "q1".into(),
+                        question: "Which target?".into(),
+                        header: "Target".into(),
+                        is_other: true,
+                        is_secret: false,
+                        multi_select: true,
+                        options: Some(vec![
+                            crate::asks::Choice {
+                                label: "North, East".into(),
+                                description: String::new(),
+                            },
+                            crate::asks::Choice {
+                                label: "South".into(),
+                                description: String::new(),
+                            },
+                        ]),
+                    },
+                    crate::asks::Question {
+                        id: "q2".into(),
+                        question: "Optional note?".into(),
+                        header: "Note".into(),
+                        is_other: true,
+                        is_secret: false,
+                        multi_select: false,
+                        options: None,
+                    },
+                ],
+                held_for_parent: false,
+            },
+        ];
+        store
+            .opencode_event(Event::Snapshot {
+                session: Box::new(session),
+                transcript: Timeline {
+                    items: vec![],
+                    detail: json!({"ready": true}),
+                    ..Timeline::default()
+                },
+                asks,
+                sequence: Some(1),
+            })
+            .unwrap();
+
+        // Store::answer dispatches Command::Answer on OpenCode without removing asks prematurely.
+        store.answer(&approval_id, 0).unwrap();
+        match commands.try_recv().expect("approval command") {
+            (_, Command::Answer(thread, id, token, choice)) => {
+                assert_eq!(thread, "thread");
+                assert_eq!(id, approval_id);
+                assert_eq!(token, "tok-perm");
+                assert_eq!(choice, 0);
+            }
+            other => panic!(
+                "expected Command::Answer, got {:?}",
+                std::mem::discriminant(&other.1)
+            ),
+        }
+        assert_eq!(store.asks().len(), 2);
+
+        // Wrong answer count is rejected cleanly.
+        assert!(
+            store
+                .answer_questions(&question_id, &["North, East".into()])
+                .is_err()
+        );
+
+        // Store::answer_questions converts values via structured_answer and dispatches Command::AnswerQuestions.
+        store
+            .answer_questions(&question_id, &["North, East, South".into(), " ".into()])
+            .unwrap();
+        match commands.try_recv().expect("question command") {
+            (_, Command::AnswerQuestions(thread, id, token, answers)) => {
+                assert_eq!(thread, "thread");
+                assert_eq!(id, question_id);
+                assert_eq!(token, "tok-q");
+                assert_eq!(
+                    answers,
+                    vec![
+                        vec!["North, East".to_owned(), "South".to_owned()],
+                        Vec::<String>::new(),
+                    ]
+                );
+            }
+            other => panic!(
+                "expected Command::AnswerQuestions, got {:?}",
+                std::mem::discriminant(&other.1)
+            ),
+        }
+        assert_eq!(store.asks().len(), 2);
+    }
 }

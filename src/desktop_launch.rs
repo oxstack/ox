@@ -105,7 +105,11 @@ const HOST_COMMANDS: &[&str] = &[
     "update",
     "revoke",
     "terminal",
+    "confirm-terminal",
+    "pairing-expiry",
     "routine-access",
+    "memory-sync",
+    "moves",
     "restart",
     "stop",
     "uninstall",
@@ -135,8 +139,14 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
   rename <device> <name>    change the label shown for a paired device
   dismiss-pairing <id>      remove an entry for a dropped Tailscale pairing
   terminal <device> on|off  change a paired device’s terminal grant
+  confirm-terminal [on|off] show or require command review before starting paired remote terminals
+  pairing-expiry [30d|never]
+                            show or set inactivity expiry for paired operator devices (default 30d)
   revoke <device-id>        disconnect a paired device
   routine-access DEV on|off  grant or revoke a worker link’s access to routines
+  memory-sync [<device> on|off]
+                            sync non-local memories with workers, or change a worker link’s memory-sync grant
+  moves <device> on|off     change whether a worker link may move sessions to this host
   doctor [--errors N]       check the host, remote access by its key, paired devices and stock clients
   restart [--timeout SECS]  let running turns finish, then start the installed host (after an update)
   stop                      stop the host now; running turns are interrupted
@@ -171,6 +181,11 @@ mod tests {
             "deny",
             "devices",
             "terminal",
+            "confirm-terminal",
+            "pairing-expiry",
+            "routine-access",
+            "memory-sync",
+            "moves",
             "revoke",
             "rename",
             "dismiss-pairing",

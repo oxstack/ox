@@ -1786,13 +1786,49 @@ async fn accept_connection(listener: &TcpListener) -> std::io::Result<tokio::net
     Ok(socket)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptAction {
+    RetryNow,
+    Backoff,
+    Fatal,
+}
+
+fn accept_error_action(err: &std::io::Error) -> AcceptAction {
+    match err.kind() {
+        std::io::ErrorKind::Interrupted
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::ConnectionReset => AcceptAction::RetryNow,
+        std::io::ErrorKind::InvalidInput => AcceptAction::Fatal,
+        _ => {
+            #[cfg(unix)]
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)
+            ) {
+                return AcceptAction::Fatal;
+            }
+            AcceptAction::Backoff
+        }
+    }
+}
+
 async fn serve_requests<F, Fut>(listener: TcpListener, handle: F) -> std::io::Result<()>
 where
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<RelayBody>> + Send + 'static,
 {
     loop {
-        let socket = accept_connection(&listener).await?;
+        let socket = match accept_connection(&listener).await {
+            Ok(socket) => socket,
+            Err(err) => match accept_error_action(&err) {
+                AcceptAction::RetryNow => continue,
+                AcceptAction::Backoff => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                AcceptAction::Fatal => return Err(err),
+            },
+        };
         let handle = handle.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request| {
@@ -5738,6 +5774,41 @@ env_key = "BRAVE_SEARCH_API_KEY"
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(mock.hits().is_empty());
+    }
+
+    #[test]
+    fn accept_error_action_recovers_from_transient_errors() {
+        for kind in [
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                accept_error_action(&std::io::Error::from(kind)),
+                AcceptAction::RetryNow
+            );
+        }
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::Other] {
+            assert_eq!(
+                accept_error_action(&std::io::Error::from(kind)),
+                AcceptAction::Backoff
+            );
+        }
+        #[cfg(unix)]
+        {
+            for code in [libc::EMFILE, libc::ENFILE] {
+                assert_eq!(
+                    accept_error_action(&std::io::Error::from_raw_os_error(code)),
+                    AcceptAction::Backoff
+                );
+            }
+            for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+                assert_eq!(
+                    accept_error_action(&std::io::Error::from_raw_os_error(code)),
+                    AcceptAction::Fatal
+                );
+            }
+        }
     }
 }
 
