@@ -157,6 +157,28 @@ impl Workbench {
             self.file_hover = None;
         }
         let p = Palette::get(cx);
+        let missing_file_sizes: Vec<std::path::PathBuf> = self
+            .store
+            .as_ref()
+            .map(|store| {
+                let key = store.selected();
+                store
+                    .draft_images(key)
+                    .iter()
+                    .filter_map(|img| match img {
+                        ox_desk_core::mentions::ImageInput::File(path)
+                            if !self.file_size_cache.contains_key(path) =>
+                        {
+                            Some(path.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !missing_file_sizes.is_empty() {
+            self.probe_file_sizes(missing_file_sizes, cx);
+        }
         let Some(store) = &self.store else {
             return col();
         };
@@ -184,57 +206,78 @@ impl Workbench {
             }
             self.enter_sends = enter_sends;
         }
-        let editor = self.editors.entry(selected.clone()).or_insert_with(|| {
-            let owner = selected.clone();
-            let placeholder = if owner
-                .as_deref()
-                .is_some_and(|id| store.origin(id).is_some())
-            {
-                "Send an instruction to this worker…".to_owned()
-            } else {
-                format!("Message {}…", store.profile().route.runtime.name())
-            };
-            let editor = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(2, 6)
-                    .submit_on_enter(enter_sends)
-                    .placeholder(placeholder)
-            });
-            cx.subscribe_in(
-                &editor,
-                window,
-                move |s, field, event, window, cx| match event {
-                    InputEvent::Change => {
-                        if let Some(store) = &mut s.store {
-                            let text = field.read(cx).value();
-                            if store.draft(owner.as_deref()) != text.as_ref() {
-                                let _ = store.dispatch(DeskAction::DraftEdit(
-                                    owner.clone(),
-                                    text.to_string(),
-                                ));
-                                s.schedule_draft_save(cx);
-                                cx.notify();
+        let editor = self
+            .editors
+            .entry(selected.clone())
+            .or_insert_with(|| {
+                let owner = selected.clone();
+                let placeholder = if owner
+                    .as_deref()
+                    .is_some_and(|id| store.origin(id).is_some())
+                {
+                    "Send an instruction to this worker…".to_owned()
+                } else {
+                    format!("Message {}…", store.profile().route.runtime.name())
+                };
+                let editor = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(2, 6)
+                        .submit_on_enter(enter_sends)
+                        .placeholder(placeholder)
+                });
+                cx.subscribe_in(
+                    &editor,
+                    window,
+                    move |s, field, event, window, cx| match event {
+                        InputEvent::Change => {
+                            if let Some(store) = &mut s.store {
+                                let text = field.read(cx).value();
+                                if store.draft(owner.as_deref()) != text.as_ref() {
+                                    let _ = store.dispatch(DeskAction::DraftEdit(
+                                        owner.clone(),
+                                        text.to_string(),
+                                    ));
+                                    s.schedule_draft_save(cx);
+                                    cx.notify();
+                                }
                             }
+                            s.search_mention(owner.clone(), field.clone(), cx);
                         }
-                        s.search_mention(owner.clone(), field.clone(), cx);
-                    }
-                    InputEvent::PressEnter { secondary, shift }
-                        if field.update(cx, |input, cx| {
-                            input.marked_text_range(window, cx).is_none()
-                        }) && (*secondary
-                            || (!shift
-                                && cx
-                                    .global::<crate::preferences::behavior::Active>()
-                                    .enter_sends)) =>
-                    {
-                        s.send_input(owner.as_deref(), window, cx)
-                    }
-                    _ => (),
-                },
-            )
-            .detach();
-            editor
-        });
+                        InputEvent::PressEnter { secondary, shift }
+                            if field.update(cx, |input, cx| {
+                                input.marked_text_range(window, cx).is_none()
+                            }) && (*secondary
+                                || (!shift
+                                    && cx
+                                        .global::<crate::preferences::behavior::Active>()
+                                        .enter_sends)) =>
+                        {
+                            s.send_input(owner.as_deref(), window, cx)
+                        }
+                        _ => (),
+                    },
+                )
+                .detach();
+                editor
+            })
+            .clone();
+        super::workbench::touch_lru(&mut self.editor_order, selected.clone());
+        let evicted_editors = super::workbench::editor_evictions(
+            &mut self.editor_order,
+            &selected,
+            super::workbench::MAX_IDLE_EDITORS,
+            |key| {
+                !store.draft(key.as_deref()).is_empty()
+                    || !store.draft_images(key.as_deref()).is_empty()
+                    || self
+                        .editors
+                        .get(key)
+                        .is_some_and(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
+            },
+        );
+        for key in evicted_editors {
+            self.editors.remove(&key);
+        }
         if editor.read(cx).value().as_ref() != draft {
             editor.update(cx, |e, cx| {
                 // The IME owns its temporary preedit until the platform commits it.
@@ -568,6 +611,7 @@ impl Workbench {
                     editor.clone(),
                     selected.clone(),
                     store,
+                    &self.file_size_cache,
                     self.image_work.contains_key(&selected),
                     can_attach,
                     self.mention_index,

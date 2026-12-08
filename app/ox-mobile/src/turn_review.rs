@@ -574,10 +574,7 @@ mod tests {
             "@@ -0,0 +1 @@\r\n{}é final\r\n",
             "+a\r\n".repeat(PAGE_LINES)
         );
-        let patch = FileChange {
-            path: "src/a.rs".into(),
-            diff: raw.as_str().into(),
-        };
+        let patch = FileChange::new("src/a.rs", raw.as_str());
         let first = file_change::page([raw.as_str()], 0, PAGE_LINES);
         let last = file_change::page([raw.as_str()], PAGE_LINES, PAGE_LINES);
         assert!(file_spans_pages(&raw, &first, 0));
@@ -587,10 +584,7 @@ mod tests {
             whole_file_patch(&[&patch], None).unwrap().as_bytes(),
             raw.as_bytes()
         );
-        let empty_record = FileChange {
-            path: patch.path.clone(),
-            diff: "".into(),
-        };
+        let empty_record = FileChange::new(patch.path.clone(), "");
         assert!(whole_file_patch(&[&patch, &empty_record], None).is_none());
         assert!(whole_file_patch(&[&empty_record], None).is_none());
         assert!(whole_file_patch(&[], None).is_none());
@@ -609,15 +603,9 @@ mod tests {
     #[test]
     fn android_whole_patch_limit_is_inclusive_and_counts_utf8_bytes() {
         let boundary = "é".repeat(ANDROID_FILE_COPY_BYTES / 2);
-        let patch = FileChange {
-            path: "src/a.rs".into(),
-            diff: boundary.as_str().into(),
-        };
+        let patch = FileChange::new("src/a.rs", boundary.as_str());
         assert!(whole_file_patch(&[&patch], Some(ANDROID_FILE_COPY_BYTES)).is_some());
-        let excess = FileChange {
-            path: patch.path.clone(),
-            diff: format!("{boundary}\n").into(),
-        };
+        let excess = FileChange::new(patch.path.clone(), format!("{boundary}\n"));
         assert!(whole_file_patch(&[&excess], Some(ANDROID_FILE_COPY_BYTES)).is_none());
         assert!(whole_file_patch(&[&excess], None).is_some());
     }

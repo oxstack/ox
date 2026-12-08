@@ -38,7 +38,7 @@ impl Mobile {
         transcript: &Transcript,
         entity: &Entity<Self>,
         window: &Window,
-        cx: &App,
+        cx: &mut App,
     ) -> AnyElement {
         let palette = Palette::get(cx);
         let start = self

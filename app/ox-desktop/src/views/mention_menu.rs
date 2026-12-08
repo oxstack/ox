@@ -50,11 +50,16 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn image_size_label(img: &ImageInput) -> String {
+fn image_size_label(
+    img: &ImageInput,
+    file_sizes: &std::collections::HashMap<PathBuf, Option<u64>>,
+) -> String {
     match img {
-        ImageInput::File(path) => std::fs::metadata(path)
-            .ok()
-            .map(|m| format_bytes(m.len()))
+        ImageInput::File(path) => file_sizes
+            .get(path)
+            .copied()
+            .flatten()
+            .map(format_bytes)
             .unwrap_or_default(),
         ImageInput::Document { data, .. } => format_bytes(data.len() as u64 * 3 / 4),
         ImageInput::Clipboard(_, data) => {
@@ -400,17 +405,19 @@ impl Workbench {
             {
                 inline_paths.push(path.clone());
             } else if inline_images && file_image(path) {
-                if let Ok(meta) = std::fs::metadata(path)
-                    && meta.len() > MAX_IMAGE_BYTES
+                let meta_len = std::fs::metadata(path).ok().map(|meta| meta.len());
+                if let Some(len) = meta_len
+                    && len > MAX_IMAGE_BYTES
                 {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.launch_error = Some(format!(
                         "{name} is {} (limit is {}).",
-                        format_bytes(meta.len()),
+                        format_bytes(len),
                         format_bytes(MAX_IMAGE_BYTES)
                     ));
                     continue;
                 }
+                self.file_size_cache.insert(path.clone(), meta_len);
                 store.attach_image(owner, ImageInput::File(path.clone()));
             } else if inline_images && file_heic(path) {
                 if let Ok(meta) = std::fs::metadata(path)
@@ -564,6 +571,47 @@ impl Workbench {
         }
         handled
     }
+    pub(super) fn probe_file_sizes(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.file_size_cache.len() > 64 {
+            self.file_size_cache.clear();
+        }
+        let mut to_probe = Vec::new();
+        for path in paths {
+            if !self.file_size_cache.contains_key(&path) {
+                self.file_size_cache.insert(path.clone(), None);
+                to_probe.push(path);
+            }
+        }
+        if to_probe.is_empty() {
+            return;
+        }
+        let task = cx.background_spawn(async move {
+            to_probe
+                .into_iter()
+                .map(|path| {
+                    let size = std::fs::metadata(&path).ok().map(|m| m.len());
+                    (path, size)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |s, cx| {
+                let mut changed = false;
+                for (path, size) in results {
+                    if size.is_some() {
+                        s.file_size_cache.insert(path, size);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn prepare_images(
         &mut self,
         owner: Option<String>,
@@ -675,6 +723,7 @@ pub(super) fn composer_input(
     editor: Entity<TextareaState>,
     owner: Option<String>,
     store: &Store,
+    file_sizes: &std::collections::HashMap<PathBuf, Option<u64>>,
     encoding: bool,
     can_attach: bool,
     current_match: usize,
@@ -787,7 +836,7 @@ pub(super) fn composer_input(
                 )
             }
         };
-        let size_label = image_size_label(img);
+        let size_label = image_size_label(img, file_sizes);
         let probe_label = if size_label.is_empty() {
             format!("{name}   ×")
         } else {
@@ -963,5 +1012,19 @@ mod tests {
             remove_mention_from_text("Compare @src/foo @src/foo_test and foo@src/foo", "@src/foo"),
             "Compare @src/foo_test and foo@src/foo"
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn image_size_label_uses_cached_file_sizes_without_disk_io() {
+        let missing = PathBuf::from("/nonexistent/ox-cache-probe-image.png");
+        let mut cache = std::collections::HashMap::new();
+        // Uncached file returns empty label without touching the filesystem.
+        assert_eq!(
+            image_size_label(&ImageInput::File(missing.clone()), &cache),
+            ""
+        );
+        // Cached size renders directly from the map even for a path that does not exist on disk.
+        cache.insert(missing.clone(), Some(4096));
+        assert_eq!(image_size_label(&ImageInput::File(missing), &cache), "4 KB");
     }
 }

@@ -174,6 +174,7 @@ fn report(request: u64, status: i32, bytes: Option<Picked>) {
 #[derive(Default)]
 pub(super) struct Picker {
     pending: Option<Pending>,
+    encoding: Option<(u64, gpui::Task<()>)>,
 }
 
 struct Pending {
@@ -194,6 +195,7 @@ impl Picker {
             // Keep one native picker/read in flight until the platform reports it.
             pending.binding = None;
         }
+        self.encoding = None;
     }
 }
 
@@ -229,6 +231,7 @@ impl Mobile {
     pub(super) fn can_attach_from_composer(&self) -> bool {
         self.attachment_binding().is_some()
             && self.image_picker.pending.is_none()
+            && self.image_picker.encoding.is_none()
             && self.attachment_budget().is_some_and(|budget| budget > 0)
     }
 
@@ -244,7 +247,7 @@ impl Mobile {
         let Some(budget) = self.attachment_budget().filter(|budget| *budget > 0) else {
             return;
         };
-        if self.image_picker.pending.is_some() {
+        if self.image_picker.pending.is_some() || self.image_picker.encoding.is_some() {
             return;
         }
         let store = self.store().expect("attachment budget requires a store");
@@ -269,36 +272,77 @@ impl Mobile {
         }
         let pending = self.image_picker.pending.take().unwrap();
         cx.notify();
-        if pending.binding.is_none() || pending.binding != self.attachment_binding() {
+        let Some(expected_binding) = pending
+            .binding
+            .filter(|binding| self.attachment_binding().as_ref() == Some(binding))
+        else {
             return;
-        }
+        };
         let Some(budget) = self.attachment_budget() else {
             return;
+        };
+        let pick = match event.result {
+            Ok(Some(pick)) => pick,
+            Ok(None) => return,
+            Err(message) => {
+                self.failure(std::io::Error::other(message), cx);
+                return;
+            }
         };
         let store = self.store().expect("attachment budget requires a store");
         let inline_images = store.replica_can_attach_image(self.owner());
         let all_files = store.replica_can_attach_file(self.owner());
-        match event.result.and_then(|bytes| {
-            bytes
-                .map(|pick| {
-                    image_attachments::encode(
-                        &pick.bytes,
-                        budget,
-                        pick.name.as_deref().filter(|_| all_files),
-                        inline_images,
-                    )
-                })
-                .transpose()
-        }) {
-            Ok(Some(image)) => {
-                let owner = self.owner().map(str::to_owned);
-                if let Some(store) = self.store_mut() {
-                    store.attach_image(owner.as_deref(), image);
+        let request = pending.request;
+        let pick_len = pick.bytes.len();
+        let encode = cx.background_spawn(async move {
+            image_attachments::encode(
+                &pick.bytes,
+                budget,
+                pick.name.as_deref().filter(|_| all_files),
+                inline_images,
+            )
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let encoded = encode.await;
+            let _ = this.update(cx, |app, cx| {
+                if !app
+                    .image_picker
+                    .encoding
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == request)
+                {
+                    return;
                 }
-            }
-            Ok(None) => {}
-            Err(message) => self.failure(std::io::Error::other(message), cx),
-        }
+                app.image_picker.encoding = None;
+                if app.attachment_binding().as_ref() != Some(&expected_binding) {
+                    cx.notify();
+                    return;
+                }
+                match encoded {
+                    Ok(image) => {
+                        let owner = app.owner().map(str::to_owned);
+                        let accepted = app.attachment_budget().is_some_and(|remaining| {
+                            remaining >= pick_len
+                                && app.store().is_some_and(|store| match &image {
+                                    ImageInput::Clipboard(..) => {
+                                        store.replica_can_attach_image(owner.as_deref())
+                                    }
+                                    ImageInput::Document { .. } => {
+                                        store.replica_can_attach_file(owner.as_deref())
+                                    }
+                                    ImageInput::File(_) => false,
+                                })
+                        });
+                        if accepted && let Some(store) = app.store_mut() {
+                            store.attach_image(owner.as_deref(), image);
+                        }
+                    }
+                    Err(message) => app.failure(std::io::Error::other(message), cx),
+                }
+                cx.notify();
+            });
+        });
+        self.image_picker.encoding = Some((request, task));
     }
 
     pub(super) fn attachment_controls(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -311,11 +355,12 @@ impl Mobile {
             return None;
         }
         let picker_open = self.image_picker.pending.is_some();
+        let encoding = self.image_picker.encoding.is_some();
         let warning = store.image_model_warning(owner);
         // The native iOS composer and Android composer row host the photo
         // attach control right next to the message box; keep this area focused
         // on attached image chips, picker feedback, and model warnings.
-        if images.is_empty() && !picker_open && warning.is_none() {
+        if images.is_empty() && !picker_open && !encoding && warning.is_none() {
             return None;
         }
         let p = Palette::get(cx);
@@ -402,6 +447,15 @@ impl Mobile {
                         Tone::Accent,
                         "ATTACHMENT",
                         "Choosing attachment…",
+                        cx,
+                    ))
+                })
+                .when(!picker_open && encoding && budget.is_some(), |view| {
+                    view.child(arcade::banner(
+                        p,
+                        Tone::Accent,
+                        "ATTACHMENT",
+                        "Preparing attachment…",
                         cx,
                     ))
                 })
