@@ -370,7 +370,7 @@ pub fn cartridge(p: Palette, kind: Cartridge, vivid: bool) -> impl IntoElement {
     .flex_shrink_0()
 }
 
-/// The cabinet header's living sky; see `sky.rs` for the drawing and the weather.
-pub fn horizon(p: Palette, sky: &crate::sky::Sky) -> impl IntoElement {
-    crate::sky::horizon(p, sky)
+/// The cabinet header's living sky; see `sky.rs` for the isolated view and weather drawing.
+pub fn horizon(view: &Entity<crate::sky::SkyView>) -> impl IntoElement {
+    crate::sky::horizon_layer(view)
 }

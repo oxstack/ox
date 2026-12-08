@@ -233,6 +233,8 @@ pub struct Host {
     fleet_tree: crate::app::fleet::tree::Tree,
     discovery: Discovery,
     running: Entity<Running>,
+    sky_sidebar: Entity<crate::sky::SkyView>,
+    sky_compact: Entity<crate::sky::SkyView>,
     list_focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
     navigator: navigator::Navigator,
@@ -392,6 +394,8 @@ impl Host {
             fleet_tree: Default::default(),
             discovery: Discovery::default(),
             running: cx.new(|_| Running::new(link)),
+            sky_sidebar: cx.new(crate::sky::SkyView::new),
+            sky_compact: cx.new(crate::sky::SkyView::new),
             list_focus: cx.focus_handle().tab_stop(true),
             list_scroll: Default::default(),
             navigator: Default::default(),
@@ -623,8 +627,10 @@ impl Host {
     /// models, so the full catalog comes from the same request the Favorites page refreshes with.
     fn open_all_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.panes[self.active].read(cx).route.runtime;
+        let project = self.panes[self.active].read(cx).project.clone();
         self.model_runtime = if !active.supports_api()
-            || (active == Runtime::Claude && self.models.read(cx).is_empty())
+            || (matches!(active, Runtime::Claude | Runtime::OpenCode)
+                && self.models.read(cx).is_empty())
         {
             Runtime::Codex
         } else {
@@ -636,7 +642,10 @@ impl Host {
             .iter()
             .map(|id| model_picker::api_entry(id))
             .collect();
-        let picker = cx.new(|cx| ModelPicker::new(self.link.clone(), entries, window, cx));
+        let picker = cx.new(|cx| {
+            ModelPicker::new(self.link.clone(), entries, window, cx).with_host_opencode(project, cx)
+        });
+        cx.observe(&picker, |_, _, cx| cx.notify()).detach();
         let subscription = cx.subscribe_in(
             &picker,
             window,
@@ -770,6 +779,19 @@ impl Host {
                     cx.notify();
                 }),
             ));
+            if picker.read(cx).host_opencode_available() || runtime == Runtime::OpenCode {
+                runtimes = runtimes.child(choice_button(
+                    p,
+                    "model-runtime-opencode",
+                    Runtime::OpenCode.name(),
+                    runtime == Runtime::OpenCode,
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        s.model_runtime = Runtime::OpenCode;
+                        cx.notify();
+                    }),
+                ));
+            }
         }
         Some(
             div()
@@ -4055,7 +4077,7 @@ impl Host {
                 .w(px(self.sidebar_width as f32 - 2. * crate::kit::GUTTER))
                 .flex_shrink_0()
                 .gap(px(SPACE_XS))
-                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(activity::horizon(&self.sky_sidebar))
                 .when(show_tools, |bar| {
                     bar.child(
                         div()
@@ -4335,7 +4357,7 @@ impl Host {
                 .h(px(crate::chrome::SKY_HEADER_CHROME_HEIGHT))
                 .flex_shrink_0()
                 .when(owns_top_chrome && inline, |d| d.rounded_tl(radii.top_left))
-                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(activity::horizon(&self.sky_sidebar))
                 .child(
                     crate::chrome::drag_strip("sidebar-titlebar", window, cx)
                         .h(px(crate::chrome::TITLEBAR_HEIGHT))
@@ -4393,7 +4415,7 @@ impl Host {
                 .px(gutter)
                 .gap(px(SPACE_S))
                 .justify_between()
-                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(activity::horizon(&self.sky_sidebar))
                 .child(
                     div()
                         .id("sidebar-marquee-plain")
@@ -4745,7 +4767,7 @@ impl Host {
                                 .when(owns_top_chrome, |d| {
                                     d.rounded_tl(radii.top_left).rounded_tr(radii.top_right)
                                 })
-                                .child(activity::horizon(p, &crate::sky::now(cx)))
+                                .child(activity::horizon(&self.sky_compact))
                                 .children(leading)
                                 .child(
                                     div()

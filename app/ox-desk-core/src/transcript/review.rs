@@ -222,6 +222,17 @@ impl TurnReview {
         result
     }
 
+    pub fn file_patch(&self, path: &str) -> String {
+        let mut text = String::new();
+        for patch in self.file_patches().filter(|patch| patch.path == path) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&patch.diff);
+        }
+        text
+    }
+
     fn file_patches(&self) -> impl Iterator<Item = &FileChange> {
         let items = self.items.iter().flat_map(|(_, files)| files);
         self.aggregate
@@ -422,10 +433,7 @@ pub fn split_patch(diff: &str) -> Vec<FileChange> {
         .windows(2)
         .map(|p| {
             let text = &diff[p[0]..p[1]];
-            FileChange {
-                path: section_name(text),
-                diff: text.into(),
-            }
+            FileChange::new(section_name(text), text)
         })
         .collect()
 }
@@ -483,10 +491,7 @@ pub fn diff_change(path: &str, old: Option<&str>, new: &str, line: u64) -> Optio
     push('-', &old_lines[shared..old_lines.len() - tail]);
     push('+', &new_lines[shared..new_lines.len() - tail]);
     push(' ', &old_lines[old_lines.len() - tail..old_end]);
-    Some(FileChange {
-        path: path.into(),
-        diff: patch.into(),
-    })
+    Some(FileChange::new(path, patch))
 }
 
 #[cfg(test)]
@@ -500,14 +505,7 @@ mod tests {
         let mut reviews = Reviews::default();
         reviews.turn("intro", false);
         let edited = reviews.turn("edit", false);
-        edited.files(
-            "rename",
-            &[FileChange {
-                path: "main.rs".into(),
-                diff: "".into(),
-            }],
-            true,
-        );
+        edited.files("rename", &[FileChange::new("main.rs", "")], true);
         let blank = reviews.turn("blank", false);
         blank.diff(" \n".into());
         blank.explanation = Some("  ".into());
@@ -529,14 +527,9 @@ mod tests {
     #[test]
     fn historical_files_and_plans_are_recovered_without_overwriting_live_patches() {
         let mut t = Transcript::default();
-        t.reviews.turn("new", false).files(
-            "a",
-            &[FileChange {
-                path: "first.rs".into(),
-                diff: "current".into(),
-            }],
-            false,
-        );
+        t.reviews
+            .turn("new", false)
+            .files("a", &[FileChange::new("first.rs", "current")], false);
         t.add_history(serde_json::from_value(json!({"data":[
              {"id":"new","status":"inProgress","items":[{"type":"fileChange","id":"a","status":"inProgress","changes":[{"path":"first.rs","diff":"older snapshot"}]}]},
              {"id":"old","status":"completed","items":[
@@ -610,23 +603,17 @@ mod tests {
         turn.files(
             "first",
             &[
-                FileChange {
-                    path: "a.rs".into(),
-                    diff: "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n----removed\n++++added\n".into(),
-                },
-                FileChange {
-                    path: "unavailable.rs".into(),
-                    diff: "".into(),
-                },
+                FileChange::new(
+                    "a.rs",
+                    "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n----removed\n++++added\n",
+                ),
+                FileChange::new("unavailable.rs", ""),
             ],
             false,
         );
         turn.files(
             "second",
-            &[FileChange {
-                path: "a.rs".into(),
-                diff: "@@ -1,0 +1,2 @@\n+another\n".into(),
-            }],
+            &[FileChange::new("a.rs", "@@ -1,0 +1,2 @@\n+another\n")],
             false,
         );
         assert_eq!(
@@ -649,6 +636,23 @@ mod tests {
                 partial: false,
             })
         );
+    }
+
+    #[test]
+    fn file_patch_joins_all_patches_for_one_path_in_order() {
+        let mut turn = TurnReview::default();
+        turn.files(
+            "first",
+            &[
+                FileChange::new("a.rs", "+one"),
+                FileChange::new("b.rs", "+other\n"),
+            ],
+            false,
+        );
+        turn.files("second", &[FileChange::new("a.rs", "+two\n")], false);
+        assert_eq!(turn.file_patch("a.rs"), "+one\n+two\n");
+        assert_eq!(turn.file_patch("b.rs"), "+other\n");
+        assert_eq!(turn.file_patch("missing.rs"), "");
     }
 }
 

@@ -6,7 +6,7 @@ use crate::codex::{
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
@@ -14,6 +14,12 @@ use std::{
     thread,
     time::Duration,
 };
+
+const STDOUT_LINE_LIMIT: u64 = 64 * 1024 * 1024;
+const STDERR_LINE_LIMIT: u64 = 8192;
+const STDERR_LINES: usize = 12;
+const STDERR_LINE_CHARS: usize = 512;
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct Launch {
     pub executable: PathBuf,
@@ -74,8 +80,14 @@ impl Link {
                 let mut bytes = Vec::new();
                 loop {
                     bytes.clear();
-                    if output.read_until(b'\n', &mut bytes)? == 0 {
+                    let n = Read::by_ref(&mut output)
+                        .take(STDOUT_LINE_LIMIT + 1)
+                        .read_until(b'\n', &mut bytes)?;
+                    if n == 0 {
                         return Ok(());
+                    }
+                    if n as u64 > STDOUT_LINE_LIMIT {
+                        return Err(io::Error::other("Codex output exceeded the frame limit"));
                     }
                     output_event(LinkEvent::Frame(Frame::decode_local_reply(
                         &bytes,
@@ -107,17 +119,24 @@ impl Link {
                 }
             }
         });
-        let diagnostics = thread::spawn(move || {
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(STDERR_LINES)));
+        let stderr_capture = Arc::clone(&stderr_tail);
+        let (stderr_done_tx, stderr_done_rx) = mpsc::channel();
+        thread::spawn(move || {
             // Enough for a whole `ox` launch error (first line, why and fix).
-            const LINES: usize = 12;
-            let mut tail = VecDeque::with_capacity(LINES);
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if tail.len() == LINES {
+            let mut stream = BufReader::new(stderr);
+            let mut bytes = Vec::new();
+            while read_bounded_stderr_line(&mut stream, &mut bytes) {
+                let line = String::from_utf8_lossy(&bytes);
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let bounded: String = trimmed.chars().take(STDERR_LINE_CHARS).collect();
+                let mut tail = stderr_capture.lock().unwrap_or_else(|e| e.into_inner());
+                if tail.len() == STDERR_LINES {
                     tail.pop_front();
                 }
-                tail.push_back(line.chars().take(512).collect());
+                tail.push_back(bounded);
             }
-            tail.into_iter().collect()
+            let _ = stderr_done_tx.send(());
         });
         thread::spawn(move || {
             let reason = closing
@@ -130,7 +149,13 @@ impl Link {
             thread::sleep(Duration::from_millis(250));
             unsafe { libc::kill(group, libc::SIGKILL) };
             let _ = child.wait();
-            let stderr_tail = diagnostics.join().unwrap_or_default();
+            let _ = stderr_done_rx.recv_timeout(STDERR_DRAIN_TIMEOUT);
+            let stderr_tail = stderr_tail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
             receive(LinkEvent::Closed {
                 reason,
                 stderr_tail,
@@ -186,5 +211,105 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         let _ = self.close.send("Connection closed by desktop".into());
+    }
+}
+
+/// Read up to `STDERR_LINE_LIMIT` bytes of one stderr line, discarding any
+/// trailing bytes of an overlong line so a single huge line cannot grow memory
+/// or flood the bounded diagnostic tail.
+fn read_bounded_stderr_line(stream: &mut impl BufRead, bytes: &mut Vec<u8>) -> bool {
+    bytes.clear();
+    let n = Read::by_ref(stream)
+        .take(STDERR_LINE_LIMIT)
+        .read_until(b'\n', bytes)
+        .unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    if n as u64 == STDERR_LINE_LIMIT && bytes.last() != Some(&b'\n') {
+        let mut discard = Vec::new();
+        loop {
+            discard.clear();
+            let skipped = Read::by_ref(stream)
+                .take(STDERR_LINE_LIMIT)
+                .read_until(b'\n', &mut discard)
+                .unwrap_or(0);
+            if skipped == 0 || discard.last() == Some(&b'\n') {
+                break;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn bounded_stderr_line_discards_overflow_without_splitting_into_extra_lines() {
+        let huge = format!("{}\nsecond\n", "x".repeat(STDERR_LINE_LIMIT as usize + 128));
+        let mut reader = BufReader::new(huge.as_bytes());
+        let mut buf = Vec::new();
+
+        assert!(read_bounded_stderr_line(&mut reader, &mut buf));
+        assert_eq!(buf.len(), STDERR_LINE_LIMIT as usize);
+
+        assert!(read_bounded_stderr_line(&mut reader, &mut buf));
+        assert_eq!(buf, b"second\n");
+
+        assert!(!read_bounded_stderr_line(&mut reader, &mut buf));
+    }
+
+    #[test]
+    fn link_closes_promptly_when_detached_child_inherits_stderr() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("release");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut child = Command::new("python3");
+        child.args([
+            "-c",
+            r#"
+import socket, subprocess, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+print("codex helper diagnostic", file=sys.stderr, flush=True)
+subprocess.Popen(
+    ["cat"],
+    stdin=s.fileno(),
+    stdout=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=False,
+)
+"#,
+        ]);
+        child.arg(&socket);
+
+        let (tx, rx) = mpsc::channel();
+        let _link = Link::from_command(child, move |event| {
+            if let LinkEvent::Closed {
+                reason,
+                stderr_tail,
+            } = event
+            {
+                let _ = tx.send((reason, stderr_tail));
+            }
+        })
+        .unwrap();
+
+        let (release, _) = listener.accept().unwrap();
+        let (reason, stderr_tail) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Codex link must emit Closed promptly even when stderr stays open");
+        assert_eq!(reason, "Codex closed its output");
+        assert!(
+            stderr_tail
+                .iter()
+                .any(|line| line.contains("codex helper diagnostic")),
+            "expected captured stderr line, got {stderr_tail:?}"
+        );
+        // Release the detached grandchild now that Closed was observed.
+        drop(release);
     }
 }

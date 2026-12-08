@@ -319,10 +319,7 @@ mod tests {
     use super::*;
 
     fn file(text: &str) -> FileChange {
-        FileChange {
-            path: "src/cache.rs".into(),
-            diff: text.into(),
-        }
+        FileChange::new("src/cache.rs", text)
     }
 
     #[test]
@@ -404,14 +401,8 @@ mod tests {
     #[test]
     fn oversized_unicode_lines_and_all_subsequent_edits_stay_reachable() {
         let text = "🌍".repeat(12000);
-        let first = FileChange {
-            path: "f".into(),
-            diff: text.clone().into(),
-        };
-        let second = FileChange {
-            path: "f".into(),
-            diff: "last line".into(),
-        };
+        let first = FileChange::new("f", text.clone());
+        let second = FileChange::new("f", "last line");
         let files = [&first, &second];
         let mut cursor = Cursor::default();
         let mut displayed = String::new();

@@ -45,6 +45,7 @@ pub(crate) struct DraftKey {
     pub(crate) scope: Scope,
 }
 
+#[derive(Clone)]
 pub(crate) struct DraftStorage {
     identity: String,
     path: PathBuf,
@@ -97,7 +98,6 @@ impl DraftStorage {
         Ok(())
     }
 
-    #[cfg(any(target_os = "ios", target_os = "android"))]
     pub(crate) fn remove(&self, scope: &Scope, thread: Option<&str>) -> io::Result<()> {
         let mut file = DraftFile::load(&self.path, &self.identity)?;
         file.remove(scope, thread);
@@ -179,6 +179,122 @@ impl DraftStorage {
             Ok(Some(_)) | Err(_) => {}
         }
         let _ = adopt_legacy(legacy, &self.path, &self.identity);
+    }
+}
+
+enum DraftWriteOp {
+    ReplaceScope {
+        scope: Scope,
+        drafts: Vec<(Option<String>, String)>,
+        restored: Vec<(String, String)>,
+    },
+    Remove {
+        scope: Scope,
+        thread: Option<String>,
+    },
+    Flush(flume::Sender<()>),
+}
+
+/// Ordered background worker for draft persistence.
+///
+/// Snapshots are enqueued without blocking the foreground UI thread, and executed
+/// strictly in FIFO order on a single worker thread so file writes and iOS file
+/// protection never race or stall touch/scroll rendering. Dropping the writer
+/// drains all queued operations cleanly.
+pub(crate) struct DraftWriter {
+    storage: DraftStorage,
+    tx: Option<flume::Sender<DraftWriteOp>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DraftWriter {
+    pub(crate) fn new(storage: DraftStorage) -> Self {
+        let (tx, rx) = flume::unbounded::<DraftWriteOp>();
+        let worker_storage = storage.clone();
+        let worker = std::thread::Builder::new()
+            .name("ox-mobile-drafts".into())
+            .spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    match op {
+                        DraftWriteOp::ReplaceScope {
+                            scope,
+                            drafts,
+                            restored,
+                        } => {
+                            let _ = worker_storage.replace_scope(&scope, drafts, restored);
+                        }
+                        DraftWriteOp::Remove { scope, thread } => {
+                            let _ = worker_storage.remove(&scope, thread.as_deref());
+                        }
+                        DraftWriteOp::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            storage,
+            tx: worker.is_some().then_some(tx),
+            worker,
+        }
+    }
+
+    pub(crate) fn replace_scope(
+        &self,
+        scope: Scope,
+        drafts: Vec<(Option<String>, String)>,
+        restored: Vec<(String, String)>,
+    ) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(DraftWriteOp::ReplaceScope {
+                scope,
+                drafts,
+                restored,
+            });
+        } else {
+            let _ = self.storage.replace_scope(&scope, drafts, restored);
+        }
+    }
+
+    pub(crate) fn remove(&self, scope: Scope, thread: Option<String>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(DraftWriteOp::Remove { scope, thread });
+        } else {
+            let _ = self.storage.remove(&scope, thread.as_deref());
+        }
+    }
+
+    /// Remove one persisted draft and wait until the deletion completes on disk.
+    /// Used before dispatching a send so a crash after the host accepts the prompt
+    /// cannot restore and duplicate it on relaunch.
+    pub(crate) fn remove_and_flush(&self, scope: Scope, thread: Option<String>) {
+        self.remove(scope, thread);
+        self.flush();
+    }
+
+    /// Wait until every previously enqueued write has finished on disk.
+    pub(crate) fn flush(&self) {
+        if let Some(tx) = &self.tx {
+            let (done_tx, done_rx) = flume::bounded(1);
+            if tx.send(DraftWriteOp::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv();
+            }
+        }
+    }
+
+    pub(crate) fn restore(&self, scope: &Scope) -> (Vec<SavedDraft>, Vec<SavedRestore>) {
+        self.flush();
+        self.storage.restore(scope)
+    }
+}
+
+impl Drop for DraftWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -509,5 +625,50 @@ mod tests {
             uppercase.exists(),
             "an unvalidated name is not a draft file"
         );
+    }
+
+    #[test]
+    fn draft_writer_preserves_fifo_order_and_flushes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope("/work/ordered");
+        let storage = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
+        {
+            let writer = DraftWriter::new(storage.clone());
+            writer.replace_scope(scope.clone(), vec![(None, "first".into())], vec![]);
+            writer.replace_scope(
+                scope.clone(),
+                vec![
+                    (None, "second".into()),
+                    (Some("t1".into()), "thread draft".into()),
+                ],
+                vec![],
+            );
+            writer.remove(scope.clone(), None);
+            writer.replace_scope(
+                scope.clone(),
+                vec![(Some("t1".into()), "final thread draft".into())],
+                vec![],
+            );
+            // Dropping `writer` must flush every queued write before returning.
+        }
+        let reloaded = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
+        let (drafts, _) = reloaded.restore(&scope);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].thread(), Some("t1"));
+        assert_eq!(drafts[0].text(), "final thread draft");
+
+        // `remove_and_flush` persists the deletion before returning, so a direct
+        // read from disk immediately observes it without waiting for Drop.
+        let writer = DraftWriter::new(reloaded.clone());
+        writer.replace_scope(
+            scope.clone(),
+            vec![(Some("t1".into()), "queued before send".into())],
+            vec![],
+        );
+        writer.remove_and_flush(scope.clone(), Some("t1".into()));
+        let (on_disk_immediately, _) = reloaded.restore(&scope);
+        assert!(on_disk_immediately.is_empty());
+        let (after_remove, _) = writer.restore(&scope);
+        assert!(after_remove.is_empty());
     }
 }

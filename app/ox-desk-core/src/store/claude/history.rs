@@ -1,13 +1,58 @@
 //! Build transcript and diff indexes on the journal reader. The UI installs at most eight
 //! fully projected threads per delivery, then returns superseded data to the reader to drop.
 use super::*;
-use crate::transcript::Transcript;
+use crate::{
+    transcript::Transcript,
+    usage::{TokenCounts, TokenUsage},
+};
 use std::{
-    collections::{HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashSet, hash_map::Entry},
     sync::{Mutex, Weak, mpsc},
     time::Duration,
 };
 const THREADS_PER_BATCH: usize = 8;
+
+/// Deduplicated per-message Claude token usage shared across journal history
+/// loading, older-page paging, journal following, and live streaming.
+#[derive(Clone, Debug, Default)]
+pub(super) struct UsageTracker {
+    by_message: BTreeMap<String, TokenCounts>,
+    last: Option<TokenCounts>,
+}
+impl UsageTracker {
+    pub(super) fn observe(&mut self, message_id: String, counts: TokenCounts) {
+        self.by_message.insert(message_id, counts.clone());
+        self.last = Some(counts);
+    }
+    pub(super) fn merge_newer(&mut self, newer: Self) {
+        for (id, counts) in newer.by_message {
+            self.by_message.insert(id, counts);
+        }
+        if newer.last.is_some() {
+            self.last = newer.last;
+        }
+    }
+    pub(super) fn merge_older(&mut self, older: Self) {
+        for (id, counts) in older.by_message {
+            self.by_message.entry(id).or_insert(counts);
+        }
+        if self.last.is_none() {
+            self.last = older.last;
+        }
+    }
+    pub(super) fn to_token_usage(&self, window: Option<i64>) -> Option<TokenUsage> {
+        let last = self.last.clone()?;
+        let mut total = TokenCounts::default();
+        for counts in self.by_message.values() {
+            total.add_assign(counts);
+        }
+        Some(TokenUsage {
+            total,
+            last,
+            model_context_window: window,
+        })
+    }
+}
 
 /// Encode the journal's stock session ID alongside a non-zero byte offset so `load_older`
 /// always reads the exact journal that produced the cursor (even across fork -> reopen).
@@ -101,6 +146,7 @@ pub(super) struct Snapshot {
     id: String,
     row: Option<ThreadRow>,
     transcript: Transcript,
+    usage: UsageTracker,
     turn: String,
     pending: HashMap<String, String>,
     /// True for subagent threads discovered from parent tool calls whose own `.jsonl`
@@ -109,13 +155,19 @@ pub(super) struct Snapshot {
     /// A follower keeps no transcript: it records what to apply to the one the UI holds.
     log: Option<Vec<Op>>,
 }
-/// One projected item for the UI thread to apply to an existing transcript.
-pub(super) struct Op {
-    turn: String,
-    id: String,
-    item: Item,
-    completed: bool,
-    output: Option<String>,
+/// One projected update for the UI thread to apply to an existing transcript.
+pub(super) enum Op {
+    Item {
+        turn: String,
+        id: String,
+        item: Item,
+        completed: bool,
+        output: Option<String>,
+    },
+    Usage {
+        message_id: String,
+        counts: TokenCounts,
+    },
 }
 impl Snapshot {
     fn new(id: &str) -> Self {
@@ -123,6 +175,7 @@ impl Snapshot {
             id: id.into(),
             row: None,
             transcript: Default::default(),
+            usage: Default::default(),
             turn: String::new(),
             pending: Default::default(),
             lazy: false,
@@ -144,7 +197,7 @@ impl Snapshot {
                 .clone()
         };
         if let Some(log) = &mut self.log {
-            log.push(Op {
+            log.push(Op::Item {
                 turn,
                 id,
                 item,
@@ -154,6 +207,19 @@ impl Snapshot {
         } else {
             self.transcript
                 .observe_item(turn, id, item, completed, output);
+        }
+    }
+    fn observe_usage(&mut self, message_id: String, counts: TokenCounts) {
+        self.usage.observe(message_id.clone(), counts.clone());
+        if let Some(log) = &mut self.log {
+            log.push(Op::Usage { message_id, counts });
+        } else {
+            let window = self
+                .transcript
+                .usage
+                .as_ref()
+                .and_then(|u| u.model_context_window);
+            self.transcript.usage = self.usage.to_token_usage(window);
         }
     }
 }
@@ -193,6 +259,7 @@ impl Projection {
                     id: s.id,
                     row: None,
                     transcript: Default::default(),
+                    usage: s.usage,
                     turn: s.turn,
                     pending: s.pending,
                     lazy: false,
@@ -235,18 +302,7 @@ impl Projection {
             self.born.push(row);
         }
     }
-    fn observe(&mut self, event: wire::Event) {
-        // Catalog::history yields canonical per-block assistant and user records only.
-        let wire::Event::Item {
-            scope,
-            id,
-            mut item,
-            completed,
-            output,
-        } = event
-        else {
-            return;
-        };
+    fn ensure_display(&mut self, scope: &wire::Scope) -> String {
         let owner = self.owner.clone();
         let owner = owner.as_str();
         let display = scope
@@ -265,13 +321,40 @@ impl Projection {
                 s.transcript.verified = true;
             }
         }
-        super::events::rebase_agents(owner, &display, &mut item, |child, label, _| {
-            self.child(child, &display, label)
-        });
-        self.threads
-            .get_mut(&display)
-            .unwrap()
-            .item(id, item, completed, output);
+        display
+    }
+    fn observe(&mut self, event: wire::Event) {
+        match event {
+            wire::Event::Item {
+                scope,
+                id,
+                mut item,
+                completed,
+                output,
+            } => {
+                let owner = self.owner.clone();
+                let display = self.ensure_display(&scope);
+                super::events::rebase_agents(&owner, &display, &mut item, |child, label, _| {
+                    self.child(child, &display, label)
+                });
+                self.threads
+                    .get_mut(&display)
+                    .unwrap()
+                    .item(id, item, completed, output);
+            }
+            wire::Event::Usage {
+                scope,
+                message_id,
+                usage,
+            } => {
+                let display = self.ensure_display(&scope);
+                self.threads
+                    .get_mut(&display)
+                    .unwrap()
+                    .observe_usage(message_id, usage.to_counts());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -293,6 +376,7 @@ impl Batch {
                 id,
                 row,
                 mut transcript,
+                usage,
                 pending,
                 lazy,
                 ..
@@ -330,6 +414,20 @@ impl Batch {
                 .events
                 .pending
                 .insert(id.clone(), pending);
+            let prev_window = store
+                .transcripts
+                .get(&id)
+                .and_then(|t| t.usage.as_ref())
+                .and_then(|u| u.model_context_window);
+            let tracker = store
+                .claude_mut()
+                .usage_trackers
+                .entry(id.clone())
+                .or_default();
+            tracker.merge_newer(usage);
+            if let Some(merged_usage) = tracker.to_token_usage(prev_window) {
+                transcript.usage = Some(merged_usage);
+            }
             if viewing && store.transcripts.get(&id).is_some_and(|t| !t.is_empty()) {
                 store.changed.replace_transcript(&id);
             } else {
@@ -347,6 +445,7 @@ impl Batch {
             p.catalog.remove(&id);
             p.children.remove(&id);
             p.history_loads.remove(&id);
+            p.usage_trackers.remove(&id);
             let pending = p
                 .sessions
                 .get_mut(owner)
@@ -409,6 +508,7 @@ pub(super) fn load(
 pub(super) struct OlderPage {
     id: String,
     items: Vec<(crate::transcript::ItemKey, Item, Option<String>)>,
+    usage: UsageTracker,
     cursor: Option<String>,
     child_rows: Vec<ThreadRow>,
     children: Vec<(String, ChildSource)>,
@@ -425,8 +525,25 @@ impl OlderPage {
             store.transcripts.entry(child_id).or_default();
         }
         register_children(store, self.children);
+        let merged_usage = {
+            let window = store
+                .transcripts
+                .get(&self.id)
+                .and_then(|t| t.usage.as_ref())
+                .and_then(|u| u.model_context_window);
+            let tracker = store
+                .claude_mut()
+                .usage_trackers
+                .entry(self.id.clone())
+                .or_default();
+            tracker.merge_older(self.usage);
+            tracker.to_token_usage(window)
+        };
         let t = store.transcripts.entry(self.id.clone()).or_default();
         t.prepend_history_page(self.items);
+        if let Some(usage) = merged_usage {
+            t.usage = Some(usage);
+        }
         t.cursor = self.cursor;
         t.loading = false;
         t.error = None;
@@ -476,10 +593,10 @@ pub(super) fn load_older(
             (target, chunk)
         }
     };
-    let items = projection
+    let (items, usage) = projection
         .threads
         .remove(&target_id)
-        .map(|s| s.transcript.into_ordered_items())
+        .map(|s| (s.transcript.into_ordered_items(), s.usage))
         .unwrap_or_default();
     let child_rows: Vec<ThreadRow> = projection
         .threads
@@ -491,6 +608,7 @@ pub(super) fn load_older(
     Ok(OlderPage {
         id: target_id,
         items,
+        usage,
         cursor: encode_cursor(&saved.id, chunk.start),
         child_rows,
         children,
@@ -518,6 +636,7 @@ pub(super) struct ChildLoaded {
     found: bool,
     agent: Option<String>,
     transcript: Transcript,
+    usage: UsageTracker,
     turn: String,
     pending: HashMap<String, String>,
     scope: wire::Scope,
@@ -593,6 +712,15 @@ impl ChildLoaded {
             }
         }
         let mut transcript = self.transcript;
+        let tracker = store
+            .claude_mut()
+            .usage_trackers
+            .entry(self.id.clone())
+            .or_default();
+        tracker.merge_newer(self.usage);
+        if let Some(usage) = tracker.to_token_usage(None) {
+            transcript.usage = Some(usage);
+        }
         transcript.loading = false;
         transcript.ready = true;
         transcript.verified = true;
@@ -655,6 +783,7 @@ pub(super) fn load_child(
         found,
         agent,
         transcript: snapshot.transcript,
+        usage: snapshot.usage,
         turn: snapshot.turn,
         pending: snapshot.pending,
         scope: wire::Scope {
@@ -696,13 +825,41 @@ impl Tail {
             }
         }
         for (key, ops) in self.ops {
-            let t = store.transcripts.entry(key.clone()).or_default();
-            let was_unloaded = !t.ready;
-            t.loading = false;
-            t.ready = true;
-            t.verified = true;
-            for op in ops {
-                t.observe_item(op.turn, op.id, op.item, op.completed, op.output);
+            let mut usage_updates = Vec::new();
+            let (was_unloaded, window) = {
+                let t = store.transcripts.entry(key.clone()).or_default();
+                let was_unloaded = !t.ready;
+                t.loading = false;
+                t.ready = true;
+                t.verified = true;
+                for op in ops {
+                    match op {
+                        Op::Item {
+                            turn,
+                            id,
+                            item,
+                            completed,
+                            output,
+                        } => t.observe_item(turn, id, item, completed, output),
+                        Op::Usage { message_id, counts } => {
+                            usage_updates.push((message_id, counts));
+                        }
+                    }
+                }
+                let window = t.usage.as_ref().and_then(|u| u.model_context_window);
+                (was_unloaded, window)
+            };
+            if !usage_updates.is_empty() {
+                let tracker = store
+                    .claude_mut()
+                    .usage_trackers
+                    .entry(key.clone())
+                    .or_default();
+                for (message_id, counts) in usage_updates {
+                    tracker.observe(message_id, counts);
+                }
+                let updated = tracker.to_token_usage(window);
+                store.transcripts.entry(key.clone()).or_default().usage = updated;
             }
             if was_unloaded {
                 store.claude_mut().history_loads.remove(&key);
@@ -732,6 +889,7 @@ impl Follower {
                 id: child.id,
                 row: None,
                 transcript: Default::default(),
+                usage: Default::default(),
                 turn: child.turn,
                 pending: child.pending,
                 lazy: false,
@@ -1025,5 +1183,143 @@ mod tests {
         drop(token);
         assert!(reader.join().unwrap().is_err());
         assert!(orphan.snapshots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_projection_applies_usage_across_initial_load_older_pages_and_tail_follow() {
+        let profile = Profile {
+            project: PathBuf::from("/fixture"),
+            route: Runtime::Claude.route(None),
+            provider: SUBSCRIPTION_PROVIDER.into(),
+        };
+        let owner = session_key(
+            &profile.route.billing,
+            "11111111-1111-4111-8111-111111111111",
+        );
+        let launcher = Launcher {
+            ox: PathBuf::new(),
+            path: Default::default(),
+            profiles: Profiles {
+                subscription: PathBuf::new(),
+                api: PathBuf::new(),
+            },
+            index: PathBuf::new(),
+            aliases: vec![],
+            alias_efforts: HashMap::new(),
+        };
+        let project = Project {
+            launcher: Arc::new(launcher),
+            deliver: Arc::new(|_| {}),
+            sessions: HashMap::from([(
+                owner.clone(),
+                Process {
+                    generation: 1,
+                    initialized: true,
+                    ..Default::default()
+                },
+            )]),
+            catalog: Default::default(),
+            asks: Default::default(),
+            dispatching_worker: None,
+            worker: None,
+            worker_blank: None,
+            worker_model: None,
+            serial: 1,
+            native: Default::default(),
+            failed_before_send: Default::default(),
+            children: Default::default(),
+            history_loads: Default::default(),
+            resume_efforts: Default::default(),
+            usage_trackers: Default::default(),
+        };
+        let mut store = Store::with_link(profile.clone(), links::Link::Claude(Box::new(project)));
+        let scope = wire::Scope {
+            session_id: "11111111-1111-4111-8111-111111111111".into(),
+            parent_tool_use_id: None,
+        };
+        let usage_event = |message_id: &str, input: u64, output: u64| wire::Event::Usage {
+            scope: scope.clone(),
+            message_id: message_id.into(),
+            usage: wire::MessageUsage {
+                input_tokens: input,
+                output_tokens: output,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            },
+        };
+
+        // 1. Initial history load projects deduplicated usage into transcript.
+        let batch = fixture(
+            &profile,
+            &owner,
+            vec![
+                usage_event("msg-2", 2000, 100),
+                usage_event("msg-2", 2000, 250),
+            ],
+        );
+        batch.apply(&mut store, &owner);
+        let u1 = store
+            .transcript(&owner)
+            .and_then(|t| t.usage.as_ref())
+            .expect("initial history usage");
+        assert_eq!(u1.total.total_tokens, 2250);
+        assert_eq!(u1.last.total_tokens, 2250);
+
+        // 2. Older page merges earlier msg-1 into total without overwriting `last`.
+        let mut older_tracker = UsageTracker::default();
+        older_tracker.observe(
+            "msg-1".into(),
+            wire::MessageUsage {
+                input_tokens: 1000,
+                output_tokens: 150,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            }
+            .to_counts(),
+        );
+        older_tracker.observe(
+            "msg-2".into(),
+            wire::MessageUsage {
+                input_tokens: 2000,
+                output_tokens: 250,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            }
+            .to_counts(),
+        );
+        OlderPage {
+            id: owner.clone(),
+            items: Vec::new(),
+            usage: older_tracker,
+            cursor: None,
+            child_rows: Vec::new(),
+            children: Vec::new(),
+        }
+        .apply(&mut store);
+        let u2 = store.transcript(&owner).unwrap().usage.as_ref().unwrap();
+        assert_eq!(u2.total.total_tokens, 3400);
+        assert_eq!(u2.last.total_tokens, 2250);
+
+        // 3. Follower Tail applies live Op::Usage onto the existing tracker.
+        Tail {
+            ops: vec![(
+                owner.clone(),
+                vec![Op::Usage {
+                    message_id: "msg-3".into(),
+                    counts: wire::MessageUsage {
+                        input_tokens: 3000,
+                        output_tokens: 300,
+                        cache_read_input_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                    }
+                    .to_counts(),
+                }],
+            )],
+            born: Vec::new(),
+        }
+        .apply(&mut store);
+        let u3 = store.transcript(&owner).unwrap().usage.as_ref().unwrap();
+        assert_eq!(u3.total.total_tokens, 6700);
+        assert_eq!(u3.last.total_tokens, 3300);
     }
 }

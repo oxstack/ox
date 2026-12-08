@@ -47,7 +47,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
     switch::Switch,
-    text::{TextView, TextViewStyle},
+    text::{TextView, TextViewState, TextViewStyle},
 };
 use ox_desk_core::{
     actions::Action,
@@ -65,7 +65,7 @@ use ox_desk_core::{
 };
 use ox_host_web::client::{self, PairedClient};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
     io,
     path::PathBuf,
@@ -75,8 +75,9 @@ use std::{
 
 use crate::{
     devices,
-    drafts::{DraftKey, DraftStorage},
+    drafts::{DraftKey, DraftStorage, DraftWriter},
     file_change,
+    markdown_cache::{CachedMarkdown, MarkdownCache, StyleKey},
     preferences::EnterKey,
     reconnect::Recovery,
     session_link,
@@ -520,7 +521,7 @@ pub(crate) struct Mobile {
     login: Option<SubscriptionLogin>,
     status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
-    draft_storage: Option<DraftStorage>,
+    draft_storage: Option<DraftWriter>,
     draft_save: Option<Task<()>>,
     draft_epoch: u64,
     pub(crate) devices: devices::Devices,
@@ -619,6 +620,7 @@ pub(crate) struct Mobile {
     list_owner: Option<String>,
     list_len: usize,
     list_prepended: usize,
+    markdown_cache: RefCell<MarkdownCache<Entity<TextViewState>>>,
     find_input: Entity<InputState>,
     find_owner: Option<crate::session_usage::Binding>,
     find_limit: usize,
@@ -1133,6 +1135,7 @@ impl Mobile {
             list_owner: None,
             list_len: 0,
             list_prepended: 0,
+            markdown_cache: RefCell::new(MarkdownCache::default()),
             find_input,
             find_owner: None,
             find_limit: crate::transcript_find::RESULTS_PER_PAGE,
@@ -1289,8 +1292,7 @@ impl Mobile {
                 {
                     app.preview_refresh = None;
                 }
-                #[cfg(target_os = "android")]
-                app.flush_drafts();
+                app.flush_drafts_sync();
             }
         });
         app._subscriptions.push(appearance_changed);
@@ -1452,12 +1454,19 @@ impl Mobile {
         };
         let drafts = session.store.unsent_drafts();
         let restored = session.store.applied_restores();
-        let _ = storage.replace_scope(scope, drafts, restored);
+        storage.replace_scope(scope.clone(), drafts, restored);
     }
 
     fn flush_drafts(&mut self) {
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
         self.persist_drafts();
+    }
+
+    fn flush_drafts_sync(&mut self) {
+        self.flush_drafts();
+        if let Some(storage) = &self.draft_storage {
+            storage.flush();
+        }
     }
 
     fn schedule_draft_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1506,7 +1515,7 @@ impl Mobile {
         let (Some(storage), Some(scope)) = (&self.draft_storage, &self.scope) else {
             return;
         };
-        let _ = storage.remove(scope, owner);
+        storage.remove_and_flush(scope.clone(), owner.map(str::to_owned));
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
@@ -3050,7 +3059,9 @@ impl Mobile {
             .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.drafts
             .retain(|key, _| key.pairing != pairing || key.credential == identity);
-        self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
+        self.draft_storage = DraftStorage::open(pairing.clone(), identity)
+            .ok()
+            .map(DraftWriter::new);
         self.pairing = Some(pairing);
         self.origin = origin;
         self.client = Some(client);
@@ -3102,6 +3113,7 @@ impl Mobile {
         self.flush_drafts();
         self.draft_save = None;
         self.draft_storage = None;
+        self.markdown_cache.borrow_mut().clear();
         self.catalog.stop();
         self.catalog.clear_search(window, cx);
         self.stop_live_activity();
@@ -4016,6 +4028,7 @@ impl Mobile {
                 app.events = None;
                 app.image_picker.invalidate();
                 if app.scope.as_ref() != Some(&resolved) {
+                    app.markdown_cache.borrow_mut().clear();
                     app.sessions_list.replace(Vec::new());
                     app.sessions_list.scroll_to_start();
                     app.sessions_fold.clear();
@@ -4029,7 +4042,7 @@ impl Mobile {
                 } else {
                     Recovery::Attached
                 };
-                let mut pending_report = match &intent {
+                let pending_report = match &intent {
                     SessionOpen::ErrorReport(report) => {
                         Some(report.prompt(None, session.host_info.as_ref()))
                     }
@@ -4087,142 +4100,104 @@ impl Mobile {
                     None => {}
                 }
                 app.events = Some(cx.spawn_in(window, async move |app, cx| {
+                    let (tick, frames) = flume::bounded::<()>(1);
+                    let frame_pending = Rc::new(Cell::new(false));
+                    let waiting_frame = Rc::new(Cell::new(false));
+                    let drained = Rc::new(Cell::new(false));
+                    let pump_alive = Rc::new(());
+                    let pending_first: Rc<RefCell<Option<ox_desk_core::links::LinkEvent>>> =
+                        Rc::new(RefCell::new(None));
+                    let pending_report = Rc::new(RefCell::new(pending_report));
                     while let Ok(first) = incoming.recv_async().await {
-                        let events: Vec<_> = std::iter::once(first)
-                            .chain(incoming.try_iter().take(255))
-                            .collect::<Vec<_>>();
-                        #[cfg(all(target_os = "ios", feature = "live-activity"))]
-                        let host_update = events
-                            .iter()
-                            .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)));
-                        if app
-                            .update_in(cx, |app, window, cx| {
-                                let transport_closed = events.iter().any(|event| {
-                                    matches!(event, ox_desk_core::links::LinkEvent::Closed { .. })
-                                });
-                                app.apply_move_control_reply(&events);
-                                let was_opening = app.store().is_some_and(Store::opening_thread);
-                                let old_selection =
-                                    app.store().and_then(Store::selected).map(str::to_owned);
-                                let handoff_reply = app
-                                    .handoff
-                                    .as_ref()
-                                    .and_then(|form| form.request_id.as_deref())
-                                    .and_then(|id| {
-                                        events.iter().find_map(|event| handoff::reply(id, event))
-                                    });
-                                // Only the source host's answer to this move's
-                                // own request settles a scheduled move.
-                                let move_reply =
-                                    app.move_destinations.request_id().and_then(|id| {
-                                        events
-                                            .iter()
-                                            .find_map(|event| move_destinations::reply(id, event))
-                                    });
-                                let worker_reply = app.worker_reply(&events);
-                                let draft_changed = app.store_mut().is_some_and(|store| {
-                                    store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
-                                        != 0
-                                });
-                                if app.screen != Screen::Conversation || !app.creating {
-                                    pending_report = None;
+                        let unblocks = first.unblocks_interaction();
+                        *pending_first.borrow_mut() = Some(first);
+                        let wait_for_frame = if unblocks {
+                            Ok(false)
+                        } else {
+                            app.update_in(cx, |_, window, cx| {
+                                if !window.is_window_active() {
+                                    return false;
                                 }
-                                if pending_report.is_some()
-                                    && let Some(store) = app.store_mut()
-                                {
-                                    match store.state() {
-                                        Connection::Ready => {
-                                            if let Some(prompt) = pending_report.take()
-                                                && let Err(error) = store.start_error_report(prompt)
+                                while frames.try_recv().is_ok() {}
+                                waiting_frame.set(true);
+                                if !frame_pending.replace(true) {
+                                    let send = tick.clone();
+                                    let frame_pending = frame_pending.clone();
+                                    let waiting_frame = waiting_frame.clone();
+                                    let drained = drained.clone();
+                                    let pump = Rc::downgrade(&pump_alive);
+                                    let app_weak = cx.weak_entity();
+                                    let pending_first = pending_first.clone();
+                                    let incoming = incoming.clone();
+                                    let pending_report = pending_report.clone();
+                                    window.on_next_frame(move |window, cx| {
+                                        frame_pending.set(false);
+                                        if pump.upgrade().is_some() && waiting_frame.replace(false)
+                                        {
+                                            let mut events = Vec::new();
+                                            if let Some(first) = pending_first.borrow_mut().take() {
+                                                events.push(first);
+                                            }
+                                            events.extend(incoming.try_iter().take(255));
+                                            if !events.is_empty()
+                                                && app_weak
+                                                    .update(cx, |app, cx| {
+                                                        app.apply_incoming_events(
+                                                            events,
+                                                            &mut pending_report.borrow_mut(),
+                                                            from_catalog,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .is_ok()
                                             {
-                                                app.failure(error, cx);
+                                                drained.set(true);
                                             }
                                         }
-                                        Connection::Closed(_) | Connection::SignInRequired => {
-                                            pending_report = None;
-                                        }
-                                        Connection::Connecting => {}
-                                    }
+                                        let _ = send.try_send(());
+                                    });
                                 }
-                                if transport_closed
-                                    && app.store().is_some_and(|store| {
-                                        matches!(store.state(), Connection::Closed(_))
-                                    })
-                                {
-                                    app.recovery.transport_closed();
-                                }
-                                if let Some(reply) = handoff_reply {
-                                    app.finish_handoff(reply, window, cx);
-                                }
-                                if let Some(reply) = worker_reply {
-                                    app.finish_worker(reply);
-                                }
-                                if let Some(reply) = move_reply {
-                                    app.move_destinations.finish(reply);
-                                }
-                                // An archived thread leaves every client's list. If it was
-                                // the open conversation, go back to the list the way the
-                                // browser client does, and say what happened.
-                                let archived_open = old_selection.as_deref().is_some_and(|id| {
-                                    !app.creating
-                                        && app.store().is_some_and(|store| {
-                                            store.selected().is_none()
-                                                && store.archived_threads().contains(id)
-                                        })
+                                true
+                            })
+                        };
+                        match wait_for_frame {
+                            Ok(true) => {
+                                let timer = cx
+                                    .background_executor()
+                                    .timer(std::time::Duration::from_millis(80));
+                                let timeout_tx = tick.clone();
+                                let fallback = cx.background_spawn(async move {
+                                    timer.await;
+                                    let _ = timeout_tx.try_send(());
                                 });
-                                if archived_open
-                                    && matches!(
-                                        app.screen,
-                                        Screen::Conversation
-                                            | Screen::Usage
-                                            | Screen::SessionDetails
-                                            | Screen::Model
-                                    )
-                                {
-                                    let requested = app.session_actions.archive_requested();
-                                    app.navigate(Screen::Sessions, window, cx);
-                                    app.session_actions.archived(requested);
-                                }
-                                if let Some(session) = app.session.as_ref() {
-                                    app.session_actions.reconcile(&session.store);
-                                }
-                                if app.creating
-                                    && was_opening
-                                    && app.store().and_then(Store::selected)
-                                        != old_selection.as_deref()
-                                {
-                                    app.creating = false;
-                                    #[cfg(target_os = "ios")]
-                                    app.continue_new_conversation(window, cx);
-                                }
-                                if draft_changed {
-                                    app.flush_drafts();
-                                }
-                                let owner = app.owner().map(str::to_owned);
-                                let scope = app.scope.clone();
-                                if let Some(session) = app.session.as_ref() {
-                                    app.access_picker.reconcile(
-                                        &session.store,
-                                        scope.as_ref(),
-                                        owner.as_deref(),
-                                    );
-                                }
-                                app.refresh_conversation(window, cx);
-                                #[cfg(target_os = "android")]
-                                app.publish_native_transcript();
-                                if from_catalog {
-                                    app.advance_catalog_open(window, cx);
-                                }
-                                #[cfg(any(
-                                    target_os = "ios",
-                                    all(target_os = "android", feature = "android-fcm")
-                                ))]
-                                app.pump_tap(window, cx);
-                                cx.notify();
-                                #[cfg(all(target_os = "ios", feature = "live-activity"))]
-                                if host_update {
-                                    app.sync_live_activity(cx);
-                                }
+                                let _ = frames.recv_async().await;
+                                waiting_frame.set(false);
+                                drop(fallback);
+                            }
+                            Ok(false) => {}
+                            Err(_) => break,
+                        }
+                        if drained.replace(false) {
+                            continue;
+                        }
+                        let mut events = Vec::new();
+                        if let Some(first) = pending_first.borrow_mut().take() {
+                            events.push(first);
+                        }
+                        events.extend(incoming.try_iter().take(255));
+                        if events.is_empty() {
+                            continue;
+                        }
+                        if app
+                            .update_in(cx, |app, window, cx| {
+                                app.apply_incoming_events(
+                                    events,
+                                    &mut pending_report.borrow_mut(),
+                                    from_catalog,
+                                    window,
+                                    cx,
+                                );
                             })
                             .is_err()
                         {
@@ -4246,6 +4221,141 @@ impl Mobile {
             });
         }));
         cx.notify();
+    }
+
+    fn apply_incoming_events(
+        &mut self,
+        events: Vec<ox_desk_core::links::LinkEvent>,
+        pending_report: &mut Option<String>,
+        from_catalog: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(all(target_os = "ios", feature = "live-activity"))]
+        let host_update = events
+            .iter()
+            .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)));
+        let transport_closed = events
+            .iter()
+            .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Closed { .. }));
+        self.apply_move_control_reply(&events);
+        let was_opening = self.store().is_some_and(Store::opening_thread);
+        let old_selection = self.store().and_then(Store::selected).map(str::to_owned);
+        let handoff_reply = self
+            .handoff
+            .as_ref()
+            .and_then(|form| form.request_id.as_deref())
+            .and_then(|id| events.iter().find_map(|event| handoff::reply(id, event)));
+        // Only the source host's answer to this move's
+        // own request settles a scheduled move.
+        let move_reply = self.move_destinations.request_id().and_then(|id| {
+            events
+                .iter()
+                .find_map(|event| move_destinations::reply(id, event))
+        });
+        let worker_reply = self.worker_reply(&events);
+        let (draft_changed, replaced_active) = match self.store_mut() {
+            Some(store) => {
+                let changed = store.drain(events, Instant::now());
+                let draft_changed = changed.surfaces() & Changed::DRAFT != 0;
+                let replaced_active = old_selection
+                    .as_deref()
+                    .is_some_and(|id| changed.replaced_threads().iter().any(|r| r == id));
+                (draft_changed, replaced_active)
+            }
+            None => (false, false),
+        };
+        if replaced_active {
+            self.markdown_cache.borrow_mut().clear();
+        }
+        if self.screen != Screen::Conversation || !self.creating {
+            *pending_report = None;
+        }
+        if pending_report.is_some()
+            && let Some(store) = self.store_mut()
+        {
+            match store.state() {
+                Connection::Ready => {
+                    if let Some(prompt) = pending_report.take()
+                        && let Err(error) = store.start_error_report(prompt)
+                    {
+                        self.failure(error, cx);
+                    }
+                }
+                Connection::Closed(_) | Connection::SignInRequired => {
+                    *pending_report = None;
+                }
+                Connection::Connecting => {}
+            }
+        }
+        if transport_closed
+            && self
+                .store()
+                .is_some_and(|store| matches!(store.state(), Connection::Closed(_)))
+        {
+            self.recovery.transport_closed();
+        }
+        if let Some(reply) = handoff_reply {
+            self.finish_handoff(reply, window, cx);
+        }
+        if let Some(reply) = worker_reply {
+            self.finish_worker(reply);
+        }
+        if let Some(reply) = move_reply {
+            self.move_destinations.finish(reply);
+        }
+        // An archived thread leaves every client's list. If it was
+        // the open conversation, go back to the list the way the
+        // browser client does, and say what happened.
+        let archived_open = old_selection.as_deref().is_some_and(|id| {
+            !self.creating
+                && self.store().is_some_and(|store| {
+                    store.selected().is_none() && store.archived_threads().contains(id)
+                })
+        });
+        if archived_open
+            && matches!(
+                self.screen,
+                Screen::Conversation | Screen::Usage | Screen::SessionDetails | Screen::Model
+            )
+        {
+            let requested = self.session_actions.archive_requested();
+            self.navigate(Screen::Sessions, window, cx);
+            self.session_actions.archived(requested);
+        }
+        if let Some(session) = self.session.as_ref() {
+            self.session_actions.reconcile(&session.store);
+        }
+        if self.creating
+            && was_opening
+            && self.store().and_then(Store::selected) != old_selection.as_deref()
+        {
+            self.creating = false;
+            #[cfg(target_os = "ios")]
+            self.continue_new_conversation(window, cx);
+        }
+        if draft_changed {
+            self.flush_drafts();
+        }
+        let owner = self.owner().map(str::to_owned);
+        let scope = self.scope.clone();
+        if let Some(session) = self.session.as_ref() {
+            self.access_picker
+                .reconcile(&session.store, scope.as_ref(), owner.as_deref());
+        }
+        self.refresh_conversation(window, cx);
+        #[cfg(target_os = "android")]
+        self.publish_native_transcript();
+        if from_catalog {
+            self.advance_catalog_open(window, cx);
+        }
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        self.pump_tap(window, cx);
+        cx.notify();
+        #[cfg(all(target_os = "ios", feature = "live-activity"))]
+        if host_update {
+            self.sync_live_activity(cx);
+        }
     }
 
     fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4508,6 +4618,7 @@ impl Mobile {
             self.file_patch = None;
             self.open_command = None;
             self.tool_page = None;
+            self.markdown_cache.borrow_mut().clear();
             self.list.reset(len);
             self.list.scroll_to_end();
         } else if len > self.list_len {
@@ -4528,10 +4639,8 @@ impl Mobile {
         {
             let changed = store.take_remeasure(id);
             transcript_changed |= !changed.is_empty();
-            for index in changed {
-                if index < len {
-                    self.list.remeasure_items(index..index + 1);
-                }
+            for range in ox_desk_core::transcript::coalesce_ranges(changed, len) {
+                self.list.remeasure_items(range);
             }
         }
         if owner != self.list_owner {
@@ -4735,7 +4844,10 @@ impl Mobile {
             || self.creating
             || store.state() != &Connection::Ready
             || store.selected() != Some(thread)
-            || !matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude)
+            || !matches!(
+                scope.route.runtime,
+                Runtime::Codex | Runtime::Claude | Runtime::Antigravity
+            )
             || !(store.has_capability(thread, "send")
                 || store
                     .session_mark(thread, "terminal")
@@ -4795,11 +4907,15 @@ impl Mobile {
         }
     }
 
-    fn can_submit(&self) -> bool {
+    fn can_compose_turn(&self) -> bool {
         let owner = self.owner();
         self.store().is_some_and(|store| {
             store.can_send(owner) && !store.sending(owner) && store.state() == &Connection::Ready
         })
+    }
+
+    fn can_submit(&self) -> bool {
+        self.can_compose_turn() && !self.image_picker.is_encoding()
     }
 
     /// Slash commands the phone can run from the conversation itself. The
@@ -5071,6 +5187,9 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_picker.is_encoding() {
+            return;
+        }
         self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
@@ -7980,6 +8099,7 @@ impl Mobile {
         #[cfg(target_os = "ios")]
         ios_appearance::apply(self.appearance.ios_style_code());
         arcade::apply_theme(cx, dark, self.resolved_font_px(), self.motion_allowed());
+        self.markdown_cache.borrow_mut().clear();
         #[cfg(target_os = "android")]
         set_android_system_chrome(cx, dark);
     }
@@ -8069,6 +8189,7 @@ impl Mobile {
         let font_px = self.resolved_font_px();
         if cx.theme().font_size != px(font_px) {
             arcade::apply_font_size(cx, font_px);
+            self.markdown_cache.borrow_mut().clear();
             cx.notify();
         }
     }
@@ -12262,12 +12383,22 @@ impl Mobile {
                 )
             })
             .when(has_transcript, |view| {
+                // Snapshot list layout before GPUI's `List::prepaint` borrows `self.list` mutably
+                // to invoke the row callback; borrowing `self.list` inside the callback panics.
+                let viewport_h = self.list.viewport_bounds().size.height;
+                let layout = MarkdownLayout {
+                    following_tail: self.list.is_following_tail(),
+                    doc_height: if viewport_h > px(0.) {
+                        (viewport_h * 0.8).max(px(140.))
+                    } else {
+                        (window.viewport_size().height * 0.65).max(px(180.))
+                    },
+                };
                 view.child(mobile_list(self.list.clone(), move |index, window, cx| {
                     weak.upgrade().map_or_else(
                         || div().into_any_element(),
                         |app| {
-                            let view = app.read(cx);
-                            view.message_row(index, &app, window, cx)
+                            app.update(cx, |view, cx| view.message_row(index, layout, window, cx))
                         },
                     )
                 }))
@@ -12536,6 +12667,9 @@ impl Mobile {
                 } else {
                     base.h(px(arcade::PRIMARY_HEIGHT))
                 };
+                let answering = self
+                    .store()
+                    .is_some_and(|store| store.answering_ask(&ask.id));
                 column()
                     .when_some(decision.detail.as_ref(), |choice, detail| {
                         choice.child(
@@ -12548,9 +12682,12 @@ impl Mobile {
                     .child(
                         decision_btn
                             .accessibility_label(label)
-                            .disabled(review.is_none())
+                            .disabled(review.is_none() || answering)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if let Some(review) = &review
+                                    && !app
+                                        .store()
+                                        .is_some_and(|store| store.answering_ask(&review.id))
                                     && app.review_is_current(review, cx)
                                 {
                                     arcade::haptics::trigger(haptic);
@@ -12610,6 +12747,9 @@ impl Mobile {
                 },
             ));
             let questions = ask.questions.clone();
+            let answering = self
+                .store()
+                .is_some_and(|store| store.answering_ask(&ask.id));
             // Pinned below the scrolling detail so the keyboard never hides it.
             answers_footer = Some(
                 arcade::primary_keycap(
@@ -12626,8 +12766,14 @@ impl Mobile {
                     .w_full(),
                     palette,
                 )
-                .disabled(!ready)
+                .disabled(!ready || answering)
                 .on_click(cx.listener(move |app, _, window, cx| {
+                    if app
+                        .store()
+                        .is_some_and(|store| store.answering_ask(&form_review.id))
+                    {
+                        return;
+                    }
                     if !app.review_is_current(&form_review, cx) {
                         return;
                     }
@@ -13063,10 +13209,11 @@ impl Mobile {
     fn message_row(
         &self,
         index: usize,
-        entity: &Entity<Self>,
+        layout: MarkdownLayout,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let entity = cx.entity();
         let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
             return div().into_any_element();
         };
@@ -13074,12 +13221,14 @@ impl Mobile {
         scroll_test::record_row(index);
         let body = match transcript.row(index) {
             Some(Row::Message(key)) => {
-                self.transcript_item(index, key, transcript, entity, window, cx)
+                self.transcript_item(index, key, transcript, &entity, layout, window, cx)
             }
             Some(Row::Tools(keys)) if keys.len() == 1 => {
-                self.transcript_item(index, &keys[0], transcript, entity, window, cx)
+                self.transcript_item(index, &keys[0], transcript, &entity, layout, window, cx)
             }
-            Some(Row::Tools(keys)) => self.tool_group(index, keys, transcript, entity, window, cx),
+            Some(Row::Tools(keys)) => {
+                self.tool_group(index, keys, transcript, &entity, layout, window, cx)
+            }
             None => return div().into_any_element(),
         };
         let Some((turn, summary)) = transcript.turn_change_summary(index) else {
@@ -13104,7 +13253,7 @@ impl Mobile {
                             .child(format!("−{}", summary.removed)),
                     )
             })
-            .on_click(window.listener_for(entity, move |app, _, window, cx| {
+            .on_click(window.listener_for(&entity, move |app, _, window, cx| {
                 app.open_turn_review(&binding, window, cx);
             }));
         column()
@@ -13153,19 +13302,21 @@ impl Mobile {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn transcript_item(
         &self,
         index: usize,
         key: &ItemKey,
         transcript: &Transcript,
         entity: &Entity<Self>,
+        layout: MarkdownLayout,
         window: &Window,
-        cx: &App,
+        cx: &mut App,
     ) -> AnyElement {
         let Some(entry) = transcript.entry(key) else {
             return div().into_any_element();
         };
-        let element = self.message(index, key, entry, transcript, entity, window, cx);
+        let element = self.message(index, key, entry, transcript, entity, layout, window, cx);
         if self.find_highlight(key) {
             let palette = Palette::get(cx);
             let highlight = div()
@@ -13190,8 +13341,9 @@ impl Mobile {
         entry: &Entry,
         transcript: &Transcript,
         entity: &Entity<Self>,
+        layout: MarkdownLayout,
         window: &Window,
-        cx: &App,
+        cx: &mut App,
     ) -> AnyElement {
         let palette = Palette::get(cx);
         let link_cwd = self
@@ -13251,63 +13403,76 @@ impl Mobile {
                         )
                         .into_any_element()
                 }
-                Item::AgentMessage { text, is_update } => column()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .gap(px(4.))
-                    .child(arcade::eyebrow(
-                        palette,
-                        Tone::Accent,
-                        if *is_update { "PROGRESS" } else { "AGENT" },
-                        cx,
-                    ))
-                    .child(conversation_markdown(
-                        &self.origin,
-                        self.owner().unwrap_or_default(),
+                Item::AgentMessage { text, is_update } => {
+                    let md = self.conversation_markdown(
                         key,
-                        text.clone(),
+                        entry.revision,
+                        text,
                         link_app,
                         link_cwd,
-                    ))
-                    .into_any_element(),
-                Item::Plan { text } => div()
-                    .py(px(6.))
-                    .child(
-                        arcade::card(palette)
-                            .child(arcade::eyebrow(palette, Tone::Success, "PLAN", cx))
-                            .child(conversation_markdown(
-                                &self.origin,
-                                self.owner().unwrap_or_default(),
-                                key,
-                                text.clone(),
-                                link_app,
-                                link_cwd,
-                            )),
-                    )
-                    .into_any_element(),
-                Item::Reasoning { summary } => column()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .gap(px(4.))
-                    .child(arcade::eyebrow(
-                        palette,
-                        Tone::Muted,
-                        "REASONING SUMMARY",
+                        layout,
                         cx,
-                    ))
-                    .child(conversation_markdown(
-                        &self.origin,
-                        self.owner().unwrap_or_default(),
+                    );
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(4.))
+                        .child(arcade::eyebrow(
+                            palette,
+                            Tone::Accent,
+                            if *is_update { "PROGRESS" } else { "AGENT" },
+                            cx,
+                        ))
+                        .child(md)
+                        .into_any_element()
+                }
+                Item::Plan { text } => {
+                    let md = self.conversation_markdown(
                         key,
-                        reasoning_parts(summary).collect::<Vec<_>>().join("\n\n"),
+                        entry.revision,
+                        text,
                         link_app,
                         link_cwd,
-                    ))
-                    .into_any_element(),
+                        layout,
+                        cx,
+                    );
+                    div()
+                        .py(px(6.))
+                        .child(
+                            arcade::card(palette)
+                                .child(arcade::eyebrow(palette, Tone::Success, "PLAN", cx))
+                                .child(md),
+                        )
+                        .into_any_element()
+                }
+                Item::Reasoning { summary } => {
+                    let body = reasoning_parts(summary).collect::<Vec<_>>().join("\n\n");
+                    let md = self.conversation_markdown(
+                        key,
+                        entry.revision,
+                        &body,
+                        link_app,
+                        link_cwd,
+                        layout,
+                        cx,
+                    );
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .gap(px(4.))
+                        .child(arcade::eyebrow(
+                            palette,
+                            Tone::Muted,
+                            "REASONING SUMMARY",
+                            cx,
+                        ))
+                        .child(md)
+                        .into_any_element()
+                }
                 Item::CommandExecution {
                     command,
                     status,
@@ -14114,7 +14279,7 @@ impl Mobile {
                 path
             };
             let (added, removed) =
-                turn_review::diff_stats(patches.iter().map(|patch| &*patch.diff));
+                ox_desk_core::transcript::item::changes_diff_stats(patches.iter().copied());
             let shown = state.shown(path);
             if !patches
                 .iter()
@@ -14396,6 +14561,125 @@ impl Mobile {
         patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
         Some(patch_page(&patches, target.offset))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conversation_markdown(
+        &self,
+        key: &ItemKey,
+        revision: u64,
+        text: &str,
+        app: WeakEntity<Self>,
+        cwd: PathBuf,
+        layout: MarkdownLayout,
+        cx: &mut App,
+    ) -> TextView {
+        let style = StyleKey {
+            dark: cx.theme().is_dark(),
+            font_bits: f32::from(cx.theme().font_size).to_bits(),
+        };
+        let existing = self.markdown_cache.borrow_mut().take(style, key);
+        let mut cached = existing.unwrap_or_else(|| CachedMarkdown {
+            key: key.clone(),
+            revision,
+            scrollable: false,
+            state: cx.new(|cx| TextViewState::markdown(text, cx)),
+        });
+        if cached.revision != revision {
+            cached
+                .state
+                .update(cx, |state, cx| state.set_text(text, cx));
+            cached.revision = revision;
+        }
+        let scrollable = MarkdownCache::<Entity<TextViewState>>::should_scroll(text.len());
+        if scrollable && !cached.scrollable && layout.following_tail {
+            cached
+                .state
+                .read(cx)
+                .list_state()
+                .set_follow_mode(gpui::FollowMode::Tail);
+            cached.state.read(cx).list_state().scroll_to_end();
+        }
+        cached.scrollable = scrollable;
+        let doc_height = layout.doc_height;
+        let card = StyleRefinement::default()
+            .pt(px(code_copy::CODE_BLOCK_TOP_PAD))
+            .pb(px(14.))
+            .px(px(14.))
+            .rounded(px(arcade::CARD_RADIUS))
+            .min_w_0();
+        let origin = self.origin.clone();
+        let owner = self.owner().unwrap_or_default().to_owned();
+        let turn = key.turn.clone();
+        let item = key.item.clone();
+        let view = TextView::new(&cached.state)
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .when(scrollable, |view| view.scrollable(true).h(doc_height))
+            .style(TextViewStyle::default().code_block(card))
+            .on_link_click(move |url, event, window, cx| {
+                let activate = match event {
+                    ClickEvent::Mouse(click) => {
+                        matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                    }
+                    ClickEvent::Keyboard(_) => true,
+                    ClickEvent::Touch(click) => !click.long_press,
+                };
+                if !activate {
+                    return;
+                }
+                let _ = app.update(cx, |app, cx| {
+                    app.activate_markdown_link(url.as_ref(), &cwd, window, cx);
+                });
+            })
+            .code_block_actions(move |block, _, cx| {
+                let code = block.code();
+                let has_code = !code.is_empty();
+                let lang = block.lang().filter(|lang| !lang.trim().is_empty());
+                let span = block.span.map(|span| (span.start, span.end));
+                let copy_key = code_copy::scoped_key(&origin, &owner, &turn, &item, span, &code);
+                let palette = Palette::get(cx);
+                let mono = cx.theme().mono_font_family.clone();
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .when_some(lang, |bar, lang| {
+                        bar.child(
+                            div()
+                                .pt(px(code_copy::ACTIONS_INSET))
+                                .min_h(px(code_copy::PILL_HEIGHT + code_copy::ACTIONS_INSET))
+                                .flex()
+                                .items_center()
+                                .px(px(4.))
+                                .font_family(mono)
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(lang),
+                        )
+                    })
+                    .when(has_code, |bar| {
+                        bar.child(code_copy::copy_pill(
+                            "copy-code",
+                            palette,
+                            palette.panel,
+                            copy_key,
+                            code,
+                            "code block",
+                            true,
+                            cx,
+                        ))
+                    })
+            });
+        self.markdown_cache.borrow_mut().put(style, cached);
+        view
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MarkdownLayout {
+    following_tail: bool,
+    doc_height: gpui::Pixels,
 }
 
 fn tool_activity(name: &str, status: &str, palette: Palette, cx: &App) -> impl IntoElement {
@@ -14443,88 +14727,6 @@ fn patch_pending(status: &str) -> bool {
         status,
         "inProgress" | "in_progress" | "running" | "pending" | "started"
     )
-}
-
-fn conversation_markdown(
-    origin: &str,
-    owner: &str,
-    key: &ItemKey,
-    text: String,
-    app: WeakEntity<Mobile>,
-    cwd: PathBuf,
-) -> TextView {
-    let card = StyleRefinement::default()
-        .pt(px(code_copy::CODE_BLOCK_TOP_PAD))
-        .pb(px(14.))
-        .px(px(14.))
-        .rounded(px(arcade::CARD_RADIUS))
-        .min_w_0();
-    let origin = origin.to_owned();
-    let owner = owner.to_owned();
-    let turn = key.turn.clone();
-    let item = key.item.clone();
-    TextView::markdown(
-        SharedString::from(format!("reply-{}-{}", key.turn, key.item)),
-        text,
-    )
-    .w_full()
-    .min_w_0()
-    .whitespace_normal()
-    .style(TextViewStyle::default().code_block(card))
-    .on_link_click(move |url, event, window, cx| {
-        let activate = match event {
-            ClickEvent::Mouse(click) => {
-                matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
-            }
-            ClickEvent::Keyboard(_) => true,
-            ClickEvent::Touch(click) => !click.long_press,
-        };
-        if !activate {
-            return;
-        }
-        let _ = app.update(cx, |app, cx| {
-            app.activate_markdown_link(url.as_ref(), &cwd, window, cx);
-        });
-    })
-    .code_block_actions(move |block, _, cx| {
-        let code = block.code();
-        let has_code = !code.is_empty();
-        let lang = block.lang().filter(|lang| !lang.trim().is_empty());
-        let span = block.span.map(|span| (span.start, span.end));
-        let copy_key = code_copy::scoped_key(&origin, &owner, &turn, &item, span, &code);
-        let palette = Palette::get(cx);
-        let mono = cx.theme().mono_font_family.clone();
-        div()
-            .flex()
-            .items_start()
-            .gap(px(6.))
-            .when_some(lang, |bar, lang| {
-                bar.child(
-                    div()
-                        .pt(px(code_copy::ACTIONS_INSET))
-                        .min_h(px(code_copy::PILL_HEIGHT + code_copy::ACTIONS_INSET))
-                        .flex()
-                        .items_center()
-                        .px(px(4.))
-                        .font_family(mono)
-                        .text_xs()
-                        .text_color(rgb(palette.muted))
-                        .child(lang),
-                )
-            })
-            .when(has_code, |bar| {
-                bar.child(code_copy::copy_pill(
-                    "copy-code",
-                    palette,
-                    palette.panel,
-                    copy_key,
-                    code,
-                    "code block",
-                    true,
-                    cx,
-                ))
-            })
-    })
 }
 
 fn excerpt(text: &str) -> String {

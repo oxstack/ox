@@ -13,7 +13,6 @@ pub(super) struct EventState {
     alive: Arc<()>,
     awaiting_echo: Vec<(String, String, Vec<crate::mentions::ImageInput>)>,
     needs_sign_in: bool,
-    usage_last_message: HashMap<String, (String, crate::usage::TokenCounts)>,
 }
 impl EventState {
     pub(super) fn lifetime(&self) -> std::sync::Weak<()> {
@@ -386,27 +385,21 @@ impl Store {
             } => {
                 let display = self.claude_display(owner, scope);
                 let counts = usage.to_counts();
-                let prev = self
-                    .claude_mut()
-                    .sessions
-                    .get_mut(owner)
-                    .unwrap()
-                    .events
-                    .usage_last_message
-                    .insert(display.clone(), (message_id.clone(), counts.clone()));
-                let t = self.transcripts.entry(display.clone()).or_default();
-                let entry = t.usage.get_or_insert_with(|| crate::usage::TokenUsage {
-                    total: crate::usage::TokenCounts::default(),
-                    last: crate::usage::TokenCounts::default(),
-                    model_context_window: None,
-                });
-                if let Some((prev_id, prev_counts)) = prev
-                    && prev_id == message_id
-                {
-                    entry.total.sub_assign(&prev_counts);
-                }
-                entry.total.add_assign(&counts);
-                entry.last = counts;
+                let window = self
+                    .transcripts
+                    .get(&display)
+                    .and_then(|t| t.usage.as_ref())
+                    .and_then(|u| u.model_context_window);
+                let updated = {
+                    let tracker = self
+                        .claude_mut()
+                        .usage_trackers
+                        .entry(display.clone())
+                        .or_default();
+                    tracker.observe(message_id, counts);
+                    tracker.to_token_usage(window)
+                };
+                self.transcripts.entry(display.clone()).or_default().usage = updated;
                 self.changed.transcript(&display);
             }
             Event::Title { name, .. } => {
@@ -892,11 +885,45 @@ impl Store {
                         .selected_model
                         .clone()
                         .unwrap_or_else(|| alias.clone());
+                    let alias_efforts = &self.claude().launcher.alias_efforts;
                     for alias in &self.claude().launcher.aliases {
+                        let (efforts, default_effort) = if let Some(configured) =
+                            alias_efforts.get(alias)
+                        {
+                            (
+                                configured
+                                    .efforts
+                                    .iter()
+                                    .map(|level| crate::store::routes_thread::Effort {
+                                        description: claude_effort_description(level).into(),
+                                        reasoning_effort: level.clone(),
+                                    })
+                                    .collect(),
+                                configured.default.clone(),
+                            )
+                        } else if let Some(native_model) = native.models.iter().find(|m| {
+                            m.value == *alias || m.resolved_model.as_deref() == Some(alias.as_str())
+                        }) {
+                            (
+                                native_model
+                                    .supported_effort_levels
+                                    .iter()
+                                    .map(|level| crate::store::routes_thread::Effort {
+                                        description: claude_effort_description(level).into(),
+                                        reasoning_effort: level.clone(),
+                                    })
+                                    .collect(),
+                                None,
+                            )
+                        } else {
+                            (Vec::new(), None)
+                        };
                         models.insert(
                             alias.clone(),
                             ModelInfo {
                                 label: alias.clone(),
+                                efforts,
+                                default_effort,
                                 ..Default::default()
                             },
                         );
@@ -1093,6 +1120,8 @@ impl Store {
 }
 fn claude_effort_description(level: &str) -> &str {
     match level {
+        "none" => "None",
+        "minimal" => "Minimal",
         "low" => "Low",
         "medium" => "Medium",
         "high" => "High",
@@ -1149,6 +1178,7 @@ mod tests {
             },
             index: PathBuf::new(),
             aliases: vec![],
+            alias_efforts: Default::default(),
         };
         let project = Project {
             launcher: Arc::new(launcher),
@@ -1166,6 +1196,7 @@ mod tests {
             children: Default::default(),
             history_loads: Default::default(),
             resume_efforts: Default::default(),
+            usage_trackers: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project)));
         for k in [&a, &b] {
@@ -2249,6 +2280,7 @@ mod tests {
             },
             index: root.join("index.json"),
             aliases: vec![],
+            alias_efforts: Default::default(),
         });
         s.state = Connection::Ready;
 
@@ -2410,5 +2442,58 @@ mod tests {
         assert_eq!(label, "Claude");
         assert_eq!(limit.used_percent, 92);
         assert_eq!(limit.window_duration_mins, Some(300));
+    }
+
+    #[test]
+    fn claude_api_init_populates_efforts_from_launcher_catalog() {
+        let (mut s, a, _b) = fixture();
+        s.profile.route = Runtime::Claude.route(Some("openrouter/model-a".into()));
+        s.profile.provider = super::API_PROVIDER.into();
+        let mut alias_efforts = HashMap::new();
+        alias_efforts.insert(
+            "openrouter/model-a".into(),
+            crate::settings_protocol::ModelEfforts {
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default: Some("medium".into()),
+            },
+        );
+        s.claude_mut().launcher = Arc::new(Launcher {
+            ox: PathBuf::new(),
+            path: Default::default(),
+            profiles: Profiles {
+                subscription: PathBuf::new(),
+                api: PathBuf::new(),
+            },
+            index: PathBuf::new(),
+            aliases: vec!["openrouter/model-a".into(), "openrouter/model-b".into()],
+            alias_efforts,
+        });
+        s.claude_mut().sessions.get_mut(&a).unwrap().initialized = false;
+        let init_reply = wire::Event::ControlReply(wire::ControlReply {
+            request_id: "ox-init".into(),
+            payload: Ok(json!({
+                "claude_code_version": pipe::minimum(),
+                "current_permission_mode": "default",
+                "commands": [],
+                "models": [],
+                "account": {}
+            })),
+        });
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(init_reply))).unwrap();
+        let caps = s.command_caps(Some(&a));
+        let info = caps.model_info("openrouter/model-a").unwrap();
+        let levels: Vec<&str> = info
+            .efforts
+            .iter()
+            .map(|e| e.reasoning_effort.as_str())
+            .collect();
+        assert_eq!(levels, ["low", "medium", "high"]);
+        assert_eq!(info.default_effort.as_deref(), Some("medium"));
+        assert!(
+            caps.model_info("openrouter/model-b")
+                .unwrap()
+                .efforts
+                .is_empty()
+        );
     }
 }

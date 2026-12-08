@@ -124,6 +124,17 @@ pub enum Request {
     Models,
     /// Context windows of launchable API aliases, from OX's model catalog.
     ModelContexts,
+    /// Reasoning effort levels of launchable API aliases, from OX's model catalog.
+    ModelEfforts,
+}
+
+/// Supported reasoning effort levels and default level advertised for an OX API alias.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ModelEfforts {
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
 }
 
 /// Directories in which stock Claude Code persists sessions for each OX launch.

@@ -16,6 +16,8 @@ use std::{
     sync::mpsc::SyncSender,
 };
 
+pub const PROVIDER: &str = "opencode";
+
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 
 /// Native I/O stays off the host actor. This transport is internal to the host.
@@ -73,7 +75,7 @@ pub enum Event {
 struct Pending {
     access: Option<String>,
     sending: Option<Option<String>>,
-    submitted: Option<String>,
+    submitted: Option<(String, Vec<crate::mentions::ImageInput>)>,
     loading_older: Option<String>,
     /// The worker or peer notice this send delivers, acknowledged when it finishes.
     notice: Option<u64>,
@@ -109,7 +111,7 @@ pub struct Project {
     /// Sessions a move is releasing, by command key.
     releasing: HashMap<String, String>,
     /// The draft the next send was made from, cleared only once stock accepts it.
-    next_submitted: Option<String>,
+    next_submitted: Option<(String, Vec<crate::mentions::ImageInput>)>,
     /// The `(last_finished, error)` pair already dismissed on a session, so later
     /// snapshots of the same failed turn do not restore its error banner or failed badge.
     dismissed_errors: HashMap<String, (Option<String>, String)>,
@@ -346,6 +348,7 @@ impl Store {
     pub fn opencode_forget_key(&mut self) {
         if let Link::OpenCode(project) = &mut self.link {
             project.next_key = None;
+            project.next_submitted = None;
         }
     }
 
@@ -371,7 +374,17 @@ impl Store {
     /// The next send was made from this draft. It is cleared when stock
     /// accepts the send, if nobody edited it meanwhile.
     pub fn opencode_submitted(&mut self, draft: String) {
-        self.opencode_mut().next_submitted = Some(draft);
+        self.opencode_submitted_draft(draft, Vec::new());
+    }
+
+    /// The next send was made from this draft text and attached images. Both
+    /// are cleared when stock accepts the send, if nobody edited them meanwhile.
+    pub fn opencode_submitted_draft(
+        &mut self,
+        draft: String,
+        images: Vec<crate::mentions::ImageInput>,
+    ) {
+        self.opencode_mut().next_submitted = Some((draft, images));
     }
 
     /// Sessions whose end the route worker has not confirmed. Until it has,
@@ -450,7 +463,7 @@ impl Store {
             Action::Submit(id) => {
                 let text = self.draft(id.as_deref()).to_owned();
                 let images = self.draft_images(id.as_deref()).to_vec();
-                pending.submitted = Some(text.clone());
+                pending.submitted = Some((text.clone(), images.clone()));
                 self.opencode_send(&mut pending, id, text, images)
             }
             Action::SendText(id, text) => self.opencode_send(&mut pending, id, text, Vec::new()),
@@ -670,11 +683,13 @@ impl Store {
                         });
                     }
                     if let Some(owner) = pending.sending {
-                        if let Some(submitted) = &pending.submitted
+                        if let Some((submitted_text, submitted_images)) = &pending.submitted
                             && result.is_ok()
-                            && self.draft(owner.as_deref()) == submitted
+                            && self.draft(owner.as_deref()) == submitted_text
+                            && self.draft_images(owner.as_deref()) == submitted_images.as_slice()
                         {
-                            self.edit(owner.as_deref(), String::new());
+                            self.drafts.remove(&owner);
+                            self.changed.mark(Changed::DRAFT);
                         }
                         self.opencode_send_changed(owner.as_deref());
                     }
@@ -1844,5 +1859,171 @@ mod tests {
             }
             _ => panic!("expected Command::Send"),
         }
+
+        // Deferred draft submission (e.g. after YOLO approval) clears both text and images once accepted.
+        store
+            .opencode_event(Event::Finished {
+                key: "img-key".into(),
+                result: Ok(Some("ses-1".into())),
+            })
+            .unwrap();
+        let deferred_img = crate::mentions::ImageInput::Clipboard(
+            "image/png".into(),
+            "data:image/png;base64,BAUG".into(),
+        );
+        store.edit(None, "run in yolo".into());
+        store.attach_image(None, deferred_img.clone());
+        store.opencode_submitted_draft("run in yolo".into(), vec![deferred_img.clone()]);
+        store
+            .dispatch_opencode(
+                "yolo-img",
+                Action::SendImages(None, "run in yolo".into(), vec![deferred_img]),
+            )
+            .unwrap();
+        let _ = commands.try_recv().unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key: "yolo-img".into(),
+                result: Ok(Some("ses-2".into())),
+            })
+            .unwrap();
+        assert_eq!(store.draft(None), "");
+        assert!(store.draft_images(None).is_empty());
+    }
+
+    #[test]
+    fn store_answer_and_answer_questions_dispatch_through_opencode() {
+        let (mut store, _scope, commands) = fixture();
+        let session = SessionView {
+            id: "thread".into(),
+            title: "Worker".into(),
+            parent: None,
+            status: "waiting".into(),
+            updated_at: 100,
+            capabilities: vec![],
+            detail: json!({}),
+        };
+
+        let approval_id = RequestId::Text("perm-1".into());
+        let question_id = RequestId::Text("q-1".into());
+        let asks = vec![
+            AskView {
+                id: approval_id.clone(),
+                token: "tok-perm".into(),
+                thread: Some("thread".into()),
+                turn: None,
+                item: None,
+                title: "Approve tool".into(),
+                detail: "Run command".into(),
+                choices: vec!["Allow once".into(), "Deny".into()],
+                choice_details: vec![None, None],
+                command: None,
+                lock_screen: None,
+                questions: vec![],
+                held_for_parent: false,
+            },
+            AskView {
+                id: question_id.clone(),
+                token: "tok-q".into(),
+                thread: Some("thread".into()),
+                turn: None,
+                item: None,
+                title: "Pick options".into(),
+                detail: String::new(),
+                choices: vec![],
+                choice_details: vec![],
+                command: None,
+                lock_screen: None,
+                questions: vec![
+                    crate::asks::Question {
+                        id: "q1".into(),
+                        question: "Which target?".into(),
+                        header: "Target".into(),
+                        is_other: true,
+                        is_secret: false,
+                        multi_select: true,
+                        options: Some(vec![
+                            crate::asks::Choice {
+                                label: "North, East".into(),
+                                description: String::new(),
+                            },
+                            crate::asks::Choice {
+                                label: "South".into(),
+                                description: String::new(),
+                            },
+                        ]),
+                    },
+                    crate::asks::Question {
+                        id: "q2".into(),
+                        question: "Optional note?".into(),
+                        header: "Note".into(),
+                        is_other: true,
+                        is_secret: false,
+                        multi_select: false,
+                        options: None,
+                    },
+                ],
+                held_for_parent: false,
+            },
+        ];
+        store
+            .opencode_event(Event::Snapshot {
+                session: Box::new(session),
+                transcript: Timeline {
+                    items: vec![],
+                    detail: json!({"ready": true}),
+                    ..Timeline::default()
+                },
+                asks,
+                sequence: Some(1),
+            })
+            .unwrap();
+
+        // Store::answer dispatches Command::Answer on OpenCode without removing asks prematurely.
+        store.answer(&approval_id, 0).unwrap();
+        match commands.try_recv().expect("approval command") {
+            (_, Command::Answer(thread, id, token, choice)) => {
+                assert_eq!(thread, "thread");
+                assert_eq!(id, approval_id);
+                assert_eq!(token, "tok-perm");
+                assert_eq!(choice, 0);
+            }
+            other => panic!(
+                "expected Command::Answer, got {:?}",
+                std::mem::discriminant(&other.1)
+            ),
+        }
+        assert_eq!(store.asks().len(), 2);
+
+        // Wrong answer count is rejected cleanly.
+        assert!(
+            store
+                .answer_questions(&question_id, &["North, East".into()])
+                .is_err()
+        );
+
+        // Store::answer_questions converts values via structured_answer and dispatches Command::AnswerQuestions.
+        store
+            .answer_questions(&question_id, &["North, East, South".into(), " ".into()])
+            .unwrap();
+        match commands.try_recv().expect("question command") {
+            (_, Command::AnswerQuestions(thread, id, token, answers)) => {
+                assert_eq!(thread, "thread");
+                assert_eq!(id, question_id);
+                assert_eq!(token, "tok-q");
+                assert_eq!(
+                    answers,
+                    vec![
+                        vec!["North, East".to_owned(), "South".to_owned()],
+                        Vec::<String>::new(),
+                    ]
+                );
+            }
+            other => panic!(
+                "expected Command::AnswerQuestions, got {:?}",
+                std::mem::discriminant(&other.1)
+            ),
+        }
+        assert_eq!(store.asks().len(), 2);
     }
 }

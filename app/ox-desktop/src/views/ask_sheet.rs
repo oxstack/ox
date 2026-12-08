@@ -9,6 +9,7 @@ use crate::{
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
+    Disableable,
     button::{Button, ButtonVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
@@ -85,6 +86,9 @@ impl Workbench {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        if store.answering_ask(&id) {
+            return;
+        }
         let Some(fields) = self.answer_fields.get(&id) else {
             return;
         };
@@ -138,6 +142,7 @@ impl Workbench {
         let ask = asks.get(index)?;
         let p = Palette::get(cx);
         let id = ask.id.clone();
+        let answering = store.answering_ask(&id);
         let request = SharedString::from(format!("request-details-{id:?}"));
         let route = store.thread_route(ask.thread.as_deref());
         let owner = ask.thread.as_deref().unwrap_or("Project");
@@ -304,6 +309,7 @@ impl Workbench {
                 .border_1()
                 .border_color(rgb(if broad { p.warning } else { p.line }))
                 .tab_stop(true)
+                .disabled(answering)
                 .accessibility_label(decision.label.clone())
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.action(cx, DeskAction::AnswerAsk(id.clone(), index))
@@ -492,7 +498,7 @@ impl Workbench {
                     "Submit answers"
                 },
                 false,
-                true,
+                !answering,
                 cx.listener(move |s, _, _, cx| {
                     s.submit_question_answers(id.clone(), cx);
                 }),

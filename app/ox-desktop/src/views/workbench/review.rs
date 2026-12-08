@@ -447,13 +447,15 @@ impl Workbench {
                 .ok()
                 .and_then(|p| p.to_str())
                 .unwrap_or(path);
-            let bodies = patches.iter().map(|p| p.diff.clone()).collect::<Vec<_>>();
-            let has_patch = bodies.iter().any(|body| !body.trim().is_empty());
+            let has_patch = patches.iter().any(|p| !p.diff.trim().is_empty());
             let file_copy_key = format!("copy-file-patch:{owner}:{turn}:{index}");
             let file_copied = crate::kit::copied_recently(&file_copy_key);
             let file_mark_key = file_copy_key.clone();
             let (added, removed) =
-                super::super::transcript::cards::diff_stats(bodies.iter().map(|body| &**body));
+                ox_desk_core::transcript::item::changes_diff_stats(patches.iter().copied());
+            let copy_thread = owner.to_owned();
+            let copy_turn = turn.to_owned();
+            let copy_path = path.to_owned();
             let mut file = col()
                 .gap_1()
                 .border_t_1()
@@ -513,17 +515,19 @@ impl Workbench {
                             },
                             false,
                             has_patch,
-                            move |_, _, cx| {
-                                let mut text = String::new();
-                                for body in &bodies {
-                                    if !text.is_empty() && !text.ends_with('\n') {
-                                        text.push('\n');
-                                    }
-                                    text.push_str(body);
+                            cx.listener(move |s, _, _, cx| {
+                                if let Some(review) = s
+                                    .store
+                                    .as_ref()
+                                    .and_then(|store| store.transcript(&copy_thread))
+                                    .and_then(|t| t.reviews.get(&copy_turn))
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        review.file_patch(&copy_path),
+                                    ));
+                                    crate::kit::mark_copied(file_mark_key.clone(), cx);
                                 }
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                crate::kit::mark_copied(file_mark_key.clone(), cx);
-                            },
+                            }),
                         )),
                 );
             if let Some(pages) = pages {

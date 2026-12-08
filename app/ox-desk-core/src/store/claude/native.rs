@@ -512,6 +512,7 @@ mod tests {
             profiles,
             index: PathBuf::new(),
             aliases: vec![],
+            alias_efforts: Default::default(),
         };
         let project_state = Project {
             launcher: Arc::new(launcher),
@@ -531,6 +532,7 @@ mod tests {
             children: Default::default(),
             history_loads: Default::default(),
             resume_efforts: Default::default(),
+            usage_trackers: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
         store.state = Connection::Ready;
@@ -642,6 +644,7 @@ mod tests {
             profiles,
             index: PathBuf::new(),
             aliases: vec![],
+            alias_efforts: Default::default(),
         };
         let project_state = Project {
             launcher: Arc::new(launcher),
@@ -661,6 +664,7 @@ mod tests {
             children: Default::default(),
             history_loads: Default::default(),
             resume_efforts: Default::default(),
+            usage_trackers: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
         store.state = Connection::Ready;
@@ -1282,6 +1286,7 @@ mod tests {
             profiles,
             index: PathBuf::new(),
             aliases: vec![],
+            alias_efforts: Default::default(),
         };
         let project_state = Project {
             launcher: Arc::new(launcher),
@@ -1301,6 +1306,7 @@ mod tests {
             children: Default::default(),
             history_loads: Default::default(),
             resume_efforts: Default::default(),
+            usage_trackers: Default::default(),
         };
         let mut store = Store::with_link(profile, links::Link::Claude(Box::new(project_state)));
         store.state = Connection::Ready;

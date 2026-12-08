@@ -283,10 +283,7 @@ fn project_file_changes(tool: &str, state: &Value) -> Vec<FileChange> {
             {
                 out.push(change);
             } else if !path.is_empty() {
-                out.push(FileChange {
-                    path: path.to_owned(),
-                    diff: "".into(),
-                });
+                out.push(FileChange::new(path, ""));
             }
         }
         if !out.is_empty() {
@@ -322,10 +319,7 @@ fn project_file_changes(tool: &str, state: &Value) -> Vec<FileChange> {
             ) {
                 return vec![change];
             }
-            return vec![FileChange {
-                path: path.to_owned(),
-                diff: "".into(),
-            }];
+            return vec![FileChange::new(path, "")];
         }
     }
 
@@ -343,10 +337,7 @@ fn project_file_changes(tool: &str, state: &Value) -> Vec<FileChange> {
                 {
                     return vec![change];
                 }
-                return vec![FileChange {
-                    path: path.to_owned(),
-                    diff: "".into(),
-                }];
+                return vec![FileChange::new(path, "")];
             }
         }
         "write" => {
@@ -356,10 +347,7 @@ fn project_file_changes(tool: &str, state: &Value) -> Vec<FileChange> {
                 {
                     return vec![change];
                 }
-                return vec![FileChange {
-                    path: path.to_owned(),
-                    diff: "".into(),
-                }];
+                return vec![FileChange::new(path, "")];
             }
         }
         "apply_patch" | "patch" => {
@@ -596,9 +584,26 @@ pub(super) fn timeline(page: &HistoryPage) -> Timeline {
             });
         }
     }
+    let model = page
+        .entries
+        .iter()
+        .rev()
+        .filter(|entry| entry.info["role"].as_str() == Some("assistant"))
+        .find_map(|entry| {
+            entry.info["modelID"]
+                .as_str()
+                .or_else(|| entry.info["model"]["modelID"].as_str())
+                .or_else(|| entry.info["model"]["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        });
+    let mut detail = json!({"ready":true, "loading":false, "older":page.before.is_some()});
+    if let Some(model) = model {
+        detail["model"] = json!(model);
+    }
     let mut timeline = Timeline {
         items,
-        detail: json!({"ready":true, "loading":false, "older":page.before.is_some()}),
+        detail,
         ..Default::default()
     };
     rebuild_reviews(&mut timeline);

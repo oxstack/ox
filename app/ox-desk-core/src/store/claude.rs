@@ -39,6 +39,7 @@ pub struct Launcher {
     pub profiles: Profiles,
     pub index: PathBuf,
     pub aliases: Vec<String>,
+    pub alias_efforts: HashMap<String, crate::settings_protocol::ModelEfforts>,
 }
 
 pub struct Project {
@@ -63,6 +64,8 @@ pub struct Project {
     /// Active background `load_older` or lazy child loads, keyed by thread ID -> serial.
     history_loads: HashMap<String, u64>,
     resume_efforts: HashMap<String, String>,
+    /// Deduplicated per-message token usage per Claude thread (live + journal history + older pages).
+    usage_trackers: HashMap<String, history::UsageTracker>,
 }
 #[derive(Default)]
 struct Process {
@@ -691,6 +694,7 @@ impl Store {
             children: Default::default(),
             history_loads: Default::default(),
             resume_efforts: Default::default(),
+            usage_trackers: Default::default(),
         };
         let mut store = Self::with_link(profile, links::Link::Claude(Box::new(project)));
         store.claude_list();
@@ -1669,13 +1673,7 @@ impl Store {
                 let caps = self.command_caps(id);
                 let active_model = self.options(id).model;
                 let advertised = caps
-                    .models
-                    .get(&active_model)
-                    .or_else(|| {
-                        caps.models
-                            .values()
-                            .find(|info| info.resolved.as_deref() == Some(active_model.as_str()))
-                    })
+                    .model_info(&active_model)
                     .map(|info| info.efforts.as_slice())
                     .unwrap_or(&[]);
                 if !advertised.iter().any(|e| e.reasoning_effort == effort) {
