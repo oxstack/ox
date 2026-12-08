@@ -208,7 +208,7 @@ def run(gui, harness, claude, root, image, capture, legacy_host, phone_harness):
             profile.write_text('host = "wrong type"\n' + original)
             window.press("allow-outside-preview")
             err = window.control("file-preview-save-error", enabled=False)
-            assert "could not apply this request" in err["label"], err
+            assert "Expected [host] to be a table" in err["label"], err
             window.control("file-preview-copy-path")
             screenshot("save-error")
         finally:
