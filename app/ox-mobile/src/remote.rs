@@ -1686,7 +1686,7 @@ pub(crate) fn execute_remote_handoff(
         project: dest.project.clone(),
         route: start.route(),
     };
-    let transfer_id = request_id("mobile-handoff")?;
+    let transfer_id = crate::handoff::new_transfer_id();
     let target_client = paired_read_client(&dest.pairing)?;
     let mut target_link = Link::open(&target_client)?;
     if !target_link.caps.iter().any(|cap| cap == "remote_handoff") {

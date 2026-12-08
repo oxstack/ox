@@ -69,6 +69,13 @@ pub(crate) enum InspectOutcome {
     Recovered(String),
 }
 
+/// Generate a canonical lowercase hyphenated UUID v4 for a cross-host handoff
+/// transfer. The host parses `InspectHandoffTarget`/`PrepareRemoteHandoff`'s
+/// `id` as a UUID and preserves it in `HandoffTransfer.id`.
+pub(crate) fn new_transfer_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// Validate the receiving host's `InspectHandoffTarget` answer before sending
 /// `PrepareRemoteHandoff` to the source host.
 pub(crate) fn parse_inspect_reply(
@@ -603,6 +610,18 @@ mod tests {
         assert_eq!(selected.routes(&local), remote_routes.as_slice());
         assert!(selected.matches_destination(&dest));
         assert!(!TargetHost::Current.matches_destination(&dest));
+    }
+
+    #[test]
+    fn new_transfer_id_produces_unique_canonical_uuids_preserved_by_host() {
+        let first = new_transfer_id();
+        let second = new_transfer_id();
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            let parsed = uuid::Uuid::parse_str(id).expect("host requires a valid UUID");
+            assert_eq!(parsed.get_version_num(), 4);
+            assert_eq!(parsed.to_string(), *id);
+        }
     }
 
     #[test]
