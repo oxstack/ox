@@ -794,8 +794,13 @@ def review_navigation(f):
     f.wait_for("the readable Guardian decision in the native transcript", lambda: "allowed" in f.words(2))
     f.press("worker-parent")
     f.wait_for("the original lead from its Guardian", lambda: f.stats()["selected_thread"] == "desk-0000")
-    if not f.control("Pending Guardian review"):
-        f.wait_for("the lead's Workers list", lambda: f.control("worker-results-toggle"))
+    # The list stays open across the visit to the Guardian, and its row arrives with
+    # the roster. Whether it is open is the toggle's own label, not whether the row
+    # is there yet: pressing it when it is open would close it instead.
+    toggle = f.wait_for(
+        "the lead's Workers list", lambda: f.control("worker-results-toggle")
+    )
+    if "▾" not in toggle["label"]:
         f.press("worker-results-toggle")
     f.wait_for("the metadata-only Guardian in the lead's Workers list", lambda: f.control("Pending Guardian review"))
     f.press("Pending Guardian review")
